@@ -127,6 +127,8 @@ impl AnimApp {
         initial_anim: Option<PathBuf>,
         initial_project: Option<PathBuf>,
     ) -> Self {
+        install_korean_fonts(&cc.egui_ctx);
+
         let render_state = cc
             .wgpu_render_state
             .as_ref()
@@ -2195,5 +2197,84 @@ fn draw_bone_tree(
                 draw_bone_tree(ui, model, children, c, selected);
             }
         });
+    }
+}
+
+fn build_korean_font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windir.join("Fonts");
+    let candidates = ["malgun.ttf", "malgunsl.ttf", "gulim.ttc", "batang.ttc"];
+
+    for name in candidates {
+        let path = fonts_dir.join(name);
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts.font_data.insert(
+                "korean".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                let list = fonts.families.entry(family).or_default();
+                let insert_at = 1.min(list.len());
+                list.insert(insert_at, "korean".to_owned());
+            }
+            break;
+        }
+    }
+    fonts
+}
+
+fn install_korean_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_korean_font_definitions());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn korean_font_registered_and_resolves_hangul() {
+        let defs = build_korean_font_definitions();
+        assert!(
+            defs.font_data.contains_key("korean"),
+            "Windows system Korean font was not loaded"
+        );
+        assert!(defs.families[&egui::FontFamily::Proportional]
+            .iter()
+            .any(|name| name == "korean"));
+        assert!(defs.families[&egui::FontFamily::Monospace]
+            .iter()
+            .any(|name| name == "korean"));
+
+        let ctx = egui::Context::default();
+        install_korean_fonts(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let galley = ui.painter().layout_no_wrap(
+                "한글포즈".to_owned(),
+                egui::FontId::proportional(14.0),
+                egui::Color32::WHITE,
+            );
+            assert!(galley.size().x > 20.0, "expected non-zero Hangul width");
+            let mut uvs = Vec::new();
+            for ch in ['한', '글', '포', '즈'] {
+                let g = galley
+                    .rows
+                    .first()
+                    .and_then(|r| r.glyphs.iter().find(|g| g.chr == ch))
+                    .expect("glyph should be laid out");
+                assert!(
+                    g.advance_width > 0.0 && g.size().x > 0.0 && g.size().y > 0.0,
+                    "glyph {ch} missing or zero-sized"
+                );
+                uvs.push(g.uv_rect);
+            }
+            assert!(
+                uvs[0] != uvs[1] && uvs[1] != uvs[2] && uvs[2] != uvs[3],
+                "Hangul glyphs collapsed to replacement box"
+            );
+        });
+        out.textures_delta.clear();
     }
 }
