@@ -1,0 +1,459 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use glam::{Mat4, Quat, Vec3};
+use gltf::animation::util::ReadOutputs;
+use gltf::animation::Interpolation;
+use gltf::image::Format;
+use gltf::mesh::Mode;
+
+use crate::clip::{Clip, Track};
+use crate::io::LoadError;
+use crate::mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
+use crate::skeleton::{Bone, Skeleton, Transform};
+
+pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
+    let (doc, buffers, images) =
+        gltf::import(path).map_err(|e| LoadError::Gltf(e.to_string()))?;
+
+    let nodes: Vec<gltf::Node> = doc.nodes().collect();
+    let mut parent_of: Vec<Option<usize>> = vec![None; nodes.len()];
+    for node in &nodes {
+        for child in node.children() {
+            parent_of[child.index()] = Some(node.index());
+        }
+    }
+
+    // Collect skin joints and inverse bind matrices
+    let mut relevant = vec![false; nodes.len()];
+    let mut skin_joint_ibms: HashMap<usize, Mat4> = HashMap::new();
+
+    for skin in doc.skins() {
+        let reader = skin.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+        let ibms: Vec<Mat4> = reader
+            .read_inverse_bind_matrices()
+            .map(|iter| iter.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+            .unwrap_or_default();
+
+        for (slot, joint) in skin.joints().enumerate() {
+            mark_with_ancestors(joint.index(), &parent_of, &mut relevant);
+            if let Some(&ibm) = ibms.get(slot) {
+                skin_joint_ibms.entry(joint.index()).or_insert(ibm);
+            }
+        }
+    }
+
+    // Also include nodes with unskinned meshes so they have a valid bone
+    for node in &nodes {
+        if node.mesh().is_some() && node.skin().is_none() {
+            mark_with_ancestors(node.index(), &parent_of, &mut relevant);
+        }
+    }
+
+    // Fallback if no skins and no mesh nodes found
+    if !relevant.iter().any(|&v| v) && !nodes.is_empty() {
+        relevant[0] = true;
+    }
+
+    // Build topological order from roots
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut roots = Vec::new();
+    for (idx, p) in parent_of.iter().enumerate() {
+        if !relevant[idx] {
+            continue;
+        }
+        match p {
+            Some(pi) if relevant[*pi] => children_of[*pi].push(idx),
+            _ => roots.push(idx),
+        }
+    }
+
+    let mut topo_nodes = Vec::new();
+    let mut visited = HashSet::new();
+    for r in roots {
+        dfs_topo(r, &children_of, &mut visited, &mut topo_nodes);
+    }
+
+    let mut node_to_bone: HashMap<usize, usize> = HashMap::new();
+    for (bone_idx, &node_idx) in topo_nodes.iter().enumerate() {
+        node_to_bone.insert(node_idx, bone_idx);
+    }
+
+    let mut bones = Vec::with_capacity(topo_nodes.len());
+    let mut rest_world = Vec::with_capacity(topo_nodes.len());
+
+    for (bone_idx, &node_idx) in topo_nodes.iter().enumerate() {
+        let node = &nodes[node_idx];
+        let (t, r, s) = node.transform().decomposed();
+        let rest_local = Transform::new(Vec3::from(t), Quat::from_xyzw(r[0], r[1], r[2], r[3]), Vec3::from(s));
+        let parent_bone = parent_of[node_idx].and_then(|p| node_to_bone.get(&p).copied());
+        let world = match parent_bone {
+            Some(pb) if pb < bone_idx => rest_world[pb] * rest_local.to_mat4(),
+            _ => rest_local.to_mat4(),
+        };
+        rest_world.push(world);
+
+        let name = node
+            .name()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("bone_{node_idx}"));
+        let inverse_bind = skin_joint_ibms
+            .get(&node_idx)
+            .copied()
+            .unwrap_or_else(|| world.inverse());
+
+        bones.push(Bone {
+            name,
+            parent: parent_bone,
+            rest_local,
+            inverse_bind,
+        });
+    }
+
+    let skeleton = Skeleton { bones };
+
+    // Decode textures & materials
+    let decoded_images: Vec<Option<TextureData>> = images.iter().map(decode_gltf_image).collect();
+    let mut materials = Vec::new();
+    for mat in doc.materials() {
+        let pbr = mat.pbr_metallic_roughness();
+        let tex = pbr
+            .base_color_texture()
+            .and_then(|info| decoded_images.get(info.texture().source().index()).cloned())
+            .flatten();
+        materials.push(Material {
+            name: mat.name().unwrap_or("Material").to_string(),
+            base_color: pbr.base_color_factor(),
+            base_color_texture: tex,
+        });
+    }
+
+    // Build mesh primitives
+    let mut primitives = Vec::new();
+    for node in &nodes {
+        let Some(mesh) = node.mesh() else {
+            continue;
+        };
+        let node_skin_joints: Vec<usize> = node
+            .skin()
+            .map(|s| s.joints().map(|j| j.index()).collect())
+            .unwrap_or_default();
+        let is_skinned = !node_skin_joints.is_empty();
+        let fallback_bone = node_to_bone.get(&node.index()).copied().unwrap_or(0);
+        let unskinned_xform = if is_skinned {
+            Mat4::IDENTITY
+        } else {
+            rest_world.get(fallback_bone).copied().unwrap_or(Mat4::IDENTITY)
+        };
+
+        for (pi, prim) in mesh.primitives().enumerate() {
+            if prim.mode() != Mode::Triangles {
+                continue;
+            }
+            let reader = prim.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+            let Some(positions_iter) = reader.read_positions() else {
+                continue;
+            };
+            let positions: Vec<[f32; 3]> = positions_iter.collect();
+            let vcount = positions.len();
+            if vcount == 0 {
+                continue;
+            }
+
+            let normals: Vec<[f32; 3]> = reader
+                .read_normals()
+                .map(|it| it.collect())
+                .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; vcount]);
+            let had_normals = reader.read_normals().is_some();
+
+            let uvs: Vec<[f32; 2]> = reader
+                .read_tex_coords(0)
+                .map(|tc| tc.into_f32().collect())
+                .unwrap_or_else(|| vec![[0.0, 0.0]; vcount]);
+
+            let joints_raw: Vec<[u16; 4]> = reader
+                .read_joints(0)
+                .map(|j| j.into_u16().collect())
+                .unwrap_or_default();
+            let weights_raw: Vec<[f32; 4]> = reader
+                .read_weights(0)
+                .map(|w| w.into_f32().collect())
+                .unwrap_or_default();
+
+            let mut vertices = Vec::with_capacity(vcount);
+            for i in 0..vcount {
+                let mut pos = Vec3::from(positions[i]);
+                let mut nrm = Vec3::from(*normals.get(i).unwrap_or(&[0.0, 1.0, 0.0]));
+                if !is_skinned {
+                    pos = unskinned_xform.transform_point3(pos);
+                    nrm = unskinned_xform.transform_vector3(nrm).normalize_or_zero();
+                }
+                let uv = *uvs.get(i).unwrap_or(&[0.0, 0.0]);
+
+                let (joints, weights) = if is_skinned {
+                    let jr = joints_raw.get(i).copied().unwrap_or([0; 4]);
+                    let wr = weights_raw.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                    let mut mapped_j = [fallback_bone as u32; 4];
+                    let mut mapped_w = [0.0_f32; 4];
+                    let mut sum = 0.0_f32;
+                    for k in 0..4 {
+                        if wr[k] > 0.0 {
+                            let bone_idx = node_skin_joints
+                                .get(jr[k] as usize)
+                                .and_then(|nid| node_to_bone.get(nid).copied())
+                                .unwrap_or(fallback_bone);
+                            mapped_j[k] = bone_idx as u32;
+                            mapped_w[k] = wr[k];
+                            sum += wr[k];
+                        }
+                    }
+                    if sum > 1e-6 {
+                        for w in &mut mapped_w {
+                            *w /= sum;
+                        }
+                    } else {
+                        mapped_j = [fallback_bone as u32, 0, 0, 0];
+                        mapped_w = [1.0, 0.0, 0.0, 0.0];
+                    }
+                    (mapped_j, mapped_w)
+                } else {
+                    ([fallback_bone as u32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+                };
+
+                vertices.push(SkinnedVertex {
+                    position: pos.to_array(),
+                    normal: nrm.to_array(),
+                    uv,
+                    joints,
+                    weights,
+                });
+            }
+
+            let indices: Vec<u32> = reader
+                .read_indices()
+                .map(|ind| ind.into_u32().collect())
+                .unwrap_or_else(|| (0..vcount as u32).collect());
+
+            if !had_normals {
+                compute_flat_normals(&mut vertices, &indices);
+            }
+
+            let prim_name = format!(
+                "{}_{}",
+                mesh.name().unwrap_or("mesh"),
+                pi
+            );
+            primitives.push(MeshPrimitive {
+                name: prim_name,
+                vertices,
+                indices,
+                material_index: prim.material().index(),
+            });
+        }
+    }
+
+    let clips = extract_gltf_clips(&doc, &buffers, &|node_idx| {
+        node_to_bone.get(&node_idx).copied()
+    });
+
+    let mut model = Model {
+        name: path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Model")
+            .to_string(),
+        skeleton,
+        primitives,
+        materials,
+        clips,
+        bounds_min: Vec3::ZERO,
+        bounds_max: Vec3::ZERO,
+    };
+    let rest_skin = model
+        .skeleton
+        .compute_skin_matrices(&model.skeleton.rest_pose());
+    let (bmin, bmax) = model.compute_posed_bounds(&rest_skin);
+    model.bounds_min = bmin;
+    model.bounds_max = bmax;
+    Ok(model)
+}
+
+pub fn load_gltf_clips(path: &Path, skeleton: &Skeleton) -> Result<Vec<Clip>, LoadError> {
+    let (doc, buffers, _) =
+        gltf::import(path).map_err(|e| LoadError::Gltf(e.to_string()))?;
+    let node_names: HashMap<usize, String> = doc
+        .nodes()
+        .filter_map(|n| n.name().map(|name| (n.index(), name.to_string())))
+        .collect();
+    Ok(extract_gltf_clips(&doc, &buffers, &|node_idx| {
+        node_names
+            .get(&node_idx)
+            .and_then(|name| skeleton.find_bone_by_name(name))
+    }))
+}
+
+fn extract_gltf_clips(
+    doc: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    map_node_to_bone: &dyn Fn(usize) -> Option<usize>,
+) -> Vec<Clip> {
+    let mut clips = Vec::new();
+    for (ai, anim) in doc.animations().enumerate() {
+        let mut tracks_map: HashMap<usize, Track> = HashMap::new();
+        let mut max_time = 0.0_f64;
+
+        for channel in anim.channels() {
+            let target_node = channel.target().node().index();
+            let Some(bone_index) = map_node_to_bone(target_node) else {
+                continue;
+            };
+            let sampler = channel.sampler();
+            let interp = sampler.interpolation();
+            let reader = channel.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+
+            let times: Vec<f64> = match reader.read_inputs() {
+                Some(it) => it.map(|t| t as f64).collect(),
+                None => continue,
+            };
+            if let Some(&last_t) = times.last() {
+                max_time = max_time.max(last_t);
+            }
+
+            let Some(outputs) = reader.read_outputs() else {
+                continue;
+            };
+            let track = tracks_map.entry(bone_index).or_insert_with(|| Track {
+                bone_index,
+                translations: Vec::new(),
+                rotations: Vec::new(),
+                scales: Vec::new(),
+            });
+
+            match outputs {
+                ReadOutputs::Translations(iter) => {
+                    let vals: Vec<[f32; 3]> = iter.collect();
+                    track.translations = sample_cubic_or_linear(&times, &vals, interp, |v| Vec3::from(v));
+                }
+                ReadOutputs::Rotations(iter) => {
+                    let vals: Vec<[f32; 4]> = iter.into_f32().collect();
+                    track.rotations = sample_cubic_or_linear(&times, &vals, interp, |v| {
+                        Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize()
+                    });
+                }
+                ReadOutputs::Scales(iter) => {
+                    let vals: Vec<[f32; 3]> = iter.collect();
+                    track.scales = sample_cubic_or_linear(&times, &vals, interp, |v| Vec3::from(v));
+                }
+                ReadOutputs::MorphTargetWeights(_) => {}
+            }
+        }
+
+        let mut tracks: Vec<Track> = tracks_map.into_values().collect();
+        tracks.sort_by_key(|t| t.bone_index);
+        if !tracks.is_empty() {
+            clips.push(Clip {
+                name: anim
+                    .name()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Anim_{ai}")),
+                duration: max_time,
+                fps: 30.0,
+                tracks,
+            });
+        }
+    }
+    clips
+}
+
+fn sample_cubic_or_linear<T: Copy, U>(
+    times: &[f64],
+    vals: &[T],
+    interp: Interpolation,
+    convert: impl Fn(T) -> U,
+) -> Vec<(f64, U)> {
+    let is_cubic = matches!(interp, Interpolation::CubicSpline);
+    let mut out = Vec::with_capacity(times.len());
+    for (k, &t) in times.iter().enumerate() {
+        let v_idx = if is_cubic { k * 3 + 1 } else { k };
+        if let Some(&v) = vals.get(v_idx) {
+            out.push((t, convert(v)));
+        }
+    }
+    out
+}
+
+fn mark_with_ancestors(mut idx: usize, parent_of: &[Option<usize>], marked: &mut [bool]) {
+    while !marked[idx] {
+        marked[idx] = true;
+        match parent_of[idx] {
+            Some(p) => idx = p,
+            None => break,
+        }
+    }
+}
+
+fn dfs_topo(
+    idx: usize,
+    children_of: &[Vec<usize>],
+    visited: &mut HashSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    if !visited.insert(idx) {
+        return;
+    }
+    out.push(idx);
+    for &c in &children_of[idx] {
+        dfs_topo(c, children_of, visited, out);
+    }
+}
+
+fn compute_flat_normals(vertices: &mut [SkinnedVertex], indices: &[u32]) {
+    let mut acc = vec![Vec3::ZERO; vertices.len()];
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+            continue;
+        }
+        let p0 = Vec3::from(vertices[i0].position);
+        let p1 = Vec3::from(vertices[i1].position);
+        let p2 = Vec3::from(vertices[i2].position);
+        let n = (p1 - p0).cross(p2 - p0);
+        acc[i0] += n;
+        acc[i1] += n;
+        acc[i2] += n;
+    }
+    for (v, n) in vertices.iter_mut().zip(acc.into_iter()) {
+        v.normal = n.normalize_or(Vec3::Y).to_array();
+    }
+}
+
+fn decode_gltf_image(img: &gltf::image::Data) -> Option<TextureData> {
+    let (w, h) = (img.width, img.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let rgba = match img.format {
+        Format::R8G8B8A8 => img.pixels.clone(),
+        Format::R8G8B8 => img
+            .pixels
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        Format::R8G8 => img
+            .pixels
+            .chunks_exact(2)
+            .flat_map(|c| [c[0], c[0], c[0], c[1]])
+            .collect(),
+        Format::R8 => img
+            .pixels
+            .iter()
+            .flat_map(|&g| [g, g, g, 255])
+            .collect(),
+        _ => return None,
+    };
+    Some(TextureData {
+        width: w,
+        height: h,
+        rgba,
+    })
+}

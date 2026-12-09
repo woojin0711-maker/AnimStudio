@@ -1,0 +1,883 @@
+use anim_core::{Model, SkinnedVertex};
+use bytemuck::{Pod, Zeroable};
+use eframe::egui_wgpu::wgpu;
+use eframe::egui_wgpu::wgpu::util::DeviceExt;
+use glam::{Mat4, Vec3};
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SceneUniforms {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    flags: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MaterialUniforms {
+    base_color: [f32; 4],
+    flags: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LineUniforms {
+    view_proj: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct LineVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+pub struct RenderOptions {
+    pub show_mesh: bool,
+    pub show_bones: bool,
+    pub show_grid: bool,
+    pub silhouette: bool,
+    pub selected_bone: Option<usize>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            show_mesh: true,
+            show_bones: true,
+            show_grid: true,
+            silhouette: false,
+            selected_bone: None,
+        }
+    }
+}
+
+struct GpuPrimitive {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    material_index: Option<usize>,
+}
+
+struct GpuMaterial {
+    bind_group: wgpu::BindGroup,
+}
+
+struct GpuModel {
+    primitives: Vec<GpuPrimitive>,
+    materials: Vec<GpuMaterial>,
+    skin_buffer: wgpu::Buffer,
+    mesh_bind_group: wgpu::BindGroup,
+    bone_count: usize,
+}
+
+pub struct ViewportRenderer {
+    width: u32,
+    height: u32,
+    color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+
+    mesh_pipeline: wgpu::RenderPipeline,
+    line_depth_pipeline: wgpu::RenderPipeline,
+    line_xray_pipeline: wgpu::RenderPipeline,
+
+    mesh_uniform_buffer: wgpu::Buffer,
+    mesh_group0_layout: wgpu::BindGroupLayout,
+    tex_group1_layout: wgpu::BindGroupLayout,
+    default_sampler: wgpu::Sampler,
+    fallback_tex_bind_group: wgpu::BindGroup,
+
+    line_uniform_buffer: wgpu::Buffer,
+    line_bind_group: wgpu::BindGroup,
+    grid_vb: wgpu::Buffer,
+    grid_vertex_count: u32,
+
+    gpu_model: Option<GpuModel>,
+}
+
+impl ViewportRenderer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let (color_tex, color_view, depth_tex, depth_view) =
+            create_offscreen_targets(device, width, height);
+
+        let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("skinned_mesh_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/skinned_mesh.wgsl").into()),
+        });
+        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lines_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lines.wgsl").into()),
+        });
+
+        let mesh_group0_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("mesh_group0_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let tex_group1_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("tex_group1_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let mesh_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh_pipeline_layout"),
+                bind_group_layouts: &[Some(&mesh_group0_layout), Some(&tex_group1_layout)],
+                immediate_size: 0,
+            });
+
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("skinned_mesh_pipeline"),
+            layout: Some(&mesh_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SkinnedVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x2,
+                        3 => Uint32x4,
+                        4 => Float32x4,
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let line_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("line_group_layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
+        let line_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("line_pipeline_layout"),
+                bind_group_layouts: &[Some(&line_group_layout)],
+                immediate_size: 0,
+            });
+
+        let make_line_pipeline = |label: &str, depth_compare: wgpu::CompareFunction, depth_write: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&line_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &line_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<LineVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Float32x4,
+                        ],
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &line_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::LineList,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(depth_compare),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let line_depth_pipeline =
+            make_line_pipeline("line_depth_pipeline", wgpu::CompareFunction::LessEqual, true);
+        let line_xray_pipeline =
+            make_line_pipeline("line_xray_pipeline", wgpu::CompareFunction::Always, false);
+
+        let mesh_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mesh_uniform_buffer"),
+            contents: bytemuck::bytes_of(&SceneUniforms {
+                view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                camera_pos: [0.0, 1.0, 3.0, 1.0],
+                flags: [0.0; 4],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let line_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("line_uniform_buffer"),
+            contents: bytemuck::bytes_of(&LineUniforms {
+                view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let line_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("line_bind_group"),
+            layout: &line_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: line_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("default_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let fallback_tex_bind_group = create_material_bind_group(
+            device,
+            queue,
+            &tex_group1_layout,
+            &default_sampler,
+            1,
+            1,
+            &[255, 255, 255, 255],
+            [0.78, 0.78, 0.80, 1.0],
+            false,
+        );
+
+        let grid_verts = build_grid_vertices(5, 0.5);
+        let grid_vertex_count = grid_verts.len() as u32;
+        let grid_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grid_vb"),
+            contents: bytemuck::cast_slice(&grid_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        Self {
+            width,
+            height,
+            color_tex,
+            color_view,
+            depth_tex,
+            depth_view,
+            mesh_pipeline,
+            line_depth_pipeline,
+            line_xray_pipeline,
+            mesh_uniform_buffer,
+            mesh_group0_layout,
+            tex_group1_layout,
+            default_sampler,
+            fallback_tex_bind_group,
+            line_uniform_buffer,
+            line_bind_group,
+            grid_vb,
+            grid_vertex_count,
+            gpu_model: None,
+        }
+    }
+
+    pub fn color_view(&self) -> &wgpu::TextureView {
+        &self.color_view
+    }
+
+    /// Resizes offscreen color & depth targets if dimensions changed. Returns true if recreated.
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
+        let width = width.max(1);
+        let height = height.max(1);
+        if width == self.width && height == self.height {
+            return false;
+        }
+        let (ct, cv, dt, dv) = create_offscreen_targets(device, width, height);
+        self.width = width;
+        self.height = height;
+        self.color_tex = ct;
+        self.color_view = cv;
+        self.depth_tex = dt;
+        self.depth_view = dv;
+        true
+    }
+
+    pub fn upload_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model) {
+        let primitives = model
+            .primitives
+            .iter()
+            .filter(|p| !p.vertices.is_empty() && !p.indices.is_empty())
+            .map(|p| {
+                let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&p.name),
+                    contents: bytemuck::cast_slice(&p.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&p.name),
+                    contents: bytemuck::cast_slice(&p.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                GpuPrimitive {
+                    vertex_buffer,
+                    index_buffer,
+                    index_count: p.indices.len() as u32,
+                    material_index: p.material_index,
+                }
+            })
+            .collect();
+
+        let materials = model
+            .materials
+            .iter()
+            .map(|m| {
+                let bind_group = if let Some(tex) = &m.base_color_texture {
+                    create_material_bind_group(
+                        device,
+                        queue,
+                        &self.tex_group1_layout,
+                        &self.default_sampler,
+                        tex.width,
+                        tex.height,
+                        &tex.rgba,
+                        m.base_color,
+                        true,
+                    )
+                } else {
+                    create_material_bind_group(
+                        device,
+                        queue,
+                        &self.tex_group1_layout,
+                        &self.default_sampler,
+                        1,
+                        1,
+                        &[255, 255, 255, 255],
+                        m.base_color,
+                        false,
+                    )
+                };
+                GpuMaterial { bind_group }
+            })
+            .collect();
+
+        let bone_count = model.skeleton.bones.len().max(1);
+        let init_mats = vec![Mat4::IDENTITY.to_cols_array_2d(); bone_count];
+        let skin_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin_matrices"),
+            contents: bytemuck::cast_slice(&init_mats),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let mesh_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh_group0_bind_group"),
+            layout: &self.mesh_group0_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.mesh_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: skin_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        self.gpu_model = Some(GpuModel {
+            primitives,
+            materials,
+            skin_buffer,
+            mesh_bind_group,
+            bone_count,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view_proj: Mat4,
+        camera_pos: Vec3,
+        model: Option<&Model>,
+        world_mats: &[Mat4],
+        skin_mats: &[Mat4],
+        opts: &RenderOptions,
+    ) {
+        queue.write_buffer(
+            &self.mesh_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&SceneUniforms {
+                view_proj: view_proj.to_cols_array_2d(),
+                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+                flags: [if opts.silhouette { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            }),
+        );
+        queue.write_buffer(
+            &self.line_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&LineUniforms {
+                view_proj: view_proj.to_cols_array_2d(),
+            }),
+        );
+
+        if let Some(gpu_model) = &self.gpu_model {
+            let mut mats_raw = vec![Mat4::IDENTITY.to_cols_array_2d(); gpu_model.bone_count];
+            for (i, m) in skin_mats.iter().enumerate().take(gpu_model.bone_count) {
+                mats_raw[i] = m.to_cols_array_2d();
+            }
+            queue.write_buffer(&gpu_model.skin_buffer, 0, bytemuck::cast_slice(&mats_raw));
+        }
+
+        let bone_vb = if opts.show_bones {
+            model.and_then(|m| {
+                let verts = build_bone_lines(m, world_mats, opts.selected_bone);
+                if verts.is_empty() {
+                    None
+                } else {
+                    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("bone_lines_vb"),
+                        contents: bytemuck::cast_slice(&verts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    Some((vb, verts.len() as u32))
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("viewport_render_encoder"),
+        });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewport_render_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 30.0 / 255.0,
+                            g: 33.0 / 255.0,
+                            b: 40.0 / 255.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            if opts.show_grid {
+                pass.set_pipeline(&self.line_depth_pipeline);
+                pass.set_bind_group(0, &self.line_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.grid_vb.slice(..));
+                pass.draw(0..self.grid_vertex_count, 0..1);
+            }
+
+            if opts.show_mesh {
+                if let Some(gpu_model) = &self.gpu_model {
+                    pass.set_pipeline(&self.mesh_pipeline);
+                    pass.set_bind_group(0, &gpu_model.mesh_bind_group, &[]);
+                    for prim in &gpu_model.primitives {
+                        let tex_bg = prim
+                            .material_index
+                            .and_then(|idx| gpu_model.materials.get(idx))
+                            .map(|m| &m.bind_group)
+                            .unwrap_or(&self.fallback_tex_bind_group);
+                        pass.set_bind_group(1, tex_bg, &[]);
+                        pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
+                        pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..prim.index_count, 0, 0..1);
+                    }
+                }
+            }
+
+            if let Some((vb, count)) = &bone_vb {
+                pass.set_pipeline(&self.line_xray_pipeline);
+                pass.set_bind_group(0, &self.line_bind_group, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
+        }
+
+        queue.submit(Some(encoder.finish()));
+    }
+
+    pub fn readback_rgba(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
+        let bytes_per_pixel = 4_u32;
+        let unpadded_bytes_per_row = self.width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+        let buffer_size = (padded_bytes_per_row * self.height) as u64;
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback_staging_buffer"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("readback_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().expect("map channel").expect("map_async failed");
+
+        let mapped = slice.get_mapped_range().expect("get_mapped_range failed");
+        let mut rgba = Vec::with_capacity((unpadded_bytes_per_row * self.height) as usize);
+        for row in 0..self.height as usize {
+            let start = row * padded_bytes_per_row as usize;
+            let end = start + unpadded_bytes_per_row as usize;
+            rgba.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        staging.unmap();
+        rgba
+    }
+}
+
+fn create_offscreen_targets(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::Texture, wgpu::TextureView) {
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("viewport_color_tex"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("viewport_depth_tex"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (color_tex, color_view, depth_tex, depth_view)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_material_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    base_color: [f32; 4],
+    has_texture: bool,
+) -> wgpu::BindGroup {
+    let size = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("material_base_tex"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * size.width),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("material_uniforms"),
+        contents: bytemuck::bytes_of(&MaterialUniforms {
+            base_color,
+            flags: [if has_texture { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        }),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("tex_bind_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: mat_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn build_grid_vertices(half_extent_meters: i32, step: f32) -> Vec<LineVertex> {
+    let mut verts = Vec::new();
+    let max_m = half_extent_meters as f32;
+    let steps = (max_m / step).round() as i32;
+    for i in -steps..=steps {
+        let p = i as f32 * step;
+        let is_major = i % 2 == 0;
+        let col_minor = [0.23, 0.25, 0.30, 0.85];
+        let col_major = [0.32, 0.35, 0.41, 0.95];
+        let c = if is_major { col_major } else { col_minor };
+
+        if i == 0 {
+            // Z axis (blue) and X axis (red)
+            verts.push(LineVertex {
+                position: [-max_m, 0.0, 0.0],
+                color: [0.65, 0.25, 0.25, 0.9],
+            });
+            verts.push(LineVertex {
+                position: [max_m, 0.0, 0.0],
+                color: [0.85, 0.28, 0.28, 0.95],
+            });
+            verts.push(LineVertex {
+                position: [0.0, 0.0, -max_m],
+                color: [0.25, 0.35, 0.70, 0.9],
+            });
+            verts.push(LineVertex {
+                position: [0.0, 0.0, max_m],
+                color: [0.28, 0.48, 0.90, 0.95],
+            });
+        } else {
+            verts.push(LineVertex {
+                position: [p, 0.0, -max_m],
+                color: c,
+            });
+            verts.push(LineVertex {
+                position: [p, 0.0, max_m],
+                color: c,
+            });
+            verts.push(LineVertex {
+                position: [-max_m, 0.0, p],
+                color: c,
+            });
+            verts.push(LineVertex {
+                position: [max_m, 0.0, p],
+                color: c,
+            });
+        }
+    }
+    verts
+}
+
+fn build_bone_lines(
+    model: &Model,
+    world_mats: &[Mat4],
+    selected_bone: Option<usize>,
+) -> Vec<LineVertex> {
+    let mut verts = Vec::new();
+    let normal_col = [0.22, 0.82, 0.95, 0.95];
+    let selected_col = [1.0, 0.65, 0.12, 1.0];
+
+    for (i, bone) in model.skeleton.bones.iter().enumerate() {
+        let Some(pos) = world_mats.get(i).map(|m| m.transform_point3(Vec3::ZERO)) else {
+            continue;
+        };
+        let is_sel = selected_bone == Some(i);
+        let col = if is_sel { selected_col } else { normal_col };
+
+        if let Some(p) = bone.parent {
+            if let Some(p_pos) = world_mats.get(p).map(|m| m.transform_point3(Vec3::ZERO)) {
+                verts.push(LineVertex {
+                    position: p_pos.to_array(),
+                    color: col,
+                });
+                verts.push(LineVertex {
+                    position: pos.to_array(),
+                    color: col,
+                });
+            }
+        }
+
+        // Small joint cross marker
+        let r = if is_sel { 0.025 } else { 0.012 };
+        for axis in [Vec3::X * r, Vec3::Y * r, Vec3::Z * r] {
+            verts.push(LineVertex {
+                position: (pos - axis).to_array(),
+                color: col,
+            });
+            verts.push(LineVertex {
+                position: (pos + axis).to_array(),
+                color: col,
+            });
+        }
+    }
+    verts
+}

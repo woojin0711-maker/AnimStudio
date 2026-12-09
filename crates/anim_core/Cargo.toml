@@ -1,0 +1,13 @@
+[package]
+name = "anim_core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+gltf.workspace = true
+ufbx.workspace = true
+image.workspace = true

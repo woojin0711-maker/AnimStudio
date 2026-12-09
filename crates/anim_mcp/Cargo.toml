@@ -1,0 +1,7 @@
+[package]
+name = "anim_mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anim_core = { path = "../anim_core" }

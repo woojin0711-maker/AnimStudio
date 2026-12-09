@@ -1,0 +1,13 @@
+[package]
+name = "anim_app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anim_core = { path = "../anim_core" }
+glam.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+pollster.workspace = true

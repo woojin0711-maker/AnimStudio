@@ -1,0 +1,680 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use glam::{Mat4, Quat, Vec3};
+
+use crate::clip::{Clip, Track};
+use crate::io::LoadError;
+use crate::mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
+use crate::skeleton::{Bone, Skeleton, Transform};
+
+pub fn ufbx_mat_to_glam(m: ufbx::Matrix) -> Mat4 {
+    Mat4::from_cols(
+        [m.m00 as f32, m.m10 as f32, m.m20 as f32, 0.0].into(),
+        [m.m01 as f32, m.m11 as f32, m.m21 as f32, 0.0].into(),
+        [m.m02 as f32, m.m12 as f32, m.m22 as f32, 0.0].into(),
+        [m.m03 as f32, m.m13 as f32, m.m23 as f32, 1.0].into(),
+    )
+}
+
+fn ufbx_tf_to_transform(tf: ufbx::Transform) -> Transform {
+    Transform::new(
+        Vec3::new(
+            tf.translation.x as f32,
+            tf.translation.y as f32,
+            tf.translation.z as f32,
+        ),
+        Quat::from_xyzw(
+            tf.rotation.x as f32,
+            tf.rotation.y as f32,
+            tf.rotation.z as f32,
+            tf.rotation.w as f32,
+        ),
+        Vec3::new(tf.scale.x as f32, tf.scale.y as f32, tf.scale.z as f32),
+    )
+}
+
+fn default_fbx_opts<'a>() -> ufbx::LoadOpts<'a> {
+    let mut opts = ufbx::LoadOpts::default();
+    opts.target_axes = ufbx::CoordinateAxes::right_handed_y_up();
+    opts.target_unit_meters = 1.0;
+    opts.space_conversion = ufbx::SpaceConversion::ModifyGeometry;
+    opts.geometry_transform_handling = ufbx::GeometryTransformHandling::Preserve;
+    opts.normalize_normals = true;
+    opts.generate_missing_normals = true;
+    opts.clean_skin_weights = true;
+    opts
+}
+
+pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
+    let path_str = path.to_string_lossy();
+    let scene = ufbx::load_file(&path_str, default_fbx_opts())
+        .map_err(|e| LoadError::Fbx(format!("{e:?}")))?;
+
+    // Collect relevant node element_ids: bones, skin cluster bone nodes, unskinned mesh nodes, and ancestors.
+    let mut node_by_id: HashMap<u32, &ufbx::Node> = HashMap::new();
+    for node in &scene.nodes {
+        node_by_id.insert(node.element.element_id, node);
+    }
+
+    let mut relevant_ids: HashSet<u32> = HashSet::new();
+    for node in &scene.nodes {
+        if node.bone.is_some() {
+            mark_node_ancestors(node, &mut relevant_ids);
+        }
+        if let Some(mesh) = node.mesh.as_ref() {
+            if mesh.skin_deformers.is_empty() {
+                mark_node_ancestors(node, &mut relevant_ids);
+            } else {
+                for def in &mesh.skin_deformers {
+                    for cluster in &def.clusters {
+                        if let Some(bnode) = cluster.bone_node.as_ref() {
+                            mark_node_ancestors(bnode, &mut relevant_ids);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback if scene has nodes but none marked
+    if relevant_ids.is_empty() {
+        for node in &scene.nodes {
+            if !node.is_root {
+                relevant_ids.insert(node.element.element_id);
+            }
+        }
+    }
+
+    // Emit topological node list from root_node (skipping the synthetic root_node itself if it has identity)
+    let mut topo_nodes: Vec<&ufbx::Node> = Vec::new();
+    let mut visited: HashSet<u32> = HashSet::new();
+    for child in &scene.root_node.children {
+        dfs_fbx_topo(child, &relevant_ids, &mut visited, &mut topo_nodes);
+    }
+
+    let mut id_to_bone: HashMap<u32, usize> = HashMap::new();
+    for (i, n) in topo_nodes.iter().enumerate() {
+        id_to_bone.insert(n.element.element_id, i);
+    }
+
+    // Record inverse bind matrices from skin clusters (using cluster.geometry_to_bone)
+    let mut cluster_ibms: HashMap<usize, Mat4> = HashMap::new();
+    for node in &scene.nodes {
+        let Some(mesh) = node.mesh.as_ref() else {
+            continue;
+        };
+        for def in &mesh.skin_deformers {
+            for cluster in &def.clusters {
+                if let Some(bnode) = cluster.bone_node.as_ref() {
+                    if let Some(&bidx) = id_to_bone.get(&bnode.element.element_id) {
+                        cluster_ibms
+                            .entry(bidx)
+                            .or_insert_with(|| ufbx_mat_to_glam(cluster.geometry_to_bone));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut bones = Vec::with_capacity(topo_nodes.len());
+    let mut rest_world = Vec::with_capacity(topo_nodes.len());
+    for (i, node) in topo_nodes.iter().enumerate() {
+        let parent_bone = node
+            .parent
+            .as_ref()
+            .and_then(|p| id_to_bone.get(&p.element.element_id).copied());
+
+        // When parent is None (direct child of scene.root_node), use node_to_world
+        // so any root-level space transform is included; otherwise use local_transform.
+        let rest_local = if parent_bone.is_none() {
+            Transform::from_mat4_or_identity(ufbx_mat_to_glam(node.node_to_world))
+        } else {
+            ufbx_tf_to_transform(node.local_transform)
+        };
+
+        let world = match parent_bone {
+            Some(pb) if pb < i => rest_world[pb] * rest_local.to_mat4(),
+            _ => rest_local.to_mat4(),
+        };
+        rest_world.push(world);
+
+        let inverse_bind = cluster_ibms
+            .get(&i)
+            .copied()
+            .unwrap_or_else(|| world.inverse());
+
+        bones.push(Bone {
+            name: node.element.name.to_string(),
+            parent: parent_bone,
+            rest_local,
+            inverse_bind,
+        });
+    }
+
+    let skeleton = Skeleton { bones };
+
+    // Materials
+    let mut mat_id_to_idx: HashMap<u32, usize> = HashMap::new();
+    let mut materials = Vec::with_capacity(scene.materials.len());
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for mat in &scene.materials {
+        let idx = materials.len();
+        mat_id_to_idx.insert(mat.element.element_id, idx);
+        materials.push(extract_fbx_material(mat, base_dir));
+    }
+
+    // Meshes
+    let mut primitives = Vec::new();
+    for node in &scene.nodes {
+        let Some(mesh) = node.mesh.as_ref() else {
+            continue;
+        };
+        let fallback_bone = id_to_bone
+            .get(&node.element.element_id)
+            .copied()
+            .unwrap_or(0);
+
+        let skin = mesh.skin_deformers.first().map(|r| r.as_ref());
+        let is_skinned = skin.is_some();
+
+        // Precompute per-cluster bone index and any bind-space alignment delta if multiple meshes share a bone
+        let mut cluster_bones: Vec<(usize, Mat4)> = Vec::new();
+        if let Some(def) = skin {
+            for cluster in &def.clusters {
+                let bidx = cluster
+                    .bone_node
+                    .as_ref()
+                    .and_then(|bn| id_to_bone.get(&bn.element.element_id).copied())
+                    .unwrap_or(fallback_bone);
+                let g2b = ufbx_mat_to_glam(cluster.geometry_to_bone);
+                let align = match skeleton.bones.get(bidx) {
+                    Some(b) if !mat4_approx_eq(b.inverse_bind, g2b) => b.inverse_bind.inverse() * g2b,
+                    _ => Mat4::IDENTITY,
+                };
+                cluster_bones.push((bidx, align));
+            }
+        }
+
+        let unskinned_xform = if is_skinned {
+            Mat4::IDENTITY
+        } else {
+            let geom_to_world = ufbx_mat_to_glam(node.geometry_to_world);
+            let bone_ib = skeleton
+                .bones
+                .get(fallback_bone)
+                .map(|b| b.inverse_bind)
+                .unwrap_or(Mat4::IDENTITY);
+            let bone_w = rest_world.get(fallback_bone).copied().unwrap_or(Mat4::IDENTITY);
+            // At rest pose: bone_w * bone_ib * (xform * p_local) == geom_to_world * p_local
+            (bone_w * bone_ib).inverse() * geom_to_world
+        };
+
+        let mut tri_indices_buf: Vec<u32> = Vec::new();
+
+        // Group faces by material_parts if present, else single primitive
+        if !mesh.material_parts.is_empty() {
+            for part in &mesh.material_parts {
+                let mat_idx = mesh
+                    .materials
+                    .get(part.index as usize)
+                    .and_then(|m| mat_id_to_idx.get(&m.element.element_id).copied());
+                let prim = build_fbx_primitive(
+                    &format!("{}_{}", node.element.name.as_ref(), part.index),
+                    mesh,
+                    part.face_indices.as_ref(),
+                    skin,
+                    &cluster_bones,
+                    fallback_bone,
+                    unskinned_xform,
+                    mat_idx,
+                    &mut tri_indices_buf,
+                );
+                if !prim.vertices.is_empty() {
+                    primitives.push(prim);
+                }
+            }
+        } else {
+            let all_faces: Vec<u32> = (0..mesh.faces.len() as u32).collect();
+            let mat_idx = mesh
+                .materials
+                .first()
+                .and_then(|m| mat_id_to_idx.get(&m.element.element_id).copied());
+            let prim = build_fbx_primitive(
+                node.element.name.as_ref(),
+                mesh,
+                &all_faces,
+                skin,
+                &cluster_bones,
+                fallback_bone,
+                unskinned_xform,
+                mat_idx,
+                &mut tri_indices_buf,
+            );
+            if !prim.vertices.is_empty() {
+                primitives.push(prim);
+            }
+        }
+    }
+
+    let clips = extract_fbx_clips(&scene, &|node| {
+        id_to_bone.get(&node.element.element_id).copied()
+    });
+
+    let mut model = Model {
+        name: path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Model")
+            .to_string(),
+        skeleton,
+        primitives,
+        materials,
+        clips,
+        bounds_min: Vec3::ZERO,
+        bounds_max: Vec3::ZERO,
+    };
+    let rest_skin = model
+        .skeleton
+        .compute_skin_matrices(&model.skeleton.rest_pose());
+    let (bmin, bmax) = model.compute_posed_bounds(&rest_skin);
+    model.bounds_min = bmin;
+    model.bounds_max = bmax;
+    Ok(model)
+}
+
+pub fn load_fbx_clips(path: &Path, skeleton: &Skeleton) -> Result<Vec<Clip>, LoadError> {
+    let path_str = path.to_string_lossy();
+    let mut opts = default_fbx_opts();
+    opts.ignore_geometry = true;
+    let scene = ufbx::load_file(&path_str, opts)
+        .map_err(|e| LoadError::Fbx(format!("{e:?}")))?;
+
+    Ok(extract_fbx_clips(&scene, &|node| {
+        skeleton.find_bone_by_name(&node.element.name)
+    }))
+}
+
+fn extract_fbx_clips(
+    scene: &ufbx::Scene,
+    map_node_to_bone: &dyn Fn(&ufbx::Node) -> Option<usize>,
+) -> Vec<Clip> {
+    let fps = if scene.settings.frames_per_second > 1.0 {
+        scene.settings.frames_per_second.clamp(24.0, 120.0)
+    } else {
+        30.0
+    };
+
+    let mut mapped_nodes: Vec<(&ufbx::Node, usize)> = Vec::new();
+    for node in &scene.nodes {
+        if node.is_root {
+            continue;
+        }
+        if let Some(bidx) = map_node_to_bone(node) {
+            mapped_nodes.push((node, bidx));
+        }
+    }
+
+    let mut clips = Vec::new();
+    for (si, stack) in scene.anim_stacks.iter().enumerate() {
+        let t_begin = stack.time_begin;
+        let t_end = stack.time_end;
+        let duration = (t_end - t_begin).max(0.0);
+        if duration <= 1e-6 || mapped_nodes.is_empty() {
+            continue;
+        }
+
+        let num_frames = ((duration * fps).round() as usize).max(1) + 1;
+        let mut tracks: Vec<Track> = mapped_nodes
+            .iter()
+            .map(|&(_, bone_index)| Track {
+                bone_index,
+                translations: Vec::with_capacity(num_frames),
+                rotations: Vec::with_capacity(num_frames),
+                scales: Vec::with_capacity(num_frames),
+            })
+            .collect();
+
+        for f in 0..num_frames {
+            let local_t = if f + 1 == num_frames {
+                duration
+            } else {
+                (f as f64) / fps
+            };
+            let eval_t = (t_begin + local_t).min(t_end);
+
+            for (ti, &(node, _)) in mapped_nodes.iter().enumerate() {
+                let mut tf = ufbx_tf_to_transform(node.evaluate_transform(&stack.anim, eval_t));
+                // If direct child of scene root_node and root_node has non-identity transform, compose it
+                if let Some(parent) = node.parent.as_ref() {
+                    if parent.is_root {
+                        let root_m = ufbx_mat_to_glam(parent.node_to_world);
+                        if !mat4_approx_eq(root_m, Mat4::IDENTITY) {
+                            tf = Transform::from_mat4_or_identity(root_m * tf.to_mat4());
+                        }
+                    }
+                }
+                tracks[ti].translations.push((local_t, tf.translation));
+                tracks[ti].rotations.push((local_t, tf.rotation));
+                tracks[ti].scales.push((local_t, tf.scale));
+            }
+        }
+
+        clips.push(Clip {
+            name: if stack.element.name.is_empty() {
+                format!("Take_{si}")
+            } else {
+                stack.element.name.to_string()
+            },
+            duration,
+            fps: fps as f32,
+            tracks,
+        });
+    }
+    clips
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fbx_primitive(
+    name: &str,
+    mesh: &ufbx::Mesh,
+    face_indices: &[u32],
+    skin: Option<&ufbx::SkinDeformer>,
+    cluster_bones: &[(usize, Mat4)],
+    fallback_bone: usize,
+    unskinned_xform: Mat4,
+    material_index: Option<usize>,
+    tri_indices_buf: &mut Vec<u32>,
+) -> MeshPrimitive {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+
+    for &face_idx in face_indices {
+        let Some(&face) = mesh.faces.get(face_idx as usize) else {
+            continue;
+        };
+        let num_tris = ufbx::triangulate_face_vec(tri_indices_buf, mesh, face);
+        for &mesh_corner_idx in tri_indices_buf.iter().take(num_tris as usize * 3) {
+            let ci = mesh_corner_idx as usize;
+            let vi = mesh.vertex_indices[ci] as usize;
+
+            let p_raw = mesh.vertices[vi];
+            let mut pos = Vec3::new(p_raw.x as f32, p_raw.y as f32, p_raw.z as f32);
+
+            let mut nrm = if mesh.vertex_normal.exists {
+                let nr = mesh.vertex_normal[ci];
+                Vec3::new(nr.x as f32, nr.y as f32, nr.z as f32).normalize_or(Vec3::Y)
+            } else {
+                Vec3::Y
+            };
+
+            let uv = if mesh.vertex_uv.exists {
+                let uvr = mesh.vertex_uv[ci];
+                [uvr.x as f32, 1.0 - (uvr.y as f32)]
+            } else {
+                [0.0, 0.0]
+            };
+
+            let (joints, weights) = if let Some(def) = skin {
+                if let Some(sv) = def.vertices.get(vi) {
+                    let begin = sv.weight_begin as usize;
+                    let count = sv.num_weights as usize;
+                    let mut top = [(0_usize, 0.0_f32); 4];
+                    let mut align_xform = Mat4::IDENTITY;
+                    let mut got_align = false;
+
+                    for w_idx in begin..(begin + count) {
+                        let Some(sw) = def.weights.get(w_idx) else {
+                            continue;
+                        };
+                        let w = sw.weight as f32;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let (bidx, align) = cluster_bones
+                            .get(sw.cluster_index as usize)
+                            .copied()
+                            .unwrap_or((fallback_bone, Mat4::IDENTITY));
+                        if !got_align && !mat4_approx_eq(align, Mat4::IDENTITY) {
+                            align_xform = align;
+                            got_align = true;
+                        }
+                        // Insert into top 4
+                        if w > top[3].1 {
+                            top[3] = (bidx, w);
+                            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        }
+                    }
+
+                    if got_align {
+                        pos = align_xform.transform_point3(pos);
+                        nrm = align_xform.transform_vector3(nrm).normalize_or(Vec3::Y);
+                    }
+
+                    let sum: f32 = top.iter().map(|t| t.1).sum();
+                    if sum > 1e-6 {
+                        (
+                            [top[0].0 as u32, top[1].0 as u32, top[2].0 as u32, top[3].0 as u32],
+                            [top[0].1 / sum, top[1].1 / sum, top[2].1 / sum, top[3].1 / sum],
+                        )
+                    } else {
+                        ([fallback_bone as u32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+                    }
+                } else {
+                    ([fallback_bone as u32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+                }
+            } else {
+                pos = unskinned_xform.transform_point3(pos);
+                nrm = unskinned_xform.transform_vector3(nrm).normalize_or(Vec3::Y);
+                ([fallback_bone as u32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+            };
+
+            let out_idx = vertices.len() as u32;
+            vertices.push(SkinnedVertex {
+                position: pos.to_array(),
+                normal: nrm.to_array(),
+                uv,
+                joints,
+                weights,
+            });
+            indices.push(out_idx);
+        }
+    }
+
+    MeshPrimitive {
+        name: name.to_string(),
+        vertices,
+        indices,
+        material_index,
+    }
+}
+
+fn extract_fbx_material(mat: &ufbx::Material, base_dir: &Path) -> Material {
+    let base_color = if mat.pbr.base_color.has_value {
+        let v = mat.pbr.base_color.value_vec4;
+        [v.x as f32, v.y as f32, v.z as f32, 1.0]
+    } else if mat.fbx.diffuse_color.has_value {
+        let v = mat.fbx.diffuse_color.value_vec4;
+        [v.x as f32, v.y as f32, v.z as f32, 1.0]
+    } else {
+        [0.8, 0.8, 0.82, 1.0]
+    };
+
+    let tex_ref = mat
+        .pbr
+        .base_color
+        .texture
+        .as_ref()
+        .or(mat.fbx.diffuse_color.texture.as_ref());
+
+    let tex_data = tex_ref.and_then(|tex| decode_fbx_texture(tex, base_dir));
+
+    Material {
+        name: mat.element.name.to_string(),
+        base_color,
+        base_color_texture: tex_data,
+    }
+}
+
+fn decode_fbx_texture(tex: &ufbx::Texture, base_dir: &Path) -> Option<TextureData> {
+    if tex.content.size > 0 {
+        if let Ok(img) = image::load_from_memory(tex.content.as_ref()) {
+            let rgba = img.to_rgba8();
+            return Some(TextureData {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+            });
+        }
+    }
+
+    let candidates = [
+        tex.relative_filename.as_ref(),
+        tex.filename.as_ref(),
+        tex.absolute_filename.as_ref(),
+    ];
+    for c in candidates {
+        if c.is_empty() {
+            continue;
+        }
+        let p = Path::new(c);
+        let mut tries: Vec<PathBuf> = Vec::new();
+        if p.is_absolute() {
+            tries.push(p.to_path_buf());
+        } else {
+            tries.push(base_dir.join(p));
+        }
+        if let Some(fname) = p.file_name() {
+            tries.push(base_dir.join(fname));
+        }
+        for candidate_path in tries {
+            if candidate_path.exists() {
+                if let Ok(img) = image::open(&candidate_path) {
+                    let rgba = img.to_rgba8();
+                    return Some(TextureData {
+                        width: rgba.width(),
+                        height: rgba.height(),
+                        rgba: rgba.into_raw(),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mark_node_ancestors(node: &ufbx::Node, marked: &mut HashSet<u32>) {
+    let mut cur: Option<&ufbx::Node> = Some(node);
+    while let Some(n) = cur {
+        if n.is_root {
+            break;
+        }
+        if !marked.insert(n.element.element_id) {
+            break;
+        }
+        cur = n.parent.as_deref();
+    }
+}
+
+fn dfs_fbx_topo<'a>(
+    node: &'a ufbx::Node,
+    relevant: &HashSet<u32>,
+    visited: &mut HashSet<u32>,
+    out: &mut Vec<&'a ufbx::Node>,
+) {
+    let id = node.element.element_id;
+    if !relevant.contains(&id) || !visited.insert(id) {
+        return;
+    }
+    out.push(node);
+    for child in &node.children {
+        dfs_fbx_topo(child, relevant, visited, out);
+    }
+}
+
+fn mat4_approx_eq(a: Mat4, b: Mat4) -> bool {
+    a.to_cols_array()
+        .iter()
+        .zip(b.to_cols_array().iter())
+        .all(|(x, y)| (x - y).abs() < 1e-4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{load_clips_for_skeleton, load_model};
+    use std::path::Path;
+
+    #[test]
+    fn ufbx_matrix_conversion() {
+        let m = ufbx::Matrix {
+            m00: 1.0,
+            m10: 0.0,
+            m20: 0.0,
+            m01: 0.0,
+            m11: 0.0,
+            m21: 1.0,
+            m02: 0.0,
+            m12: -1.0,
+            m22: 0.0,
+            m03: 1.5,
+            m13: 2.0,
+            m23: -3.0,
+        };
+        let gm = ufbx_mat_to_glam(m);
+        let p = gm.transform_point3(Vec3::new(0.0, 1.0, 0.0));
+        assert!((p - Vec3::new(1.5, 2.0, -2.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn load_sample_glb_heavenly_demon() {
+        let p = Path::new(r"D:\3dmaking\outputs\heavenly_demon\HeavenlyDemon.glb");
+        if !p.exists() {
+            return;
+        }
+        let model = load_model(p).expect("load HeavenlyDemon.glb");
+        assert!(!model.skeleton.bones.is_empty(), "expected bones");
+        assert!(model.total_vertices() > 0, "expected vertices");
+        let height = model.bounds_max.y - model.bounds_min.y;
+        assert!(height > 0.5 && height < 3.0, "unexpected GLB height {height}");
+        for prim in &model.primitives {
+            for v in &prim.vertices {
+                let wsum: f32 = v.weights.iter().sum();
+                assert!((wsum - 1.0).abs() < 1e-3, "unnormalized weight {wsum}");
+            }
+        }
+        let skin = model.skeleton.compute_skin_matrices(&model.skeleton.rest_pose());
+        assert!(skin.iter().all(|m| m.is_finite()));
+    }
+
+    #[test]
+    fn load_sample_fbx_and_motion() {
+        let sk_path = Path::new(r"D:\3dmaking\outputs\HeavenlyDemon_unreal_20261029\SK_HeavenlyDemon.fbx");
+        let anim_path = Path::new(r"D:\3dmaking\outputs\heavenly_demon_motion\fbx\HD_01_Cheonma_Gunrimbo.fbx");
+        if !sk_path.exists() || !anim_path.exists() {
+            return;
+        }
+        let model = load_model(sk_path).expect("load SK_HeavenlyDemon.fbx");
+        assert!(!model.skeleton.bones.is_empty(), "expected FBX bones");
+        assert!(model.total_vertices() > 0, "expected FBX vertices");
+        let height = model.bounds_max.y - model.bounds_min.y;
+        assert!(height > 0.5 && height < 3.0, "unexpected FBX height {height}");
+
+        let clips = load_clips_for_skeleton(anim_path, &model.skeleton).expect("load FBX clips");
+        assert!(!clips.is_empty(), "expected clips from motion FBX");
+        let clip = &clips[0];
+        assert!(clip.duration > 0.0, "expected clip duration > 0");
+        assert!(clip.tracks.len() > 10, "expected >10 matched tracks, got {}", clip.tracks.len());
+
+        let rest = model.skeleton.rest_pose();
+        let posed = crate::clip::sample_pose(&model.skeleton, clip, 0.5_f64.min(clip.duration));
+        let skin = model.skeleton.compute_skin_matrices(&posed);
+        assert!(skin.iter().all(|m| m.is_finite()));
+
+        let any_changed = rest
+            .iter()
+            .zip(posed.iter())
+            .any(|(a, b)| a.rotation.dot(b.rotation).abs() < 0.999);
+        assert!(any_changed, "expected animated pose to differ from rest pose");
+    }
+}

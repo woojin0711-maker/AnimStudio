@@ -1,0 +1,205 @@
+mod app;
+mod renderer;
+
+use std::path::PathBuf;
+
+use anim_core::{load_clips_for_skeleton, load_model, sample_pose, OrbitCamera};
+use eframe::egui;
+use eframe::egui_wgpu::wgpu;
+
+use crate::app::AnimApp;
+use crate::renderer::{RenderOptions, ViewportRenderer};
+
+struct CliArgs {
+    load: Option<PathBuf>,
+    anim: Option<PathBuf>,
+    time: f64,
+    yaw: Option<f32>,
+    pitch: Option<f32>,
+    bones: bool,
+    silhouette: bool,
+    snapshot: Option<PathBuf>,
+    width: u32,
+    height: u32,
+}
+
+fn parse_args() -> CliArgs {
+    let mut args = std::env::args().skip(1);
+    let mut out = CliArgs {
+        load: None,
+        anim: None,
+        time: 0.0,
+        yaw: None,
+        pitch: None,
+        bones: false,
+        silhouette: false,
+        snapshot: None,
+        width: 1280,
+        height: 720,
+    };
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--load" => out.load = args.next().map(PathBuf::from),
+            "--anim" => out.anim = args.next().map(PathBuf::from),
+            "--time" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<f64>().ok()) {
+                    out.time = v;
+                }
+            }
+            "--yaw" => out.yaw = args.next().and_then(|s| s.parse::<f32>().ok()),
+            "--pitch" => out.pitch = args.next().and_then(|s| s.parse::<f32>().ok()),
+            "--bones" => out.bones = true,
+            "--silhouette" => out.silhouette = true,
+            "--snapshot" => out.snapshot = args.next().map(PathBuf::from),
+            "--size" => {
+                if let Some(s) = args.next() {
+                    if let Some((w, h)) = s.split_once('x') {
+                        if let (Ok(wi), Ok(hi)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                            out.width = wi.max(64);
+                            out.height = hi.max(64);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String> {
+    let model_path = cli
+        .load
+        .as_ref()
+        .ok_or_else(|| "--snapshot 사용 시 --load <경로>가 필요합니다.".to_string())?;
+    let mut model = load_model(model_path).map_err(|e| format!("모델 로드 실패: {e}"))?;
+
+    if let Some(anim_path) = &cli.anim {
+        let clips = load_clips_for_skeleton(anim_path, &model.skeleton)
+            .map_err(|e| format!("애니메이션 로드 실패: {e}"))?;
+        model.clips.extend(clips);
+    }
+
+    let pose = if let Some(clip) = model.clips.last().filter(|_| cli.anim.is_some()).or(model.clips.first()) {
+        sample_pose(&model.skeleton, clip, cli.time)
+    } else {
+        model.skeleton.rest_pose()
+    };
+
+    let world_mats = model.skeleton.compute_world_matrices(&pose);
+    let skin_mats: Vec<_> = world_mats
+        .iter()
+        .zip(model.skeleton.bones.iter())
+        .map(|(&w, b)| w * b.inverse_bind)
+        .collect();
+    let (posed_min, posed_max) = model.compute_posed_bounds(&skin_mats);
+
+    let mut camera = OrbitCamera::default();
+    camera.frame_bounds(posed_min, posed_max);
+    if let Some(y) = cli.yaw {
+        camera.yaw = y;
+    }
+    if let Some(p) = cli.pitch {
+        camera.pitch = p;
+    }
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| format!("GPU 어댑터 요청 실패: {e:?}"))?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("anim_snapshot_device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        memory_hints: Default::default(),
+        trace: Default::default(),
+        experimental_features: Default::default(),
+    }))
+    .map_err(|e| format!("GPU 디바이스 생성 실패: {e}"))?;
+
+    let mut renderer = ViewportRenderer::new(&device, &queue, cli.width, cli.height);
+    renderer.upload_model(&device, &queue, &model);
+    let opts = RenderOptions {
+        show_mesh: true,
+        show_bones: cli.bones,
+        show_grid: true,
+        silhouette: cli.silhouette,
+        selected_bone: None,
+    };
+
+    let aspect = (cli.width as f32) / (cli.height as f32).max(1.0);
+    renderer.render(
+        &device,
+        &queue,
+        camera.view_proj(aspect),
+        camera.eye(),
+        Some(&model),
+        &world_mats,
+        &skin_mats,
+        &opts,
+    );
+
+    let rgba = renderer.readback_rgba(&device, &queue);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let img = image::RgbaImage::from_raw(cli.width, cli.height, rgba)
+        .ok_or_else(|| "스냅샷 이미지 버퍼 크기 불일치".to_string())?;
+    img.save(out_path).map_err(|e| format!("PNG 저장 실패: {e}"))?;
+
+    let height = posed_max.y - posed_min.y;
+    println!(
+        "Snapshot saved: {} | model={} | bones={} | verts={} | tris={} | posed_height={:.3}m | min=({:.3},{:.3},{:.3}) max=({:.3},{:.3},{:.3})",
+        out_path.display(),
+        model.name,
+        model.skeleton.bones.len(),
+        model.total_vertices(),
+        model.total_triangles(),
+        height,
+        posed_min.x,
+        posed_min.y,
+        posed_min.z,
+        posed_max.x,
+        posed_max.y,
+        posed_max.z,
+    );
+    Ok(())
+}
+
+fn main() {
+    let cli = parse_args();
+    if let Some(out_path) = &cli.snapshot {
+        if let Err(e) = run_headless_snapshot(&cli, out_path) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("AnimStudio")
+            .with_inner_size([1440.0, 900.0]),
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+
+    let load_path = cli.load;
+    let anim_path = cli.anim;
+    if let Err(e) = eframe::run_native(
+        "AnimStudio",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(AnimApp::new(cc, load_path, anim_path)))),
+    ) {
+        eprintln!("Failed to launch AnimStudio: {e}");
+        std::process::exit(1);
+    }
+}
