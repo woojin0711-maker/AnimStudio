@@ -2,8 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anim_core::{
-    load_clips_for_skeleton, load_model, load_project, pick_bone_2d, save_project, AnimProject,
-    Clip, EditHistory, LayerMode, LayerStack, Model, OrbitCamera, Transform, PROJECT_VERSION,
+    align_bone_with_parent, apply_world_pin_to_range, auto_detect_chain,
+    auto_detect_two_bone_chain, compute_com_and_support, load_clips_for_skeleton, load_model,
+    load_project, mirror_pose, pick_bone_2d, project_point, save_project, snap_bone_to_floor,
+    solve_fabrik, solve_two_bone_ik, tween_pose, AnimProject, Clip, EditHistory, LayerMode,
+    LayerStack, Model, OrbitCamera, PoseLibrary, Transform, PROJECT_VERSION,
 };
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -35,11 +38,23 @@ pub struct AnimApp {
     looping: bool,
     auto_key: bool,
     show_controls: bool,
+    ik_mode: bool,
+    ik_limits: bool,
+    show_com: bool,
     play_time: f64,
     last_frame: Instant,
     fps_smooth: f32,
 
+    pose_library: PoseLibrary,
+    new_pose_name: String,
+    pin_start: f64,
+    pin_end: f64,
+    pin_blend: f64,
+    tween_alpha: f32,
+    tween_drag_pair: Option<(Vec<Transform>, Vec<Transform>, LayerStack)>,
+
     gizmo_drag_snapshot: Option<LayerStack>,
+    ik_drag_start_pose: Option<Vec<Transform>>,
     inspector_drag_snapshot: Option<LayerStack>,
     weight_drag_snapshot: Option<LayerStack>,
     key_drag_old_time: Option<f64>,
@@ -85,10 +100,21 @@ impl AnimApp {
             looping: true,
             auto_key: true,
             show_controls: true,
+            ik_mode: false,
+            ik_limits: true,
+            show_com: true,
             play_time: 0.0,
             last_frame: Instant::now(),
             fps_smooth: 60.0,
+            pose_library: PoseLibrary::default(),
+            new_pose_name: "Pose_1".to_string(),
+            pin_start: 0.0,
+            pin_end: 0.5,
+            pin_blend: 0.08,
+            tween_alpha: 0.5,
+            tween_drag_pair: None,
             gizmo_drag_snapshot: None,
+            ik_drag_start_pose: None,
             inspector_drag_snapshot: None,
             weight_drag_snapshot: None,
             key_drag_old_time: None,
@@ -417,6 +443,11 @@ impl eframe::App for AnimApp {
                 self.gizmo.mode = GizmoMode::Translate;
             } else if ctx.input(|i| i.key_pressed(egui::Key::S)) && !ctrl {
                 self.gizmo.mode = GizmoMode::Scale;
+            } else if ctx.input(|i| i.key_pressed(egui::Key::K)) {
+                self.ik_mode = !self.ik_mode;
+                if self.ik_mode {
+                    self.gizmo.mode = GizmoMode::Translate;
+                }
             } else if ctx.input(|i| i.key_pressed(egui::Key::I)) {
                 if let Some(bi) = self.render_opts.selected_bone {
                     if let Some(&tf) = self.working_pose.get(bi) {
@@ -483,6 +514,12 @@ impl eframe::App for AnimApp {
                 ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Rotate, "Rotate (R)");
                 ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Translate, "Move (G)");
                 ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Scale, "Scale (S)");
+                if ui.selectable_label(self.ik_mode, "IK (K)").clicked() {
+                    self.ik_mode = !self.ik_mode;
+                    if self.ik_mode {
+                        self.gizmo.mode = GizmoMode::Translate;
+                    }
+                }
                 let space_lbl = match self.gizmo.space {
                     GizmoSpace::Local => "Local",
                     GizmoSpace::World => "World",
@@ -498,6 +535,7 @@ impl eframe::App for AnimApp {
                 ui.checkbox(&mut self.render_opts.show_mesh, "Mesh");
                 ui.checkbox(&mut self.render_opts.show_bones, "Bones");
                 ui.checkbox(&mut self.show_controls, "Controls");
+                ui.checkbox(&mut self.show_com, "CoM");
                 ui.checkbox(&mut self.render_opts.show_grid, "Grid");
                 ui.checkbox(&mut self.render_opts.silhouette, "Silhouette");
 
@@ -819,6 +857,185 @@ impl AnimApp {
         if layer_changed {
             self.sync_working_pose();
         }
+
+        ui.separator();
+        self.draw_pose_tools_section(ui);
+    }
+
+    fn draw_pose_tools_section(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Pose Tools (IK / Pin / Mirror)", |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.ik_mode, "IK Mode (K)");
+                ui.checkbox(&mut self.ik_limits, "Limits");
+            });
+
+            let has_model = self.model.is_some();
+            let sel_bone = self.render_opts.selected_bone;
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(has_model && sel_bone.is_some(), egui::Button::new("Snap Floor"))
+                    .clicked()
+                {
+                    if let (Some(skel), Some(bi)) = (self.model.as_ref().map(|m| m.skeleton.clone()), sel_bone) {
+                        self.playing = false;
+                        self.ensure_active_stack();
+                        self.record_history("Snap Floor");
+                        let next = snap_bone_to_floor(&skel, &self.working_pose, bi, 0.0, self.ik_limits);
+                        self.apply_pose_diff_to_working_and_key(&skel, &next);
+                    }
+                }
+                if ui
+                    .add_enabled(has_model && sel_bone.is_some(), egui::Button::new("Align Wrist"))
+                    .clicked()
+                {
+                    if let (Some(skel), Some(bi)) = (self.model.as_ref().map(|m| m.skeleton.clone()), sel_bone) {
+                        self.playing = false;
+                        self.ensure_active_stack();
+                        self.record_history("Align Wrist");
+                        let next = align_bone_with_parent(&skel, &self.working_pose, bi);
+                        self.apply_pose_diff_to_working_and_key(&skel, &next);
+                    }
+                }
+                if ui
+                    .add_enabled(has_model, egui::Button::new("Mirror"))
+                    .clicked()
+                {
+                    if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        self.playing = false;
+                        self.ensure_active_stack();
+                        self.record_history("Mirror Pose");
+                        let next = mirror_pose(&skel, &self.working_pose);
+                        self.apply_pose_diff_to_working_and_key(&skel, &next);
+                    }
+                }
+            });
+
+            ui.separator();
+            ui.label("World Pin Range (Selected Bone):");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.pin_start).speed(0.02).prefix("S:"));
+                ui.add(egui::DragValue::new(&mut self.pin_end).speed(0.02).prefix("E:"));
+                ui.add(egui::DragValue::new(&mut self.pin_blend).speed(0.01).range(0.0..=1.0).prefix("B:"));
+            });
+            if ui
+                .add_enabled(has_model && sel_bone.is_some(), egui::Button::new("Pin Bone in Range"))
+                .clicked()
+            {
+                if let (Some(skel), Some(bi)) = (self.model.as_ref().map(|m| m.skeleton.clone()), sel_bone) {
+                    self.playing = false;
+                    self.ensure_active_stack();
+                    self.record_history("Pin Bone Range");
+                    let (ps, pe, pb, lim) = (self.pin_start, self.pin_end, self.pin_blend, self.ik_limits);
+                    if let Some(st) = self.current_stack_mut() {
+                        match apply_world_pin_to_range(
+                            &skel,
+                            st,
+                            bi,
+                            ps,
+                            pe,
+                            pb,
+                            lim,
+                        ) {
+                            Ok(n) => {
+                                self.sync_working_pose();
+                                self.status_msg = format!("발/손 고정 완료 ({n}프레임 키)");
+                            }
+                            Err(e) => self.status_msg = e,
+                        }
+                    }
+                }
+            }
+
+            ui.separator();
+            ui.label("Tween (Prev <-> Next Key):");
+            let tween_resp = ui.add_enabled(
+                has_model && self.active_stack.is_some(),
+                egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25).fixed_decimals(2),
+            );
+            if tween_resp.drag_started() && self.tween_drag_pair.is_none() {
+                if let (Some(skel), Some(st)) = (self.model.as_ref().map(|m| &m.skeleton), self.current_stack()) {
+                    let keys = st.active_clip().all_key_times();
+                    let t_prev = keys.iter().rev().find(|&&k| k < self.play_time - KEY_EPS).copied().unwrap_or(0.0);
+                    let t_next = keys.iter().find(|&&k| k > self.play_time + KEY_EPS).copied().unwrap_or(st.duration());
+                    let pa = st.evaluate(skel, t_prev);
+                    let pb = st.evaluate(skel, t_next);
+                    self.tween_drag_pair = Some((pa, pb, st.clone()));
+                }
+            }
+            if tween_resp.changed() {
+                if let (Some(skel), Some((pa, pb, _))) = (
+                    self.model.as_ref().map(|m| m.skeleton.clone()),
+                    self.tween_drag_pair.as_ref().map(|(a, b, s)| (a.clone(), b.clone(), s.base.duration)),
+                ) {
+                    let blended = tween_pose(&pa, &pb, self.tween_alpha);
+                    self.working_pose = blended.clone();
+                    if self.auto_key {
+                        for (bi, &tf) in blended.iter().enumerate() {
+                            if bi < skel.bones.len() && (tf != pa[bi] || tf != pb[bi]) {
+                                self.key_bone_at_current_time(bi, tf);
+                            }
+                        }
+                    }
+                }
+            }
+            if tween_resp.drag_stopped() {
+                if let Some((_, _, snap)) = self.tween_drag_pair.take() {
+                    self.history.record("Tween Pose", snap);
+                }
+            }
+
+            ui.separator();
+            ui.label("Pose Library:");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_pose_name).desired_width(105.0));
+                if ui.add_enabled(has_model, egui::Button::new("Save")).clicked() {
+                    if let Some(model) = &self.model {
+                        let name = if self.new_pose_name.trim().is_empty() {
+                            format!("Pose_{}", self.pose_library.poses.len() + 1)
+                        } else {
+                            self.new_pose_name.trim().to_string()
+                        };
+                        self.pose_library.capture_pose(name, &model.skeleton, &self.working_pose, sel_bone);
+                        self.new_pose_name = format!("Pose_{}", self.pose_library.poses.len() + 1);
+                    }
+                }
+            });
+            for pi in 0..self.pose_library.poses.len() {
+                let pname = self.pose_library.poses[pi].name.clone();
+                ui.horizontal(|ui| {
+                    ui.label(&pname);
+                    if ui.small_button("All").clicked() {
+                        if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                            self.ensure_active_stack();
+                            self.record_history("Apply Pose");
+                            let next = self.pose_library.apply_pose(pi, &skel, &self.working_pose, None);
+                            self.apply_pose_diff_to_working_and_key(&skel, &next);
+                        }
+                    }
+                    if ui.add_enabled(sel_bone.is_some(), egui::Button::new("Sub").small()).clicked() {
+                        if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                            self.ensure_active_stack();
+                            self.record_history("Apply Subtree Pose");
+                            let next = self.pose_library.apply_pose(pi, &skel, &self.working_pose, sel_bone);
+                            self.apply_pose_diff_to_working_and_key(&skel, &next);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn apply_pose_diff_to_working_and_key(&mut self, skel: &anim_core::Skeleton, next: &[Transform]) {
+        let prev = self.working_pose.clone();
+        self.working_pose = next.to_vec();
+        if self.auto_key {
+            for (bi, &tf) in next.iter().enumerate() {
+                if bi < skel.bones.len() && prev.get(bi).copied() != Some(tf) {
+                    self.key_bone_at_current_time(bi, tf);
+                }
+            }
+        }
     }
 
     fn draw_timeline_panel(&mut self, ui: &mut egui::Ui) {
@@ -1108,12 +1325,46 @@ impl AnimApp {
             let rect = response.rect;
             let vp_painter = ui.painter_at(rect);
 
+            // CoM & support points overlay
+            if self.show_com {
+                if let Some(model) = &self.model {
+                    let com = compute_com_and_support(&model.skeleton, &world_mats);
+                    let rmin = Vec2::new(rect.min.x, rect.min.y);
+                    let rsize = Vec2::new(rect.width(), rect.height());
+                    if let (Some((cw, _)), Some((cg, _))) = (
+                        project_point(com.com_world, view_proj, rmin, rsize),
+                        project_point(com.com_ground, view_proj, rmin, rsize),
+                    ) {
+                        let cw_p = egui::pos2(cw.x, cw.y);
+                        let cg_p = egui::pos2(cg.x, cg.y);
+                        let col = if com.is_balanced {
+                            egui::Color32::from_rgb(80, 220, 120)
+                        } else {
+                            egui::Color32::from_rgb(240, 75, 75)
+                        };
+                        vp_painter.line_segment([cw_p, cg_p], egui::Stroke::new(1.5, col));
+                        vp_painter.circle_filled(cg_p, 6.0, col);
+                        vp_painter.circle_stroke(cg_p, 6.5, egui::Stroke::new(1.2, egui::Color32::WHITE));
+                    }
+                    for &sp in &com.support_points {
+                        if let Some((ps, _)) = project_point(sp, view_proj, rmin, rsize) {
+                            vp_painter.circle_filled(
+                                egui::pos2(ps.x, ps.y),
+                                3.5,
+                                egui::Color32::from_rgba_unmultiplied(120, 200, 255, 190),
+                            );
+                        }
+                    }
+                }
+            }
+
             // Draw control points + interactive 3D gizmo
             if self.show_controls {
                 if let Some(model) = &self.model {
+                    let skel_clone = model.skeleton.clone();
                     draw_control_points(
                         &vp_painter,
-                        &model.skeleton,
+                        &skel_clone,
                         &world_mats,
                         view_proj,
                         rect,
@@ -1124,7 +1375,7 @@ impl AnimApp {
                         ctx,
                         &vp_painter,
                         &mut self.gizmo,
-                        &model.skeleton,
+                        &skel_clone,
                         &self.working_pose,
                         &world_mats,
                         view_proj,
@@ -1140,17 +1391,59 @@ impl AnimApp {
                             self.playing = false;
                             self.ensure_active_stack();
                             self.gizmo_drag_snapshot = self.current_stack().cloned();
+                            self.ik_drag_start_pose = Some(self.working_pose.clone());
                         }
                         GizmoOutcome::Dragging { bone_index, new_local } => {
                             self.playing = false;
-                            if let Some(slot) = self.working_pose.get_mut(bone_index) {
-                                *slot = new_local;
-                            }
-                            if self.auto_key {
-                                self.key_bone_at_current_time(bone_index, new_local);
+                            if self.ik_mode && self.gizmo.mode == GizmoMode::Translate {
+                                if let Some(target_world) = self
+                                    .gizmo
+                                    .active_drag
+                                    .as_ref()
+                                    .map(|d| d.parent_world.transform_point3(new_local.translation))
+                                {
+                                    let base_pose = self
+                                        .ik_drag_start_pose
+                                        .as_deref()
+                                        .unwrap_or(&self.working_pose);
+                                    let solved = if let Some((rb, mb, eb)) =
+                                        auto_detect_two_bone_chain(&skel_clone, bone_index)
+                                    {
+                                        solve_two_bone_ik(
+                                            &skel_clone,
+                                            base_pose,
+                                            rb,
+                                            mb,
+                                            eb,
+                                            target_world,
+                                            None,
+                                            self.ik_limits,
+                                        )
+                                    } else {
+                                        let chain = auto_detect_chain(&skel_clone, bone_index, 4);
+                                        solve_fabrik(
+                                            &skel_clone,
+                                            base_pose,
+                                            &chain,
+                                            target_world,
+                                            16,
+                                            1e-4,
+                                            self.ik_limits,
+                                        )
+                                    };
+                                    self.apply_pose_diff_to_working_and_key(&skel_clone, &solved);
+                                }
+                            } else {
+                                if let Some(slot) = self.working_pose.get_mut(bone_index) {
+                                    *slot = new_local;
+                                }
+                                if self.auto_key {
+                                    self.key_bone_at_current_time(bone_index, new_local);
+                                }
                             }
                         }
                         GizmoOutcome::DragEnded { changed } => {
+                            self.ik_drag_start_pose = None;
                             if changed {
                                 if let Some(snap) = self.gizmo_drag_snapshot.take() {
                                     self.history.record("Gizmo Pose Edit", snap);

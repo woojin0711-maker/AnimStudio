@@ -1,17 +1,27 @@
 pub mod camera;
 pub mod clip;
 pub mod history;
+pub mod ik;
 pub mod io;
 pub mod layer;
 pub mod mesh;
+pub mod pose_tools;
 pub mod project;
 pub mod skeleton;
 
 pub use camera::{pick_bone_2d, project_point, screen_ray, OrbitCamera};
-pub use clip::{sample_pose, slerp_shortest, Clip, Track};
+pub use clip::{sample_pose, sample_quat, sample_vec3, slerp_shortest, Clip, Track};
 pub use history::EditHistory;
+pub use ik::{
+    auto_detect_chain, auto_detect_two_bone_chain, clamp_local_rotation, infer_joint_limit,
+    solve_fabrik, solve_two_bone_ik, JointLimit,
+};
 pub use io::{load_clips_for_skeleton, load_model, LoadError};
 pub use layer::{AnimLayer, LayerMode, LayerStack};
 pub use mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
+pub use pose_tools::{
+    align_bone_with_parent, apply_world_pin_to_range, compute_com_and_support, find_mirror_bone,
+    mirror_pose, snap_bone_to_floor, tween_pose, ComInfo, PoseAsset, PoseLibrary,
+};
 pub use project::{load_project, save_project, AnimProject, PROJECT_VERSION};
 pub use skeleton::{Bone, Skeleton, Transform};
