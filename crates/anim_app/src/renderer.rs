@@ -40,6 +40,8 @@ pub struct RenderOptions {
     pub show_grid: bool,
     pub silhouette: bool,
     pub selected_bone: Option<usize>,
+    pub ghost_poses: Vec<(Vec<Mat4>, [f32; 4])>,
+    pub motion_trail: Vec<Vec3>,
 }
 
 impl Default for RenderOptions {
@@ -50,6 +52,8 @@ impl Default for RenderOptions {
             show_grid: true,
             silhouette: false,
             selected_bone: None,
+            ghost_poses: Vec::new(),
+            motion_trail: Vec::new(),
         }
     }
 }
@@ -544,23 +548,38 @@ impl ViewportRenderer {
             queue.write_buffer(&gpu_model.skin_buffer, 0, bytemuck::cast_slice(&mats_raw));
         }
 
-        let bone_vb = if opts.show_bones {
-            model.and_then(|m| {
-                let verts = build_bone_lines(m, world_mats, opts.selected_bone);
-                if verts.is_empty() {
-                    None
-                } else {
-                    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("bone_lines_vb"),
-                        contents: bytemuck::cast_slice(&verts),
-                        usage: wgpu::BufferUsages::VERTEX,
+        let bone_vb = model.and_then(|m| {
+            let mut verts = Vec::new();
+            for (g_mats, g_col) in &opts.ghost_poses {
+                verts.extend(build_bone_lines_colored(m, g_mats, None, *g_col, *g_col));
+            }
+            if opts.motion_trail.len() >= 2 {
+                let trail_col = [1.0, 0.78, 0.18, 0.95];
+                for pair in opts.motion_trail.windows(2) {
+                    verts.push(LineVertex {
+                        position: pair[0].to_array(),
+                        color: trail_col,
                     });
-                    Some((vb, verts.len() as u32))
+                    verts.push(LineVertex {
+                        position: pair[1].to_array(),
+                        color: trail_col,
+                    });
                 }
-            })
-        } else {
-            None
-        };
+            }
+            if opts.show_bones {
+                verts.extend(build_bone_lines(m, world_mats, opts.selected_bone));
+            }
+            if verts.is_empty() {
+                None
+            } else {
+                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bone_lines_vb"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                Some((vb, verts.len() as u32))
+            }
+        });
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport_render_encoder"),
@@ -884,9 +903,23 @@ fn build_bone_lines(
     world_mats: &[Mat4],
     selected_bone: Option<usize>,
 ) -> Vec<LineVertex> {
+    build_bone_lines_colored(
+        model,
+        world_mats,
+        selected_bone,
+        [0.22, 0.82, 0.95, 0.95],
+        [1.0, 0.65, 0.12, 1.0],
+    )
+}
+
+fn build_bone_lines_colored(
+    model: &Model,
+    world_mats: &[Mat4],
+    selected_bone: Option<usize>,
+    normal_col: [f32; 4],
+    selected_col: [f32; 4],
+) -> Vec<LineVertex> {
     let mut verts = Vec::new();
-    let normal_col = [0.22, 0.82, 0.95, 0.95];
-    let selected_col = [1.0, 0.65, 0.12, 1.0];
 
     for (i, bone) in model.skeleton.bones.iter().enumerate() {
         let Some(pos) = world_mats.get(i).map(|m| m.transform_point3(Vec3::ZERO)) else {

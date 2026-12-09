@@ -160,6 +160,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         show_grid: true,
         silhouette: cli.silhouette,
         selected_bone: None,
+        ..Default::default()
     };
 
     let aspect = (cli.width as f32) / (cli.height as f32).max(1.0);

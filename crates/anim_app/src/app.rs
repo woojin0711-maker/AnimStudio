@@ -2,11 +2,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anim_core::{
-    align_bone_with_parent, apply_world_pin_to_range, auto_detect_chain,
-    auto_detect_two_bone_chain, compute_com_and_support, load_clips_for_skeleton, load_model,
-    load_project, mirror_pose, pick_bone_2d, project_point, save_project, snap_bone_to_floor,
-    solve_fabrik, solve_two_bone_ik, tween_pose, AnimProject, Clip, EditHistory, LayerMode,
-    LayerStack, Model, OrbitCamera, PoseLibrary, Transform, PROJECT_VERSION,
+    align_bone_with_parent, apply_euler_curves_to_track, apply_world_pin_to_range,
+    auto_detect_chain, auto_detect_two_bone_chain, check_loop_continuity,
+    compute_com_and_support, eval_curve, extract_euler_curves, fix_rotation_flips,
+    load_clips_for_skeleton, load_model, load_project, mirror_pose, pick_bone_2d, project_point,
+    retime_clip_segments, save_project, smooth_bone_range, snap_bone_to_floor, solve_fabrik,
+    solve_two_bone_ik, trim_clip, tween_pose, AnimProject, Clip, CurveKey, EditHistory, LayerMode,
+    LayerStack, Model, OrbitCamera, PoseLibrary, RetimeSegment, TangentMode, Transform,
+    PROJECT_VERSION,
 };
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -18,6 +21,41 @@ use crate::gizmo::{
 use crate::renderer::{RenderOptions, ViewportRenderer};
 
 const KEY_EPS: f64 = 1e-3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BottomTab {
+    Timeline,
+    GraphEditor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurveChannel {
+    Tx,
+    Ty,
+    Tz,
+    Rx,
+    Ry,
+    Rz,
+    Sx,
+    Sy,
+    Sz,
+}
+
+impl CurveChannel {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tx => "TX",
+            Self::Ty => "TY",
+            Self::Tz => "TZ",
+            Self::Rx => "RX",
+            Self::Ry => "RY",
+            Self::Rz => "RZ",
+            Self::Sx => "SX",
+            Self::Sy => "SY",
+            Self::Sz => "SZ",
+        }
+    }
+}
 
 pub struct AnimApp {
     model: Option<Model>,
@@ -41,9 +79,25 @@ pub struct AnimApp {
     ik_mode: bool,
     ik_limits: bool,
     show_com: bool,
+    show_ghosts: bool,
+    show_trail: bool,
     play_time: f64,
     last_frame: Instant,
     fps_smooth: f32,
+
+    bottom_tab: BottomTab,
+    curve_channel: CurveChannel,
+    curve_tangent_mode: TangentMode,
+    curve_clamp_overshoot: bool,
+    curve_drag_key: Option<usize>,
+    curve_drag_snapshot: Option<LayerStack>,
+
+    cleanup_start: f64,
+    cleanup_end: f64,
+    cleanup_speed: f64,
+    cleanup_smooth_radius: usize,
+    cleanup_smooth_strength: f32,
+    loop_report_text: String,
 
     pose_library: PoseLibrary,
     new_pose_name: String,
@@ -103,9 +157,23 @@ impl AnimApp {
             ik_mode: false,
             ik_limits: true,
             show_com: true,
+            show_ghosts: false,
+            show_trail: false,
             play_time: 0.0,
             last_frame: Instant::now(),
             fps_smooth: 60.0,
+            bottom_tab: BottomTab::Timeline,
+            curve_channel: CurveChannel::Rz,
+            curve_tangent_mode: TangentMode::Auto,
+            curve_clamp_overshoot: true,
+            curve_drag_key: None,
+            curve_drag_snapshot: None,
+            cleanup_start: 0.0,
+            cleanup_end: 1.0,
+            cleanup_speed: 2.0,
+            cleanup_smooth_radius: 2,
+            cleanup_smooth_strength: 0.7,
+            loop_report_text: String::new(),
             pose_library: PoseLibrary::default(),
             new_pose_name: "Pose_1".to_string(),
             pin_start: 0.0,
@@ -536,6 +604,8 @@ impl eframe::App for AnimApp {
                 ui.checkbox(&mut self.render_opts.show_bones, "Bones");
                 ui.checkbox(&mut self.show_controls, "Controls");
                 ui.checkbox(&mut self.show_com, "CoM");
+                ui.checkbox(&mut self.show_ghosts, "Ghost");
+                ui.checkbox(&mut self.show_trail, "Trail");
                 ui.checkbox(&mut self.render_opts.show_grid, "Grid");
                 ui.checkbox(&mut self.render_opts.silhouette, "Silhouette");
 
@@ -547,11 +617,24 @@ impl eframe::App for AnimApp {
             });
         });
 
-        // Bottom timeline + keyframe bar
+        // Bottom timeline / graph editor panel
+        let bottom_min = if self.bottom_tab == BottomTab::GraphEditor {
+            195.0
+        } else {
+            110.0
+        };
         egui::Panel::bottom("timeline_bar")
-            .min_size(98.0)
+            .min_size(bottom_min)
             .show(ui, |ui| {
-                self.draw_timeline_panel(ui);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Timeline, "Timeline");
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::GraphEditor, "Graph Editor");
+                });
+                ui.separator();
+                match self.bottom_tab {
+                    BottomTab::Timeline => self.draw_timeline_panel(ui),
+                    BottomTab::GraphEditor => self.draw_graph_editor_panel(ui),
+                }
             });
 
         // Right panel: Animation Layers
@@ -860,6 +943,95 @@ impl AnimApp {
 
         ui.separator();
         self.draw_pose_tools_section(ui);
+        ui.separator();
+        self.draw_cleanup_section(ui);
+    }
+
+    fn draw_cleanup_section(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Clip Cleanup (Smooth / Trim / Retime)", |ui| {
+            let has_stack = self.active_stack.is_some();
+            let sel_bone = self.render_opts.selected_bone;
+
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.cleanup_start).speed(0.02).prefix("S:"));
+                ui.add(egui::DragValue::new(&mut self.cleanup_end).speed(0.02).prefix("E:"));
+                ui.add(egui::DragValue::new(&mut self.cleanup_speed).speed(0.05).range(0.1..=10.0).prefix("x"));
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(has_stack, egui::Button::new("Trim")).clicked() {
+                    self.record_history("Trim Clip");
+                    let (s, e) = (self.cleanup_start, self.cleanup_end);
+                    if let Some(st) = self.current_stack_mut() {
+                        trim_clip(st.active_clip_mut(), s, e);
+                    }
+                    self.play_time = 0.0;
+                    self.sync_working_pose();
+                    self.status_msg = "클립 구간 자르기 완료".to_string();
+                }
+                if ui.add_enabled(has_stack, egui::Button::new("Retime")).clicked() {
+                    self.record_history("Retime Segment");
+                    let seg = RetimeSegment {
+                        start: self.cleanup_start,
+                        end: self.cleanup_end,
+                        speed: self.cleanup_speed,
+                    };
+                    if let Some(st) = self.current_stack_mut() {
+                        retime_clip_segments(st.active_clip_mut(), &[seg]);
+                    }
+                    self.sync_working_pose();
+                    self.status_msg = format!("구간 배속 적용 ({:.1}x)", self.cleanup_speed);
+                }
+                if ui.add_enabled(has_stack, egui::Button::new("Fix Flips")).clicked() {
+                    self.record_history("Fix Rotation Flips");
+                    let mut n = 0;
+                    if let Some(st) = self.current_stack_mut() {
+                        n = fix_rotation_flips(st.active_clip_mut());
+                    }
+                    self.sync_working_pose();
+                    self.status_msg = format!("쿼터니언 부호 플립 {n}건 정리");
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.cleanup_smooth_radius).range(1..=10).prefix("R:"));
+                ui.add(egui::Slider::new(&mut self.cleanup_smooth_strength, 0.1..=1.0).fixed_decimals(2));
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(has_stack && sel_bone.is_some(), egui::Button::new("Smooth Range"))
+                    .clicked()
+                {
+                    if let Some(bi) = sel_bone {
+                        self.record_history("Smooth Range");
+                        let (s, e, r, st_v) = (
+                            self.cleanup_start,
+                            self.cleanup_end,
+                            self.cleanup_smooth_radius,
+                            self.cleanup_smooth_strength,
+                        );
+                        if let Some(st) = self.current_stack_mut() {
+                            smooth_bone_range(st.active_clip_mut(), bi, s, e, r, st_v);
+                        }
+                        self.sync_working_pose();
+                        self.status_msg = "선택 구간 회전·위치 스무딩 완료".to_string();
+                    }
+                }
+                if ui.add_enabled(has_stack, egui::Button::new("Check Loop")).clicked() {
+                    if let (Some(model), Some(st)) = (&self.model, self.current_stack()) {
+                        let rep = check_loop_continuity(&model.skeleton, st.active_clip());
+                        self.loop_report_text = format!(
+                            "Pos Δ {:.3}m | Rot Δ {:.1}° ({})",
+                            rep.max_pos_diff_m,
+                            rep.max_rot_diff_deg,
+                            rep.worst_bone.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+            });
+            if !self.loop_report_text.is_empty() {
+                ui.monospace(&self.loop_report_text);
+            }
+        });
     }
 
     fn draw_pose_tools_section(&mut self, ui: &mut egui::Ui) {
@@ -1278,6 +1450,246 @@ impl AnimApp {
         }
     }
 
+    fn draw_graph_editor_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for ch in [
+                CurveChannel::Tx,
+                CurveChannel::Ty,
+                CurveChannel::Tz,
+                CurveChannel::Rx,
+                CurveChannel::Ry,
+                CurveChannel::Rz,
+                CurveChannel::Sx,
+                CurveChannel::Sy,
+                CurveChannel::Sz,
+            ] {
+                ui.selectable_value(&mut self.curve_channel, ch, ch.label());
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.curve_tangent_mode, TangentMode::Auto, "Auto");
+            ui.selectable_value(&mut self.curve_tangent_mode, TangentMode::Linear, "Linear");
+            ui.selectable_value(&mut self.curve_tangent_mode, TangentMode::Step, "Step");
+            ui.checkbox(&mut self.curve_clamp_overshoot, "Clamp Overshoot");
+        });
+
+        let (Some(bi), Some(st)) = (self.render_opts.selected_bone, self.current_stack()) else {
+            ui.label("본과 활성 클립을 선택하면 커브가 표시됩니다.");
+            return;
+        };
+        let dur = st.duration().max(0.1);
+        let clip = st.active_clip();
+        let track = clip.tracks.iter().find(|tr| tr.bone_index == bi);
+
+        let mut curve_keys: Vec<CurveKey> = match (track, self.curve_channel) {
+            (Some(tr), CurveChannel::Tx) => tr
+                .translations
+                .iter()
+                .map(|&(t, v)| CurveKey::new(t, v.x, self.curve_tangent_mode))
+                .collect(),
+            (Some(tr), CurveChannel::Ty) => tr
+                .translations
+                .iter()
+                .map(|&(t, v)| CurveKey::new(t, v.y, self.curve_tangent_mode))
+                .collect(),
+            (Some(tr), CurveChannel::Tz) => tr
+                .translations
+                .iter()
+                .map(|&(t, v)| CurveKey::new(t, v.z, self.curve_tangent_mode))
+                .collect(),
+            (Some(tr), CurveChannel::Rx) => extract_euler_curves(tr)[0]
+                .iter()
+                .map(|k| CurveKey::new(k.time, k.value, self.curve_tangent_mode))
+                .collect(),
+            (Some(tr), CurveChannel::Ry) => extract_euler_curves(tr)[1]
+                .iter()
+                .map(|k| CurveKey::new(k.time, k.value, self.curve_tangent_mode))
+                .collect(),
+            (Some(tr), CurveChannel::Rz) => extract_euler_curves(tr)[2]
+                .iter()
+                .map(|k| CurveKey::new(k.time, k.value, self.curve_tangent_mode))
+                .collect(),
+            (Some(tr), CurveChannel::Sx) => tr
+                .scales
+                .iter()
+                .map(|&(t, v)| CurveKey::new(t, v.x, self.curve_tangent_mode))
+                .collect(),
+            (Some(tr), CurveChannel::Sy) => tr
+                .scales
+                .iter()
+                .map(|&(t, v)| CurveKey::new(t, v.y, self.curve_tangent_mode))
+                .collect(),
+            (Some(tr), CurveChannel::Sz) => tr
+                .scales
+                .iter()
+                .map(|&(t, v)| CurveKey::new(t, v.z, self.curve_tangent_mode))
+                .collect(),
+            (None, _) => Vec::new(),
+        };
+
+        let avail = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(avail.x.max(80.0), avail.y.max(90.0)),
+            egui::Sense::click_and_drag(),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(22, 24, 30));
+
+        let (mut vmin, mut vmax) = if curve_keys.is_empty() {
+            (-1.0_f32, 1.0_f32)
+        } else {
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            for k in &curve_keys {
+                mn = mn.min(k.value);
+                mx = mx.max(k.value);
+            }
+            let pad = ((mx - mn) * 0.25).max(1.0);
+            (mn - pad, mx + pad)
+        };
+        if (vmax - vmin).abs() < 1e-4 {
+            vmin -= 1.0;
+            vmax += 1.0;
+        }
+
+        let x_for_t = |t: f64| -> f32 {
+            rect.min.x + 12.0 + ((t / dur).clamp(0.0, 1.0) as f32) * (rect.width() - 24.0).max(1.0)
+        };
+        let y_for_v = |v: f32| -> f32 {
+            let frac = ((v - vmin) / (vmax - vmin)).clamp(0.0, 1.0);
+            rect.max.y - 10.0 - frac * (rect.height() - 20.0).max(1.0)
+        };
+        let v_for_y = |y: f32| -> f32 {
+            let frac = ((rect.max.y - 10.0 - y) / (rect.height() - 20.0).max(1.0)).clamp(0.0, 1.0);
+            vmin + frac * (vmax - vmin)
+        };
+
+        // Zero line
+        if vmin <= 0.0 && vmax >= 0.0 {
+            let y0 = y_for_v(0.0);
+            painter.line_segment(
+                [egui::pos2(rect.min.x, y0), egui::pos2(rect.max.x, y0)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 62, 75)),
+            );
+        }
+
+        // Sampled curve
+        if !curve_keys.is_empty() {
+            let samples = 96;
+            let mut pts = Vec::with_capacity(samples + 1);
+            for s in 0..=samples {
+                let t = dur * (s as f64 / samples as f64);
+                if let Some(v) = eval_curve(&curve_keys, t, self.curve_clamp_overshoot) {
+                    pts.push(egui::pos2(x_for_t(t), y_for_v(v)));
+                }
+            }
+            if pts.len() >= 2 {
+                painter.add(egui::Shape::line(
+                    pts,
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 200, 250)),
+                ));
+            }
+        }
+
+        // Key nodes & drag interaction
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(mpos) = resp.interact_pointer_pos() {
+                if let Some((ki, _)) = curve_keys.iter().enumerate().min_by(|(_, a), (_, b)| {
+                    let da = egui::pos2(x_for_t(a.time), y_for_v(a.value)).distance(mpos);
+                    let db = egui::pos2(x_for_t(b.time), y_for_v(b.value)).distance(mpos);
+                    da.total_cmp(&db)
+                }) {
+                    let d = egui::pos2(x_for_t(curve_keys[ki].time), y_for_v(curve_keys[ki].value))
+                        .distance(mpos);
+                    if d <= 10.0 {
+                        self.curve_drag_key = Some(ki);
+                        self.curve_drag_snapshot = self.current_stack().cloned();
+                    }
+                }
+            }
+        }
+
+        let mut edited_curve = false;
+        if let Some(ki) = self.curve_drag_key {
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                if let Some(mpos) = resp.interact_pointer_pos() {
+                    if let Some(k) = curve_keys.get_mut(ki) {
+                        k.value = v_for_y(mpos.y);
+                        edited_curve = true;
+                    }
+                }
+            } else {
+                if let Some(snap) = self.curve_drag_snapshot.take() {
+                    self.history.record("Edit Curve Key", snap);
+                }
+                self.curve_drag_key = None;
+            }
+        }
+
+        for (ki, k) in curve_keys.iter().enumerate() {
+            let p = egui::pos2(x_for_t(k.time), y_for_v(k.value));
+            let col = if self.curve_drag_key == Some(ki) {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_rgb(255, 175, 45)
+            };
+            painter.circle_filled(p, 4.5, col);
+        }
+
+        // Playhead
+        let ph_x = x_for_t(self.play_time);
+        painter.line_segment(
+            [egui::pos2(ph_x, rect.min.y), egui::pos2(ph_x, rect.max.y)],
+            egui::Stroke::new(1.5, egui::Color32::from_rgb(235, 80, 80)),
+        );
+
+        if edited_curve {
+            let ch = self.curve_channel;
+            let clamp = self.curve_clamp_overshoot;
+            if let Some(st) = self.current_stack_mut() {
+                if let Some(tr) = st.active_clip_mut().tracks.iter_mut().find(|t| t.bone_index == bi)
+                {
+                    match ch {
+                        CurveChannel::Tx | CurveChannel::Ty | CurveChannel::Tz => {
+                            for (i, k) in curve_keys.iter().enumerate() {
+                                if let Some((_, v)) = tr.translations.get_mut(i) {
+                                    match ch {
+                                        CurveChannel::Tx => v.x = k.value,
+                                        CurveChannel::Ty => v.y = k.value,
+                                        CurveChannel::Tz => v.z = k.value,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        CurveChannel::Rx | CurveChannel::Ry | CurveChannel::Rz => {
+                            let mut all = extract_euler_curves(tr);
+                            let axis = match ch {
+                                CurveChannel::Rx => 0,
+                                CurveChannel::Ry => 1,
+                                _ => 2,
+                            };
+                            all[axis] = curve_keys;
+                            apply_euler_curves_to_track(tr, &all, clamp);
+                        }
+                        CurveChannel::Sx | CurveChannel::Sy | CurveChannel::Sz => {
+                            for (i, k) in curve_keys.iter().enumerate() {
+                                if let Some((_, v)) = tr.scales.get_mut(i) {
+                                    match ch {
+                                        CurveChannel::Sx => v.x = k.value.clamp(0.05, 10.0),
+                                        CurveChannel::Sy => v.y = k.value.clamp(0.05, 10.0),
+                                        CurveChannel::Sz => v.z = k.value.clamp(0.05, 10.0),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.sync_working_pose();
+        }
+    }
+
     fn draw_viewport_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -1304,6 +1716,37 @@ impl AnimApp {
             }
 
             let (world_mats, skin_mats) = self.current_pose_matrices();
+            let mut ghosts = Vec::new();
+            let mut trail = Vec::new();
+            if let (Some(model), Some(st)) = (&self.model, self.active_stack.and_then(|i| self.stacks.get(i))) {
+                if self.show_ghosts {
+                    let keys = st.active_clip().all_key_times();
+                    if let Some(&prev_t) = keys.iter().rev().find(|&&t| t < self.play_time - KEY_EPS) {
+                        let p = st.evaluate(&model.skeleton, prev_t);
+                        ghosts.push((model.skeleton.compute_world_matrices(&p), [0.35, 0.55, 0.95, 0.45]));
+                    }
+                    if let Some(&next_t) = keys.iter().find(|&&t| t > self.play_time + KEY_EPS) {
+                        let p = st.evaluate(&model.skeleton, next_t);
+                        ghosts.push((model.skeleton.compute_world_matrices(&p), [0.35, 0.90, 0.50, 0.45]));
+                    }
+                }
+                if self.show_trail {
+                    if let Some(bi) = self.render_opts.selected_bone {
+                        let dur = st.duration();
+                        let samples = 36;
+                        for s in 0..=samples {
+                            let t = dur * (s as f64 / samples as f64);
+                            let p = st.evaluate(&model.skeleton, t);
+                            let w = model.skeleton.compute_world_matrices(&p);
+                            if let Some(m) = w.get(bi) {
+                                trail.push(m.transform_point3(glam::Vec3::ZERO));
+                            }
+                        }
+                    }
+                }
+            }
+            self.render_opts.ghost_poses = ghosts;
+            self.render_opts.motion_trail = trail;
             let aspect = (px_w as f32) / (px_h as f32).max(1.0);
             let view_proj = self.camera.view_proj(aspect);
 

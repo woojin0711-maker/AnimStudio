@@ -1,5 +1,7 @@
 pub mod camera;
+pub mod cleanup;
 pub mod clip;
+pub mod curve;
 pub mod history;
 pub mod ik;
 pub mod io;
@@ -10,7 +12,14 @@ pub mod project;
 pub mod skeleton;
 
 pub use camera::{pick_bone_2d, project_point, screen_ray, OrbitCamera};
+pub use cleanup::{
+    check_loop_continuity, fix_rotation_flips, retime_clip_segments, smooth_bone_range,
+    trim_clip, LoopReport, RetimeSegment,
+};
 pub use clip::{sample_pose, sample_quat, sample_vec3, slerp_shortest, Clip, Track};
+pub use curve::{
+    apply_euler_curves_to_track, eval_curve, extract_euler_curves, CurveKey, TangentMode,
+};
 pub use history::EditHistory;
 pub use ik::{
     auto_detect_chain, auto_detect_two_bone_chain, clamp_local_rotation, infer_joint_limit,
