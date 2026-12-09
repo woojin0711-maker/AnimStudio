@@ -1,9 +1,10 @@
 mod app;
+mod gizmo;
 mod renderer;
 
 use std::path::PathBuf;
 
-use anim_core::{load_clips_for_skeleton, load_model, sample_pose, OrbitCamera};
+use anim_core::{load_clips_for_skeleton, load_model, load_project, sample_pose, OrbitCamera};
 use eframe::egui;
 use eframe::egui_wgpu::wgpu;
 
@@ -13,6 +14,7 @@ use crate::renderer::{RenderOptions, ViewportRenderer};
 struct CliArgs {
     load: Option<PathBuf>,
     anim: Option<PathBuf>,
+    project: Option<PathBuf>,
     time: f64,
     yaw: Option<f32>,
     pitch: Option<f32>,
@@ -28,6 +30,7 @@ fn parse_args() -> CliArgs {
     let mut out = CliArgs {
         load: None,
         anim: None,
+        project: None,
         time: 0.0,
         yaw: None,
         pitch: None,
@@ -42,6 +45,7 @@ fn parse_args() -> CliArgs {
         match arg.as_str() {
             "--load" => out.load = args.next().map(PathBuf::from),
             "--anim" => out.anim = args.next().map(PathBuf::from),
+            "--project" => out.project = args.next().map(PathBuf::from),
             "--time" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<f64>().ok()) {
                     out.time = v;
@@ -69,24 +73,49 @@ fn parse_args() -> CliArgs {
 }
 
 fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String> {
-    let model_path = cli
-        .load
-        .as_ref()
-        .ok_or_else(|| "--snapshot 사용 시 --load <경로>가 필요합니다.".to_string())?;
-    let mut model = load_model(model_path).map_err(|e| format!("모델 로드 실패: {e}"))?;
-
-    if let Some(anim_path) = &cli.anim {
-        let clips = load_clips_for_skeleton(anim_path, &model.skeleton)
-            .map_err(|e| format!("애니메이션 로드 실패: {e}"))?;
-        model.clips.extend(clips);
-    }
-
-    let pose = if let Some(clip) = model.clips.last().filter(|_| cli.anim.is_some()).or(model.clips.first()) {
-        sample_pose(&model.skeleton, clip, cli.time)
+    let (mut model, pose) = if let Some(proj_path) = &cli.project {
+        let proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
+        let mut mpath = PathBuf::from(&proj.model_path);
+        if mpath.is_relative() {
+            if let Some(dir) = proj_path.parent() {
+                mpath = dir.join(&mpath);
+            }
+        }
+        let model = load_model(&mpath).map_err(|e| format!("모델 로드 실패: {e}"))?;
+        let pose = proj
+            .active_stack
+            .and_then(|i| proj.stacks.get(i))
+            .or(proj.stacks.first())
+            .map(|st| st.evaluate(&model.skeleton, cli.time))
+            .unwrap_or_else(|| model.skeleton.rest_pose());
+        (model, pose)
     } else {
-        model.skeleton.rest_pose()
+        let model_path = cli
+            .load
+            .as_ref()
+            .ok_or_else(|| "--snapshot 사용 시 --load 또는 --project가 필요합니다.".to_string())?;
+        let mut model = load_model(model_path).map_err(|e| format!("모델 로드 실패: {e}"))?;
+
+        if let Some(anim_path) = &cli.anim {
+            let clips = load_clips_for_skeleton(anim_path, &model.skeleton)
+                .map_err(|e| format!("애니메이션 로드 실패: {e}"))?;
+            model.clips.extend(clips);
+        }
+
+        let pose = if let Some(clip) = model
+            .clips
+            .last()
+            .filter(|_| cli.anim.is_some())
+            .or(model.clips.first())
+        {
+            sample_pose(&model.skeleton, clip, cli.time)
+        } else {
+            model.skeleton.rest_pose()
+        };
+        (model, pose)
     };
 
+    let _ = &mut model;
     let world_mats = model.skeleton.compute_world_matrices(&pose);
     let skin_mats: Vec<_> = world_mats
         .iter()
@@ -157,19 +186,13 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
 
     let height = posed_max.y - posed_min.y;
     println!(
-        "Snapshot saved: {} | model={} | bones={} | verts={} | tris={} | posed_height={:.3}m | min=({:.3},{:.3},{:.3}) max=({:.3},{:.3},{:.3})",
+        "Snapshot saved: {} | model={} | bones={} | verts={} | tris={} | posed_height={:.3}m",
         out_path.display(),
         model.name,
         model.skeleton.bones.len(),
         model.total_vertices(),
         model.total_triangles(),
         height,
-        posed_min.x,
-        posed_min.y,
-        posed_min.z,
-        posed_max.x,
-        posed_max.y,
-        posed_max.z,
     );
     Ok(())
 }
@@ -194,10 +217,11 @@ fn main() {
 
     let load_path = cli.load;
     let anim_path = cli.anim;
+    let project_path = cli.project;
     if let Err(e) = eframe::run_native(
         "AnimStudio",
         native_options,
-        Box::new(move |cc| Ok(Box::new(AnimApp::new(cc, load_path, anim_path)))),
+        Box::new(move |cc| Ok(Box::new(AnimApp::new(cc, load_path, anim_path, project_path)))),
     ) {
         eprintln!("Failed to launch AnimStudio: {e}");
         std::process::exit(1);

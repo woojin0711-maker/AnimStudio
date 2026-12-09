@@ -11,12 +11,231 @@ pub struct Track {
     pub scales: Vec<(f64, Vec3)>,
 }
 
+impl Track {
+    pub fn new(bone_index: usize) -> Self {
+        Self {
+            bone_index,
+            translations: Vec::new(),
+            rotations: Vec::new(),
+            scales: Vec::new(),
+        }
+    }
+
+    pub fn upsert_translation(&mut self, time: f64, val: Vec3, eps: f64) {
+        upsert_key(&mut self.translations, time, val, eps);
+    }
+
+    pub fn upsert_rotation(&mut self, time: f64, val: Quat, eps: f64) {
+        upsert_key(&mut self.rotations, time, val.normalize(), eps);
+    }
+
+    pub fn upsert_scale(&mut self, time: f64, val: Vec3, eps: f64) {
+        upsert_key(&mut self.scales, time, val, eps);
+    }
+
+    pub fn remove_keys_at(&mut self, time: f64, eps: f64) -> bool {
+        let mut removed = false;
+        let before_t = self.translations.len();
+        self.translations.retain(|(t, _)| (*t - time).abs() > eps);
+        removed |= self.translations.len() != before_t;
+
+        let before_r = self.rotations.len();
+        self.rotations.retain(|(t, _)| (*t - time).abs() > eps);
+        removed |= self.rotations.len() != before_r;
+
+        let before_s = self.scales.len();
+        self.scales.retain(|(t, _)| (*t - time).abs() > eps);
+        removed |= self.scales.len() != before_s;
+        removed
+    }
+
+    pub fn move_keys(&mut self, old_time: f64, new_time: f64, eps: f64) -> bool {
+        let new_t = new_time.max(0.0);
+        let mut moved = false;
+        moved |= move_channel_keys(&mut self.translations, old_time, new_t, eps);
+        moved |= move_channel_keys(&mut self.rotations, old_time, new_t, eps);
+        moved |= move_channel_keys(&mut self.scales, old_time, new_t, eps);
+        moved
+    }
+
+    pub fn key_times(&self) -> Vec<f64> {
+        let mut times: Vec<f64> = self
+            .translations
+            .iter()
+            .map(|k| k.0)
+            .chain(self.rotations.iter().map(|k| k.0))
+            .chain(self.scales.iter().map(|k| k.0))
+            .collect();
+        dedup_sorted_times(&mut times, 1e-4);
+        times
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.translations.is_empty() && self.rotations.is_empty() && self.scales.is_empty()
+    }
+}
+
+fn upsert_key<T>(keys: &mut Vec<(f64, T)>, time: f64, val: T, eps: f64) {
+    let time = time.max(0.0);
+    if let Some(existing) = keys.iter_mut().find(|(t, _)| (*t - time).abs() <= eps) {
+        existing.0 = time;
+        existing.1 = val;
+        return;
+    }
+    let pos = keys.partition_point(|(t, _)| *t < time);
+    keys.insert(pos, (time, val));
+}
+
+fn move_channel_keys<T: Copy>(keys: &mut Vec<(f64, T)>, old_time: f64, new_time: f64, eps: f64) -> bool {
+    let Some(idx) = keys.iter().position(|(t, _)| (*t - old_time).abs() <= eps) else {
+        return false;
+    };
+    let val = keys[idx].1;
+    keys.remove(idx);
+    upsert_key(keys, new_time, val, eps);
+    true
+}
+
+pub fn dedup_sorted_times(times: &mut Vec<f64>, eps: f64) {
+    times.sort_by(|a, b| a.total_cmp(b));
+    let mut out: Vec<f64> = Vec::with_capacity(times.len());
+    for &t in times.iter() {
+        if let Some(&last) = out.last() {
+            if (t - last).abs() <= eps {
+                continue;
+            }
+        }
+        out.push(t);
+    }
+    *times = out;
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Clip {
     pub name: String,
     pub duration: f64,
     pub fps: f32,
     pub tracks: Vec<Track>,
+}
+
+impl Clip {
+    pub fn new_empty(name: impl Into<String>, duration: f64, fps: f32) -> Self {
+        Self {
+            name: name.into(),
+            duration: duration.max(0.1),
+            fps: fps.max(1.0),
+            tracks: Vec::new(),
+        }
+    }
+
+    pub fn set_bone_key(&mut self, bone_index: usize, time: f64, tf: Transform, eps: f64) {
+        self.set_bone_key_channels(
+            bone_index,
+            time,
+            Some(tf.translation),
+            Some(tf.rotation),
+            Some(tf.scale),
+            eps,
+        );
+    }
+
+    pub fn set_bone_key_channels(
+        &mut self,
+        bone_index: usize,
+        time: f64,
+        t: Option<Vec3>,
+        r: Option<Quat>,
+        s: Option<Vec3>,
+        eps: f64,
+    ) {
+        let time = time.max(0.0);
+        if time > self.duration {
+            self.duration = time;
+        }
+        let track = if let Some(pos) = self.tracks.iter().position(|tr| tr.bone_index == bone_index)
+        {
+            &mut self.tracks[pos]
+        } else {
+            let pos = self.tracks.partition_point(|tr| tr.bone_index < bone_index);
+            self.tracks.insert(pos, Track::new(bone_index));
+            &mut self.tracks[pos]
+        };
+        if let Some(tr) = t {
+            track.upsert_translation(time, tr, eps);
+        }
+        if let Some(rot) = r {
+            track.upsert_rotation(time, rot, eps);
+        }
+        if let Some(sc) = s {
+            track.upsert_scale(time, sc, eps);
+        }
+    }
+
+    pub fn remove_bone_key(&mut self, bone_index: usize, time: f64, eps: f64) -> bool {
+        let Some(pos) = self.tracks.iter().position(|tr| tr.bone_index == bone_index) else {
+            return false;
+        };
+        let removed = self.tracks[pos].remove_keys_at(time, eps);
+        if self.tracks[pos].is_empty() {
+            self.tracks.remove(pos);
+        }
+        removed
+    }
+
+    pub fn move_bone_key(
+        &mut self,
+        bone_index: usize,
+        old_time: f64,
+        new_time: f64,
+        eps: f64,
+    ) -> bool {
+        let Some(track) = self.tracks.iter_mut().find(|tr| tr.bone_index == bone_index) else {
+            return false;
+        };
+        let moved = track.move_keys(old_time, new_time, eps);
+        if moved && new_time > self.duration {
+            self.duration = new_time;
+        }
+        moved
+    }
+
+    pub fn bone_key_times(&self, bone_index: usize) -> Vec<f64> {
+        self.tracks
+            .iter()
+            .find(|tr| tr.bone_index == bone_index)
+            .map(Track::key_times)
+            .unwrap_or_default()
+    }
+
+    pub fn all_key_times(&self) -> Vec<f64> {
+        let mut times = Vec::new();
+        for tr in &self.tracks {
+            times.extend(tr.key_times());
+        }
+        dedup_sorted_times(&mut times, 1e-4);
+        times
+    }
+
+    pub fn sample_track_transform(
+        &self,
+        bone_index: usize,
+        time: f64,
+    ) -> Option<(Option<Vec3>, Option<Quat>, Option<Vec3>)> {
+        let track = self.tracks.iter().find(|tr| tr.bone_index == bone_index)?;
+        let t = if self.duration > 0.0 {
+            time.clamp(0.0, self.duration)
+        } else {
+            0.0
+        };
+        let tr = sample_vec3(&track.translations, t);
+        let rot = sample_quat(&track.rotations, t);
+        let sc = sample_vec3(&track.scales, t);
+        if tr.is_none() && rot.is_none() && sc.is_none() {
+            None
+        } else {
+            Some((tr, rot, sc))
+        }
+    }
 }
 
 pub fn sample_pose(skeleton: &Skeleton, clip: &Clip, time_sec: f64) -> Vec<Transform> {
@@ -44,7 +263,7 @@ pub fn sample_pose(skeleton: &Skeleton, clip: &Clip, time_sec: f64) -> Vec<Trans
     pose
 }
 
-fn sample_vec3(keys: &[(f64, Vec3)], t: f64) -> Option<Vec3> {
+pub fn sample_vec3(keys: &[(f64, Vec3)], t: f64) -> Option<Vec3> {
     if keys.is_empty() {
         return None;
     }
@@ -77,7 +296,7 @@ pub fn slerp_shortest(q0: Quat, mut q1: Quat, alpha: f32) -> Quat {
     q0.slerp(q1, alpha).normalize()
 }
 
-fn sample_quat(keys: &[(f64, Quat)], t: f64) -> Option<Quat> {
+pub fn sample_quat(keys: &[(f64, Quat)], t: f64) -> Option<Quat> {
     if keys.is_empty() {
         return None;
     }
