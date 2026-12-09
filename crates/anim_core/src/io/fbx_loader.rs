@@ -98,19 +98,27 @@ pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
         id_to_bone.insert(n.element.element_id, i);
     }
 
-    // Record inverse bind matrices from skin clusters (using cluster.geometry_to_bone)
+    // Record world-space inverse bind matrices from skin clusters:
+    // `cluster.geometry_to_bone` maps mesh-local -> bone-local, so unifying mesh vertices
+    // into bind-world space via `geom_to_world` gives `ibm = geometry_to_bone * geom_to_world.inverse()`.
     let mut cluster_ibms: HashMap<usize, Mat4> = HashMap::new();
     for node in &scene.nodes {
         let Some(mesh) = node.mesh.as_ref() else {
             continue;
         };
+        let geom_to_world = ufbx_mat_to_glam(node.geometry_to_world);
+        let geom_world_inv = if geom_to_world.determinant().abs() > 1e-8 {
+            geom_to_world.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
         for def in &mesh.skin_deformers {
             for cluster in &def.clusters {
                 if let Some(bnode) = cluster.bone_node.as_ref() {
                     if let Some(&bidx) = id_to_bone.get(&bnode.element.element_id) {
-                        cluster_ibms
-                            .entry(bidx)
-                            .or_insert_with(|| ufbx_mat_to_glam(cluster.geometry_to_bone));
+                        cluster_ibms.entry(bidx).or_insert_with(|| {
+                            ufbx_mat_to_glam(cluster.geometry_to_bone) * geom_world_inv
+                        });
                     }
                 }
             }
@@ -158,13 +166,17 @@ pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
     let mut mat_id_to_idx: HashMap<u32, usize> = HashMap::new();
     let mut materials = Vec::with_capacity(scene.materials.len());
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let fbm_dir = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| base_dir.join(format!("{s}.fbm")));
     for mat in &scene.materials {
         let idx = materials.len();
         mat_id_to_idx.insert(mat.element.element_id, idx);
-        materials.push(extract_fbx_material(mat, base_dir));
+        materials.push(extract_fbx_material(mat, base_dir, fbm_dir.as_deref()));
     }
 
-    // Meshes
+    // Meshes (unified in bind-world space via node.geometry_to_world)
     let mut primitives = Vec::new();
     for node in &scene.nodes {
         let Some(mesh) = node.mesh.as_ref() else {
@@ -177,9 +189,14 @@ pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
 
         let skin = mesh.skin_deformers.first().map(|r| r.as_ref());
         let is_skinned = skin.is_some();
+        let geom_to_world = ufbx_mat_to_glam(node.geometry_to_world);
+        let geom_world_inv = if geom_to_world.determinant().abs() > 1e-8 {
+            geom_to_world.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
 
-        // Precompute per-cluster bone index and any bind-space alignment delta if multiple meshes share a bone
-        let mut cluster_bones: Vec<(usize, Mat4)> = Vec::new();
+        let mut cluster_bones: Vec<usize> = Vec::new();
         if let Some(def) = skin {
             for cluster in &def.clusters {
                 let bidx = cluster
@@ -187,27 +204,35 @@ pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
                     .as_ref()
                     .and_then(|bn| id_to_bone.get(&bn.element.element_id).copied())
                     .unwrap_or(fallback_bone);
-                let g2b = ufbx_mat_to_glam(cluster.geometry_to_bone);
-                let align = match skeleton.bones.get(bidx) {
-                    Some(b) if !mat4_approx_eq(b.inverse_bind, g2b) => b.inverse_bind.inverse() * g2b,
-                    _ => Mat4::IDENTITY,
-                };
-                cluster_bones.push((bidx, align));
+                cluster_bones.push(bidx);
             }
         }
 
-        let unskinned_xform = if is_skinned {
-            Mat4::IDENTITY
+        let mesh_xform = if is_skinned {
+            geom_to_world
         } else {
-            let geom_to_world = ufbx_mat_to_glam(node.geometry_to_world);
             let bone_ib = skeleton
                 .bones
                 .get(fallback_bone)
                 .map(|b| b.inverse_bind)
                 .unwrap_or(Mat4::IDENTITY);
             let bone_w = rest_world.get(fallback_bone).copied().unwrap_or(Mat4::IDENTITY);
-            // At rest pose: bone_w * bone_ib * (xform * p_local) == geom_to_world * p_local
-            (bone_w * bone_ib).inverse() * geom_to_world
+            // At rest pose: bone_w * bone_ib * (mesh_xform * p_local) == geom_to_world * p_local
+            let bw_ib = bone_w * bone_ib;
+            if bw_ib.determinant().abs() > 1e-8 {
+                bw_ib.inverse() * geom_to_world
+            } else {
+                geom_to_world
+            }
+        };
+        let _ = geom_world_inv;
+        let normal_xform = {
+            let m3 = glam::Mat3::from_mat4(mesh_xform);
+            if m3.determinant().abs() > 1e-8 {
+                m3.inverse().transpose()
+            } else {
+                m3
+            }
         };
 
         let mut tri_indices_buf: Vec<u32> = Vec::new();
@@ -226,7 +251,8 @@ pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
                     skin,
                     &cluster_bones,
                     fallback_bone,
-                    unskinned_xform,
+                    mesh_xform,
+                    normal_xform,
                     mat_idx,
                     &mut tri_indices_buf,
                 );
@@ -247,7 +273,8 @@ pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
                 skin,
                 &cluster_bones,
                 fallback_bone,
-                unskinned_xform,
+                mesh_xform,
+                normal_xform,
                 mat_idx,
                 &mut tri_indices_buf,
             );
@@ -380,9 +407,10 @@ fn build_fbx_primitive(
     mesh: &ufbx::Mesh,
     face_indices: &[u32],
     skin: Option<&ufbx::SkinDeformer>,
-    cluster_bones: &[(usize, Mat4)],
+    cluster_bones: &[usize],
     fallback_bone: usize,
-    unskinned_xform: Mat4,
+    mesh_xform: Mat4,
+    normal_xform: glam::Mat3,
     material_index: Option<usize>,
     tri_indices_buf: &mut Vec<u32>,
 ) -> MeshPrimitive {
@@ -399,11 +427,11 @@ fn build_fbx_primitive(
             let vi = mesh.vertex_indices[ci] as usize;
 
             let p_raw = mesh.vertices[vi];
-            let mut pos = Vec3::new(p_raw.x as f32, p_raw.y as f32, p_raw.z as f32);
+            let pos = mesh_xform.transform_point3(Vec3::new(p_raw.x as f32, p_raw.y as f32, p_raw.z as f32));
 
-            let mut nrm = if mesh.vertex_normal.exists {
+            let nrm = if mesh.vertex_normal.exists {
                 let nr = mesh.vertex_normal[ci];
-                Vec3::new(nr.x as f32, nr.y as f32, nr.z as f32).normalize_or(Vec3::Y)
+                (normal_xform * Vec3::new(nr.x as f32, nr.y as f32, nr.z as f32)).normalize_or(Vec3::Y)
             } else {
                 Vec3::Y
             };
@@ -420,8 +448,6 @@ fn build_fbx_primitive(
                     let begin = sv.weight_begin as usize;
                     let count = sv.num_weights as usize;
                     let mut top = [(0_usize, 0.0_f32); 4];
-                    let mut align_xform = Mat4::IDENTITY;
-                    let mut got_align = false;
 
                     for w_idx in begin..(begin + count) {
                         let Some(sw) = def.weights.get(w_idx) else {
@@ -431,24 +457,15 @@ fn build_fbx_primitive(
                         if w <= 0.0 {
                             continue;
                         }
-                        let (bidx, align) = cluster_bones
+                        let bidx = cluster_bones
                             .get(sw.cluster_index as usize)
                             .copied()
-                            .unwrap_or((fallback_bone, Mat4::IDENTITY));
-                        if !got_align && !mat4_approx_eq(align, Mat4::IDENTITY) {
-                            align_xform = align;
-                            got_align = true;
-                        }
+                            .unwrap_or(fallback_bone);
                         // Insert into top 4
                         if w > top[3].1 {
                             top[3] = (bidx, w);
                             top.sort_by(|a, b| b.1.total_cmp(&a.1));
                         }
-                    }
-
-                    if got_align {
-                        pos = align_xform.transform_point3(pos);
-                        nrm = align_xform.transform_vector3(nrm).normalize_or(Vec3::Y);
                     }
 
                     let sum: f32 = top.iter().map(|t| t.1).sum();
@@ -464,8 +481,6 @@ fn build_fbx_primitive(
                     ([fallback_bone as u32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
                 }
             } else {
-                pos = unskinned_xform.transform_point3(pos);
-                nrm = unskinned_xform.transform_vector3(nrm).normalize_or(Vec3::Y);
                 ([fallback_bone as u32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
             };
 
@@ -489,7 +504,11 @@ fn build_fbx_primitive(
     }
 }
 
-fn extract_fbx_material(mat: &ufbx::Material, base_dir: &Path) -> Material {
+fn extract_fbx_material(
+    mat: &ufbx::Material,
+    base_dir: &Path,
+    fbm_dir: Option<&Path>,
+) -> Material {
     let base_color = if mat.pbr.base_color.has_value {
         let v = mat.pbr.base_color.value_vec4;
         [v.x as f32, v.y as f32, v.z as f32, 1.0]
@@ -500,14 +519,33 @@ fn extract_fbx_material(mat: &ufbx::Material, base_dir: &Path) -> Material {
         [0.8, 0.8, 0.82, 1.0]
     };
 
-    let tex_ref = mat
+    let mut tex_ref = mat
         .pbr
         .base_color
         .texture
-        .as_ref()
-        .or(mat.fbx.diffuse_color.texture.as_ref());
+        .as_deref()
+        .or(mat.fbx.diffuse_color.texture.as_deref());
 
-    let tex_data = tex_ref.and_then(|tex| decode_fbx_texture(tex, base_dir));
+    if tex_ref.is_none() {
+        for mt in &mat.textures {
+            let prop = format!("{} {}", mt.material_prop.as_ref(), mt.shader_prop.as_ref())
+                .to_ascii_lowercase();
+            let is_non_color = prop.contains("normal")
+                || prop.contains("bump")
+                || prop.contains("rough")
+                || prop.contains("metal")
+                || prop.contains("spec")
+                || prop.contains("ao")
+                || prop.contains("occlusion")
+                || prop.contains("emiss");
+            if !is_non_color {
+                tex_ref = Some(mt.texture.as_ref());
+                break;
+            }
+        }
+    }
+
+    let tex_data = tex_ref.and_then(|tex| decode_fbx_texture(tex, base_dir, fbm_dir));
 
     Material {
         name: mat.element.name.to_string(),
@@ -516,7 +554,11 @@ fn extract_fbx_material(mat: &ufbx::Material, base_dir: &Path) -> Material {
     }
 }
 
-fn decode_fbx_texture(tex: &ufbx::Texture, base_dir: &Path) -> Option<TextureData> {
+fn decode_fbx_texture(
+    tex: &ufbx::Texture,
+    base_dir: &Path,
+    fbm_dir: Option<&Path>,
+) -> Option<TextureData> {
     if tex.content.size > 0 {
         if let Ok(img) = image::load_from_memory(tex.content.as_ref()) {
             let rgba = img.to_rgba8();
@@ -546,6 +588,9 @@ fn decode_fbx_texture(tex: &ufbx::Texture, base_dir: &Path) -> Option<TextureDat
         }
         if let Some(fname) = p.file_name() {
             tries.push(base_dir.join(fname));
+            if let Some(fbm) = fbm_dir {
+                tries.push(fbm.join(fname));
+            }
         }
         for candidate_path in tries {
             if candidate_path.exists() {

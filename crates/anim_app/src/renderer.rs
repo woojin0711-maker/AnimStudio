@@ -4,6 +4,8 @@ use eframe::egui_wgpu::wgpu;
 use eframe::egui_wgpu::wgpu::util::DeviceExt;
 use glam::{Mat4, Vec3};
 
+const MSAA_SAMPLES: u32 = 4;
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct SceneUniforms {
@@ -74,6 +76,8 @@ struct GpuModel {
 pub struct ViewportRenderer {
     width: u32,
     height: u32,
+    msaa_color_tex: wgpu::Texture,
+    msaa_color_view: wgpu::TextureView,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
@@ -101,7 +105,7 @@ impl ViewportRenderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
         let width = width.max(1);
         let height = height.max(1);
-        let (color_tex, color_view, depth_tex, depth_view) =
+        let (msaa_color_tex, msaa_color_view, color_tex, color_view, depth_tex, depth_view) =
             create_offscreen_targets(device, width, height);
 
         let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -213,7 +217,7 @@ impl ViewportRenderer {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: None,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 unclipped_depth: false,
                 conservative: false,
@@ -225,7 +229,11 @@ impl ViewportRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
@@ -290,7 +298,11 @@ impl ViewportRenderer {
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
                 multiview_mask: None,
                 cache: None,
             })
@@ -360,6 +372,8 @@ impl ViewportRenderer {
         Self {
             width,
             height,
+            msaa_color_tex,
+            msaa_color_view,
             color_tex,
             color_view,
             depth_tex,
@@ -391,9 +405,11 @@ impl ViewportRenderer {
         if width == self.width && height == self.height {
             return false;
         }
-        let (ct, cv, dt, dv) = create_offscreen_targets(device, width, height);
+        let (mct, mcv, ct, cv, dt, dv) = create_offscreen_targets(device, width, height);
         self.width = width;
         self.height = height;
+        self.msaa_color_tex = mct;
+        self.msaa_color_view = mcv;
         self.color_tex = ct;
         self.color_view = cv;
         self.depth_tex = dt;
@@ -554,9 +570,9 @@ impl ViewportRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport_render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
+                    view: &self.msaa_color_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: Some(&self.color_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 30.0 / 255.0,
@@ -564,7 +580,7 @@ impl ViewportRenderer {
                             b: 40.0 / 255.0,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -681,12 +697,31 @@ fn create_offscreen_targets(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::Texture, wgpu::TextureView) {
+) -> (
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::Texture,
+    wgpu::TextureView,
+) {
     let size = wgpu::Extent3d {
         width,
         height,
         depth_or_array_layers: 1,
     };
+    let msaa_color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("viewport_msaa_color_tex"),
+        size,
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let msaa_color_view = msaa_color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("viewport_color_tex"),
         size,
@@ -705,14 +740,21 @@ fn create_offscreen_targets(
         label: Some("viewport_depth_tex"),
         size,
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: MSAA_SAMPLES,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (color_tex, color_view, depth_tex, depth_view)
+    (
+        msaa_color_tex,
+        msaa_color_view,
+        color_tex,
+        color_view,
+        depth_tex,
+        depth_view,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

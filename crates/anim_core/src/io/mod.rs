@@ -49,9 +49,31 @@ pub fn load_clips_for_skeleton(path: &Path, skeleton: &Skeleton) -> Result<Vec<C
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    match ext.as_str() {
-        "glb" | "gltf" => gltf_loader::load_gltf_clips(path, skeleton),
-        "fbx" => fbx_loader::load_fbx_clips(path, skeleton),
-        _ => Err(LoadError::UnsupportedFormat(ext)),
+    let mut clips = match ext.as_str() {
+        "glb" | "gltf" => gltf_loader::load_gltf_clips(path, skeleton)?,
+        "fbx" => fbx_loader::load_fbx_clips(path, skeleton)?,
+        _ => return Err(LoadError::UnsupportedFormat(ext)),
+    };
+    prune_external_track_offsets(&mut clips, skeleton);
+    Ok(clips)
+}
+
+/// Preserves target skeleton bone lengths when applying clips loaded from another file:
+/// keeps translations only for root/pelvis bones, and drops child translations/scales.
+fn prune_external_track_offsets(clips: &mut [Clip], skeleton: &Skeleton) {
+    for clip in clips {
+        for track in &mut clip.tracks {
+            let Some(bone) = skeleton.bones.get(track.bone_index) else {
+                continue;
+            };
+            let name_l = bone.name.to_ascii_lowercase();
+            let is_root_or_pelvis = bone.parent.is_none()
+                || (bone.parent.and_then(|p| skeleton.bones.get(p)).is_some_and(|pb| pb.parent.is_none())
+                    && (name_l.contains("pelvis") || name_l.contains("hips") || name_l == "root"));
+            if !is_root_or_pelvis {
+                track.translations.clear();
+            }
+            track.scales.clear();
+        }
     }
 }
