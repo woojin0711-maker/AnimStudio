@@ -9,6 +9,7 @@ pub mod layer;
 pub mod mesh;
 pub mod pose_tools;
 pub mod project;
+pub mod session;
 pub mod skeleton;
 
 pub use camera::{pick_bone_2d, project_point, screen_ray, OrbitCamera};
@@ -33,4 +34,5 @@ pub use pose_tools::{
     mirror_pose, snap_bone_to_floor, tween_pose, ComInfo, PoseAsset, PoseLibrary,
 };
 pub use project::{load_project, save_project, AnimProject, PROJECT_VERSION};
+pub use session::{AnimSession, RpcRequest, RpcResponse};
 pub use skeleton::{Bone, Skeleton, Transform};

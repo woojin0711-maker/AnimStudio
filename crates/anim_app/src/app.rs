@@ -7,9 +7,9 @@ use anim_core::{
     compute_com_and_support, eval_curve, extract_euler_curves, fix_rotation_flips,
     load_clips_for_skeleton, load_model, load_project, mirror_pose, pick_bone_2d, project_point,
     retime_clip_segments, save_project, smooth_bone_range, snap_bone_to_floor, solve_fabrik,
-    solve_two_bone_ik, trim_clip, tween_pose, AnimProject, Clip, CurveKey, EditHistory, LayerMode,
-    LayerStack, Model, OrbitCamera, PoseLibrary, RetimeSegment, TangentMode, Transform,
-    PROJECT_VERSION,
+    solve_two_bone_ik, trim_clip, tween_pose, AnimProject, AnimSession, Clip, CurveKey,
+    EditHistory, LayerMode, LayerStack, Model, OrbitCamera, PoseLibrary, RetimeSegment,
+    RpcResponse, TangentMode, Transform, PROJECT_VERSION,
 };
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -19,6 +19,7 @@ use crate::gizmo::{
     draw_and_interact_gizmo, draw_control_points, GizmoMode, GizmoOutcome, GizmoSpace, GizmoState,
 };
 use crate::renderer::{RenderOptions, ViewportRenderer};
+use crate::rpc::RpcBridge;
 
 const KEY_EPS: f64 = 1e-3;
 
@@ -116,6 +117,7 @@ pub struct AnimApp {
 
     bone_filter: String,
     status_msg: String,
+    rpc: RpcBridge,
 }
 
 impl AnimApp {
@@ -189,6 +191,7 @@ impl AnimApp {
             key_drag_snapshot: None,
             bone_filter: String::new(),
             status_msg: "GLB/FBX 또는 프로젝트(.animproj.json)를 열거나 드래그하세요.".to_string(),
+            rpc: RpcBridge::start(cc.egui_ctx.clone()),
         };
 
         if let Some(proj) = initial_project {
@@ -428,18 +431,160 @@ impl AnimApp {
                 model.skeleton.compute_skin_matrices(&model.skeleton.rest_pose()),
             );
         };
-        let world = model.skeleton.compute_world_matrices(pose);
-        let skin = world
-            .iter()
-            .zip(model.skeleton.bones.iter())
-            .map(|(&w, b)| w * b.inverse_bind)
-            .collect();
+        let (world, skin) = (
+            model.skeleton.compute_world_matrices(pose),
+            model.skeleton.compute_skin_matrices(pose),
+        );
         (world, skin)
+    }
+
+    fn drain_rpc_requests(&mut self, render_state: Option<&egui_wgpu::RenderState>) {
+        while let Some(pending) = self.rpc.try_recv() {
+            let req = pending.req;
+            let req_id = req.id;
+            let resp = if req.method == "capture_viewport" {
+                self.handle_capture_viewport_rpc(&req.params, render_state)
+            } else {
+                let mut sess = AnimSession {
+                    model: self.model.take(),
+                    model_path: self.model_path.take(),
+                    project_path: self.project_path.take(),
+                    stacks: std::mem::take(&mut self.stacks),
+                    active_stack: self.active_stack,
+                    working_pose: std::mem::take(&mut self.working_pose),
+                    selected_bone: self.render_opts.selected_bone,
+                    play_time: self.play_time,
+                    ik_limits: self.ik_limits,
+                    history: std::mem::replace(&mut self.history, EditHistory::new(64)),
+                    pose_library: std::mem::take(&mut self.pose_library),
+                };
+
+                let rpc_res = sess.execute_rpc(&req.method, &req.params);
+                let reload_gpu = rpc_res.is_ok()
+                    && matches!(req.method.as_str(), "load_model" | "open_project");
+
+                self.model = sess.model.take();
+                self.model_path = sess.model_path.take();
+                self.project_path = sess.project_path.take();
+                self.stacks = sess.stacks;
+                self.active_stack = sess.active_stack;
+                self.working_pose = sess.working_pose;
+                self.render_opts.selected_bone = sess.selected_bone;
+                self.play_time = sess.play_time;
+                self.ik_limits = sess.ik_limits;
+                self.history = sess.history;
+                self.pose_library = sess.pose_library;
+
+                if reload_gpu {
+                    if let (Some(model), Some(rs)) = (&self.model, render_state) {
+                        self.renderer.upload_model(&rs.device, &rs.queue, model);
+                        self.camera.frame_bounds(model.bounds_min, model.bounds_max);
+                    }
+                }
+
+                match rpc_res {
+                    Ok(result) => {
+                        self.playing = false;
+                        self.status_msg = format!("MCP 실행: {}", req.method);
+                        RpcResponse {
+                            id: req_id,
+                            ok: true,
+                            result,
+                            error: None,
+                        }
+                    }
+                    Err(e) => RpcResponse {
+                        id: req_id,
+                        ok: false,
+                        result: serde_json::Value::Null,
+                        error: Some(e),
+                    },
+                }
+            };
+            let _ = pending.reply.send(resp);
+        }
+    }
+
+    fn handle_capture_viewport_rpc(
+        &self,
+        params: &serde_json::Value,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) -> RpcResponse {
+        let Some(rs) = render_state else {
+            return RpcResponse {
+                id: 0,
+                ok: false,
+                result: serde_json::Value::Null,
+                error: Some("wgpu render_state가 없습니다.".to_string()),
+            };
+        };
+        let out_path = params["path"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("animstudio_capture.png"));
+        let w = params["width"].as_u64().unwrap_or(1280).clamp(64, 4096) as u32;
+        let h = params["height"].as_u64().unwrap_or(720).clamp(64, 4096) as u32;
+
+        let mut temp_renderer = ViewportRenderer::new(&rs.device, &rs.queue, w, h);
+        if let Some(model) = &self.model {
+            temp_renderer.upload_model(&rs.device, &rs.queue, model);
+        }
+        let mut cam = self.camera.clone();
+        if let Some(y) = params["yaw"].as_f64() {
+            cam.yaw = y as f32;
+        }
+        if let Some(p) = params["pitch"].as_f64() {
+            cam.pitch = p as f32;
+        }
+        let (world_mats, skin_mats) = self.current_pose_matrices();
+        let opts = RenderOptions {
+            show_mesh: self.render_opts.show_mesh,
+            show_bones: params["bones"].as_bool().unwrap_or(self.render_opts.show_bones),
+            show_grid: self.render_opts.show_grid,
+            silhouette: params["silhouette"].as_bool().unwrap_or(self.render_opts.silhouette),
+            selected_bone: self.render_opts.selected_bone,
+            ..Default::default()
+        };
+        let aspect = (w as f32) / (h as f32).max(1.0);
+        temp_renderer.render(
+            &rs.device,
+            &rs.queue,
+            cam.view_proj(aspect),
+            cam.eye(),
+            self.model.as_ref(),
+            &world_mats,
+            &skin_mats,
+            &opts,
+        );
+        let rgba = temp_renderer.readback_rgba(&rs.device, &rs.queue);
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        match image::RgbaImage::from_raw(w, h, rgba)
+            .ok_or_else(|| "이미지 버퍼 크기 불일치".to_string())
+            .and_then(|img| img.save(&out_path).map_err(|e| e.to_string()))
+        {
+            Ok(()) => RpcResponse {
+                id: 0,
+                ok: true,
+                result: serde_json::json!({ "path": out_path.display().to_string() }),
+                error: None,
+            },
+            Err(e) => RpcResponse {
+                id: 0,
+                ok: false,
+                result: serde_json::Value::Null,
+                error: Some(e),
+            },
+        }
     }
 }
 
 impl eframe::App for AnimApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.drain_rpc_requests(frame.wgpu_render_state());
         let ctx = ui.ctx().clone();
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64().clamp(0.0, 0.1);

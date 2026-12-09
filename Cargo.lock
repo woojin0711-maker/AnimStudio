@@ -181,6 +181,8 @@ dependencies = [
  "image",
  "pollster 0.4.0",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -202,6 +204,8 @@ name = "anim_mcp"
 version = "0.1.0"
 dependencies = [
  "anim_core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

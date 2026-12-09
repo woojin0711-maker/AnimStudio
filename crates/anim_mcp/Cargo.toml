@@ -5,3 +5,5 @@ edition.workspace = true
 
 [dependencies]
 anim_core = { path = "../anim_core" }
+serde.workspace = true
+serde_json.workspace = true

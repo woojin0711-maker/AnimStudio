@@ -1,6 +1,7 @@
 mod app;
 mod gizmo;
 mod renderer;
+mod rpc;
 
 use std::path::PathBuf;
 
