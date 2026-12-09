@@ -4,12 +4,12 @@ use std::time::Instant;
 use anim_core::{
     align_bone_with_parent, apply_euler_curves_to_track, apply_world_pin_to_range,
     auto_detect_chain, auto_detect_two_bone_chain, check_loop_continuity,
-    compute_com_and_support, eval_curve, extract_euler_curves, fix_rotation_flips,
-    load_clips_for_skeleton, load_model, load_project, mirror_pose, pick_bone_2d, project_point,
-    retime_clip_segments, save_project, smooth_bone_range, snap_bone_to_floor, solve_fabrik,
-    solve_two_bone_ik, trim_clip, tween_pose, AnimProject, AnimSession, Clip, CurveKey,
-    EditHistory, LayerMode, LayerStack, Model, OrbitCamera, PoseLibrary, RetimeSegment,
-    RpcResponse, TangentMode, Transform, PROJECT_VERSION,
+    compute_com_and_support, eval_curve, export_fbx, export_glb, extract_euler_curves,
+    fix_rotation_flips, load_clips_for_skeleton, load_model, load_project, mirror_pose,
+    pick_bone_2d, project_point, retime_clip_segments, save_project, smooth_bone_range,
+    snap_bone_to_floor, solve_fabrik, solve_two_bone_ik, trim_clip, tween_pose, AnimProject,
+    AnimSession, Clip, CurveKey, EditHistory, FbxPreset, LayerMode, LayerStack, Model,
+    OrbitCamera, PoseLibrary, RetimeSegment, RpcResponse, TangentMode, Transform, PROJECT_VERSION,
 };
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -711,6 +711,48 @@ impl eframe::App for AnimApp {
                     {
                         if let Some(rs) = frame.wgpu_render_state() {
                             self.open_project_file(&path, rs);
+                        }
+                    }
+                }
+                if ui.add_enabled(has_model, egui::Button::new("Export GLB")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("glTF Binary", &["glb"])
+                        .set_file_name("export.glb")
+                        .save_file()
+                    {
+                        if let Some(model) = &self.model {
+                            match export_glb(&path, model, &self.stacks) {
+                                Ok(()) => self.status_msg = format!("GLB 내보내기 완료: {}", path.display()),
+                                Err(e) => self.status_msg = format!("GLB 내보내기 실패: {e}"),
+                            }
+                        }
+                    }
+                }
+                if ui.add_enabled(has_model, egui::Button::new("Export FBX (UE)")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("FBX", &["fbx"])
+                        .set_file_name("export_ue.fbx")
+                        .save_file()
+                    {
+                        if let Some(model) = &self.model {
+                            match export_fbx(&path, model, &self.stacks, FbxPreset::Unreal) {
+                                Ok(()) => self.status_msg = format!("FBX(UE) 내보내기 완료: {}", path.display()),
+                                Err(e) => self.status_msg = format!("FBX 내보내기 실패: {e}"),
+                            }
+                        }
+                    }
+                }
+                if ui.add_enabled(has_model, egui::Button::new("Export FBX (Unity)")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("FBX", &["fbx"])
+                        .set_file_name("export_unity.fbx")
+                        .save_file()
+                    {
+                        if let Some(model) = &self.model {
+                            match export_fbx(&path, model, &self.stacks, FbxPreset::Unity) {
+                                Ok(()) => self.status_msg = format!("FBX(Unity) 내보내기 완료: {}", path.display()),
+                                Err(e) => self.status_msg = format!("FBX 내보내기 실패: {e}"),
+                            }
                         }
                     }
                 }

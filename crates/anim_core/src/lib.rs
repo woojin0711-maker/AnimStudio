@@ -26,7 +26,7 @@ pub use ik::{
     auto_detect_chain, auto_detect_two_bone_chain, clamp_local_rotation, infer_joint_limit,
     solve_fabrik, solve_two_bone_ik, JointLimit,
 };
-pub use io::{load_clips_for_skeleton, load_model, LoadError};
+pub use io::{export_fbx, export_glb, load_clips_for_skeleton, load_model, FbxPreset, LoadError};
 pub use layer::{AnimLayer, LayerMode, LayerStack};
 pub use mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
 pub use pose_tools::{

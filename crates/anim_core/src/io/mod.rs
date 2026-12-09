@@ -1,5 +1,10 @@
+pub mod fbx_exporter;
 pub mod fbx_loader;
+pub mod glb_exporter;
 pub mod gltf_loader;
+
+pub use fbx_exporter::{export_fbx, FbxPreset};
+pub use glb_exporter::export_glb;
 
 use std::path::Path;
 use thiserror::Error;

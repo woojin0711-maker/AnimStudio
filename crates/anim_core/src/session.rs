@@ -13,7 +13,7 @@ use crate::history::EditHistory;
 use crate::ik::{
     auto_detect_chain, auto_detect_two_bone_chain, solve_fabrik, solve_two_bone_ik,
 };
-use crate::io::{load_clips_for_skeleton, load_model};
+use crate::io::{export_fbx, export_glb, load_clips_for_skeleton, load_model, FbxPreset};
 use crate::layer::{LayerMode, LayerStack};
 use crate::mesh::Model;
 use crate::pose_tools::{
@@ -678,6 +678,32 @@ impl AnimSession {
             "redo" => {
                 let label = self.redo().ok_or_else(|| "다시 실행할 내역이 없습니다.".to_string())?;
                 Ok(json!({ "redone": label }))
+            }
+            "export_glb" => {
+                let p = params["path"]
+                    .as_str()
+                    .ok_or_else(|| "path 파라미터가 필요합니다.".to_string())?;
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                export_glb(Path::new(p), model, &self.stacks).map_err(|e| e.to_string())?;
+                Ok(json!({ "exported": p }))
+            }
+            "export_fbx" => {
+                let p = params["path"]
+                    .as_str()
+                    .ok_or_else(|| "path 파라미터가 필요합니다.".to_string())?;
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let preset = match params["preset"].as_str().unwrap_or("unreal").to_ascii_lowercase().as_str() {
+                    "unity" => FbxPreset::Unity,
+                    _ => FbxPreset::Unreal,
+                };
+                export_fbx(Path::new(p), model, &self.stacks, preset).map_err(|e| e.to_string())?;
+                Ok(json!({ "exported": p, "preset": format!("{preset:?}") }))
             }
             _ => Err(format!("알 수 없는 RPC 메서드입니다: {method}")),
         }
