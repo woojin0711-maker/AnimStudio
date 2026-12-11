@@ -136,11 +136,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "select_bone",
-            "description": "이름 또는 인덱스로 본을 선택합니다.",
+            "description": "이름 또는 인덱스로 하나 이상의 본을 선택합니다(bone 단일, bones 배열 다중, add 추가).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "bone": {} },
-                "required": ["bone"]
+                "properties": {
+                    "bone": {},
+                    "bones": { "type": "array" },
+                    "add": { "type": "boolean" }
+                }
             }
         },
         {
@@ -297,6 +300,26 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "make_seamless_loop",
+            "description": "클립 마지막 구간을 시작 포즈로 부드럽게 블렌딩해 루프 오차를 제거합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "blend_time": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "make_in_place",
+            "description": "골반/루트의 수평 이동(X/Z, 선택 시 Y)을 첫 프레임 위치로 고정해 제자리 모션으로 만듭니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lock_y": { "type": "boolean" }
+                }
+            }
+        },
+        {
             "name": "undo",
             "description": "마지막 편집 작업을 실행 취소합니다.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -342,6 +365,102 @@ fn tool_definitions() -> Value {
                     "preset": { "type": "string", "enum": ["unreal", "unity"] }
                 },
                 "required": ["path"]
+            }
+        },
+        {
+            "name": "list_presets",
+            "description": "내부 프리셋 라이브러리에 저장된 메시·애니메이션 프리셋 목록을 조회합니다.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "save_mesh_preset",
+            "description": "현재 캐릭터 메시(애니메이션 제외)를 내부 프리셋 라이브러리에 저장합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } }
+            }
+        },
+        {
+            "name": "save_anim_preset",
+            "description": "현재 활성 애니메이션 클립(메시 제외)을 내부 프리셋 라이브러리에 저장합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } }
+            }
+        },
+        {
+            "name": "apply_anim_preset",
+            "description": "저장된 애니메이션 프리셋을 현재 캐릭터에 적용합니다(스켈레톤이 다르면 자동 리타게팅, stitch=true 시 크로스페이드 이어붙이기).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "stitch": { "type": "boolean" },
+                    "crossfade_sec": { "type": "number" },
+                    "align_root_xz": { "type": "boolean" },
+                    "align_root_yaw": { "type": "boolean" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "auto_foot_lock",
+            "description": "활성 클립의 발 접지 구간을 자동 탐지하고 2-Bone IK로 일괄 고정(Foot-Lock)합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "floor_y": { "type": "number" },
+                    "height_threshold": { "type": "number" },
+                    "speed_threshold": { "type": "number" },
+                    "min_duration": { "type": "number" },
+                    "blend_time": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "retarget_anim",
+            "description": "외부 FBX/GLB 애니메이션을 불러와 현재 캐릭터 스켈레톤에 자동 매핑·리타게팅합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "scale_root_translation": { "type": "boolean" },
+                    "preserve_target_bone_lengths": { "type": "boolean" },
+                    "root_scale_override": { "type": "number" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "stitch_clips",
+            "description": "두 클립(clip_a -> clip_b)을 크로스페이드와 루트 XZ/Yaw 정렬로 이어 새 클립을 생성합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_a": { "type": "integer" },
+                    "clip_b": { "type": "integer" },
+                    "crossfade_sec": { "type": "number" },
+                    "align_root_xz": { "type": "boolean" },
+                    "align_root_yaw": { "type": "boolean" }
+                },
+                "required": ["clip_a", "clip_b"]
+            }
+        },
+        {
+            "name": "bake_spring_physics",
+            "description": "선택한 본 체인에 스프링 물리 시뮬레이션을 계산해 비파괴 Override 레이어로 베이크합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bones": { "type": "array" },
+                    "stiffness": { "type": "number" },
+                    "damping": { "type": "number" },
+                    "gravity_y": { "type": "number" },
+                    "wind_strength": { "type": "number" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "blend_sec": { "type": "number" }
+                }
             }
         }
     ])

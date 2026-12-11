@@ -19,6 +19,8 @@ pub struct AnimLayer {
     pub enabled: bool,
     pub weight: f32,
     pub clip: Clip,
+    #[serde(default)]
+    pub bone_mask: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +60,7 @@ impl LayerStack {
             enabled: true,
             weight: 1.0,
             clip: Clip::new_empty("layer", self.base.duration, self.base.fps),
+            bone_mask: Vec::new(),
         };
         self.layers.push(layer);
         let idx = self.layers.len() - 1;
@@ -113,6 +116,9 @@ impl LayerStack {
             let w = layer.weight.clamp(0.0, 1.0);
             for track in &layer.clip.tracks {
                 let b = track.bone_index;
+                if !layer.bone_mask.is_empty() && !layer.bone_mask.contains(&b) {
+                    continue;
+                }
                 let Some(bone_pose) = pose.get_mut(b) else {
                     continue;
                 };

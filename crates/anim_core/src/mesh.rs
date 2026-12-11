@@ -102,4 +102,74 @@ impl Model {
         }
         (min, max)
     }
+
+    /// Computes up to 15 extremal bone-local surface sample points per bone for fast floor collision checks.
+    pub fn compute_bone_local_hulls(&self) -> Vec<Vec<Vec3>> {
+        let bone_count = self.skeleton.bones.len();
+        let mut collected: Vec<Vec<Vec3>> = vec![Vec::new(); bone_count];
+
+        for prim in &self.primitives {
+            for v in &prim.vertices {
+                let mut best_k = 0;
+                let mut best_w = v.weights[0];
+                for k in 1..4 {
+                    if v.weights[k] > best_w {
+                        best_w = v.weights[k];
+                        best_k = k;
+                    }
+                }
+                if best_w < 0.35 {
+                    continue;
+                }
+                let bi = v.joints[best_k] as usize;
+                if bi >= bone_count {
+                    continue;
+                }
+                let p = Vec3::from(v.position);
+                if !p.is_finite() {
+                    continue;
+                }
+                let local_p = self.skeleton.bones[bi].inverse_bind.transform_point3(p);
+                if local_p.is_finite() {
+                    collected[bi].push(local_p);
+                }
+            }
+        }
+
+        let dirs = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, -1.0),
+            Vec3::new(1.0, -1.0, 1.0),
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(-1.0, 1.0, 1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+            Vec3::new(-1.0, -1.0, -1.0),
+        ];
+
+        collected
+            .into_iter()
+            .map(|pts| {
+                let mut hull = vec![Vec3::ZERO];
+                if pts.is_empty() {
+                    return hull;
+                }
+                for dir in dirs {
+                    if let Some(&ext) = pts.iter().max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir)))
+                    {
+                        if !hull.iter().any(|h| (*h - ext).length_squared() < 1e-6) {
+                            hull.push(ext);
+                        }
+                    }
+                }
+                hull
+            })
+            .collect()
+    }
 }

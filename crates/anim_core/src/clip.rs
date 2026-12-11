@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +58,24 @@ impl Track {
         moved |= move_channel_keys(&mut self.rotations, old_time, new_t, eps);
         moved |= move_channel_keys(&mut self.scales, old_time, new_t, eps);
         moved
+    }
+
+    pub fn copy_keys(&mut self, src_time: f64, dst_time: f64, eps: f64) -> bool {
+        let dst_t = dst_time.max(0.0);
+        let mut copied = false;
+        if let Some(&(_, v)) = self.translations.iter().find(|(t, _)| (*t - src_time).abs() <= eps) {
+            self.upsert_translation(dst_t, v, eps);
+            copied = true;
+        }
+        if let Some(&(_, v)) = self.rotations.iter().find(|(t, _)| (*t - src_time).abs() <= eps) {
+            self.upsert_rotation(dst_t, v, eps);
+            copied = true;
+        }
+        if let Some(&(_, v)) = self.scales.iter().find(|(t, _)| (*t - src_time).abs() <= eps) {
+            self.upsert_scale(dst_t, v, eps);
+            copied = true;
+        }
+        copied
     }
 
     pub fn key_times(&self) -> Vec<f64> {
@@ -199,6 +219,313 @@ impl Clip {
         moved
     }
 
+    pub fn copy_bone_key(
+        &mut self,
+        bone_index: usize,
+        src_time: f64,
+        dst_time: f64,
+        eps: f64,
+    ) -> bool {
+        let Some(track) = self.tracks.iter_mut().find(|tr| tr.bone_index == bone_index) else {
+            return false;
+        };
+        let copied = track.copy_keys(src_time, dst_time, eps);
+        if copied && dst_time > self.duration {
+            self.duration = dst_time;
+        }
+        copied
+    }
+
+    /// Collision-free batch move or duplicate for multiple `(bone_index, src_time)` keys shifted by `dt`.
+    /// Extracts all source keys before mutating so adjacent frames never overwrite each other.
+    pub fn batch_transform_keys(
+        &mut self,
+        items: &[(usize, f64)],
+        dt: f64,
+        duplicate: bool,
+        eps: f64,
+    ) -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+
+        let mut extracted: Vec<(usize, f64, Option<Vec3>, Option<Quat>, Option<Vec3>)> =
+            Vec::with_capacity(items.len());
+        for &(bi, src_t) in items {
+            let Some(tr) = self.tracks.iter().find(|t| t.bone_index == bi) else {
+                continue;
+            };
+            let t_val = tr
+                .translations
+                .iter()
+                .find(|(t, _)| (*t - src_t).abs() <= eps)
+                .map(|&(_, v)| v);
+            let r_val = tr
+                .rotations
+                .iter()
+                .find(|(t, _)| (*t - src_t).abs() <= eps)
+                .map(|&(_, v)| v);
+            let s_val = tr
+                .scales
+                .iter()
+                .find(|(t, _)| (*t - src_t).abs() <= eps)
+                .map(|&(_, v)| v);
+            if t_val.is_some() || r_val.is_some() || s_val.is_some() {
+                extracted.push((bi, src_t, t_val, r_val, s_val));
+            }
+        }
+
+        if !duplicate {
+            for &(bi, src_t, _, _, _) in &extracted {
+                self.remove_bone_key(bi, src_t, eps);
+            }
+        }
+
+        let count = extracted.len();
+        for (bi, src_t, t_val, r_val, s_val) in extracted {
+            let dst_t = (src_t + dt).max(0.0);
+            self.set_bone_key_channels(bi, dst_t, t_val, r_val, s_val, eps);
+        }
+        count
+    }
+
+    /// Collision-free batch time scaling around `pivot_time`, optionally snapping to `snap_fps`.
+    /// Returns the updated `(bone_index, new_time)` pairs.
+    pub fn batch_scale_keys(
+        &mut self,
+        items: &[(usize, f64)],
+        pivot_time: f64,
+        scale: f64,
+        snap_fps: Option<f32>,
+        eps: f64,
+    ) -> Vec<(usize, f64)> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let scale = scale.clamp(0.05, 20.0);
+        let mut extracted: Vec<(usize, f64, Option<Vec3>, Option<Quat>, Option<Vec3>)> =
+            Vec::with_capacity(items.len());
+        for &(bi, src_t) in items {
+            let Some(tr) = self.tracks.iter().find(|t| t.bone_index == bi) else {
+                continue;
+            };
+            let t_val = tr
+                .translations
+                .iter()
+                .find(|(t, _)| (*t - src_t).abs() <= eps)
+                .map(|&(_, v)| v);
+            let r_val = tr
+                .rotations
+                .iter()
+                .find(|(t, _)| (*t - src_t).abs() <= eps)
+                .map(|&(_, v)| v);
+            let s_val = tr
+                .scales
+                .iter()
+                .find(|(t, _)| (*t - src_t).abs() <= eps)
+                .map(|&(_, v)| v);
+            if t_val.is_some() || r_val.is_some() || s_val.is_some() {
+                extracted.push((bi, src_t, t_val, r_val, s_val));
+            }
+        }
+
+        for &(bi, src_t, _, _, _) in &extracted {
+            self.remove_bone_key(bi, src_t, eps);
+        }
+
+        let mut updated = Vec::with_capacity(extracted.len());
+        for (bi, src_t, t_val, r_val, s_val) in extracted {
+            let mut dst_t = (pivot_time + (src_t - pivot_time) * scale).max(0.0);
+            if let Some(fps) = snap_fps {
+                let f = fps.max(1.0) as f64;
+                dst_t = (dst_t * f).round() / f;
+            }
+            self.set_bone_key_channels(bi, dst_t, t_val, r_val, s_val, eps);
+            updated.push((bi, dst_t));
+        }
+        updated
+    }
+
+    /// Stretches or shrinks selected keys in `[region_start, region_end]` into
+    /// `[new_start, new_end]`, optionally rippling (shifting) unselected keys after
+    /// `region_end` on the affected tracks by `new_end - region_end` and updating `duration`.
+    /// Dense (baked) channels are smoothly resampled onto integer frames when `snap_fps` is set;
+    /// sparse (hand-keyed) channels preserve their exact key count.
+    pub fn stretch_key_region(
+        &mut self,
+        selected_items: &[(usize, f64)],
+        new_start: f64,
+        new_end: f64,
+        ripple: bool,
+        snap_fps: Option<f32>,
+        eps: f64,
+    ) -> Vec<(usize, f64)> {
+        if selected_items.is_empty() {
+            return Vec::new();
+        }
+        let mut region_start = f64::INFINITY;
+        let mut region_end = f64::NEG_INFINITY;
+        let mut affected_bones = BTreeSet::new();
+        for &(bi, t) in selected_items {
+            region_start = region_start.min(t);
+            region_end = region_end.max(t);
+            affected_bones.insert(bi);
+        }
+        if !region_start.is_finite() || !region_end.is_finite() || region_end - region_start <= eps
+        {
+            return selected_items.to_vec();
+        }
+
+        let new_start = new_start.max(0.0);
+        let new_end = new_end.max(new_start + 1e-4);
+        let orig_span = region_end - region_start;
+        let new_span = new_end - new_start;
+        let scale = new_span / orig_span;
+        let ripple_dt = if ripple { new_end - region_end } else { 0.0 };
+
+        let all_tail_tracks_affected = !self.tracks.is_empty()
+            && self.tracks.iter().all(|tr| {
+                affected_bones.contains(&tr.bone_index)
+                    || tr.key_times().into_iter().all(|t| t <= region_end + eps)
+            });
+        let orig_duration = self.duration;
+
+        let mut updated_selected = Vec::new();
+        for tr in &mut self.tracks {
+            if !affected_bones.contains(&tr.bone_index) {
+                continue;
+            }
+            let bi = tr.bone_index;
+            let track_mid_keys: Vec<f64> = tr
+                .key_times()
+                .into_iter()
+                .filter(|&t| t >= region_start - eps && t <= region_end + eps)
+                .collect();
+            let contiguous_on_bone = track_mid_keys.iter().all(|&kt| {
+                selected_items
+                    .iter()
+                    .any(|&(sb, st)| sb == bi && (st - kt).abs() <= eps)
+            });
+
+            if contiguous_on_bone {
+                tr.translations = stretch_vec3_channel(
+                    &tr.translations,
+                    region_start,
+                    region_end,
+                    new_start,
+                    scale,
+                    ripple,
+                    ripple_dt,
+                    snap_fps,
+                    eps,
+                );
+                tr.rotations = stretch_quat_channel(
+                    &tr.rotations,
+                    region_start,
+                    region_end,
+                    new_start,
+                    scale,
+                    ripple,
+                    ripple_dt,
+                    snap_fps,
+                    eps,
+                );
+                tr.scales = stretch_vec3_channel(
+                    &tr.scales,
+                    region_start,
+                    region_end,
+                    new_start,
+                    scale,
+                    ripple,
+                    ripple_dt,
+                    snap_fps,
+                    eps,
+                );
+                for kt in tr.key_times() {
+                    if kt >= new_start - eps && kt <= new_end + eps {
+                        updated_selected.push((bi, kt));
+                    }
+                }
+            } else {
+                let mut extracted: Vec<(f64, Option<Vec3>, Option<Quat>, Option<Vec3>)> =
+                    Vec::new();
+                for &(sb, src_t) in selected_items {
+                    if sb != bi {
+                        continue;
+                    }
+                    let t_val = tr
+                        .translations
+                        .iter()
+                        .find(|(t, _)| (*t - src_t).abs() <= eps)
+                        .map(|&(_, v)| v);
+                    let r_val = tr
+                        .rotations
+                        .iter()
+                        .find(|(t, _)| (*t - src_t).abs() <= eps)
+                        .map(|&(_, v)| v);
+                    let s_val = tr
+                        .scales
+                        .iter()
+                        .find(|(t, _)| (*t - src_t).abs() <= eps)
+                        .map(|&(_, v)| v);
+                    if t_val.is_some() || r_val.is_some() || s_val.is_some() {
+                        extracted.push((src_t, t_val, r_val, s_val));
+                    }
+                }
+                for &(src_t, _, _, _) in &extracted {
+                    tr.remove_keys_at(src_t, eps);
+                }
+                if ripple && ripple_dt.abs() > 1e-9 {
+                    fn shift_tail<T>(
+                        keys: &mut [(f64, T)],
+                        region_end: f64,
+                        eps: f64,
+                        ripple_dt: f64,
+                        snap_fps: Option<f32>,
+                    ) {
+                        for (t, _) in keys.iter_mut() {
+                            if *t > region_end + eps {
+                                *t = clean_rippled_time(*t, ripple_dt, snap_fps);
+                            }
+                        }
+                    }
+                    shift_tail(&mut tr.translations, region_end, eps, ripple_dt, snap_fps);
+                    shift_tail(&mut tr.rotations, region_end, eps, ripple_dt, snap_fps);
+                    shift_tail(&mut tr.scales, region_end, eps, ripple_dt, snap_fps);
+                }
+                for (src_t, t_val, r_val, s_val) in extracted {
+                    let mut dst_t = (new_start + (src_t - region_start) * scale).max(0.0);
+                    if let Some(fps_val) = snap_fps {
+                        let f = fps_val.max(1.0) as f64;
+                        dst_t = (dst_t * f).round() / f;
+                    }
+                    if let Some(v) = t_val {
+                        tr.upsert_translation(dst_t, v, eps);
+                    }
+                    if let Some(q) = r_val {
+                        tr.upsert_rotation(dst_t, q, eps);
+                    }
+                    if let Some(v) = s_val {
+                        tr.upsert_scale(dst_t, v, eps);
+                    }
+                    updated_selected.push((bi, dst_t));
+                }
+            }
+        }
+
+        let max_key_t = self
+            .tracks
+            .iter()
+            .flat_map(Track::key_times)
+            .fold(0.0_f64, f64::max);
+        if ripple && all_tail_tracks_affected {
+            self.duration = (orig_duration + ripple_dt).max(max_key_t).max(0.05);
+        } else {
+            self.duration = orig_duration.max(max_key_t).max(0.05);
+        }
+        updated_selected
+    }
+
     pub fn bone_key_times(&self, bone_index: usize) -> Vec<f64> {
         self.tracks
             .iter()
@@ -320,6 +647,242 @@ pub fn sample_quat(keys: &[(f64, Quat)], t: f64) -> Option<Quat> {
     Some(slerp_shortest(q0, q1, alpha))
 }
 
+fn clean_rippled_time(t: f64, ripple_dt: f64, snap_fps: Option<f32>) -> f64 {
+    let mut dst_t = (t + ripple_dt).max(0.0);
+    if let Some(fps_val) = snap_fps {
+        let f = fps_val.max(1.0) as f64;
+        if (dst_t * f - (dst_t * f).round()).abs() < 1e-3 {
+            dst_t = (dst_t * f).round() / f;
+        }
+    }
+    dst_t
+}
+
+fn merge_stretched_channel<T: Copy>(
+    head: Vec<(f64, T)>,
+    mut new_mid: Vec<(f64, T)>,
+    new_tail: Vec<(f64, T)>,
+    eps: f64,
+) -> Vec<(f64, T)> {
+    new_mid.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut dedup_mid: Vec<(f64, T)> = Vec::with_capacity(new_mid.len());
+    for (t, v) in new_mid {
+        if let Some(last) = dedup_mid.last_mut() {
+            if (t - last.0).abs() <= eps {
+                *last = (t, v);
+                continue;
+            }
+        }
+        dedup_mid.push((t, v));
+    }
+
+    let mut combined: Vec<(f64, T)> =
+        Vec::with_capacity(head.len() + dedup_mid.len() + new_tail.len());
+    for (t, v) in head {
+        if !dedup_mid.iter().any(|&(mt, _)| (mt - t).abs() <= eps) {
+            combined.push((t, v));
+        }
+    }
+    combined.extend(dedup_mid.iter().copied());
+    for (t, v) in new_tail {
+        if !dedup_mid.iter().any(|&(mt, _)| (mt - t).abs() <= eps) {
+            combined.push((t, v));
+        }
+    }
+    combined.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut out: Vec<(f64, T)> = Vec::with_capacity(combined.len());
+    for (t, v) in combined {
+        if let Some(last) = out.last_mut() {
+            if (t - last.0).abs() <= eps {
+                *last = (t, v);
+                continue;
+            }
+        }
+        out.push((t, v));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stretch_vec3_channel(
+    orig_keys: &[(f64, Vec3)],
+    region_start: f64,
+    region_end: f64,
+    new_start: f64,
+    scale: f64,
+    ripple: bool,
+    ripple_dt: f64,
+    snap_fps: Option<f32>,
+    eps: f64,
+) -> Vec<(f64, Vec3)> {
+    if orig_keys.is_empty() {
+        return Vec::new();
+    }
+    let mut head = Vec::new();
+    let mut mid = Vec::new();
+    let mut tail = Vec::new();
+    for &(t, v) in orig_keys {
+        if t < region_start - eps {
+            head.push((t, v));
+        } else if t <= region_end + eps {
+            mid.push((t, v));
+        } else {
+            tail.push((t, v));
+        }
+    }
+
+    let mut new_mid = Vec::new();
+    if !mid.is_empty() {
+        if let Some(fps_val) = snap_fps {
+            let f = fps_val.max(1.0) as f64;
+            let mid_t0 = mid[0].0;
+            let mid_t1 = mid[mid.len() - 1].0;
+            let mid_orig_frames = ((mid_t1 - mid_t0) * f).round() as usize;
+            let is_dense = mid_orig_frames >= 2
+                && mid.len() >= 3
+                && (mid.len() - 1) * 4 >= mid_orig_frames * 3;
+            if is_dense {
+                let raw_dst0 = (new_start + (mid_t0 - region_start) * scale).max(0.0);
+                let raw_dst1 = (new_start + (mid_t1 - region_start) * scale).max(raw_dst0);
+                let f0 = (raw_dst0 * f).round() as i64;
+                let f1 = (raw_dst1 * f).round() as i64;
+                if f1 <= f0 {
+                    new_mid.push(((f0.max(0) as f64) / f, mid[mid.len() - 1].1));
+                } else {
+                    for fi in f0..=f1 {
+                        let u = (fi - f0) as f64 / (f1 - f0) as f64;
+                        let sample_t = mid_t0 + u * (mid_t1 - mid_t0);
+                        if let Some(val) = sample_vec3(orig_keys, sample_t) {
+                            new_mid.push(((fi.max(0) as f64) / f, val));
+                        }
+                    }
+                }
+            } else {
+                for (src_t, v) in mid {
+                    let dst_t = (((new_start + (src_t - region_start) * scale).max(0.0)) * f)
+                        .round()
+                        / f;
+                    new_mid.push((dst_t, v));
+                }
+            }
+        } else {
+            for (src_t, v) in mid {
+                let dst_t = (new_start + (src_t - region_start) * scale).max(0.0);
+                new_mid.push((dst_t, v));
+            }
+        }
+    }
+
+    let new_tail: Vec<(f64, Vec3)> = tail
+        .into_iter()
+        .map(|(t, v)| {
+            let dst_t = if ripple {
+                clean_rippled_time(t, ripple_dt, snap_fps)
+            } else {
+                t
+            };
+            (dst_t, v)
+        })
+        .collect();
+
+    merge_stretched_channel(head, new_mid, new_tail, eps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stretch_quat_channel(
+    orig_keys: &[(f64, Quat)],
+    region_start: f64,
+    region_end: f64,
+    new_start: f64,
+    scale: f64,
+    ripple: bool,
+    ripple_dt: f64,
+    snap_fps: Option<f32>,
+    eps: f64,
+) -> Vec<(f64, Quat)> {
+    if orig_keys.is_empty() {
+        return Vec::new();
+    }
+    let mut head = Vec::new();
+    let mut mid = Vec::new();
+    let mut tail = Vec::new();
+    for &(t, q) in orig_keys {
+        if t < region_start - eps {
+            head.push((t, q));
+        } else if t <= region_end + eps {
+            mid.push((t, q));
+        } else {
+            tail.push((t, q));
+        }
+    }
+
+    let mut new_mid = Vec::new();
+    if !mid.is_empty() {
+        if let Some(fps_val) = snap_fps {
+            let f = fps_val.max(1.0) as f64;
+            let mid_t0 = mid[0].0;
+            let mid_t1 = mid[mid.len() - 1].0;
+            let mid_orig_frames = ((mid_t1 - mid_t0) * f).round() as usize;
+            let is_dense = mid_orig_frames >= 2
+                && mid.len() >= 3
+                && (mid.len() - 1) * 4 >= mid_orig_frames * 3;
+            if is_dense {
+                let raw_dst0 = (new_start + (mid_t0 - region_start) * scale).max(0.0);
+                let raw_dst1 = (new_start + (mid_t1 - region_start) * scale).max(raw_dst0);
+                let f0 = (raw_dst0 * f).round() as i64;
+                let f1 = (raw_dst1 * f).round() as i64;
+                if f1 <= f0 {
+                    new_mid.push(((f0.max(0) as f64) / f, mid[mid.len() - 1].1));
+                } else {
+                    for fi in f0..=f1 {
+                        let u = (fi - f0) as f64 / (f1 - f0) as f64;
+                        let sample_t = mid_t0 + u * (mid_t1 - mid_t0);
+                        if let Some(q) = sample_quat(orig_keys, sample_t) {
+                            new_mid.push(((fi.max(0) as f64) / f, q));
+                        }
+                    }
+                }
+            } else {
+                for (src_t, q) in mid {
+                    let dst_t = (((new_start + (src_t - region_start) * scale).max(0.0)) * f)
+                        .round()
+                        / f;
+                    new_mid.push((dst_t, q));
+                }
+            }
+        } else {
+            for (src_t, q) in mid {
+                let dst_t = (new_start + (src_t - region_start) * scale).max(0.0);
+                new_mid.push((dst_t, q));
+            }
+        }
+    }
+
+    let new_tail: Vec<(f64, Quat)> = tail
+        .into_iter()
+        .map(|(t, q)| {
+            let dst_t = if ripple {
+                clean_rippled_time(t, ripple_dt, snap_fps)
+            } else {
+                t
+            };
+            (dst_t, q)
+        })
+        .collect();
+
+    let mut out = merge_stretched_channel(head, new_mid, new_tail, eps);
+    for i in 1..out.len() {
+        let prev = out[i - 1].1.normalize();
+        let mut cur = out[i].1.normalize();
+        if prev.dot(cur) < 0.0 {
+            cur = -cur;
+        }
+        out[i].1 = cur;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +919,169 @@ mod tests {
         };
         let pose = sample_pose(&skel, &clip, 0.5);
         assert!(pose[0].rotation.dot(expected).abs() > 0.9999);
+    }
+
+    #[test]
+    fn clip_copy_bone_key_preserves_source_and_creates_target() {
+        let mut clip = Clip::new_empty("dup", 1.0, 30.0);
+        let tf = Transform::new(Vec3::new(0.2, 0.5, 0.0), Quat::from_rotation_y(0.8), Vec3::ONE);
+        clip.set_bone_key(0, 0.25, tf, 1e-4);
+        assert!(clip.copy_bone_key(0, 0.25, 0.75, 1e-4));
+        let keys = clip.bone_key_times(0);
+        assert_eq!(keys.len(), 2);
+        assert!((keys[0] - 0.25).abs() < 1e-4);
+        assert!((keys[1] - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn batch_transform_keys_shifts_adjacent_columns_without_self_clobber() {
+        let mut clip = Clip::new_empty("batch", 1.0, 30.0);
+        for bi in 0..3 {
+            for (k, &t) in [0.1_f64, 0.2, 0.3].iter().enumerate() {
+                let tf = Transform::new(
+                    Vec3::new((bi * 10 + k) as f32, 0.0, 0.0),
+                    Quat::IDENTITY,
+                    Vec3::ONE,
+                );
+                clip.set_bone_key(bi, t, tf, 1e-4);
+            }
+        }
+        let items: Vec<(usize, f64)> = (0..3)
+            .flat_map(|bi| [0.1_f64, 0.2, 0.3].into_iter().map(move |t| (bi, t)))
+            .collect();
+
+        // Shift forward by +0.1s -> [0.2, 0.3, 0.4] without 0.1->0.2 clobbering 0.2
+        let moved = clip.batch_transform_keys(&items, 0.1, false, 1e-4);
+        assert_eq!(moved, 9);
+        for bi in 0..3 {
+            let ks = clip.bone_key_times(bi);
+            assert_eq!(ks.len(), 3);
+            assert!((ks[0] - 0.2).abs() < 1e-4);
+            assert!((ks[1] - 0.3).abs() < 1e-4);
+            assert!((ks[2] - 0.4).abs() < 1e-4);
+            let tr = clip.tracks.iter().find(|t| t.bone_index == bi).unwrap();
+            assert!((tr.translations[0].1.x - (bi * 10) as f32).abs() < 1e-4);
+            assert!((tr.translations[2].1.x - (bi * 10 + 2) as f32).abs() < 1e-4);
+        }
+
+        // Duplicate shifted back by -0.15s -> 6 keys per bone
+        let items2: Vec<(usize, f64)> = (0..3)
+            .flat_map(|bi| [0.2_f64, 0.3, 0.4].into_iter().map(move |t| (bi, t)))
+            .collect();
+        let duped = clip.batch_transform_keys(&items2, -0.15, true, 1e-4);
+        assert_eq!(duped, 9);
+        for bi in 0..3 {
+            assert_eq!(clip.bone_key_times(bi).len(), 6);
+        }
+    }
+
+    #[test]
+    fn batch_scale_keys_stretches_interval_with_frame_snap() {
+        let mut clip = Clip::new_empty("scale", 2.0, 30.0);
+        for (k, &t) in [0.1_f64, 0.2, 0.3].iter().enumerate() {
+            clip.set_bone_key(
+                0,
+                t,
+                Transform::new(Vec3::new(k as f32, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+                1e-4,
+            );
+        }
+        let items = vec![(0, 0.1), (0, 0.2), (0, 0.3)];
+        let res = clip.batch_scale_keys(&items, 0.1, 2.0, Some(30.0), 1e-4);
+        assert_eq!(res.len(), 3);
+        let ks = clip.bone_key_times(0);
+        assert_eq!(ks.len(), 3);
+        assert!((ks[0] - 0.1).abs() < 1e-4);
+        assert!((ks[1] - 0.3).abs() < 1e-4);
+        assert!((ks[2] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn stretch_key_region_ripples_tail_and_resamples_dense_baked_frames() {
+        let fps = 30.0_f64;
+        let mut clip = Clip::new_empty("dense", 30.0 / fps, fps as f32);
+        for bi in 0..2 {
+            for fi in 0..=30 {
+                let t = fi as f64 / fps;
+                let tf = Transform::new(
+                    Vec3::new(fi as f32, bi as f32, 0.0),
+                    Quat::from_rotation_y((fi as f32) * 0.05),
+                    Vec3::ONE,
+                );
+                clip.set_bone_key(bi, t, tf, 1e-4);
+            }
+        }
+        // Static bone with only a key at t=0 should not prevent duration updates
+        clip.set_bone_key(2, 0.0, Transform::IDENTITY, 1e-4);
+
+        // Select frames 10..=20 on bones 0 and 1, stretch to 10..=28 (+8F)
+        let mut sel = Vec::new();
+        for bi in 0..2 {
+            for fi in 10..=20 {
+                sel.push((bi, fi as f64 / fps));
+            }
+        }
+        let updated = clip.stretch_key_region(
+            &sel,
+            10.0 / fps,
+            28.0 / fps,
+            true,
+            Some(fps as f32),
+            1e-4,
+        );
+        // 19 frames (10..=28) * 2 bones = 38 selected keys
+        assert_eq!(updated.len(), 38);
+        assert!((clip.duration - 38.0 / fps).abs() < 1e-4);
+        let ks0 = clip.bone_key_times(0);
+        assert_eq!(ks0.len(), 39);
+        assert!((ks0[9] - 9.0 / fps).abs() < 1e-4);
+        assert!((ks0[10] - 10.0 / fps).abs() < 1e-4);
+        assert!((ks0[28] - 28.0 / fps).abs() < 1e-4);
+        assert!((ks0[29] - 29.0 / fps).abs() < 1e-4);
+        assert!((ks0[38] - 38.0 / fps).abs() < 1e-4);
+        // Frame 19 is the exact midpoint of 10..=28 -> should sample original frame 15.0
+        let mid_tr = clip.sample_track_transform(0, 19.0 / fps).unwrap().0.unwrap();
+        assert!((mid_tr.x - 15.0).abs() < 1e-3);
+        // Tail frame 29 (originally frame 21) preserves value 21.0
+        let tail_tr = clip.sample_track_transform(0, 29.0 / fps).unwrap().0.unwrap();
+        assert!((tail_tr.x - 21.0).abs() < 1e-3);
+
+        // Now shrink 10..=28 -> 10..=16 (-12F)
+        let shrunk = clip.stretch_key_region(
+            &updated,
+            10.0 / fps,
+            16.0 / fps,
+            true,
+            Some(fps as f32),
+            1e-4,
+        );
+        assert_eq!(shrunk.len(), 14); // 7 frames (10..=16) * 2 bones
+        assert!((clip.duration - 26.0 / fps).abs() < 1e-4);
+        let ks_after = clip.bone_key_times(0);
+        assert_eq!(ks_after.len(), 27);
+        assert!((ks_after[26] - 26.0 / fps).abs() < 1e-4);
+    }
+
+    #[test]
+    fn stretch_key_region_preserves_sparse_hand_keyed_tracks() {
+        let mut clip = Clip::new_empty("sparse", 1.0, 30.0);
+        for (i, &t) in [0.0_f64, 0.2, 0.5, 1.0].iter().enumerate() {
+            clip.set_bone_key(
+                0,
+                t,
+                Transform::new(Vec3::new(i as f32, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+                1e-4,
+            );
+        }
+        let sel = vec![(0, 0.2), (0, 0.5)];
+        let updated = clip.stretch_key_region(&sel, 0.2, 0.8, true, Some(30.0), 1e-4);
+        assert_eq!(updated.len(), 2);
+        let ks = clip.bone_key_times(0);
+        assert_eq!(ks.len(), 4);
+        assert!((ks[0] - 0.0).abs() < 1e-4);
+        assert!((ks[1] - 0.2).abs() < 1e-4);
+        assert!((ks[2] - 0.8).abs() < 1e-4);
+        assert!((ks[3] - 1.3).abs() < 1e-4);
+        assert!((clip.duration - 1.3).abs() < 1e-4);
     }
 }

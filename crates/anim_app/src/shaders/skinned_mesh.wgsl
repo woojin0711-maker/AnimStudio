@@ -1,7 +1,8 @@
 struct SceneUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
-    flags: vec4<f32>, // x = silhouette_mode
+    flags: vec4<f32>,      // x = silhouette_mode, y = ghost_tint_mix
+    tint_color: vec4<f32>, // rgb = tint color, a = output alpha
 };
 
 struct MaterialUniforms {
@@ -65,7 +66,7 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     if (u.flags.x > 0.5) {
-        return vec4<f32>(0.10, 0.11, 0.14, 1.0);
+        return vec4<f32>(0.10, 0.11, 0.14, u.tint_color.a);
     }
 
     var albedo = mat_u.base_color.rgb;
@@ -94,5 +95,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let spec = pow(max(dot(n, half_vec), 0.0), 28.0) * 0.12;
 
     let lit = albedo * (ambient + key_diff + fill_diff + rim_diff) + vec3<f32>(spec + fresnel);
-    return vec4<f32>(linear_to_srgb(lit), 1.0);
+    let srgb = linear_to_srgb(lit);
+    let final_rgb = mix(srgb, u.tint_color.rgb, clamp(u.flags.y, 0.0, 1.0));
+    return vec4<f32>(final_rgb, u.tint_color.a);
 }

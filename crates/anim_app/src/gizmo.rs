@@ -1,4 +1,4 @@
-use anim_core::{project_point, screen_ray, Skeleton, Transform};
+use anim_core::{filter_top_selected_bones, project_point, screen_ray, Skeleton, Transform};
 use eframe::egui;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 
@@ -58,11 +58,33 @@ pub struct ActiveDrag {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub enum GizmoDragDelta {
+    Rotate {
+        axis: GizmoAxis,
+        axis_world: Vec3,
+        signed_angle: f32,
+        space: GizmoSpace,
+    },
+    Translate {
+        delta_world: Vec3,
+    },
+    Scale {
+        axis: GizmoAxis,
+        factor: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum GizmoOutcome {
     Idle,
     DragStarted,
-    Dragging { bone_index: usize, new_local: Transform },
+    Dragging {
+        bone_index: usize,
+        new_local: Transform,
+        delta: GizmoDragDelta,
+    },
     DragEnded { changed: bool },
+    DragCancelled { bone_index: usize, restore_local: Transform },
 }
 
 pub struct GizmoState {
@@ -87,13 +109,17 @@ impl GizmoState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_control_points(
     painter: &egui::Painter,
     skeleton: &Skeleton,
     world_mats: &[Mat4],
     view_proj: Mat4,
     viewport_rect: egui::Rect,
-    selected_bone: Option<usize>,
+    active_bone: Option<usize>,
+    selected_bones: &[usize],
+    all_selected: bool,
+    marquee_rect: Option<egui::Rect>,
 ) {
     let rmin = Vec2::new(viewport_rect.min.x, viewport_rect.min.y);
     let rsize = Vec2::new(viewport_rect.width(), viewport_rect.height());
@@ -110,14 +136,37 @@ pub fn draw_control_points(
         if !viewport_rect.contains(center) {
             continue;
         }
-        let is_sel = selected_bone == Some(i);
+        let is_active = active_bone == Some(i);
+        let is_sel = !is_active && selected_bones.contains(&i);
+        let in_marquee = marquee_rect.is_some_and(|r| r.contains(center));
         let major = is_major_bone(&bone.name);
-        if is_sel {
+        if is_active {
             painter.circle_filled(center, 7.0, egui::Color32::from_rgb(255, 168, 38));
             painter.circle_stroke(
                 center,
                 7.5,
-                egui::Stroke::new(1.5, egui::Color32::WHITE),
+                egui::Stroke::new(1.6, egui::Color32::WHITE),
+            );
+        } else if is_sel {
+            painter.circle_filled(center, 5.8, egui::Color32::from_rgb(255, 196, 62));
+            painter.circle_stroke(
+                center,
+                6.3,
+                egui::Stroke::new(1.2, egui::Color32::from_rgb(255, 240, 185)),
+            );
+        } else if in_marquee {
+            painter.circle_filled(center, 5.2, egui::Color32::from_rgb(105, 195, 255));
+            painter.circle_stroke(
+                center,
+                5.7,
+                egui::Stroke::new(1.1, egui::Color32::WHITE),
+            );
+        } else if all_selected {
+            let r = if major { 4.8 } else { 3.3 };
+            painter.circle_filled(
+                center,
+                r,
+                egui::Color32::from_rgba_unmultiplied(255, 195, 70, 215),
             );
         } else if major {
             painter.circle_filled(
@@ -137,6 +186,45 @@ pub fn draw_control_points(
                 egui::Color32::from_rgba_unmultiplied(150, 215, 235, 150),
             );
         }
+    }
+}
+
+pub fn draw_pinned_bone_markers(
+    painter: &egui::Painter,
+    world_mats: &[Mat4],
+    view_proj: Mat4,
+    viewport_rect: egui::Rect,
+    pinned_bones: &[usize],
+) {
+    let rmin = Vec2::new(viewport_rect.min.x, viewport_rect.min.y);
+    let rsize = Vec2::new(viewport_rect.width(), viewport_rect.height());
+    let outer_col = egui::Color32::from_rgb(48, 240, 196);
+    let inner_col = egui::Color32::from_rgba_unmultiplied(180, 255, 232, 230);
+
+    for &bi in pinned_bones {
+        let Some(wm) = world_mats.get(bi) else {
+            continue;
+        };
+        let pos = wm.transform_point3(Vec3::ZERO);
+        let Some((sp, _)) = project_point(pos, view_proj, rmin, rsize) else {
+            continue;
+        };
+        let c = egui::pos2(sp.x, sp.y);
+        if !viewport_rect.contains(c) {
+            continue;
+        }
+        let r = 11.5_f32;
+        let diamond = vec![
+            egui::pos2(c.x, c.y - r),
+            egui::pos2(c.x + r, c.y),
+            egui::pos2(c.x, c.y + r),
+            egui::pos2(c.x - r, c.y),
+        ];
+        painter.add(egui::Shape::closed_line(
+            diamond,
+            egui::Stroke::new(2.0, outer_col),
+        ));
+        painter.circle_stroke(c, 8.2, egui::Stroke::new(1.2, inner_col));
     }
 }
 
@@ -213,6 +301,27 @@ pub fn draw_and_interact_gizmo(
 
     // Continue active drag if one is in progress
     if let Some(drag) = &mut state.active_drag {
+        let cancelled =
+            ctx.input(|i| i.pointer.secondary_pressed() || i.key_pressed(egui::Key::Escape));
+        if cancelled {
+            let outcome = GizmoOutcome::DragCancelled {
+                bone_index: drag.bone_index,
+                restore_local: drag.start_local,
+            };
+            state.active_drag = None;
+            draw_gizmo_visuals(
+                painter,
+                state.mode,
+                pivot_world,
+                gizmo_scale,
+                &axes,
+                None,
+                view_proj,
+                rmin,
+                rsize,
+            );
+            return outcome;
+        }
         if drag.bone_index != bone_idx || !primary_down {
             let ended = GizmoOutcome::DragEnded { changed: drag.dirty };
             state.active_drag = None;
@@ -247,8 +356,9 @@ pub fn draw_and_interact_gizmo(
         );
 
         let mut new_local = drag.start_local;
-        match state.mode {
+        let delta = match state.mode {
             GizmoMode::Rotate => {
+                let mut signed_angle = 0.0_f32;
                 if let Some((piv_s, _)) = project_point(drag.pivot_world, view_proj, rmin, rsize) {
                     let cur_ang = (mpos.y - piv_s.y).atan2(mpos.x - piv_s.x);
                     let mut d_ang = cur_ang - drag.start_angle;
@@ -263,14 +373,22 @@ pub fn draw_and_interact_gizmo(
                     } else {
                         1.0
                     };
-                    let world_delta = Quat::from_axis_angle(drag.axis_world, d_ang * sign);
+                    signed_angle = d_ang * sign;
+                    let world_delta = Quat::from_axis_angle(drag.axis_world, signed_angle);
                     let parent_rot = mat4_rotation_quat(drag.parent_world);
                     new_local.rotation =
                         (parent_rot.inverse() * world_delta * parent_rot * drag.start_local.rotation)
                             .normalize();
                 }
+                GizmoDragDelta::Rotate {
+                    axis: drag.axis,
+                    axis_world: drag.axis_world,
+                    signed_angle,
+                    space: state.space,
+                }
             }
             GizmoMode::Translate => {
+                let mut delta_world = Vec3::ZERO;
                 let cursor_v = Vec2::new(mpos.x, mpos.y);
                 if let Some((ro, rd)) = screen_ray(cursor_v, rmin, rsize, view_proj) {
                     if let Some(t) =
@@ -279,12 +397,15 @@ pub fn draw_and_interact_gizmo(
                         let delta_w = drag.axis_world * (t - drag.start_ray_param);
                         let delta_local = drag.parent_world.inverse().transform_vector3(delta_w);
                         if delta_local.is_finite() {
+                            delta_world = delta_w;
                             new_local.translation = drag.start_local.translation + delta_local;
                         }
                     }
                 }
+                GizmoDragDelta::Translate { delta_world }
             }
             GizmoMode::Scale => {
+                let mut factor = 1.0_f32;
                 if let (Some((p0, _)), Some((p1, _))) = (
                     project_point(drag.pivot_world, view_proj, rmin, rsize),
                     project_point(drag.pivot_world + drag.axis_world * gizmo_scale, view_proj, rmin, rsize),
@@ -293,7 +414,7 @@ pub fn draw_and_interact_gizmo(
                     let delta_px =
                         Vec2::new(mpos.x - drag.start_mouse.x, mpos.y - drag.start_mouse.y)
                             .dot(axis_s);
-                    let factor = (1.0 + delta_px * 0.008).clamp(0.05, 10.0);
+                    factor = (1.0 + delta_px * 0.008).clamp(0.05, 10.0);
                     let mut sc = drag.start_local.scale;
                     match drag.axis {
                         GizmoAxis::X => sc.x = (sc.x * factor).clamp(0.05, 10.0),
@@ -302,8 +423,12 @@ pub fn draw_and_interact_gizmo(
                     }
                     new_local.scale = sc;
                 }
+                GizmoDragDelta::Scale {
+                    axis: drag.axis,
+                    factor,
+                }
             }
-        }
+        };
 
         if (mpos - drag.start_mouse).length() > 0.5 {
             drag.dirty = true;
@@ -311,6 +436,7 @@ pub fn draw_and_interact_gizmo(
         return GizmoOutcome::Dragging {
             bone_index: bone_idx,
             new_local,
+            delta,
         };
     }
 
@@ -343,7 +469,8 @@ pub fn draw_and_interact_gizmo(
         rsize,
     );
 
-    if primary_pressed {
+    let alt_down = ctx.input(|i| i.modifiers.alt);
+    if primary_pressed && !alt_down {
         if let (Some(axis), Some(mpos)) = (hovered_axis, pointer_pos) {
             let axis_world = axes[axis.index()].1;
             let start_angle = project_point(pivot_world, view_proj, rmin, rsize)
@@ -530,4 +657,197 @@ fn mat4_rotation_quat(m: Mat4) -> Quat {
     let c1 = m.y_axis.truncate().normalize_or(Vec3::Y);
     let c2 = m.z_axis.truncate().normalize_or(Vec3::Z);
     Quat::from_mat3(&Mat3::from_cols(c0, c1, c2)).normalize()
+}
+
+pub fn apply_gizmo_delta_to_pose(
+    skeleton: &Skeleton,
+    start_pose: &[Transform],
+    start_world_mats: &[Mat4],
+    target_bones: &[usize],
+    active_bone: usize,
+    active_new_local: Transform,
+    delta: GizmoDragDelta,
+) -> Vec<Transform> {
+    let mut out = start_pose.to_vec();
+    if target_bones.len() <= 1 {
+        if let Some(slot) = out.get_mut(active_bone) {
+            *slot = active_new_local;
+        }
+        return out;
+    }
+
+    match delta {
+        GizmoDragDelta::Rotate {
+            axis,
+            axis_world,
+            signed_angle,
+            space,
+        } => match space {
+            GizmoSpace::Local => {
+                let unit = match axis {
+                    GizmoAxis::X => Vec3::X,
+                    GizmoAxis::Y => Vec3::Y,
+                    GizmoAxis::Z => Vec3::Z,
+                };
+                let dq_local = Quat::from_axis_angle(unit, signed_angle);
+                for &bi in target_bones {
+                    if let (Some(slot), Some(&base_tf)) = (out.get_mut(bi), start_pose.get(bi)) {
+                        slot.rotation = if bi == active_bone {
+                            active_new_local.rotation
+                        } else {
+                            (base_tf.rotation * dq_local).normalize()
+                        };
+                    }
+                }
+            }
+            GizmoSpace::World => {
+                let world_delta = Quat::from_axis_angle(axis_world, signed_angle);
+                for &bi in target_bones {
+                    if let (Some(slot), Some(&base_tf)) = (out.get_mut(bi), start_pose.get(bi)) {
+                        let p_world = skeleton
+                            .bones
+                            .get(bi)
+                            .and_then(|b| b.parent)
+                            .and_then(|p| start_world_mats.get(p).copied())
+                            .unwrap_or(Mat4::IDENTITY);
+                        let p_rot = mat4_rotation_quat(p_world);
+                        slot.rotation =
+                            (p_rot.inverse() * world_delta * p_rot * base_tf.rotation).normalize();
+                    }
+                }
+            }
+        },
+        GizmoDragDelta::Translate { delta_world } => {
+            let top = filter_top_selected_bones(skeleton, target_bones);
+            for bi in top {
+                if let (Some(slot), Some(&base_tf)) = (out.get_mut(bi), start_pose.get(bi)) {
+                    let p_world = skeleton
+                        .bones
+                        .get(bi)
+                        .and_then(|b| b.parent)
+                        .and_then(|p| start_world_mats.get(p).copied())
+                        .unwrap_or(Mat4::IDENTITY);
+                    let delta_local = p_world.inverse().transform_vector3(delta_world);
+                    if delta_local.is_finite() {
+                        slot.translation = base_tf.translation + delta_local;
+                    }
+                }
+            }
+        }
+        GizmoDragDelta::Scale { axis, factor } => {
+            let top = filter_top_selected_bones(skeleton, target_bones);
+            for bi in top {
+                if let (Some(slot), Some(&base_tf)) = (out.get_mut(bi), start_pose.get(bi)) {
+                    let mut sc = base_tf.scale;
+                    match axis {
+                        GizmoAxis::X => sc.x = (sc.x * factor).clamp(0.05, 10.0),
+                        GizmoAxis::Y => sc.y = (sc.y * factor).clamp(0.05, 10.0),
+                        GizmoAxis::Z => sc.z = (sc.z * factor).clamp(0.05, 10.0),
+                    }
+                    slot.scale = sc;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anim_core::Bone;
+
+    fn three_bone_chain() -> Skeleton {
+        Skeleton {
+            bones: vec![
+                Bone {
+                    name: "spine_01".into(),
+                    parent: None,
+                    rest_local: Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::from_rotation_y(0.3), Vec3::ONE),
+                    inverse_bind: Mat4::IDENTITY,
+                },
+                Bone {
+                    name: "spine_02".into(),
+                    parent: Some(0),
+                    rest_local: Transform::new(Vec3::new(0.0, 0.25, 0.0), Quat::IDENTITY, Vec3::ONE),
+                    inverse_bind: Mat4::IDENTITY,
+                },
+                Bone {
+                    name: "spine_03".into(),
+                    parent: Some(1),
+                    rest_local: Transform::new(Vec3::new(0.0, 0.25, 0.0), Quat::IDENTITY, Vec3::ONE),
+                    inverse_bind: Mat4::IDENTITY,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn local_rotate_curls_multi_bone_chain_and_matches_active() {
+        let skel = three_bone_chain();
+        let start = skel.rest_pose();
+        let start_w = skel.compute_world_matrices(&start);
+        let angle = 0.25_f32;
+        let axis_w = start_w[0].x_axis.truncate().normalize();
+        let p_rot = Quat::IDENTITY;
+        let world_delta = Quat::from_axis_angle(axis_w, angle);
+        let mut active_new = start[0];
+        active_new.rotation = (p_rot.inverse() * world_delta * p_rot * start[0].rotation).normalize();
+
+        // Confirm local post-multiply matches world-conjugated active rotation
+        let expected_local = (start[0].rotation * Quat::from_axis_angle(Vec3::X, angle)).normalize();
+        assert!(active_new.rotation.dot(expected_local).abs() > 0.99999);
+
+        let next = apply_gizmo_delta_to_pose(
+            &skel,
+            &start,
+            &start_w,
+            &[0, 1, 2],
+            0,
+            active_new,
+            GizmoDragDelta::Rotate {
+                axis: GizmoAxis::X,
+                axis_world: axis_w,
+                signed_angle: angle,
+                space: GizmoSpace::Local,
+            },
+        );
+        for bi in 0..3 {
+            let exp = (start[bi].rotation * Quat::from_axis_angle(Vec3::X, angle)).normalize();
+            assert!(next[bi].rotation.dot(exp).abs() > 0.99999);
+        }
+    }
+
+    #[test]
+    fn multi_bone_translate_moves_chain_without_double_offset() {
+        let skel = three_bone_chain();
+        let start = skel.rest_pose();
+        let start_w = skel.compute_world_matrices(&start);
+        let delta_w = Vec3::new(0.3, 0.2, -0.1);
+        let mut active_new = start[0];
+        active_new.translation += delta_w;
+
+        let next = apply_gizmo_delta_to_pose(
+            &skel,
+            &start,
+            &start_w,
+            &[0, 1, 2],
+            0,
+            active_new,
+            GizmoDragDelta::Translate {
+                delta_world: delta_w,
+            },
+        );
+        let next_w = skel.compute_world_matrices(&next);
+        for bi in 0..3 {
+            let before = start_w[bi].transform_point3(Vec3::ZERO);
+            let after = next_w[bi].transform_point3(Vec3::ZERO);
+            assert!(
+                ((after - before) - delta_w).length() < 1e-4,
+                "bone {bi} shifted by {:?}, expected {:?}",
+                after - before,
+                delta_w
+            );
+        }
+    }
 }

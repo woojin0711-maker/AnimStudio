@@ -1,5 +1,8 @@
 mod app;
 mod gizmo;
+mod physics_ui;
+mod preset_drawer;
+mod production_ui;
 mod renderer;
 mod rpc;
 
@@ -212,7 +215,9 @@ fn main() {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AnimStudio")
-            .with_inner_size([1440.0, 900.0]),
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([960.0, 600.0])
+            .with_resizable(true),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

@@ -12,6 +12,7 @@ struct SceneUniforms {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     flags: [f32; 4],
+    tint_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -40,8 +41,13 @@ pub struct RenderOptions {
     pub show_grid: bool,
     pub silhouette: bool,
     pub selected_bone: Option<usize>,
+    pub selected_bones: Vec<usize>,
+    pub all_bones_selected: bool,
     pub ghost_poses: Vec<(Vec<Mat4>, [f32; 4])>,
-    pub motion_trail: Vec<Vec3>,
+    pub ghost_meshes: Vec<(Vec<Mat4>, [f32; 4])>,
+    pub ghost_bone_filter: Option<Vec<usize>>,
+    pub motion_trail: Vec<Vec<Vec3>>,
+    pub prop_world_matrix: Option<Mat4>,
 }
 
 impl Default for RenderOptions {
@@ -52,8 +58,13 @@ impl Default for RenderOptions {
             show_grid: true,
             silhouette: false,
             selected_bone: None,
+            selected_bones: Vec::new(),
+            all_bones_selected: false,
             ghost_poses: Vec::new(),
+            ghost_meshes: Vec::new(),
+            ghost_bone_filter: None,
             motion_trail: Vec::new(),
+            prop_world_matrix: None,
         }
     }
 }
@@ -88,6 +99,7 @@ pub struct ViewportRenderer {
     depth_view: wgpu::TextureView,
 
     mesh_pipeline: wgpu::RenderPipeline,
+    ghost_mesh_pipeline: wgpu::RenderPipeline,
     line_depth_pipeline: wgpu::RenderPipeline,
     line_xray_pipeline: wgpu::RenderPipeline,
 
@@ -103,6 +115,7 @@ pub struct ViewportRenderer {
     grid_vertex_count: u32,
 
     gpu_model: Option<GpuModel>,
+    prop_gpu: Option<GpuModel>,
 }
 
 impl ViewportRenderer {
@@ -242,6 +255,60 @@ impl ViewportRenderer {
             cache: None,
         });
 
+        let ghost_mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ghost_skinned_mesh_pipeline"),
+            layout: Some(&mesh_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SkinnedVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x2,
+                        3 => Uint32x4,
+                        4 => Float32x4,
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
         let line_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("line_group_layout"),
@@ -323,6 +390,7 @@ impl ViewportRenderer {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 camera_pos: [0.0, 1.0, 3.0, 1.0],
                 flags: [0.0; 4],
+                tint_color: [1.0, 1.0, 1.0, 1.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -383,6 +451,7 @@ impl ViewportRenderer {
             depth_tex,
             depth_view,
             mesh_pipeline,
+            ghost_mesh_pipeline,
             line_depth_pipeline,
             line_xray_pipeline,
             mesh_uniform_buffer,
@@ -395,6 +464,7 @@ impl ViewportRenderer {
             grid_vb,
             grid_vertex_count,
             gpu_model: None,
+            prop_gpu: None,
         }
     }
 
@@ -421,7 +491,7 @@ impl ViewportRenderer {
         true
     }
 
-    pub fn upload_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model) {
+    fn build_gpu_model(&self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model) -> GpuModel {
         let primitives = model
             .primitives
             .iter()
@@ -502,13 +572,26 @@ impl ViewportRenderer {
             ],
         });
 
-        self.gpu_model = Some(GpuModel {
+        GpuModel {
             primitives,
             materials,
             skin_buffer,
             mesh_bind_group,
             bone_count,
-        });
+        }
+    }
+
+    pub fn upload_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model) {
+        self.gpu_model = Some(self.build_gpu_model(device, queue, model));
+    }
+
+    pub fn upload_prop(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        prop_model: Option<&Model>,
+    ) {
+        self.prop_gpu = prop_model.map(|m| self.build_gpu_model(device, queue, m));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -530,6 +613,7 @@ impl ViewportRenderer {
                 view_proj: view_proj.to_cols_array_2d(),
                 camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
                 flags: [if opts.silhouette { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                tint_color: [1.0, 1.0, 1.0, 1.0],
             }),
         );
         queue.write_buffer(
@@ -548,26 +632,100 @@ impl ViewportRenderer {
             queue.write_buffer(&gpu_model.skin_buffer, 0, bytemuck::cast_slice(&mats_raw));
         }
 
+        if opts.show_mesh {
+            if let (Some(prop_gpu), Some(prop_m)) = (&self.prop_gpu, opts.prop_world_matrix) {
+                let prop_mats = vec![prop_m.to_cols_array_2d(); prop_gpu.bone_count];
+                queue.write_buffer(&prop_gpu.skin_buffer, 0, bytemuck::cast_slice(&prop_mats));
+            }
+        }
+
+        let ghost_mesh_bgs: Vec<wgpu::BindGroup> = if opts.show_mesh && !opts.ghost_meshes.is_empty()
+        {
+            if let Some(gpu_model) = &self.gpu_model {
+                opts.ghost_meshes
+                    .iter()
+                    .map(|(g_skin, g_col)| {
+                        let g_uni = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("ghost_scene_uniform"),
+                            contents: bytemuck::bytes_of(&SceneUniforms {
+                                view_proj: view_proj.to_cols_array_2d(),
+                                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+                                flags: [0.0, 0.72, 0.0, 0.0],
+                                tint_color: *g_col,
+                            }),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                        let mut g_mats =
+                            vec![Mat4::IDENTITY.to_cols_array_2d(); gpu_model.bone_count];
+                        for (i, m) in g_skin.iter().enumerate().take(gpu_model.bone_count) {
+                            g_mats[i] = m.to_cols_array_2d();
+                        }
+                        let g_skin_buf =
+                            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("ghost_skin_buffer"),
+                                contents: bytemuck::cast_slice(&g_mats),
+                                usage: wgpu::BufferUsages::STORAGE,
+                            });
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ghost_group0_bind_group"),
+                            layout: &self.mesh_group0_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: g_uni.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: g_skin_buf.as_entire_binding(),
+                                },
+                            ],
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
         let bone_vb = model.and_then(|m| {
             let mut verts = Vec::new();
             for (g_mats, g_col) in &opts.ghost_poses {
-                verts.extend(build_bone_lines_colored(m, g_mats, None, *g_col, *g_col));
+                verts.extend(build_bone_lines_colored(
+                    m,
+                    g_mats,
+                    None,
+                    &[],
+                    *g_col,
+                    *g_col,
+                    *g_col,
+                    opts.ghost_bone_filter.as_deref(),
+                ));
             }
-            if opts.motion_trail.len() >= 2 {
-                let trail_col = [1.0, 0.78, 0.18, 0.95];
-                for pair in opts.motion_trail.windows(2) {
-                    verts.push(LineVertex {
-                        position: pair[0].to_array(),
-                        color: trail_col,
-                    });
-                    verts.push(LineVertex {
-                        position: pair[1].to_array(),
-                        color: trail_col,
-                    });
+            for trail in &opts.motion_trail {
+                if trail.len() >= 2 {
+                    let trail_col = [1.0, 0.78, 0.18, 0.95];
+                    for pair in trail.windows(2) {
+                        verts.push(LineVertex {
+                            position: pair[0].to_array(),
+                            color: trail_col,
+                        });
+                        verts.push(LineVertex {
+                            position: pair[1].to_array(),
+                            color: trail_col,
+                        });
+                    }
                 }
             }
             if opts.show_bones {
-                verts.extend(build_bone_lines(m, world_mats, opts.selected_bone));
+                verts.extend(build_bone_lines(
+                    m,
+                    world_mats,
+                    opts.selected_bone,
+                    &opts.selected_bones,
+                    opts.all_bones_selected,
+                ));
             }
             if verts.is_empty() {
                 None
@@ -635,6 +793,46 @@ impl ViewportRenderer {
                         pass.set_bind_group(1, tex_bg, &[]);
                         pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
                         pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..prim.index_count, 0, 0..1);
+                    }
+
+                    if !ghost_mesh_bgs.is_empty() {
+                        pass.set_pipeline(&self.ghost_mesh_pipeline);
+                        for g_bg in &ghost_mesh_bgs {
+                            pass.set_bind_group(0, g_bg, &[]);
+                            for prim in &gpu_model.primitives {
+                                let tex_bg = prim
+                                    .material_index
+                                    .and_then(|idx| gpu_model.materials.get(idx))
+                                    .map(|m| &m.bind_group)
+                                    .unwrap_or(&self.fallback_tex_bind_group);
+                                pass.set_bind_group(1, tex_bg, &[]);
+                                pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
+                                pass.set_index_buffer(
+                                    prim.index_buffer.slice(..),
+                                    wgpu::IndexFormat::Uint32,
+                                );
+                                pass.draw_indexed(0..prim.index_count, 0, 0..1);
+                            }
+                        }
+                    }
+                }
+
+                if let (Some(prop_gpu), Some(_)) = (&self.prop_gpu, opts.prop_world_matrix) {
+                    pass.set_pipeline(&self.mesh_pipeline);
+                    pass.set_bind_group(0, &prop_gpu.mesh_bind_group, &[]);
+                    for prim in &prop_gpu.primitives {
+                        let tex_bg = prim
+                            .material_index
+                            .and_then(|idx| prop_gpu.materials.get(idx))
+                            .map(|m| &m.bind_group)
+                            .unwrap_or(&self.fallback_tex_bind_group);
+                        pass.set_bind_group(1, tex_bg, &[]);
+                        pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            prim.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
                         pass.draw_indexed(0..prim.index_count, 0, 0..1);
                     }
                 }
@@ -902,31 +1100,57 @@ fn build_bone_lines(
     model: &Model,
     world_mats: &[Mat4],
     selected_bone: Option<usize>,
+    selected_bones: &[usize],
+    all_bones_selected: bool,
 ) -> Vec<LineVertex> {
+    let normal_col = if all_bones_selected {
+        [1.0, 0.72, 0.20, 0.98]
+    } else {
+        [0.22, 0.82, 0.95, 0.95]
+    };
     build_bone_lines_colored(
         model,
         world_mats,
         selected_bone,
-        [0.22, 0.82, 0.95, 0.95],
+        selected_bones,
+        normal_col,
         [1.0, 0.65, 0.12, 1.0],
+        [1.0, 0.78, 0.25, 0.98],
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bone_lines_colored(
     model: &Model,
     world_mats: &[Mat4],
     selected_bone: Option<usize>,
+    selected_bones: &[usize],
     normal_col: [f32; 4],
-    selected_col: [f32; 4],
+    active_col: [f32; 4],
+    secondary_col: [f32; 4],
+    bone_filter: Option<&[usize]>,
 ) -> Vec<LineVertex> {
     let mut verts = Vec::new();
 
     for (i, bone) in model.skeleton.bones.iter().enumerate() {
+        if let Some(filter) = bone_filter {
+            if !filter.contains(&i) {
+                continue;
+            }
+        }
         let Some(pos) = world_mats.get(i).map(|m| m.transform_point3(Vec3::ZERO)) else {
             continue;
         };
-        let is_sel = selected_bone == Some(i);
-        let col = if is_sel { selected_col } else { normal_col };
+        let is_active = selected_bone == Some(i);
+        let is_secondary = !is_active && selected_bones.contains(&i);
+        let col = if is_active {
+            active_col
+        } else if is_secondary {
+            secondary_col
+        } else {
+            normal_col
+        };
 
         if let Some(p) = bone.parent {
             if let Some(p_pos) = world_mats.get(p).map(|m| m.transform_point3(Vec3::ZERO)) {
@@ -942,7 +1166,13 @@ fn build_bone_lines_colored(
         }
 
         // Small joint cross marker
-        let r = if is_sel { 0.025 } else { 0.012 };
+        let r = if is_active {
+            0.026
+        } else if is_secondary {
+            0.021
+        } else {
+            0.012
+        };
         for axis in [Vec3::X * r, Vec3::Y * r, Vec3::Z * r] {
             verts.push(LineVertex {
                 position: (pos - axis).to_array(),

@@ -263,6 +263,166 @@ pub fn check_loop_continuity(skeleton: &Skeleton, clip: &Clip) -> LoopReport {
     }
 }
 
+/// Smoothly closes the end of `clip` onto its start pose over `blend_time` seconds
+/// using smoothstep pose-difference decay so velocity is preserved and loop error becomes zero.
+pub fn make_seamless_loop(skeleton: &Skeleton, clip: &mut Clip, blend_time: f64) -> usize {
+    if clip.duration <= 0.05 || clip.tracks.is_empty() {
+        return 0;
+    }
+    let dur = clip.duration;
+    let fps = clip.fps.max(1.0) as f64;
+    let win = blend_time.clamp(1.0 / fps, dur * 0.5);
+    let t_start = (dur - win).max(0.0);
+
+    let pose_start = sample_pose(skeleton, clip, 0.0);
+    let pose_end = sample_pose(skeleton, clip, dur);
+    let track_bones: Vec<usize> = clip.tracks.iter().map(|t| t.bone_index).collect();
+
+    let steps = ((win * fps).round() as usize).max(2);
+    let mut sampled_times = Vec::with_capacity(steps + 1);
+    let mut sampled_poses = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = if i == steps {
+            dur
+        } else {
+            (t_start + win * (i as f64 / steps as f64)).min(dur)
+        };
+        sampled_times.push(t);
+        sampled_poses.push(sample_pose(skeleton, clip, t));
+    }
+
+    // Remove existing keys inside (t_start, dur] for animated tracks so smoothstep curve is clean
+    for track in &mut clip.tracks {
+        track.translations.retain(|(t, _)| *t <= t_start + 1e-4);
+        track.rotations.retain(|(t, _)| *t <= t_start + 1e-4);
+        track.scales.retain(|(t, _)| *t <= t_start + 1e-4);
+    }
+
+    let mut adjusted_bones = 0;
+    for bi in track_bones {
+        let (Some(&p0), Some(&p1)) = (pose_start.get(bi), pose_end.get(bi)) else {
+            continue;
+        };
+        let dt = p0.translation - p1.translation;
+        let mut dq = (p1.rotation.normalize().inverse() * p0.rotation.normalize()).normalize();
+        if dq.w < 0.0 {
+            dq = -dq;
+        }
+        let ds = Vec3::new(
+            if p1.scale.x.abs() > 1e-4 { p0.scale.x / p1.scale.x } else { 1.0 },
+            if p1.scale.y.abs() > 1e-4 { p0.scale.y / p1.scale.y } else { 1.0 },
+            if p1.scale.z.abs() > 1e-4 { p0.scale.z / p1.scale.z } else { 1.0 },
+        );
+
+        for (step_idx, (&t, pose_t)) in sampled_times.iter().zip(sampled_poses.iter()).enumerate() {
+            let tf = if step_idx == steps {
+                p0
+            } else {
+                let s = ((t - t_start) / win).clamp(0.0, 1.0) as f32;
+                let u = s * s * (3.0 - 2.0 * s);
+                let cur = pose_t[bi];
+                let t_new = cur.translation + dt * u;
+                let r_new =
+                    (cur.rotation.normalize() * crate::clip::slerp_shortest(Quat::IDENTITY, dq, u))
+                        .normalize();
+                let s_new = cur.scale * Vec3::ONE.lerp(ds, u);
+                crate::skeleton::Transform::new(t_new, r_new, s_new)
+            };
+            clip.set_bone_key(bi, t, tf, 1e-5);
+        }
+        adjusted_bones += 1;
+    }
+
+    fix_rotation_flips(clip);
+    adjusted_bones
+}
+
+/// Locks horizontal world-space locomotion (X/Z, and optionally Y) of the hips/root bone to frame 0,
+/// preserving vertical bounce and working accurately regardless of FBX/glTF root axis rotation.
+pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool) -> Option<usize> {
+    if clip.duration <= 0.0 || skeleton.bones.is_empty() {
+        return None;
+    }
+    let dur = clip.duration;
+    let fps = clip.fps.max(1.0) as f64;
+    let steps = ((dur * fps).round() as usize).max(1);
+
+    let hip_idx = crate::pose_tools::find_pelvis_or_root_bone(skeleton)?;
+
+    let p0 = sample_pose(skeleton, clip, 0.0);
+    let w0 = skeleton.compute_world_matrices(&p0);
+    let anchor_w = w0.get(hip_idx)?.transform_point3(Vec3::ZERO);
+
+    // Collect ancestors of hip_idx that have translation animation
+    let mut ancestors = Vec::new();
+    let mut cur_p = skeleton.bones[hip_idx].parent;
+    while let Some(pi) = cur_p {
+        ancestors.push(pi);
+        cur_p = skeleton.bones[pi].parent;
+    }
+    ancestors.reverse();
+
+    let mut new_hip_keys: Vec<(f64, Vec3)> = Vec::with_capacity(steps + 1);
+    let mut ancestor_anchors: Vec<(usize, Vec3)> = Vec::new();
+    for &ai in &ancestors {
+        if clip
+            .tracks
+            .iter()
+            .any(|tr| tr.bone_index == ai && !tr.translations.is_empty())
+        {
+            ancestor_anchors.push((ai, p0[ai].translation));
+        }
+    }
+
+    // Lock animated ancestors first to frame-0 translation so hip_idx locking is exact
+    for &(ai, a_t0) in &ancestor_anchors {
+        if let Some(tr) = clip.tracks.iter_mut().find(|t| t.bone_index == ai) {
+            for (_, v) in &mut tr.translations {
+                *v = a_t0;
+            }
+        }
+    }
+
+    for i in 0..=steps {
+        let t = if i == steps {
+            dur
+        } else {
+            (i as f64 / fps).min(dur)
+        };
+        let pt = sample_pose(skeleton, clip, t);
+        let wt = skeleton.compute_world_matrices(&pt);
+        let cur_w = wt[hip_idx].transform_point3(Vec3::ZERO);
+        let desired_w = Vec3::new(
+            anchor_w.x,
+            if lock_y { anchor_w.y } else { cur_w.y },
+            anchor_w.z,
+        );
+        let parent_w = skeleton.bones[hip_idx]
+            .parent
+            .and_then(|pi| wt.get(pi).copied())
+            .unwrap_or(glam::Mat4::IDENTITY);
+        let inv_pw = if parent_w.determinant().abs() > 1e-8 {
+            parent_w.inverse()
+        } else {
+            glam::Mat4::IDENTITY
+        };
+        let local_t = inv_pw.transform_point3(desired_w);
+        if local_t.is_finite() {
+            new_hip_keys.push((t, local_t));
+        }
+    }
+
+    if let Some(tr) = clip.tracks.iter_mut().find(|t| t.bone_index == hip_idx) {
+        tr.translations = new_hip_keys;
+    } else {
+        for (t, v) in new_hip_keys {
+            clip.set_bone_key_channels(hip_idx, t, Some(v), None, None, 1e-5);
+        }
+    }
+
+    Some(hip_idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +522,81 @@ mod tests {
         clip.set_bone_key(0, 1.0, Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE), 1e-4);
         let rep_ok = check_loop_continuity(&skel, &clip);
         assert!(rep_ok.max_rot_diff_deg < 0.01);
+    }
+
+    #[test]
+    fn make_seamless_loop_closes_gap_to_zero() {
+        let skel = Skeleton {
+            bones: vec![Bone {
+                name: "pelvis".into(),
+                parent: None,
+                rest_local: Transform::IDENTITY,
+                inverse_bind: Mat4::IDENTITY,
+            }],
+        };
+        let mut clip = Clip::new_empty("walk", 1.0, 30.0);
+        clip.set_bone_key(
+            0,
+            0.0,
+            Transform::new(Vec3::new(0.0, 0.9, 0.0), Quat::from_rotation_y(0.0), Vec3::ONE),
+            1e-4,
+        );
+        clip.set_bone_key(
+            0,
+            0.5,
+            Transform::new(Vec3::new(0.0, 1.0, 0.2), Quat::from_rotation_y(0.4), Vec3::ONE),
+            1e-4,
+        );
+        clip.set_bone_key(
+            0,
+            1.0,
+            Transform::new(Vec3::new(0.1, 0.92, 0.4), Quat::from_rotation_y(0.6), Vec3::ONE),
+            1e-4,
+        );
+        let n = make_seamless_loop(&skel, &mut clip, 0.2);
+        assert_eq!(n, 1);
+        let rep = check_loop_continuity(&skel, &clip);
+        assert!(rep.max_pos_diff_m < 1e-4, "pos diff {}", rep.max_pos_diff_m);
+        assert!(rep.max_rot_diff_deg < 0.02, "rot diff {}", rep.max_rot_diff_deg);
+    }
+
+    #[test]
+    fn make_in_place_locks_world_xz_under_rotated_fbx_root() {
+        // Armature rotated -90 deg X so Hips local Y is world +Z and local Z is world +Y
+        let skel = Skeleton {
+            bones: vec![
+                Bone {
+                    name: "Armature".into(),
+                    parent: None,
+                    rest_local: Transform::new(
+                        Vec3::ZERO,
+                        Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                        Vec3::ONE,
+                    ),
+                    inverse_bind: Mat4::IDENTITY,
+                },
+                Bone {
+                    name: "Hips".into(),
+                    parent: Some(0),
+                    rest_local: Transform::new(Vec3::new(0.0, 0.0, 0.9), Quat::IDENTITY, Vec3::ONE),
+                    inverse_bind: Mat4::IDENTITY,
+                },
+            ],
+        };
+        let mut clip = Clip::new_empty("run", 1.0, 30.0);
+        // Move forward in world +Z (local -Y under -90 deg X) and bounce in world +Y (local +Z)
+        clip.set_bone_key(1, 0.0, Transform::new(Vec3::new(0.0, 0.0, 0.9), Quat::IDENTITY, Vec3::ONE), 1e-4);
+        clip.set_bone_key(1, 0.5, Transform::new(Vec3::new(0.2, -1.0, 1.05), Quat::IDENTITY, Vec3::ONE), 1e-4);
+        clip.set_bone_key(1, 1.0, Transform::new(Vec3::new(0.4, -2.0, 0.9), Quat::IDENTITY, Vec3::ONE), 1e-4);
+
+        let locked = make_in_place(&skel, &mut clip, false);
+        assert_eq!(locked, Some(1));
+
+        let mid = sample_pose(&skel, &clip, 0.5);
+        let wm = skel.compute_world_matrices(&mid);
+        let pos = wm[1].transform_point3(Vec3::ZERO);
+        assert!(pos.x.abs() < 1e-3, "expected x~0, got {}", pos.x);
+        assert!(pos.z.abs() < 1e-3, "expected z~0, got {}", pos.z);
+        assert!((pos.y - 1.05).abs() < 0.02, "vertical bounce lost: y={}", pos.y);
     }
 }

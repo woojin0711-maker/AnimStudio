@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::io::LoadError;
 use crate::layer::LayerStack;
+use crate::pose_tools::PoseLibrary;
 
 pub const PROJECT_VERSION: u32 = 1;
 
@@ -13,6 +14,8 @@ pub struct AnimProject {
     pub model_path: String,
     pub active_stack: Option<usize>,
     pub stacks: Vec<LayerStack>,
+    #[serde(default)]
+    pub pose_library: PoseLibrary,
 }
 
 pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError> {
@@ -59,6 +62,7 @@ mod tests {
             model_path: "test_model.fbx".to_string(),
             active_stack: Some(0),
             stacks: vec![stack],
+            pose_library: PoseLibrary::default(),
         };
 
         let tmp = std::env::temp_dir().join("animstudio_test_roundtrip.animproj.json");
@@ -71,5 +75,12 @@ mod tests {
         assert_eq!(loaded.stacks.len(), 1);
         assert_eq!(loaded.stacks[0].layers.len(), 1);
         assert_eq!(loaded.stacks[0].layers[0].name, "arm_fix");
+        assert!(loaded.stacks[0].layers[0].bone_mask.is_empty());
+
+        // Verify backward compatibility with legacy JSON missing pose_library & bone_mask
+        let legacy_json = r#"{"version":1,"model_path":"old.glb","active_stack":0,"stacks":[{"base":{"name":"idle","duration":1.0,"fps":30.0,"tracks":[]},"layers":[{"name":"fix","mode":"Additive","enabled":true,"weight":1.0,"clip":{"name":"layer","duration":1.0,"fps":30.0,"tracks":[]}}],"active_layer":0}]}"#;
+        let legacy: AnimProject = serde_json::from_str(legacy_json).expect("legacy json loads");
+        assert!(legacy.pose_library.poses.is_empty());
+        assert!(legacy.stacks[0].layers[0].bone_mask.is_empty());
     }
 }

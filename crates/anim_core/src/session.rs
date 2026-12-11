@@ -5,20 +5,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cleanup::{
-    check_loop_continuity, fix_rotation_flips, retime_clip_segments, smooth_bone_range,
-    trim_clip, RetimeSegment,
+    check_loop_continuity, fix_rotation_flips, make_in_place, make_seamless_loop,
+    retime_clip_segments, smooth_bone_range, trim_clip, RetimeSegment,
 };
 use crate::clip::Clip;
 use crate::history::EditHistory;
 use crate::ik::{
-    auto_detect_chain, auto_detect_two_bone_chain, solve_fabrik, solve_two_bone_ik,
+    auto_detect_chain, auto_detect_two_bone_chain, classify_bone_part, solve_fabrik,
+    solve_full_body_limb_pull, solve_two_bone_ik, solve_viewport_translate_drag, BodyPartGroup,
+    KinematicMode, PartKinematicConfig,
 };
 use crate::io::{export_fbx, export_glb, load_clips_for_skeleton, load_model, FbxPreset};
 use crate::layer::{LayerMode, LayerStack};
 use crate::mesh::Model;
-use crate::pose_tools::{
-    align_bone_with_parent, apply_world_pin_to_range, mirror_pose, snap_bone_to_floor, PoseLibrary,
+use crate::motion_ops::{
+    auto_map_skeletons, bake_detected_foot_plants, detect_foot_plants, load_and_retarget_clips,
+    retarget_clip, stitch_clips_crossfade, AutoFootLockConfig, CrossfadeConfig, RetargetConfig,
 };
+use crate::physics::{
+    auto_generate_colliders, bake_spring_chains_to_layer, PhysicsRangeConfig, SpringChainConfig,
+};
+use crate::pose_tools::{
+    align_bone_with_parent, apply_world_pin_to_range, mirror_pose, plant_feet_to_floor,
+    PoseLibrary,
+};
+use crate::presets::PresetStore;
 use crate::project::{load_project, save_project, AnimProject, PROJECT_VERSION};
 use crate::skeleton::Transform;
 
@@ -48,6 +59,7 @@ pub struct AnimSession {
     pub active_stack: Option<usize>,
     pub working_pose: Vec<Transform>,
     pub selected_bone: Option<usize>,
+    pub selected_bones: Vec<usize>,
     pub play_time: f64,
     pub ik_limits: bool,
     pub history: EditHistory<LayerStack>,
@@ -64,6 +76,7 @@ impl Default for AnimSession {
             active_stack: None,
             working_pose: Vec::new(),
             selected_bone: None,
+            selected_bones: Vec::new(),
             play_time: 0.0,
             ik_limits: true,
             history: EditHistory::new(64),
@@ -160,6 +173,7 @@ impl AnimSession {
         };
         self.play_time = 0.0;
         self.selected_bone = None;
+        self.selected_bones.clear();
         self.history.clear();
         self.model_path = Some(path.to_path_buf());
         self.project_path = None;
@@ -210,9 +224,11 @@ impl AnimSession {
             });
         self.play_time = 0.0;
         self.selected_bone = None;
+        self.selected_bones.clear();
         self.history.clear();
         self.model_path = Some(mpath);
         self.project_path = Some(path.to_path_buf());
+        self.pose_library = proj.pose_library;
         self.model = Some(model);
         self.sync_working_pose();
         Ok(())
@@ -228,6 +244,7 @@ impl AnimSession {
             model_path: model_path.display().to_string(),
             active_stack: self.active_stack,
             stacks: self.stacks.clone(),
+            pose_library: self.pose_library.clone(),
         })
     }
 
@@ -331,6 +348,7 @@ impl AnimSession {
                     "active_stack": self.active_stack,
                     "play_time": self.play_time,
                     "selected_bone": self.selected_bone,
+                    "selected_bones": self.selected_bones,
                     "clips": clips,
                 }))
             }
@@ -371,9 +389,35 @@ impl AnimSession {
                 Ok(json!({ "time": self.play_time }))
             }
             "select_bone" => {
-                let bi = self.resolve_bone(&params["bone"])?;
-                self.selected_bone = Some(bi);
-                Ok(json!({ "selected_bone": bi }))
+                if let Some(arr) = params["bones"].as_array() {
+                    let mut list = Vec::new();
+                    for v in arr {
+                        let bi = self.resolve_bone(v)?;
+                        if !list.contains(&bi) {
+                            list.push(bi);
+                        }
+                    }
+                    self.selected_bone = list.last().copied();
+                    self.selected_bones = list;
+                    Ok(json!({
+                        "selected_bone": self.selected_bone,
+                        "selected_bones": self.selected_bones,
+                    }))
+                } else {
+                    let bi = self.resolve_bone(&params["bone"])?;
+                    if params["add"].as_bool() == Some(true) {
+                        if !self.selected_bones.contains(&bi) {
+                            self.selected_bones.push(bi);
+                        }
+                    } else {
+                        self.selected_bones = vec![bi];
+                    }
+                    self.selected_bone = Some(bi);
+                    Ok(json!({
+                        "selected_bone": self.selected_bone,
+                        "selected_bones": self.selected_bones,
+                    }))
+                }
             }
             "get_bone_pose" => {
                 let bi = self.resolve_bone(&params["bone"])?;
@@ -483,6 +527,11 @@ impl AnimSession {
                     })
                 });
                 let limits = params["apply_limits"].as_bool().unwrap_or(self.ik_limits);
+                let full_body_pull = params["full_body_pull"].as_bool().unwrap_or(false);
+                let body_pull_strength = params["body_pull_strength"]
+                    .as_f64()
+                    .map(|v| (v as f32).clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
                 self.ensure_active_stack();
                 self.record_history("MCP Solve IK");
                 let skel = self
@@ -491,7 +540,32 @@ impl AnimSession {
                     .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
                     .skeleton
                     .clone();
-                let solved = if let Some((rb, mb, eb)) = auto_detect_two_bone_chain(&skel, bi) {
+                let mut cfg = PartKinematicConfig::default();
+                cfg.set_all(KinematicMode::Ik);
+                cfg.apply_limits = limits;
+                cfg.full_body_pull = full_body_pull;
+                cfg.body_pull_strength = body_pull_strength;
+                let part = classify_bone_part(&skel, bi);
+                let solved = if part == BodyPartGroup::Torso {
+                    let base_world = skel.compute_world_matrices(&self.working_pose);
+                    let cur_pos = base_world
+                        .get(bi)
+                        .map(|m| m.transform_point3(Vec3::ZERO))
+                        .unwrap_or(Vec3::ZERO);
+                    let delta_world = target - cur_pos;
+                    solve_viewport_translate_drag(
+                        &skel,
+                        &self.working_pose,
+                        &base_world,
+                        &[bi],
+                        bi,
+                        delta_world,
+                        &cfg,
+                        None,
+                    )
+                } else if full_body_pull {
+                    solve_full_body_limb_pull(&skel, &self.working_pose, bi, target, pole, &cfg)
+                } else if let Some((rb, mb, eb)) = auto_detect_two_bone_chain(&skel, bi) {
                     solve_two_bone_ik(&skel, &self.working_pose, rb, mb, eb, target, pole, limits)
                 } else {
                     let chain = auto_detect_chain(&skel, bi, 4);
@@ -572,8 +646,21 @@ impl AnimSession {
                 let floor_y = params["floor_y"].as_f64().unwrap_or(0.0) as f32;
                 self.ensure_active_stack();
                 self.record_history("MCP Snap Floor");
-                let skel = self.model.as_ref().unwrap().skeleton.clone();
-                let next = snap_bone_to_floor(&skel, &self.working_pose, bi, floor_y, self.ik_limits);
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let skel = model.skeleton.clone();
+                let hulls = model.compute_bone_local_hulls();
+                let next = plant_feet_to_floor(
+                    &skel,
+                    &self.working_pose,
+                    Some(&hulls),
+                    &[bi],
+                    floor_y,
+                    self.ik_limits,
+                    true,
+                );
                 self.apply_pose_diff_and_key(&next, true);
                 Ok(json!({ "snapped_bone": bi }))
             }
@@ -671,6 +758,38 @@ impl AnimSession {
                     "worst_bone": rep.worst_bone,
                 }))
             }
+            "make_seamless_loop" => {
+                let blend = params["blend_time"].as_f64().unwrap_or(0.15);
+                let skel = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
+                    .skeleton
+                    .clone();
+                self.record_history("MCP Make Seamless Loop");
+                let st = self
+                    .current_stack_mut()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let n = make_seamless_loop(&skel, st.active_clip_mut(), blend);
+                self.sync_working_pose();
+                Ok(json!({ "adjusted_bones": n }))
+            }
+            "make_in_place" => {
+                let lock_y = params["lock_y"].as_bool().unwrap_or(false);
+                let skel = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
+                    .skeleton
+                    .clone();
+                self.record_history("MCP Make In-Place");
+                let st = self
+                    .current_stack_mut()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let locked = make_in_place(&skel, st.active_clip_mut(), lock_y);
+                self.sync_working_pose();
+                Ok(json!({ "locked_bone": locked }))
+            }
             "undo" => {
                 let label = self.undo().ok_or_else(|| "실행 취소할 내역이 없습니다.".to_string())?;
                 Ok(json!({ "undone": label }))
@@ -704,6 +823,295 @@ impl AnimSession {
                 };
                 export_fbx(Path::new(p), model, &self.stacks, preset).map_err(|e| e.to_string())?;
                 Ok(json!({ "exported": p, "preset": format!("{preset:?}") }))
+            }
+            "list_presets" => {
+                let mut store = PresetStore::new(PresetStore::default_root_dir());
+                store.refresh_index()?;
+                let meshes: Vec<Value> = store
+                    .meshes
+                    .iter()
+                    .map(|m| {
+                        json!({
+                            "id": m.id,
+                            "name": m.name,
+                            "vertex_count": m.vertex_count,
+                            "triangle_count": m.triangle_count,
+                            "bone_count": m.bone_count,
+                            "has_thumbnail_png": m.has_thumbnail_png,
+                        })
+                    })
+                    .collect();
+                let anims: Vec<Value> = store
+                    .anims
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "id": a.id,
+                            "name": a.name,
+                            "duration": a.duration,
+                            "fps": a.fps,
+                            "bone_count": a.bone_count,
+                            "track_count": a.track_count,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "meshes": meshes, "anims": anims }))
+            }
+            "save_mesh_preset" => {
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let name = params["name"].as_str().unwrap_or(&model.name);
+                let mut store = PresetStore::new(PresetStore::default_root_dir());
+                let summary = store.save_mesh_preset(name, model, None)?;
+                Ok(json!({
+                    "id": summary.id,
+                    "name": summary.name,
+                    "vertex_count": summary.vertex_count,
+                    "triangle_count": summary.triangle_count,
+                    "bone_count": summary.bone_count,
+                }))
+            }
+            "save_anim_preset" => {
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let mut tmp = self
+                    .current_stack()
+                    .cloned()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                tmp.bake_to_base(&model.skeleton);
+                let name = params["name"].as_str().unwrap_or(&tmp.base.name);
+                let mut store = PresetStore::new(PresetStore::default_root_dir());
+                let summary = store.save_anim_preset(name, &model.skeleton, &tmp.base)?;
+                Ok(json!({
+                    "id": summary.id,
+                    "name": summary.name,
+                    "duration": summary.duration,
+                    "fps": summary.fps,
+                    "bone_count": summary.bone_count,
+                }))
+            }
+            "apply_anim_preset" => {
+                let id = params["id"]
+                    .as_str()
+                    .ok_or_else(|| "id 파라미터가 필요합니다.".to_string())?;
+                let skel = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
+                    .skeleton
+                    .clone();
+                let store = PresetStore::new(PresetStore::default_root_dir());
+                let payload = store.load_anim_preset(id)?;
+                let same_skel = payload.source_skeleton.bones.len() == skel.bones.len()
+                    && payload
+                        .source_skeleton
+                        .bones
+                        .iter()
+                        .zip(skel.bones.iter())
+                        .all(|(a, b)| a.name == b.name);
+                let clip = if same_skel {
+                    payload.clip
+                } else {
+                    let mapping = auto_map_skeletons(&payload.source_skeleton, &skel);
+                    if mapping.is_empty() {
+                        return Err("프리셋 스켈레톤과 현재 캐릭터 스켈레톤이 호환되지 않습니다.".to_string());
+                    }
+                    retarget_clip(
+                        &payload.source_skeleton,
+                        &payload.clip,
+                        &skel,
+                        &mapping,
+                        &RetargetConfig::default(),
+                    )
+                };
+
+                let stitch = params["stitch"].as_bool().unwrap_or(false)
+                    || params["stitch_at_time"].is_number();
+                if stitch && self.current_stack().is_some() {
+                    self.record_history("MCP Stitch Anim Preset");
+                    let mut cur = self.current_stack().unwrap().clone();
+                    cur.bake_to_base(&skel);
+                    let cfg = CrossfadeConfig {
+                        crossfade_sec: params["crossfade_sec"].as_f64().unwrap_or(0.20),
+                        align_root_xz: params["align_root_xz"].as_bool().unwrap_or(true),
+                        align_root_yaw: params["align_root_yaw"].as_bool().unwrap_or(true),
+                    };
+                    let stitched = stitch_clips_crossfade(&skel, &cur.base, &clip, &cfg);
+                    let dur = stitched.duration;
+                    if let Some(st) = self.current_stack_mut() {
+                        *st = LayerStack::from_base(stitched);
+                    }
+                    self.sync_working_pose();
+                    Ok(json!({ "applied": id, "stitched": true, "duration": dur, "retargeted": !same_skel }))
+                } else {
+                    let dur = clip.duration;
+                    self.stacks.push(LayerStack::from_base(clip));
+                    self.active_stack = Some(self.stacks.len() - 1);
+                    self.play_time = 0.0;
+                    self.history.clear();
+                    self.sync_working_pose();
+                    Ok(json!({ "applied": id, "stitched": false, "clip_index": self.active_stack, "duration": dur, "retargeted": !same_skel }))
+                }
+            }
+            "auto_foot_lock" => {
+                let skel = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
+                    .skeleton
+                    .clone();
+                let cfg = AutoFootLockConfig {
+                    floor_y: params["floor_y"].as_f64().unwrap_or(0.0) as f32,
+                    height_threshold: params["height_threshold"].as_f64().unwrap_or(0.06) as f32,
+                    speed_threshold: params["speed_threshold"].as_f64().unwrap_or(0.18) as f32,
+                    min_duration: params["min_duration"].as_f64().unwrap_or(0.08),
+                    blend_time: params["blend_time"].as_f64().unwrap_or(0.05),
+                };
+                let plants = {
+                    let st = self
+                        .current_stack()
+                        .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                    detect_foot_plants(&skel, st, &cfg)
+                };
+                let plant_count = plants.len();
+                if plant_count == 0 {
+                    return Ok(json!({ "detected_plants": 0, "keyed_frames": 0 }));
+                }
+                self.record_history("MCP Auto Foot-Lock");
+                let lim = self.ik_limits;
+                let st = self.current_stack_mut().unwrap();
+                let keyed = bake_detected_foot_plants(&skel, st, &plants, cfg.blend_time, lim)?;
+                self.sync_working_pose();
+                Ok(json!({ "detected_plants": plant_count, "keyed_frames": keyed }))
+            }
+            "retarget_anim" => {
+                let p = params["path"]
+                    .as_str()
+                    .ok_or_else(|| "path 파라미터가 필요합니다.".to_string())?;
+                let skel = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
+                    .skeleton
+                    .clone();
+                let cfg = RetargetConfig {
+                    scale_root_translation: params["scale_root_translation"].as_bool().unwrap_or(true),
+                    preserve_target_bone_lengths: params["preserve_target_bone_lengths"]
+                        .as_bool()
+                        .unwrap_or(true),
+                    root_scale_override: params["root_scale_override"].as_f64().map(|v| v as f32),
+                };
+                let (clips, mapping) = load_and_retarget_clips(Path::new(p), &skel, &cfg)?;
+                let first_new = self.stacks.len();
+                let count = clips.len();
+                self.stacks.extend(clips.into_iter().map(LayerStack::from_base));
+                self.active_stack = Some(first_new);
+                self.play_time = 0.0;
+                self.history.clear();
+                self.sync_working_pose();
+                Ok(json!({
+                    "loaded_clips": count,
+                    "mapped_bones": mapping.len(),
+                    "active_stack": self.active_stack,
+                }))
+            }
+            "stitch_clips" => {
+                let skel = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
+                    .skeleton
+                    .clone();
+                let a = params["clip_a"]
+                    .as_u64()
+                    .ok_or_else(|| "clip_a 인덱스가 필요합니다.".to_string())? as usize;
+                let b = params["clip_b"]
+                    .as_u64()
+                    .ok_or_else(|| "clip_b 인덱스가 필요합니다.".to_string())? as usize;
+                let mut stack_a = self
+                    .stacks
+                    .get(a)
+                    .cloned()
+                    .ok_or_else(|| format!("clip_a 인덱스 범위 초과: {a}"))?;
+                let mut stack_b = self
+                    .stacks
+                    .get(b)
+                    .cloned()
+                    .ok_or_else(|| format!("clip_b 인덱스 범위 초과: {b}"))?;
+                stack_a.bake_to_base(&skel);
+                stack_b.bake_to_base(&skel);
+                let cfg = CrossfadeConfig {
+                    crossfade_sec: params["crossfade_sec"].as_f64().unwrap_or(0.20),
+                    align_root_xz: params["align_root_xz"].as_bool().unwrap_or(true),
+                    align_root_yaw: params["align_root_yaw"].as_bool().unwrap_or(true),
+                };
+                let stitched = stitch_clips_crossfade(&skel, &stack_a.base, &stack_b.base, &cfg);
+                let dur = stitched.duration;
+                self.stacks.push(LayerStack::from_base(stitched));
+                self.active_stack = Some(self.stacks.len() - 1);
+                self.play_time = 0.0;
+                self.history.clear();
+                self.sync_working_pose();
+                Ok(json!({ "clip_index": self.active_stack, "duration": dur }))
+            }
+            "bake_spring_physics" => {
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let skel = model.skeleton.clone();
+                let hulls = model.compute_bone_local_hulls();
+                let colliders = auto_generate_colliders(&skel, &hulls);
+                let bones: Vec<usize> = if let Some(arr) = params["bones"].as_array() {
+                    let mut list = Vec::new();
+                    for v in arr {
+                        let bi = self.resolve_bone(v)?;
+                        if !list.contains(&bi) {
+                            list.push(bi);
+                        }
+                    }
+                    list
+                } else if !self.selected_bones.is_empty() {
+                    self.selected_bones.clone()
+                } else if let Some(bi) = self.selected_bone {
+                    vec![bi]
+                } else {
+                    return Err("bones 파라미터 또는 선택된 본이 필요합니다.".to_string());
+                };
+                let mut cfg = SpringChainConfig::default();
+                if let Some(v) = params["stiffness"].as_f64() {
+                    cfg.stiffness = v as f32;
+                }
+                if let Some(v) = params["damping"].as_f64() {
+                    cfg.damping = v as f32;
+                }
+                if let Some(v) = params["gravity_y"].as_f64() {
+                    cfg.gravity_y = v as f32;
+                }
+                if let Some(v) = params["wind_strength"].as_f64() {
+                    cfg.wind_strength = v as f32;
+                }
+                let use_subrange = params["start_time"].is_number() || params["end_time"].is_number();
+                let range = PhysicsRangeConfig {
+                    use_subrange,
+                    start_time: params["start_time"].as_f64().unwrap_or(0.0),
+                    end_time: params["end_time"]
+                        .as_f64()
+                        .unwrap_or_else(|| self.current_stack().map(|s| s.duration()).unwrap_or(1.0)),
+                    blend_sec: params["blend_sec"].as_f64().unwrap_or(0.08),
+                };
+                self.record_history("MCP Bake Spring Physics");
+                let st = self
+                    .current_stack_mut()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let (layer_idx, frames) =
+                    bake_spring_chains_to_layer(&skel, st, &bones, &cfg, &colliders, &range)?;
+                self.sync_working_pose();
+                Ok(json!({ "layer_index": layer_idx, "keyed_frames": frames }))
             }
             _ => Err(format!("알 수 없는 RPC 메서드입니다: {method}")),
         }

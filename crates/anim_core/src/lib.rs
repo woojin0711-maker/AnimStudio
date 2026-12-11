@@ -7,15 +7,20 @@ pub mod ik;
 pub mod io;
 pub mod layer;
 pub mod mesh;
+pub mod motion_ops;
+pub mod physics;
 pub mod pose_tools;
+pub mod presets;
 pub mod project;
 pub mod session;
 pub mod skeleton;
 
-pub use camera::{pick_bone_2d, project_point, screen_ray, OrbitCamera};
+pub use camera::{
+    pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, CameraNavMode, OrbitCamera,
+};
 pub use cleanup::{
-    check_loop_continuity, fix_rotation_flips, retime_clip_segments, smooth_bone_range,
-    trim_clip, LoopReport, RetimeSegment,
+    check_loop_continuity, fix_rotation_flips, make_in_place, make_seamless_loop,
+    retime_clip_segments, smooth_bone_range, trim_clip, LoopReport, RetimeSegment,
 };
 pub use clip::{sample_pose, sample_quat, sample_vec3, slerp_shortest, Clip, Track};
 pub use curve::{
@@ -23,15 +28,38 @@ pub use curve::{
 };
 pub use history::EditHistory;
 pub use ik::{
-    auto_detect_chain, auto_detect_two_bone_chain, clamp_local_rotation, infer_joint_limit,
-    solve_fabrik, solve_two_bone_ik, JointLimit,
+    apply_pinned_limbs_ik, auto_detect_chain, auto_detect_two_bone_chain, clamp_local_rotation,
+    classify_bone_part, detect_humanoid_chains, infer_joint_limit, solve_fabrik,
+    solve_fk_drag_swing, solve_full_body_limb_pull, solve_two_bone_ik,
+    solve_viewport_translate_drag, BodyPartGroup, HumanoidRigChains, JointLimit, KinematicMode,
+    LimbChain, PartKinematicConfig,
 };
 pub use io::{export_fbx, export_glb, load_clips_for_skeleton, load_model, FbxPreset, LoadError};
 pub use layer::{AnimLayer, LayerMode, LayerStack};
 pub use mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
+pub use motion_ops::{
+    attach_model_as_prop, auto_map_skeletons, bake_detected_foot_plants, bake_two_hand_grip_lock,
+    compute_prop_world_matrix, create_builtin_weapon_prop, detect_foot_plants, find_hand_pair,
+    load_and_retarget_clips, retarget_clip, stitch_clips_crossfade, AttachedProp,
+    AutoFootLockConfig, BoneMapEntry, BuiltinPropKind, CrossfadeConfig, DetectedFootPlant,
+    RetargetConfig,
+};
+pub use physics::{
+    auto_generate_colliders, bake_ballistic_impact_to_layer, bake_partial_ragdoll_to_layer,
+    bake_self_collision_to_layer, bake_spring_chains_to_layer, bake_weapon_inertia_to_layer,
+    resolve_self_collision_pose, BallisticConfig, BodyCollider, PhysicsRangeConfig,
+    PhysicsToolMode, RagdollConfig, SelfCollisionConfig, SpringChainConfig, SpringLiveState,
+    WeaponInertiaConfig,
+};
 pub use pose_tools::{
-    align_bone_with_parent, apply_world_pin_to_range, compute_com_and_support, find_mirror_bone,
-    mirror_pose, snap_bone_to_floor, tween_pose, ComInfo, PoseAsset, PoseLibrary,
+    align_bone_with_parent, apply_world_pin_to_range, bake_floor_collision_to_stack,
+    collect_subtree_bones, compute_com_and_support, drop_body_to_floor, enforce_floor_collision,
+    filter_leaf_selected_bones, filter_top_selected_bones, find_mirror_bone,
+    find_pelvis_or_root_bone, mirror_pose, paste_copied_pose, plant_feet_to_floor,
+    plant_foot_to_floor, snap_bone_to_floor, tween_pose, ComInfo, PoseAsset, PoseLibrary,
+};
+pub use presets::{
+    AnimPresetPayload, AnimPresetSummary, MeshPresetSummary, PresetKind, PresetStore,
 };
 pub use project::{load_project, save_project, AnimProject, PROJECT_VERSION};
 pub use session::{AnimSession, RpcRequest, RpcResponse};
