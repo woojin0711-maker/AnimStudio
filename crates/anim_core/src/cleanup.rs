@@ -1,6 +1,6 @@
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
-use crate::clip::{sample_pose, sample_quat, sample_vec3, Clip, Track};
+use crate::clip::{sample_pose, sample_quat, sample_vec3, slerp_shortest, Clip, Track};
 use crate::skeleton::Skeleton;
 
 #[derive(Debug, Clone, Copy)]
@@ -423,6 +423,142 @@ pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool) -> Opti
     Some(hip_idx)
 }
 
+/// Deletes keys that straight-line interpolation between the remaining keys already reproduces.
+/// `pos_tol` is in scene units (used for translation and scale), `rot_tol_deg` in degrees.
+/// Empty `bones` means every track. Returns `(keys_before, keys_after)`.
+pub fn reduce_keys(clip: &mut Clip, bones: &[usize], pos_tol: f32, rot_tol_deg: f32) -> (usize, usize) {
+    let rot_tol = rot_tol_deg.to_radians();
+    let (mut before, mut after) = (0, 0);
+    for track in &mut clip.tracks {
+        if !bones.is_empty() && !bones.contains(&track.bone_index) {
+            continue;
+        }
+        before += track.translations.len() + track.rotations.len() + track.scales.len();
+        reduce_channel(&mut track.translations, |a, b, t| a.lerp(b, t), |a, b| a.distance(b), pos_tol);
+        reduce_channel(&mut track.rotations, slerp_shortest, |a, b| a.angle_between(b), rot_tol);
+        reduce_channel(&mut track.scales, |a, b, t| a.lerp(b, t), |a, b| a.distance(b), pos_tol);
+        after += track.translations.len() + track.rotations.len() + track.scales.len();
+    }
+    (before, after)
+}
+
+/// Douglas-Peucker on one channel: keeps the endpoints, then splits at the worst key until every
+/// dropped key is within `tol` of the line between its kept neighbours.
+fn reduce_channel<T: Copy>(
+    keys: &mut Vec<(f64, T)>,
+    interp: impl Fn(T, T, f32) -> T,
+    err: impl Fn(T, T) -> f32,
+    tol: f32,
+) {
+    let n = keys.len();
+    if n <= 2 {
+        return;
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut spans = vec![(0, n - 1)];
+    while let Some((lo, hi)) = spans.pop() {
+        if hi <= lo + 1 {
+            continue;
+        }
+        let (t0, v0) = keys[lo];
+        let (t1, v1) = keys[hi];
+        let span = t1 - t0;
+        let (mut worst_i, mut worst_e) = (lo, -1.0_f32);
+        for (i, &(t, v)) in keys.iter().enumerate().take(hi).skip(lo + 1) {
+            let a = if span > 1e-9 { ((t - t0) / span) as f32 } else { 0.0 };
+            let e = err(interp(v0, v1, a), v);
+            if e > worst_e {
+                worst_i = i;
+                worst_e = e;
+            }
+        }
+        if worst_e > tol {
+            keep[worst_i] = true;
+            spans.push((lo, worst_i));
+            spans.push((worst_i, hi));
+        }
+    }
+    let mut i = 0;
+    keys.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
+}
+
+/// Moves the hips' horizontal (X/Z) travel onto the top-level root bone while keeping every bone's
+/// world pose unchanged, so engines (e.g. Unreal "Enable Root Motion") can move the character
+/// from the root. Needs a root bone above the hips. Returns `(root, hips)`.
+pub fn extract_root_motion(skeleton: &Skeleton, clip: &mut Clip) -> Result<(usize, usize), String> {
+    let hip = crate::pose_tools::find_pelvis_or_root_bone(skeleton)
+        .ok_or_else(|| "골반 본을 찾지 못했습니다.".to_string())?;
+    let mut root = hip;
+    while let Some(p) = skeleton.bones[root].parent {
+        root = p;
+    }
+    if root == hip {
+        return Err(format!(
+            "'{}' 위에 루트 본이 없습니다. 골반의 부모로 루트 본이 있는 스켈레톤이 필요합니다.",
+            skeleton.bones[hip].name
+        ));
+    }
+
+    let fps = clip.fps.max(1.0) as f64;
+    let dur = clip.duration.max(0.0);
+    let steps = ((dur * fps).round() as usize).max(1);
+    let times: Vec<f64> = (0..=steps)
+        .map(|i| if i == steps { dur } else { i as f64 / fps })
+        .collect();
+
+    // World poses before the change; the result must reproduce them.
+    let orig_world: Vec<Vec<Mat4>> = times
+        .iter()
+        .map(|&t| skeleton.compute_world_matrices(&sample_pose(skeleton, clip, t)))
+        .collect();
+    let hip0 = orig_world[0][hip].transform_point3(Vec3::ZERO);
+
+    // Pass 1: the root (no parent, so local == world translation) takes the hips' travel since frame 0.
+    let root_keys: Vec<(f64, Vec3)> = times
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            let hip_w = orig_world[i][hip].transform_point3(Vec3::ZERO);
+            let delta = Vec3::new(hip_w.x - hip0.x, 0.0, hip_w.z - hip0.z);
+            (t, orig_world[i][root].transform_point3(Vec3::ZERO) + delta)
+        })
+        .collect();
+    set_translation_keys(clip, root, root_keys);
+
+    // Pass 2: every direct child of the root moves back by the same amount, so nothing moves in world.
+    let children: Vec<usize> = (0..skeleton.bones.len())
+        .filter(|&b| skeleton.bones[b].parent == Some(root))
+        .collect();
+    let mut child_keys: Vec<Vec<(f64, Vec3)>> = vec![Vec::with_capacity(times.len()); children.len()];
+    for (i, &t) in times.iter().enumerate() {
+        let root_w = skeleton.compute_world_matrices(&sample_pose(skeleton, clip, t))[root];
+        let inv_root = root_w.inverse();
+        for (ci, &c) in children.iter().enumerate() {
+            let want_w = orig_world[i][c].transform_point3(Vec3::ZERO);
+            child_keys[ci].push((t, inv_root.transform_point3(want_w)));
+        }
+    }
+    for (c, keys) in children.into_iter().zip(child_keys) {
+        set_translation_keys(clip, c, keys);
+    }
+    Ok((root, hip))
+}
+
+fn set_translation_keys(clip: &mut Clip, bone: usize, keys: Vec<(f64, Vec3)>) {
+    if let Some(tr) = clip.tracks.iter_mut().find(|t| t.bone_index == bone) {
+        tr.translations = keys;
+    } else {
+        let mut tr = Track::new(bone);
+        tr.translations = keys;
+        clip.tracks.push(tr);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +734,75 @@ mod tests {
         assert!(pos.x.abs() < 1e-3, "expected x~0, got {}", pos.x);
         assert!(pos.z.abs() < 1e-3, "expected z~0, got {}", pos.z);
         assert!((pos.y - 1.05).abs() < 0.02, "vertical bounce lost: y={}", pos.y);
+    }
+
+    #[test]
+    fn reduce_keys_collapses_linear_and_keeps_curves_within_tolerance() {
+        let mut clip = Clip::new_empty("dense", 1.0, 30.0);
+        let mut tr = Track::new(0);
+        for i in 0..=30 {
+            let t = i as f64 / 30.0;
+            tr.translations.push((t, Vec3::new(t as f32 * 2.0, 0.0, 0.0)));
+            tr.rotations.push((t, Quat::from_rotation_z((t as f32 * 6.0).sin())));
+        }
+        clip.tracks.push(tr);
+        let original = clip.clone();
+
+        let (before, after) = reduce_keys(&mut clip, &[], 0.001, 0.5);
+        assert_eq!(before, 62);
+        assert_eq!(clip.tracks[0].translations.len(), 2, "straight line needs only its ends");
+        let rot_keys = clip.tracks[0].rotations.len();
+        assert!(rot_keys > 2 && rot_keys < 31, "curve should keep some keys, kept {rot_keys}");
+        assert_eq!(after, 2 + rot_keys);
+
+        for i in 0..=300 {
+            let t = i as f64 / 300.0;
+            let a = sample_quat(&original.tracks[0].rotations, t).unwrap();
+            let b = sample_quat(&clip.tracks[0].rotations, t).unwrap();
+            assert!(a.angle_between(b).to_degrees() < 0.5 + 1e-3, "t={t} drifted");
+            let pa = sample_vec3(&original.tracks[0].translations, t).unwrap();
+            let pb = sample_vec3(&clip.tracks[0].translations, t).unwrap();
+            assert!(pa.distance(pb) < 0.001 + 1e-5);
+        }
+    }
+
+    #[test]
+    fn extract_root_motion_moves_travel_to_root_and_keeps_world_pose() {
+        let bone = |name: &str, parent: Option<usize>, at: Vec3| Bone {
+            name: name.into(),
+            parent,
+            rest_local: Transform::new(at, Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let skel = Skeleton {
+            bones: vec![
+                bone("root", None, Vec3::ZERO),
+                bone("pelvis", Some(0), Vec3::new(0.0, 1.0, 0.0)),
+                bone("ik_foot_root", Some(0), Vec3::new(0.2, 0.0, 0.0)),
+            ],
+        };
+        let mut clip = Clip::new_empty("walk", 1.0, 30.0);
+        clip.set_bone_key_channels(1, 0.0, Some(Vec3::new(0.0, 1.0, 0.0)), None, None, 1e-5);
+        clip.set_bone_key_channels(1, 1.0, Some(Vec3::new(2.0, 1.1, 0.5)), None, None, 1e-5);
+        let world_at = |c: &Clip, t: f64| skel.compute_world_matrices(&sample_pose(&skel, c, t));
+        let before: Vec<_> = [0.0, 0.5, 1.0].iter().map(|&t| world_at(&clip, t)).collect();
+
+        assert_eq!(extract_root_motion(&skel, &mut clip), Ok((0, 1)));
+
+        let root_end = world_at(&clip, 1.0)[0].transform_point3(Vec3::ZERO);
+        assert!(root_end.distance(Vec3::new(2.0, 0.0, 0.5)) < 1e-4, "root got {root_end}");
+        for (k, &t) in [0.0, 0.5, 1.0].iter().enumerate() {
+            let after = world_at(&clip, t);
+            for b in 1..3 {
+                let p0 = before[k][b].transform_point3(Vec3::ZERO);
+                let p1 = after[b].transform_point3(Vec3::ZERO);
+                assert!(p0.distance(p1) < 1e-4, "bone {b} moved at t={t}: {p0} -> {p1}");
+            }
+        }
+
+        let no_root = Skeleton {
+            bones: vec![bone("Hips", None, Vec3::ZERO)],
+        };
+        assert!(extract_root_motion(&no_root, &mut Clip::new_empty("x", 1.0, 30.0)).is_err());
     }
 }

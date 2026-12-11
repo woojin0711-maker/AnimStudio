@@ -5,6 +5,7 @@ mod preset_drawer;
 mod production_ui;
 mod renderer;
 mod rpc;
+mod updater;
 
 use std::path::PathBuf;
 
@@ -212,6 +213,7 @@ fn main() {
         return;
     }
 
+    updater::cleanup_old();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AnimStudio")

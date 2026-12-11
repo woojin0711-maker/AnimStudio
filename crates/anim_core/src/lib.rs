@@ -19,8 +19,9 @@ pub use camera::{
     pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, CameraNavMode, OrbitCamera,
 };
 pub use cleanup::{
-    check_loop_continuity, fix_rotation_flips, make_in_place, make_seamless_loop,
-    retime_clip_segments, smooth_bone_range, trim_clip, LoopReport, RetimeSegment,
+    check_loop_continuity, extract_root_motion, fix_rotation_flips, make_in_place,
+    make_seamless_loop, reduce_keys, retime_clip_segments, smooth_bone_range, trim_clip,
+    LoopReport, RetimeSegment,
 };
 pub use clip::{sample_pose, sample_quat, sample_vec3, slerp_shortest, Clip, Track};
 pub use curve::{
@@ -35,14 +36,14 @@ pub use ik::{
     LimbChain, PartKinematicConfig,
 };
 pub use io::{export_fbx, export_glb, load_clips_for_skeleton, load_model, FbxPreset, LoadError};
-pub use layer::{AnimLayer, LayerMode, LayerStack};
+pub use layer::{AnimLayer, LayerMode, LayerStack, Marker};
 pub use mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
 pub use motion_ops::{
     attach_model_as_prop, auto_map_skeletons, bake_detected_foot_plants, bake_two_hand_grip_lock,
     compute_prop_world_matrix, create_builtin_weapon_prop, detect_foot_plants, find_hand_pair,
     load_and_retarget_clips, retarget_clip, stitch_clips_crossfade, AttachedProp,
     AutoFootLockConfig, BoneMapEntry, BuiltinPropKind, CrossfadeConfig, DetectedFootPlant,
-    RetargetConfig,
+    PropSource, RetargetConfig,
 };
 pub use physics::{
     auto_generate_colliders, bake_ballistic_impact_to_layer, bake_partial_ragdoll_to_layer,
@@ -61,6 +62,6 @@ pub use pose_tools::{
 pub use presets::{
     AnimPresetPayload, AnimPresetSummary, MeshPresetSummary, PresetKind, PresetStore,
 };
-pub use project::{load_project, save_project, AnimProject, PROJECT_VERSION};
+pub use project::{load_project, save_project, AnimProject, SavedProp, PROJECT_VERSION};
 pub use session::{AnimSession, RpcRequest, RpcResponse};
 pub use skeleton::{Bone, Skeleton, Transform};

@@ -23,11 +23,20 @@ pub struct AnimLayer {
     pub bone_mask: Vec<usize>,
 }
 
+/// A named point in time on the timeline ("foot down", "hit"), kept sorted by time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Marker {
+    pub time: f64,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerStack {
     pub base: Clip,
     pub layers: Vec<AnimLayer>,
     pub active_layer: Option<usize>,
+    #[serde(default)]
+    pub markers: Vec<Marker>,
 }
 
 impl LayerStack {
@@ -36,7 +45,21 @@ impl LayerStack {
             base,
             layers: Vec::new(),
             active_layer: None,
+            markers: Vec::new(),
         }
+    }
+
+    /// Inserts a marker keeping time order and returns its index.
+    pub fn add_marker(&mut self, time: f64, name: impl Into<String>) -> usize {
+        let pos = self.markers.partition_point(|m| m.time <= time);
+        self.markers.insert(
+            pos,
+            Marker {
+                time: time.max(0.0),
+                name: name.into(),
+            },
+        );
+        pos
     }
 
     pub fn duration(&self) -> f64 {

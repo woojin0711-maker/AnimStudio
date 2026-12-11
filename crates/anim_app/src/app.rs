@@ -1,6 +1,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use anim_core::{
     align_bone_with_parent, apply_euler_curves_to_track, apply_pinned_limbs_ik,
@@ -11,16 +12,17 @@ use anim_core::{
     classify_bone_part, collect_subtree_bones, compute_com_and_support, compute_prop_world_matrix,
     create_builtin_weapon_prop, detect_foot_plants, detect_humanoid_chains, drop_body_to_floor,
     enforce_floor_collision, eval_curve, export_fbx, export_glb, extract_euler_curves,
-    filter_leaf_selected_bones, find_hand_pair, find_mirror_bone, find_pelvis_or_root_bone,
-    fix_rotation_flips, load_and_retarget_clips, load_clips_for_skeleton, load_model,
-    load_project, make_in_place, make_seamless_loop, mirror_pose, paste_copied_pose, pick_bone_2d,
-    pick_bones_in_rect_2d, plant_feet_to_floor, project_point, resolve_self_collision_pose,
-    retarget_clip, retime_clip_segments, save_project, smooth_bone_range,
-    solve_viewport_translate_drag, stitch_clips_crossfade, trim_clip, tween_pose, AnimProject,
-    AnimSession, AttachedProp, BodyCollider, BodyPartGroup, CameraNavMode, Clip, CurveKey,
-    EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack, Model, OrbitCamera,
-    PartKinematicConfig, PhysicsToolMode, PoseLibrary, RetargetConfig, RetimeSegment, RpcResponse,
-    TangentMode, Transform, PROJECT_VERSION,
+    extract_root_motion, filter_leaf_selected_bones, find_hand_pair, find_mirror_bone,
+    find_pelvis_or_root_bone, fix_rotation_flips, load_and_retarget_clips,
+    load_clips_for_skeleton, load_model, load_project, make_in_place, make_seamless_loop,
+    mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
+    project_point, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_clip_segments,
+    save_project, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
+    trim_clip, tween_pose, AnimProject, AnimSession, AttachedProp, BodyCollider, BodyPartGroup,
+    CameraNavMode, Clip, CurveKey, EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack,
+    Model, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
+    RetargetConfig, RetimeSegment, RpcResponse, SavedProp, TangentMode, Transform,
+    PROJECT_VERSION,
 };
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -39,6 +41,7 @@ use crate::preset_drawer::{PresetDrawerAction, PresetDrawerState};
 use crate::production_ui::{draw_production_panel, ProductionUiAction, ProductionUiState};
 use crate::renderer::{RenderOptions, ViewportRenderer};
 use crate::rpc::RpcBridge;
+use crate::updater;
 
 const KEY_EPS: f64 = 1e-3;
 
@@ -137,6 +140,13 @@ impl Default for UiPrefs {
             ghost_settings: GhostSettings::default(),
         }
     }
+}
+
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+// shortcut: one file for all running instances, so two open windows overwrite each other's autosave.
+fn autosave_path() -> PathBuf {
+    ui_prefs_path().with_file_name("autosave.animproj.json")
 }
 
 fn ui_prefs_path() -> PathBuf {
@@ -309,6 +319,22 @@ pub struct AnimApp {
     last_timeline_rect: Option<egui::Rect>,
     last_timeline_hover_time: Option<f64>,
     last_live_physics_time: f64,
+
+    /// Hash of the content at the last save/load; `None` means unsaved (e.g. after recovery).
+    saved_hash: Option<u64>,
+    checked_rev: u64,
+    last_autosave: Instant,
+    recovery_prompt: bool,
+
+    reduce_pos_tol: f32,
+    reduce_rot_tol_deg: f32,
+
+    update_check: Option<Receiver<Result<Option<updater::Release>, String>>>,
+    update_available: Option<updater::Release>,
+    show_update_window: bool,
+    update_install: Option<Receiver<Result<(), String>>>,
+    update_error: Option<String>,
+    restart_after_exit: bool,
 }
 
 impl AnimApp {
@@ -430,6 +456,18 @@ impl AnimApp {
             last_timeline_rect: None,
             last_timeline_hover_time: None,
             last_live_physics_time: 0.0,
+            saved_hash: None,
+            checked_rev: 0,
+            last_autosave: Instant::now(),
+            recovery_prompt: autosave_path().exists(),
+            reduce_pos_tol: 0.001,
+            reduce_rot_tol_deg: 0.25,
+            update_check: Some(updater::spawn_check(cc.egui_ctx.clone())),
+            update_available: None,
+            show_update_window: false,
+            update_install: None,
+            update_error: None,
+            restart_after_exit: false,
         };
 
         if let Some(proj) = initial_project {
@@ -483,6 +521,7 @@ impl AnimApp {
                     self.production_ui.two_hand_end = dur;
                 }
                 self.sync_working_pose();
+                self.mark_saved();
             }
             Err(e) => {
                 self.status_msg = format!("모델 로드 실패: {e}");
@@ -559,8 +598,14 @@ impl AnimApp {
                             self.production_ui.two_hand_start = 0.0;
                             self.production_ui.two_hand_end = dur;
                         }
+                        let prop_warning =
+                            self.restore_prop_and_colliders(proj.colliders, proj.prop, render_state);
                         self.sync_working_pose();
+                        self.mark_saved();
                         self.status_msg = format!("프로젝트 로드 완료: {}", path.display());
+                        if let Some(w) = prop_warning {
+                            self.status_msg = format!("{} (주의: {w})", self.status_msg);
+                        }
                     }
                     Err(e) => {
                         self.status_msg = format!("프로젝트 내 모델 로드 실패: {e}");
@@ -581,21 +626,82 @@ impl AnimApp {
         });
     }
 
-    fn save_project_to_path(&mut self, save_path: &Path) {
-        let Some(model_path) = &self.model_path else {
-            self.status_msg = "저장할 모델이 없습니다.".to_string();
-            return;
-        };
-        let proj = AnimProject {
+    fn saved_prop(&self) -> Option<SavedProp> {
+        self.attached_prop.as_ref().map(|p| SavedProp {
+            source: p.source.clone(),
+            socket_bone: p.socket_bone,
+            local_offset: p.local_offset,
+            grip_local_pos: p.grip_local_pos,
+            visible: p.visible,
+        })
+    }
+
+    fn build_project(&self) -> Option<AnimProject> {
+        let model_path = self.model_path.as_ref()?;
+        Some(AnimProject {
             version: PROJECT_VERSION,
             model_path: model_path.display().to_string(),
             active_stack: self.active_stack,
             stacks: self.stacks.clone(),
             pose_library: self.pose_library.clone(),
+            colliders: Some(self.physics_ui.colliders.clone()),
+            prop: self.saved_prop(),
+            source_project: None,
+        })
+    }
+
+    /// Rebuilds the saved prop from where it came from; returns a warning if that failed.
+    fn restore_prop_and_colliders(
+        &mut self,
+        colliders: Option<Vec<BodyCollider>>,
+        saved: Option<SavedProp>,
+        rs: &egui_wgpu::RenderState,
+    ) -> Option<String> {
+        if let Some(cols) = colliders {
+            self.physics_ui.colliders = cols;
+        }
+        self.attached_prop = None;
+        self.render_opts.prop_world_matrix = None;
+        self.renderer.upload_prop(&rs.device, &rs.queue, None);
+        let sp = saved?;
+        let as_prop = |m: Model| attach_model_as_prop(m, sp.source.clone(), sp.socket_bone);
+        let rebuilt: Result<AttachedProp, String> = match &sp.source {
+            PropSource::Builtin(kind) => Ok(create_builtin_weapon_prop(*kind, sp.socket_bone)),
+            PropSource::File(path) => load_model(Path::new(path))
+                .map(as_prop)
+                .map_err(|e| e.to_string()),
+            PropSource::MeshPreset(id) => self
+                .preset_drawer
+                .store
+                .load_mesh_preset(id)
+                .map(as_prop)
+                .map_err(|e| e.to_string()),
+        };
+        match rebuilt {
+            Ok(mut prop) => {
+                prop.socket_bone = sp.socket_bone;
+                prop.local_offset = sp.local_offset;
+                prop.grip_local_pos = sp.grip_local_pos;
+                prop.visible = sp.visible;
+                self.renderer.upload_prop(&rs.device, &rs.queue, Some(&prop.model));
+                self.production_ui.prop_socket_bone = Some(sp.socket_bone);
+                self.attached_prop = Some(prop);
+                None
+            }
+            Err(e) => Some(format!("소품을 다시 불러오지 못했습니다: {e}")),
+        }
+    }
+
+    fn save_project_to_path(&mut self, save_path: &Path) {
+        let Some(proj) = self.build_project() else {
+            self.status_msg = "저장할 모델이 없습니다.".to_string();
+            return;
         };
         match save_project(save_path, &proj) {
             Ok(()) => {
                 self.project_path = Some(save_path.to_path_buf());
+                self.mark_saved();
+                let _ = std::fs::remove_file(autosave_path());
                 self.status_msg = format!("저장 완료: {}", save_path.display());
             }
             Err(e) => {
@@ -632,6 +738,208 @@ impl AnimApp {
         if let Some(save_path) = dlg.save_file() {
             self.save_project_to_path(&save_path);
         }
+    }
+
+    /// Hashes only what a project file stores, so switching clips or moving the camera is not "unsaved work".
+    fn content_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let json = serde_json::to_string(&(
+            &self.stacks,
+            &self.pose_library,
+            &self.physics_ui.colliders,
+            self.saved_prop(),
+        ))
+        .unwrap_or_default();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        json.hash(&mut h);
+        h.finish()
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_hash = Some(self.content_hash());
+        self.checked_rev = self.history.revision();
+    }
+
+    fn has_unsaved_work(&self) -> bool {
+        self.model.is_some() && self.saved_hash != Some(self.content_hash())
+    }
+
+    fn write_autosave(&mut self) {
+        let Some(mut proj) = self.build_project() else {
+            return;
+        };
+        // The autosave lives in APPDATA, so a relative model path would no longer resolve.
+        if let Ok(abs) = std::path::absolute(&proj.model_path) {
+            proj.model_path = abs.display().to_string();
+        }
+        proj.source_project = self.project_path.as_ref().map(|p| p.display().to_string());
+        if let Err(e) = save_project(&autosave_path(), &proj) {
+            self.status_msg = format!("자동 저장 실패: {e}");
+        }
+    }
+
+    /// Called every frame: at most once per `AUTOSAVE_INTERVAL`, and only after an edit.
+    fn tick_autosave(&mut self, ctx: &egui::Context) {
+        // Never overwrite an autosave the user has not decided about yet.
+        if self.recovery_prompt || self.model.is_none() {
+            return;
+        }
+        let rev = self.history.revision();
+        if rev == self.checked_rev {
+            return;
+        }
+        let elapsed = self.last_autosave.elapsed();
+        if elapsed < AUTOSAVE_INTERVAL {
+            // egui only redraws on input, so wake up on our own when the interval is over.
+            ctx.request_repaint_after(AUTOSAVE_INTERVAL - elapsed);
+            return;
+        }
+        self.checked_rev = rev;
+        self.last_autosave = Instant::now();
+        if self.has_unsaved_work() {
+            self.write_autosave();
+        }
+    }
+
+    fn recover_autosave(&mut self, rs: &egui_wgpu::RenderState) {
+        let path = autosave_path();
+        let source = load_project(&path).ok().and_then(|p| p.source_project);
+        self.open_project_file(&path, rs);
+        if self.project_path.as_deref() == Some(path.as_path()) {
+            self.project_path = source.map(PathBuf::from);
+            self.saved_hash = None;
+            self.status_msg =
+                "자동 저장본에서 복구했습니다. 저장(Ctrl+S)해야 프로젝트 파일에 반영됩니다.".to_string();
+        }
+    }
+
+    fn draw_recovery_window(&mut self, ctx: &egui::Context, rs: Option<&egui_wgpu::RenderState>) {
+        let age = std::fs::metadata(autosave_path())
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| format!("{}분 전", d.as_secs() / 60))
+            .unwrap_or_else(|| "알 수 없음".to_string());
+        let (mut recover, mut discard) = (false, false);
+        egui::Window::new("작업 복구")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("저장하지 않은 작업이 자동 저장되어 있습니다.");
+                ui.label(format!("마지막 자동 저장: {age}"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    recover = ui.button("복구").clicked();
+                    discard = ui
+                        .button("버리기")
+                        .on_hover_text("자동 저장본을 삭제합니다. 되돌릴 수 없습니다.")
+                        .clicked();
+                });
+            });
+        if recover {
+            if let Some(rs) = rs {
+                self.recovery_prompt = false;
+                self.recover_autosave(rs);
+            }
+        } else if discard {
+            self.recovery_prompt = false;
+            let _ = std::fs::remove_file(autosave_path());
+        }
+    }
+
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(rx) = &self.update_check {
+            match rx.try_recv() {
+                Ok(Ok(found)) => {
+                    self.update_available = found;
+                    self.update_check = None;
+                }
+                // A failed check is not worth interrupting anyone; try again next start.
+                Ok(Err(e)) => {
+                    eprintln!("update check failed: {e}");
+                    self.update_check = None;
+                }
+                Err(TryRecvError::Disconnected) => self.update_check = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.update_install {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.update_install = None;
+                    self.restart_after_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(Err(e)) => {
+                    self.update_install = None;
+                    self.update_error = Some(e);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.update_install = None;
+                    self.update_error = Some("업데이트 작업이 중단되었습니다.".to_string());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn draw_update_window(&mut self, ctx: &egui::Context) {
+        let Some(rel) = self.update_available.clone() else {
+            self.show_update_window = false;
+            return;
+        };
+        let installing = self.update_install.is_some();
+        let (mut open, mut start) = (true, false);
+        egui::Window::new("업데이트")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.strong(format!("새 버전 v{} (현재 v{})", rel.version, updater::CURRENT_VERSION));
+                if !rel.notes.trim().is_empty() {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.label(&rel.notes);
+                    });
+                }
+                ui.add_space(4.0);
+                ui.label("업데이트하면 앱이 다시 시작됩니다. 저장하지 않은 작업은 자동 저장되어 재시작 후 복구할 수 있습니다.");
+                if let Some(e) = &self.update_error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                }
+                if installing {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("내려받는 중...");
+                    });
+                } else {
+                    start = ui.button("업데이트 후 재시작").clicked();
+                }
+            });
+        if start {
+            self.update_error = None;
+            self.update_install = Some(updater::spawn_install(rel, ctx.clone()));
+        }
+        if !open && !installing {
+            self.show_update_window = false;
+        }
+    }
+
+    fn add_marker_at_current_time(&mut self) {
+        if self.current_stack().is_none() {
+            return;
+        }
+        self.record_history("Add Marker");
+        let t = self.play_time;
+        let Some(name) = self.current_stack_mut().map(|st| {
+            let name = format!("Marker_{}", st.markers.len() + 1);
+            st.add_marker(t, name.clone());
+            name
+        }) else {
+            return;
+        };
+        self.status_msg = format!("마커 추가: {name} ({t:.2}s)");
     }
 
     fn current_stack(&self) -> Option<&LayerStack> {
@@ -857,7 +1165,8 @@ impl AnimApp {
                                 .and_then(|m| find_hand_pair(&m.skeleton).map(|(r, _)| r))
                         })
                         .unwrap_or(0);
-                    let prop = attach_model_as_prop(loaded, socket_bone);
+                    let prop =
+                        attach_model_as_prop(loaded, PropSource::MeshPreset(id.clone()), socket_bone);
                     self.renderer
                         .upload_prop(&rs.device, &rs.queue, Some(&prop.model));
                     self.production_ui.prop_socket_bone = Some(socket_bone);
@@ -1210,7 +1519,11 @@ impl AnimApp {
                                         .and_then(|m| find_hand_pair(&m.skeleton).map(|(r, _)| r))
                                 })
                                 .unwrap_or(0);
-                            let prop = attach_model_as_prop(prop_model, socket_bone);
+                            let prop = attach_model_as_prop(
+                                prop_model,
+                                PropSource::File(path.display().to_string()),
+                                socket_bone,
+                            );
                             self.renderer
                                 .upload_prop(&rs.device, &rs.queue, Some(&prop.model));
                             self.production_ui.prop_socket_bone = Some(socket_bone);
@@ -2182,6 +2495,8 @@ impl AnimApp {
                     ik_limits: self.kinematics.apply_limits,
                     history: std::mem::replace(&mut self.history, EditHistory::new(64)),
                     pose_library: std::mem::take(&mut self.pose_library),
+                    colliders: Some(self.physics_ui.colliders.clone()),
+                    prop: self.saved_prop(),
                 };
 
                 let rpc_res = sess.execute_rpc(&req.method, &req.params);
@@ -2211,6 +2526,18 @@ impl AnimApp {
                         self.bone_hulls = model.compute_bone_local_hulls();
                     }
                     self.init_model_helpers();
+                    if req.method == "open_project" {
+                        if let Some(rs) = render_state {
+                            if let Some(w) = self.restore_prop_and_colliders(sess.colliders, sess.prop, rs) {
+                                self.status_msg = w;
+                            }
+                        }
+                    }
+                }
+                if rpc_res.is_ok()
+                    && matches!(req.method.as_str(), "load_model" | "open_project" | "save_project")
+                {
+                    self.mark_saved();
                 }
 
                 match rpc_res {
@@ -2316,9 +2643,25 @@ impl AnimApp {
 }
 
 impl eframe::App for AnimApp {
+    fn on_exit(&mut self) {
+        // Unsaved work stays in the autosave and is offered back on the next start.
+        if !self.recovery_prompt {
+            if self.has_unsaved_work() {
+                self.write_autosave();
+            } else {
+                let _ = std::fs::remove_file(autosave_path());
+            }
+        }
+        if self.restart_after_exit {
+            updater::relaunch();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.drain_rpc_requests(frame.wgpu_render_state());
         let ctx = ui.ctx().clone();
+        self.tick_autosave(&ctx);
+        self.poll_updater(&ctx);
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f64().clamp(0.0, 0.1);
         self.last_frame = now;
@@ -2479,6 +2822,8 @@ impl eframe::App for AnimApp {
                 }
                 self.use_work_range = true;
                 self.status_msg = format!("작업 구간 끝(Out): {:.2}s", self.work_end);
+            } else if !ctrl && ctx.input(|i| i.key_pressed(egui::Key::M)) {
+                self.add_marker_at_current_time();
             } else if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
                 self.cycle_clip(1);
             } else if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
@@ -2623,6 +2968,19 @@ impl eframe::App for AnimApp {
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("AnimStudio");
+                ui.weak(format!("v{}", updater::CURRENT_VERSION));
+                if let Some(rel) = &self.update_available {
+                    if ui
+                        .button(
+                            egui::RichText::new(format!("⬆ v{} 업데이트", rel.version))
+                                .color(egui::Color32::from_rgb(120, 220, 140)),
+                        )
+                        .on_hover_text("새 버전이 있습니다. 눌러서 변경 내용을 보고 업데이트합니다.")
+                        .clicked()
+                    {
+                        self.show_update_window = true;
+                    }
+                }
                 ui.separator();
 
                 if ui
@@ -3017,6 +3375,13 @@ impl eframe::App for AnimApp {
             });
         });
 
+        if self.recovery_prompt {
+            self.draw_recovery_window(&ctx, frame.wgpu_render_state());
+        }
+        if self.show_update_window {
+            self.draw_update_window(&ctx);
+        }
+
         // Floating Shortcut Help window (F1 / ?)
         if self.show_shortcuts_window {
             let mut open = self.show_shortcuts_window;
@@ -3036,7 +3401,7 @@ impl eframe::App for AnimApp {
                                 ("포즈 초기화", "Alt+R(회전) · Alt+G(이동) · Alt+S(크기) (+Shift 전신)"),
                                 ("본 탐색 / 대칭 전환", "↑(부모) · ↓(자식) · \\(좌우 대칭 본) · Shift+F(본 포커스)"),
                                 ("포즈 복사 / 붙여넣기", "Ctrl+C(하위) · Ctrl+Shift+C(전체) · Ctrl+V · Ctrl+Shift+V(대칭)"),
-                                ("재생 / 프레임 이동", "Space(재생) · ←/→ 또는 ,/.(1F) · Home/End · [/] 작업구간"),
+                                ("재생 / 프레임 이동", "Space(재생) · ←/→ 또는 ,/.(1F) · Home/End · [/] 작업구간 · M(현재 시간에 마커 추가)"),
                                 ("타임라인 (블렌더 방식)", "위쪽 헤더 드래그(시간 이동) · 아래쪽 빈공간 드래그(박스 다중 선택, Shift 추가 / Ctrl 빼기) · 휠(줌) · 휠클릭/우클릭 드래그(팬)"),
                                 ("키프레임 편집", "I(키) · Shift+I(전신 키) · Del(삭제) · 타임라인 위 A(전체 키) / G(이동) / Shift+D(복제) / S 또는 양끝 ◄·► 핸들 드래그(구간 늘리기·줄이기, Ripple 연동)"),
                                 ("클립 전환", "PageDown / N (다음 클립) · PageUp / P / Shift+N (이전 클립)"),
@@ -4113,6 +4478,74 @@ impl AnimApp {
                 }
                 ui.checkbox(&mut self.in_place_lock_y, "Lock Y")
                     .on_hover_text("켜면 수평(X/Z)뿐 아니라 수직 높이(Y) 이동도 함께 고정합니다.");
+                if ui
+                    .add_enabled(has_stack, egui::Button::new("Extract Root Motion"))
+                    .on_hover_text("골반의 수평(X/Z) 이동을 최상위 루트 본으로 옮깁니다. 겉보기 동작은 그대로이고, 언리얼의 Enable Root Motion으로 캐릭터를 움직일 수 있게 됩니다. 골반 위에 루트 본이 있어야 합니다.")
+                    .on_disabled_hover_text("활성 클립이 없습니다.")
+                    .clicked()
+                {
+                    let skel = self.model.as_ref().map(|m| m.skeleton.clone());
+                    let clip = self.current_stack().map(|s| s.active_clip().clone());
+                    if let (Some(skel), Some(mut clip)) = (skel, clip) {
+                        match extract_root_motion(&skel, &mut clip) {
+                            Ok((root, hip)) => {
+                                self.record_history("Extract Root Motion");
+                                if let Some(st) = self.current_stack_mut() {
+                                    *st.active_clip_mut() = clip;
+                                }
+                                self.sync_working_pose();
+                                self.status_msg = format!(
+                                    "루트 모션 추출 완료: {} → {}",
+                                    skel.bones[hip].name, skel.bones[root].name
+                                );
+                            }
+                            Err(e) => self.status_msg = format!("루트 모션 추출 실패: {e}"),
+                        }
+                    }
+                }
+            });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.reduce_pos_tol)
+                        .speed(0.0005)
+                        .range(0.0..=1.0)
+                        .max_decimals(4)
+                        .prefix("Pos±"),
+                )
+                .on_hover_text("위치·크기 허용 오차(장면 단위, 보통 미터). 이보다 작은 차이는 키를 지워도 된다고 봅니다.");
+                ui.add(
+                    egui::DragValue::new(&mut self.reduce_rot_tol_deg)
+                        .speed(0.05)
+                        .range(0.0..=45.0)
+                        .max_decimals(2)
+                        .prefix("Rot±")
+                        .suffix("°"),
+                )
+                .on_hover_text("회전 허용 오차(도). 본마다 따로 적용되므로 손끝·발끝처럼 사슬 끝에서는 오차가 쌓입니다 (0.25°일 때 보통 5mm 이내).");
+                if ui
+                    .add_enabled(has_stack, egui::Button::new("Reduce Keys"))
+                    .on_hover_text("동작 모양이 허용 오차 안에서 유지되는 범위까지 불필요한 키를 지웁니다. 본을 선택했으면 그 본만, 아니면 전체 본에 적용합니다. 모캡·물리 베이크 결과를 손으로 다듬기 쉽게 만듭니다.")
+                    .on_disabled_hover_text("활성 클립이 없습니다.")
+                    .clicked()
+                {
+                    let bones = if self.has_any_bone_selected() && !self.all_bones_selected {
+                        self.effective_selected_bones()
+                    } else {
+                        Vec::new()
+                    };
+                    let (pos_tol, rot_tol) = (self.reduce_pos_tol, self.reduce_rot_tol_deg);
+                    self.record_history("Reduce Keys");
+                    if let Some((before, after)) = self
+                        .current_stack_mut()
+                        .map(|st| reduce_keys(st.active_clip_mut(), &bones, pos_tol, rot_tol))
+                    {
+                        self.status_msg = format!("키 줄이기: {before}개 → {after}개");
+                    }
+                    self.selected_keys.clear();
+                    self.sync_working_pose();
+                }
             });
 
             if !self.loop_report_text.is_empty() {
@@ -4793,6 +5226,53 @@ impl AnimApp {
                     self.work_start = 0.0;
                 }
                 self.use_work_range = true;
+            }
+
+            ui.separator();
+            if ui
+                .add_enabled(has_stack, egui::Button::new("+ Marker"))
+                .on_hover_text("현재 시간에 마커를 추가합니다 (단축키: M). '발 닿음', '타격'처럼 중요한 순간을 표시해 둡니다.")
+                .on_disabled_hover_text("활성 클립이 없습니다.")
+                .clicked()
+            {
+                self.add_marker_at_current_time();
+            }
+            let marker_count = self.current_stack().map_or(0, |s| s.markers.len());
+            let (mut jump_to, mut delete_idx) = (None, None);
+            ui.add_enabled_ui(marker_count > 0, |ui| {
+                ui.menu_button(format!("Markers ({marker_count})"), |ui| {
+                    if let Some(st) = self.active_stack.and_then(|i| self.stacks.get_mut(i)) {
+                        for (i, m) in st.markers.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(110.0))
+                                    .on_hover_text("마커 이름");
+                                if ui
+                                    .button(format!("{:.2}s", m.time))
+                                    .on_hover_text("이 마커 시간으로 이동")
+                                    .clicked()
+                                {
+                                    jump_to = Some(m.time);
+                                }
+                                if ui.small_button("✕").on_hover_text("마커 삭제").clicked() {
+                                    delete_idx = Some(i);
+                                }
+                            });
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("마커 목록: 이름 변경, 이동, 삭제");
+            });
+            if let Some(t) = jump_to {
+                self.playing = false;
+                self.play_time = t;
+                self.sync_working_pose();
+            }
+            if let Some(i) = delete_idx {
+                self.record_history("Delete Marker");
+                if let Some(st) = self.current_stack_mut() {
+                    st.markers.remove(i);
+                }
             }
 
             ui.separator();
@@ -5577,6 +6057,35 @@ impl AnimApp {
             3.0,
             egui::Color32::from_rgb(110, 120, 138),
         );
+
+        // Markers: orange line through the tracks, flag + name in the ruler
+        let marker_color = egui::Color32::from_rgb(240, 160, 60);
+        for m in self.current_stack().map(|s| s.markers.as_slice()).unwrap_or_default() {
+            let x = x_for_time(m.time);
+            if x < track_area_left || x > track_area_right {
+                continue;
+            }
+            painter.line_segment(
+                [egui::pos2(x, rect.min.y + ruler_h), egui::pos2(x, body_bottom)],
+                egui::Stroke::new(1.0, marker_color.gamma_multiply(0.55)),
+            );
+            let tip = egui::pos2(x, rect.min.y + ruler_h);
+            painter.add(egui::Shape::convex_polygon(
+                vec![tip, egui::pos2(x - 4.5, tip.y - 7.0), egui::pos2(x + 4.5, tip.y - 7.0)],
+                marker_color,
+                egui::Stroke::NONE,
+            ));
+            // Backed label so it stays readable over the frame numbers.
+            let galley =
+                painter.layout_no_wrap(m.name.clone(), egui::FontId::proportional(10.0), marker_color);
+            let label_pos = egui::pos2(x + 5.0, rect.min.y + 2.0);
+            painter.rect_filled(
+                egui::Rect::from_min_size(label_pos, galley.size()).expand(1.5),
+                2.0,
+                egui::Color32::from_rgb(18, 20, 26),
+            );
+            painter.galley(label_pos, galley, marker_color);
+        }
 
         // Blender-style Blue Playhead Line + Top Frame Badge
         let ph_x = x_for_time(self.play_time);

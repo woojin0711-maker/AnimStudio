@@ -3,6 +3,7 @@ pub struct EditHistory<T> {
     undo_stack: Vec<(String, T)>,
     redo_stack: Vec<(String, T)>,
     max_depth: usize,
+    revision: u64,
 }
 
 impl<T> EditHistory<T> {
@@ -11,10 +12,17 @@ impl<T> EditHistory<T> {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             max_depth: max_depth.max(1),
+            revision: 0,
         }
     }
 
+    /// Bumps on every record/undo/redo/clear, so callers can tell "something changed" cheaply.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn record(&mut self, label: impl Into<String>, before_state: T) {
+        self.revision += 1;
         self.redo_stack.clear();
         self.undo_stack.push((label.into(), before_state));
         if self.undo_stack.len() > self.max_depth {
@@ -25,12 +33,14 @@ impl<T> EditHistory<T> {
 
     pub fn undo(&mut self, current: T) -> Option<(String, T)> {
         let (label, prev) = self.undo_stack.pop()?;
+        self.revision += 1;
         self.redo_stack.push((label.clone(), current));
         Some((label, prev))
     }
 
     pub fn redo(&mut self, current: T) -> Option<(String, T)> {
         let (label, next) = self.redo_stack.pop()?;
+        self.revision += 1;
         self.undo_stack.push((label.clone(), current));
         Some((label, next))
     }
@@ -44,6 +54,7 @@ impl<T> EditHistory<T> {
     }
 
     pub fn clear(&mut self) {
+        self.revision += 1;
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -80,5 +91,10 @@ mod tests {
 
         let (_, r1) = h.redo(state).expect("redo 1");
         assert_eq!(r1, 25);
+
+        // 3 records + 2 undos + 1 redo, each bumps the revision
+        assert_eq!(h.revision(), 6);
+        h.clear();
+        assert_eq!(h.revision(), 7);
     }
 }

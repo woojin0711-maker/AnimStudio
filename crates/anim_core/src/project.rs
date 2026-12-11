@@ -2,11 +2,26 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use glam::Vec3;
+
 use crate::io::LoadError;
 use crate::layer::LayerStack;
+use crate::motion_ops::PropSource;
+use crate::physics::BodyCollider;
 use crate::pose_tools::PoseLibrary;
+use crate::skeleton::Transform;
 
 pub const PROJECT_VERSION: u32 = 1;
+
+/// An attached prop without its mesh: enough to rebuild it from `source` on load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedProp {
+    pub source: PropSource,
+    pub socket_bone: usize,
+    pub local_offset: Transform,
+    pub grip_local_pos: Vec3,
+    pub visible: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnimProject {
@@ -16,6 +31,14 @@ pub struct AnimProject {
     pub stacks: Vec<LayerStack>,
     #[serde(default)]
     pub pose_library: PoseLibrary,
+    /// `None` in older files: the app keeps its auto-generated colliders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colliders: Option<Vec<BodyCollider>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prop: Option<SavedProp>,
+    /// Only set in autosave files: the project the user was editing, so recovery saves back there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_project: Option<String>,
 }
 
 pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError> {
@@ -26,7 +49,11 @@ pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError>
     }
     let json = serde_json::to_string_pretty(project)
         .map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
-    std::fs::write(path, json)?;
+    // Write then rename, so a crash mid-write never leaves a half-written project behind.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -63,6 +90,21 @@ mod tests {
             active_stack: Some(0),
             stacks: vec![stack],
             pose_library: PoseLibrary::default(),
+            colliders: Some(vec![BodyCollider {
+                bone_index: 2,
+                offset: Vec3::ZERO,
+                end_offset: Vec3::Y,
+                radius: 0.1,
+                enabled: true,
+            }]),
+            prop: Some(SavedProp {
+                source: PropSource::File("sword.glb".to_string()),
+                socket_bone: 5,
+                local_offset: Transform::IDENTITY,
+                grip_local_pos: Vec3::new(0.0, -0.1, 0.0),
+                visible: false,
+            }),
+            source_project: None,
         };
 
         let tmp = std::env::temp_dir().join("animstudio_test_roundtrip.animproj.json");
@@ -70,6 +112,13 @@ mod tests {
         let loaded = load_project(&tmp).expect("load project");
         let _ = std::fs::remove_file(&tmp);
 
+        let cols = loaded.colliders.expect("colliders saved");
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].bone_index, 2);
+        let prop = loaded.prop.expect("prop saved");
+        assert_eq!(prop.source, PropSource::File("sword.glb".to_string()));
+        assert_eq!(prop.socket_bone, 5);
+        assert!(!prop.visible);
         assert_eq!(loaded.version, PROJECT_VERSION);
         assert_eq!(loaded.model_path, "test_model.fbx");
         assert_eq!(loaded.stacks.len(), 1);
@@ -82,5 +131,7 @@ mod tests {
         let legacy: AnimProject = serde_json::from_str(legacy_json).expect("legacy json loads");
         assert!(legacy.pose_library.poses.is_empty());
         assert!(legacy.stacks[0].layers[0].bone_mask.is_empty());
+        assert!(legacy.colliders.is_none() && legacy.prop.is_none());
+        assert!(legacy.stacks[0].markers.is_empty());
     }
 }

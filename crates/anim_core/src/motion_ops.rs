@@ -653,9 +653,18 @@ pub enum BuiltinPropKind {
     Staff,
 }
 
+/// Where a prop's mesh came from, so a saved project can rebuild it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PropSource {
+    Builtin(BuiltinPropKind),
+    File(String),
+    MeshPreset(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct AttachedProp {
     pub name: String,
+    pub source: PropSource,
     pub socket_bone: usize,
     pub local_offset: Transform,
     pub grip_local_pos: Vec3,
@@ -895,6 +904,7 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
 
     AttachedProp {
         name,
+        source: PropSource::Builtin(kind),
         socket_bone,
         local_offset: Transform::IDENTITY,
         grip_local_pos,
@@ -905,7 +915,7 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
 
 /// Converts any loaded `Model` into a rigid socket prop by re-weighting all vertices to joint 0
 /// with a single identity bone.
-pub fn attach_model_as_prop(mut model: Model, socket_bone: usize) -> AttachedProp {
+pub fn attach_model_as_prop(mut model: Model, source: PropSource, socket_bone: usize) -> AttachedProp {
     for prim in &mut model.primitives {
         for v in &mut prim.vertices {
             v.joints = [0, 0, 0, 0];
@@ -926,6 +936,7 @@ pub fn attach_model_as_prop(mut model: Model, socket_bone: usize) -> AttachedPro
 
     AttachedProp {
         name,
+        source,
         socket_bone,
         local_offset: Transform::IDENTITY,
         grip_local_pos: Vec3::new(0.0, -0.15, 0.0),

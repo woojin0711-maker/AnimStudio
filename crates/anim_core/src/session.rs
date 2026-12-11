@@ -23,14 +23,15 @@ use crate::motion_ops::{
     retarget_clip, stitch_clips_crossfade, AutoFootLockConfig, CrossfadeConfig, RetargetConfig,
 };
 use crate::physics::{
-    auto_generate_colliders, bake_spring_chains_to_layer, PhysicsRangeConfig, SpringChainConfig,
+    auto_generate_colliders, bake_spring_chains_to_layer, BodyCollider, PhysicsRangeConfig,
+    SpringChainConfig,
 };
 use crate::pose_tools::{
     align_bone_with_parent, apply_world_pin_to_range, mirror_pose, plant_feet_to_floor,
     PoseLibrary,
 };
 use crate::presets::PresetStore;
-use crate::project::{load_project, save_project, AnimProject, PROJECT_VERSION};
+use crate::project::{load_project, save_project, AnimProject, SavedProp, PROJECT_VERSION};
 use crate::skeleton::Transform;
 
 pub const KEY_EPS: f64 = 1e-3;
@@ -64,6 +65,9 @@ pub struct AnimSession {
     pub ik_limits: bool,
     pub history: EditHistory<LayerStack>,
     pub pose_library: PoseLibrary,
+    /// Carried through untouched so saving a project from the MCP session keeps them.
+    pub colliders: Option<Vec<BodyCollider>>,
+    pub prop: Option<SavedProp>,
 }
 
 impl Default for AnimSession {
@@ -81,6 +85,8 @@ impl Default for AnimSession {
             ik_limits: true,
             history: EditHistory::new(64),
             pose_library: PoseLibrary::default(),
+            colliders: None,
+            prop: None,
         }
     }
 }
@@ -177,6 +183,8 @@ impl AnimSession {
         self.history.clear();
         self.model_path = Some(path.to_path_buf());
         self.project_path = None;
+        self.colliders = None;
+        self.prop = None;
         self.model = Some(model);
         self.sync_working_pose();
         Ok(())
@@ -229,6 +237,8 @@ impl AnimSession {
         self.model_path = Some(mpath);
         self.project_path = Some(path.to_path_buf());
         self.pose_library = proj.pose_library;
+        self.colliders = proj.colliders;
+        self.prop = proj.prop;
         self.model = Some(model);
         self.sync_working_pose();
         Ok(())
@@ -245,6 +255,9 @@ impl AnimSession {
             active_stack: self.active_stack,
             stacks: self.stacks.clone(),
             pose_library: self.pose_library.clone(),
+            colliders: self.colliders.clone(),
+            prop: self.prop.clone(),
+            source_project: None,
         })
     }
 
