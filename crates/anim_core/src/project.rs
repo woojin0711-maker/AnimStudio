@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use glam::Vec3;
 
+use crate::bone_edit::BoneEdit;
 use crate::io::LoadError;
 use crate::layer::LayerStack;
 use crate::motion_ops::PropSource;
@@ -39,6 +40,9 @@ pub struct AnimProject {
     /// Only set in autosave files: the project the user was editing, so recovery saves back there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_project: Option<String>,
+    /// Added/removed bones, replayed on the model file at load. `stacks` already use the edited indices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bone_edits: Vec<BoneEdit>,
 }
 
 pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError> {
@@ -105,6 +109,7 @@ mod tests {
                 visible: false,
             }),
             source_project: None,
+            bone_edits: vec![BoneEdit::Remove { name: "twist".into() }],
         };
 
         let tmp = std::env::temp_dir().join("animstudio_test_roundtrip.animproj.json");
@@ -119,6 +124,7 @@ mod tests {
         assert_eq!(prop.source, PropSource::File("sword.glb".to_string()));
         assert_eq!(prop.socket_bone, 5);
         assert!(!prop.visible);
+        assert_eq!(loaded.bone_edits, vec![BoneEdit::Remove { name: "twist".into() }]);
         assert_eq!(loaded.version, PROJECT_VERSION);
         assert_eq!(loaded.model_path, "test_model.fbx");
         assert_eq!(loaded.stacks.len(), 1);
@@ -131,7 +137,7 @@ mod tests {
         let legacy: AnimProject = serde_json::from_str(legacy_json).expect("legacy json loads");
         assert!(legacy.pose_library.poses.is_empty());
         assert!(legacy.stacks[0].layers[0].bone_mask.is_empty());
-        assert!(legacy.colliders.is_none() && legacy.prop.is_none());
+        assert!(legacy.colliders.is_none() && legacy.prop.is_none() && legacy.bone_edits.is_empty());
         assert!(legacy.stacks[0].markers.is_empty());
     }
 }

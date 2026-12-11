@@ -25,6 +25,7 @@ use anim_core::{
     PROJECT_VERSION,
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
+use anim_core::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
 use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
@@ -330,6 +331,11 @@ pub struct AnimApp {
     reduce_pos_tol: f32,
     reduce_rot_tol_deg: f32,
     humanize_cfg: HumanizeConfig,
+    /// Bone adds/removes since the model file was loaded; saved in the project and replayed on load.
+    bone_edits: Vec<BoneEdit>,
+    new_bone_name: String,
+    /// Name of the bone waiting for a delete confirmation.
+    bone_remove_confirm: Option<String>,
 
     update_check: Option<Receiver<Result<Option<updater::Release>, String>>>,
     update_available: Option<updater::Release>,
@@ -465,6 +471,9 @@ impl AnimApp {
             reduce_pos_tol: 0.001,
             reduce_rot_tol_deg: 0.25,
             humanize_cfg: HumanizeConfig::default(),
+            bone_edits: Vec::new(),
+            new_bone_name: String::new(),
+            bone_remove_confirm: None,
             update_check: Some(updater::spawn_check(cc.egui_ctx.clone())),
             update_available: None,
             show_update_window: false,
@@ -501,6 +510,8 @@ impl AnimApp {
                 self.vp_box_select_cur = None;
                 self.selected_keys.clear();
                 self.history.clear();
+                self.bone_edits.clear();
+                self.bone_remove_confirm = None;
                 self.model_path = Some(path.to_path_buf());
                 self.project_path = None;
                 self.status_msg = format!(
@@ -568,12 +579,17 @@ impl AnimApp {
                         mpath = dir.join(&mpath);
                     }
                 }
-                match load_model(&mpath) {
+                let loaded = load_model(&mpath)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut m| apply_bone_edits(&mut m, &proj.bone_edits).map(|_| m));
+                match loaded {
                     Ok(model) => {
                         self.renderer
                             .upload_model(&render_state.device, &render_state.queue, &model);
                         self.camera.frame_bounds(model.bounds_min, model.bounds_max);
                         self.stacks = proj.stacks;
+                        self.bone_edits = proj.bone_edits;
+                        self.bone_remove_confirm = None;
                         self.active_stack = proj
                             .active_stack
                             .filter(|&i| i < self.stacks.len())
@@ -650,6 +666,7 @@ impl AnimApp {
             colliders: Some(self.physics_ui.colliders.clone()),
             prop: self.saved_prop(),
             source_project: None,
+            bone_edits: self.bone_edits.clone(),
         })
     }
 
@@ -751,6 +768,7 @@ impl AnimApp {
             &self.pose_library,
             &self.physics_ui.colliders,
             self.saved_prop(),
+            &self.bone_edits,
         ))
         .unwrap_or_default();
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2500,6 +2518,7 @@ impl AnimApp {
                     pose_library: std::mem::take(&mut self.pose_library),
                     colliders: Some(self.physics_ui.colliders.clone()),
                     prop: self.saved_prop(),
+                    bone_edits: std::mem::take(&mut self.bone_edits),
                 };
 
                 let rpc_res = sess.execute_rpc(&req.method, &req.params);
@@ -2521,6 +2540,7 @@ impl AnimApp {
                 self.kinematics.apply_limits = sess.ik_limits;
                 self.history = sess.history;
                 self.pose_library = sess.pose_library;
+                self.bone_edits = sess.bone_edits;
 
                 if reload_gpu {
                     if let (Some(model), Some(rs)) = (&self.model, render_state) {
@@ -3580,6 +3600,7 @@ impl eframe::App for AnimApp {
 
         // Right panel: Layers & Pose | Physics | Studio Tools (resizable & scrollable)
         let mut pending_physics_action: Option<PhysicsUiAction> = None;
+        let mut pending_bone_edit: Option<BoneEdit> = None;
         let mut pending_prod_action: Option<ProductionUiAction> = None;
         egui::Panel::right("layers_panel")
             .resizable(true)
@@ -3670,7 +3691,7 @@ impl eframe::App for AnimApp {
             .default_size(270.0)
             .min_size(185.0)
             .show(ui, |ui| {
-                self.draw_outliner_and_inspector(ui);
+                pending_bone_edit = self.draw_outliner_and_inspector(ui);
             });
 
         // Central 3D viewport
@@ -3698,11 +3719,98 @@ impl eframe::App for AnimApp {
         if let Some(act) = pending_preset_action {
             self.handle_preset_drawer_action(act, rs);
         }
+        if let Some(edit) = pending_bone_edit {
+            self.apply_bone_edit(edit, rs);
+        }
     }
 }
 
 impl AnimApp {
-    fn draw_outliner_and_inspector(&mut self, ui: &mut egui::Ui) {
+    /// Adds or removes a bone and fixes every bone index the app holds.
+    fn apply_bone_edit(&mut self, edit: BoneEdit, rs: Option<&egui_wgpu::RenderState>) {
+        let Some(model) = self.model.as_mut() else {
+            return;
+        };
+        let find = |name: &str| model.skeleton.bones.iter().position(|b| b.name == name);
+        let select = match &edit {
+            BoneEdit::Add {
+                name,
+                parent,
+                rest_local,
+            } => {
+                let Some(p) = find(parent) else { return };
+                match add_bone(model, name, p, *rest_local) {
+                    Ok(i) => {
+                        self.status_msg = format!("본 추가: {name} (부모 {parent})");
+                        self.new_bone_name.clear();
+                        Some(i)
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("본 추가 실패: {e}");
+                        return;
+                    }
+                }
+            }
+            BoneEdit::Remove { name } => {
+                let Some(i) = find(name) else { return };
+                let (parent, rest) = (model.skeleton.bones[i].parent, model.skeleton.bones[i].rest_local);
+                let remap = match remove_bone(model, i, &mut self.stacks) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.status_msg = format!("본 삭제 실패: {e}");
+                        return;
+                    }
+                };
+                // remove_bone refuses roots, and a parent keeps its index.
+                let parent = parent.unwrap_or(0);
+                let re = |b: usize| if b == i { Some(parent) } else { remap.get(b).copied().flatten() };
+                self.kinematics.bone_overrides = std::mem::take(&mut self.kinematics.bone_overrides)
+                    .into_iter()
+                    .filter(|&(b, _)| b != i)
+                    .filter_map(|(b, m)| re(b).map(|nb| (nb, m)))
+                    .collect();
+                self.physics_ui.colliders.retain(|c| c.bone_index != i);
+                for c in &mut self.physics_ui.colliders {
+                    c.bone_index = re(c.bone_index).unwrap_or(c.bone_index);
+                }
+                self.physics_ui.spring_live.reset();
+                let pu = &mut self.production_ui;
+                pu.last_mapping.clear();
+                pu.detected_plants.clear();
+                for slot in [&mut pu.prop_socket_bone, &mut pu.two_hand_primary, &mut pu.two_hand_secondary] {
+                    *slot = slot.and_then(re);
+                }
+                if let Some(prop) = &mut self.attached_prop {
+                    if prop.socket_bone == i {
+                        prop.local_offset =
+                            Transform::from_mat4_or_identity(rest.to_mat4() * prop.local_offset.to_mat4());
+                    }
+                    prop.socket_bone = re(prop.socket_bone).unwrap_or(parent);
+                }
+                self.selected_keys.clear();
+                self.pose_clipboard = None;
+                self.render_opts.ghost_bone_filter = None;
+                // Undo snapshots still use the old indices.
+                self.history.clear();
+                self.status_msg = format!("본 삭제: {name} (자식과 스킨은 부모로 옮김, 되돌리기 기록 초기화)");
+                Some(parent)
+            }
+        };
+        let model = self.model.as_ref().expect("checked above");
+        self.bone_hulls = model.compute_bone_local_hulls();
+        if let Some(rs) = rs {
+            self.renderer.upload_model(&rs.device, &rs.queue, model);
+        }
+        self.bone_edits.push(edit);
+        self.bone_remove_confirm = None;
+        self.select_single_bone(select);
+        self.sync_working_pose();
+        // Adding a bone leaves no history entry, so nudge autosave to look again.
+        self.checked_rev = self.checked_rev.wrapping_sub(1);
+    }
+
+    fn draw_outliner_and_inspector(&mut self, ui: &mut egui::Ui) -> Option<BoneEdit> {
+        let mut bone_edit = None;
         ui.horizontal_wrapped(|ui| {
             ui.heading("Skeleton");
             if let Some(model) = &self.model {
@@ -3755,6 +3863,56 @@ impl AnimApp {
                 self.bone_filter.clear();
             }
         });
+        if let Some(model) = &self.model {
+            let sel = self.render_opts.selected_bone.filter(|_| !self.all_bones_selected);
+            let sel_name = sel.and_then(|i| model.skeleton.bones.get(i)).map(|b| b.name.clone());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_bone_name)
+                        .hint_text("새 본 이름")
+                        .desired_width(110.0),
+                )
+                .on_hover_text("새 본의 이름을 입력합니다.");
+                let add = ui
+                    .add_enabled(sel.is_some(), egui::Button::new("+ 본").small())
+                    .on_hover_text("선택한 본의 자식으로 새 본을 만듭니다. 메시는 따라 움직이지 않습니다. 키를 찍어 움직이거나 무기 소켓으로 쓰고, 내보내기에도 포함됩니다.")
+                    .on_disabled_hover_text("부모가 될 본을 하나 선택하세요.");
+                if add.clicked() {
+                    if let (Some(p), Some(parent)) = (sel, sel_name.clone()) {
+                        // Point it along the parent's +Y (the bone axis in Blender/Mixamo rigs), 5% of the model size long.
+                        let len = (model.bounds_max - model.bounds_min).length() * 0.05;
+                        let pw = model.skeleton.compute_world_matrices(&model.skeleton.rest_pose())[p];
+                        let s = pw.transform_vector3(Vec3::Y).length().max(1e-6);
+                        bone_edit = Some(BoneEdit::Add {
+                            name: self.new_bone_name.trim().to_string(),
+                            parent,
+                            rest_local: Transform::new(Vec3::Y * (len / s), Quat::IDENTITY, Vec3::ONE),
+                        });
+                    }
+                }
+                let del = ui
+                    .add_enabled(sel.is_some(), egui::Button::new("- 본").small())
+                    .on_hover_text("선택한 본을 지웁니다. 자식 본과 스킨 가중치는 부모 본으로 옮기고, 자식의 애니메이션은 그대로 유지됩니다.")
+                    .on_disabled_hover_text("지울 본을 하나 선택하세요.");
+                if del.clicked() {
+                    self.bone_remove_confirm = sel_name.clone();
+                }
+            });
+            if let Some(name) = self.bone_remove_confirm.clone() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(240, 170, 80),
+                    format!("'{name}'을 지울까요? 이 본의 키는 사라지고, 되돌리기(Ctrl+Z) 기록이 초기화됩니다."),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("삭제").clicked() {
+                        bone_edit = Some(BoneEdit::Remove { name });
+                    }
+                    if ui.button("취소").clicked() {
+                        self.bone_remove_confirm = None;
+                    }
+                });
+            }
+        }
         ui.separator();
 
         let avail_h = (ui.available_height() - 215.0).max(110.0);
@@ -4049,6 +4207,7 @@ impl AnimApp {
         } else {
             ui.label("본을 클릭하면 T/R/S를 편집할 수 있습니다.");
         }
+        bone_edit
     }
 
     fn draw_layers_panel(&mut self, ui: &mut egui::Ui) {

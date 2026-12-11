@@ -487,7 +487,7 @@ fn handle_jsonrpc_message(session: &mut AnimSession, msg: &Value, next_rpc_id: &
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "animstudio-mcp", "version": "0.1.0" }
+                "serverInfo": { "name": "animstudio-mcp", "version": env!("CARGO_PKG_VERSION") }
             }
         })),
         "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
@@ -594,6 +594,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "animstudio-mcp");
+        assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
 
         let tools = handle_jsonrpc_message(
             &mut session,

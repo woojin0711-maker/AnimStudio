@@ -1,3 +1,4 @@
+pub mod bone_edit;
 pub mod camera;
 pub mod cleanup;
 pub mod clip;
@@ -16,6 +17,7 @@ pub mod project;
 pub mod session;
 pub mod skeleton;
 
+pub use bone_edit::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
 pub use camera::{
     pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, CameraNavMode, OrbitCamera,
 };

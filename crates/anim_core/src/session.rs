@@ -4,6 +4,7 @@ use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::bone_edit::{apply_bone_edits, BoneEdit};
 use crate::cleanup::{
     check_loop_continuity, fix_rotation_flips, make_in_place, make_seamless_loop,
     retime_clip_segments, smooth_bone_range, trim_clip, RetimeSegment,
@@ -68,6 +69,7 @@ pub struct AnimSession {
     /// Carried through untouched so saving a project from the MCP session keeps them.
     pub colliders: Option<Vec<BodyCollider>>,
     pub prop: Option<SavedProp>,
+    pub bone_edits: Vec<BoneEdit>,
 }
 
 impl Default for AnimSession {
@@ -87,6 +89,7 @@ impl Default for AnimSession {
             pose_library: PoseLibrary::default(),
             colliders: None,
             prop: None,
+            bone_edits: Vec::new(),
         }
     }
 }
@@ -185,6 +188,7 @@ impl AnimSession {
         self.project_path = None;
         self.colliders = None;
         self.prop = None;
+        self.bone_edits.clear();
         self.model = Some(model);
         self.sync_working_pose();
         Ok(())
@@ -218,7 +222,9 @@ impl AnimSession {
                 mpath = dir.join(&mpath);
             }
         }
-        let model = load_model(&mpath).map_err(|e| e.to_string())?;
+        let mut model = load_model(&mpath).map_err(|e| e.to_string())?;
+        apply_bone_edits(&mut model, &proj.bone_edits)?;
+        self.bone_edits = proj.bone_edits;
         self.stacks = proj.stacks;
         self.active_stack = proj
             .active_stack
@@ -258,6 +264,7 @@ impl AnimSession {
             colliders: self.colliders.clone(),
             prop: self.prop.clone(),
             source_project: None,
+            bone_edits: self.bone_edits.clone(),
         })
     }
 
