@@ -41,10 +41,16 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
     ));
     save_project(&tmp_proj, &proj).map_err(|e| e.to_string())?;
 
+    // Releases ship the app as AnimStudio.exe; local builds name it anim_app.exe.
     let exe = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("anim_app.exe")))
-        .filter(|p| p.exists())
+        .and_then(|p| {
+            let dir = p.parent()?.to_path_buf();
+            ["AnimStudio.exe", "anim_app.exe"]
+                .iter()
+                .map(|n| dir.join(n))
+                .find(|p| p.exists())
+        })
         .unwrap_or_else(|| PathBuf::from("anim_app.exe"));
 
     let mut cmd = Command::new(&exe);
