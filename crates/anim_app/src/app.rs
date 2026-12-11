@@ -24,6 +24,7 @@ use anim_core::{
     RetargetConfig, RetimeSegment, RpcResponse, SavedProp, TangentMode, Transform,
     PROJECT_VERSION,
 };
+use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
@@ -328,6 +329,7 @@ pub struct AnimApp {
 
     reduce_pos_tol: f32,
     reduce_rot_tol_deg: f32,
+    humanize_cfg: HumanizeConfig,
 
     update_check: Option<Receiver<Result<Option<updater::Release>, String>>>,
     update_available: Option<updater::Release>,
@@ -462,6 +464,7 @@ impl AnimApp {
             recovery_prompt: autosave_path().exists(),
             reduce_pos_tol: 0.001,
             reduce_rot_tol_deg: 0.25,
+            humanize_cfg: HumanizeConfig::default(),
             update_check: Some(updater::spawn_check(cc.egui_ctx.clone())),
             update_available: None,
             show_update_window: false,
@@ -2927,6 +2930,7 @@ impl eframe::App for AnimApp {
                                     KinematicMode::Ik => KinematicMode::Fk,
                                 };
                                 self.kinematics.bone_overrides.insert(bi, next);
+                                self.kinematics.free_move = false;
                                 next
                             } else {
                                 self.kinematics.bone_overrides.remove(&bi);
@@ -3118,8 +3122,9 @@ impl eframe::App for AnimApp {
                     .on_hover_text("이동 기즈모 모드 (단축키: G)");
                 ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Scale, "Scale (S)")
                     .on_hover_text("크기 기즈모 모드 (단축키: S)");
-                let all_fk = self.kinematics.all_fk_enabled();
-                let all_ik = self.kinematics.all_ik_enabled();
+                let free = self.kinematics.free_move;
+                let all_fk = !free && self.kinematics.all_fk_enabled();
+                let all_ik = !free && self.kinematics.all_ik_enabled();
                 if ui
                     .selectable_label(all_fk, "FK")
                     .on_hover_text("전신 FK 모드: 관절을 직접 회전·스윙합니다 (Move 드래그 시 탈구 없이 스윙).")
@@ -3138,7 +3143,18 @@ impl eframe::App for AnimApp {
                     self.gizmo.mode = GizmoMode::Translate;
                     self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
                 }
-                if !all_fk && !all_ik {
+                if ui
+                    .selectable_label(free, "Free")
+                    .on_hover_text("Free 모드: Move(G)로 끌면 FK 스윙이나 IK 계산 없이 본 자체가 그 위치로 옮겨집니다. 관절이 떨어질 수 있으니 얼굴 본·무기 본·늘어나는 표현에 씁니다. 다시 누르거나 FK/IK를 고르면 꺼집니다.")
+                    .clicked()
+                {
+                    self.kinematics.free_move = !free;
+                    if !free {
+                        self.gizmo.mode = GizmoMode::Translate;
+                    }
+                    self.status_msg = if free { "Free 이동 끔" } else { "Free 이동: 본 자체를 옮깁니다" }.to_string();
+                }
+                if !free && !all_fk && !all_ik {
                     let badge_txt = if let (Some(model), Some(bi)) =
                         (&self.model, self.effective_gizmo_bone())
                     {
@@ -3166,6 +3182,7 @@ impl eframe::App for AnimApp {
                                     KinematicMode::Ik => KinematicMode::Fk,
                                 };
                                 self.kinematics.bone_overrides.insert(bi, next);
+                                self.kinematics.free_move = false;
                                 next
                             } else {
                                 self.kinematics.bone_overrides.remove(&bi);
@@ -3397,7 +3414,7 @@ impl eframe::App for AnimApp {
                         .show(ui, |ui| {
                             let rows = [
                                 ("본 선택 / 전체 / 해제", "좌클릭 · Shift/Ctrl+클릭(다중) · 뷰포트 드래그(박스 선택, Shift 추가/Ctrl 제외) · A(전체) · 빈 공간 클릭/Esc 해제"),
-                                ("기즈모 모드 / 취소", "R(회전) · G(이동) · S(크기) · K(IK) / 드래그 중 우클릭·Esc 취소"),
+                                ("기즈모 모드 / 취소", "R(회전) · G(이동) · S(크기) · K(IK) · 상단 Free(본 자체 이동) / 드래그 중 우클릭·Esc 취소"),
                                 ("포즈 초기화", "Alt+R(회전) · Alt+G(이동) · Alt+S(크기) (+Shift 전신)"),
                                 ("본 탐색 / 대칭 전환", "↑(부모) · ↓(자식) · \\(좌우 대칭 본) · Shift+F(본 포커스)"),
                                 ("포즈 복사 / 붙여넣기", "Ctrl+C(하위) · Ctrl+Shift+C(전체) · Ctrl+V · Ctrl+Shift+V(대칭)"),
@@ -3903,28 +3920,31 @@ impl AnimApp {
             {
                 let part_group = classify_bone_part(&model.skeleton, bi);
                 let cur_mode = self.kinematics.mode_for_bone(&model.skeleton, bi);
+                let free = self.kinematics.free_move;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&bone.name);
                     ui.small(format!("[{}]", part_group.short_label()));
                     if ui
-                        .selectable_label(cur_mode == KinematicMode::Fk, "FK")
+                        .selectable_label(!free && cur_mode == KinematicMode::Fk, "FK")
                         .on_hover_text("이 부위를 FK 모드로 전환합니다.")
                         .clicked()
                     {
                         if part_group == BodyPartGroup::Other {
                             self.kinematics.bone_overrides.insert(bi, KinematicMode::Fk);
+                            self.kinematics.free_move = false;
                         } else {
                             self.kinematics.bone_overrides.remove(&bi);
                             self.kinematics.set_group_mode(part_group, KinematicMode::Fk);
                         }
                     }
                     if ui
-                        .selectable_label(cur_mode == KinematicMode::Ik, "IK")
+                        .selectable_label(!free && cur_mode == KinematicMode::Ik, "IK")
                         .on_hover_text("이 부위를 IK 모드로 전환합니다.")
                         .clicked()
                     {
                         if part_group == BodyPartGroup::Other {
                             self.kinematics.bone_overrides.insert(bi, KinematicMode::Ik);
+                            self.kinematics.free_move = false;
                         } else {
                             self.kinematics.bone_overrides.remove(&bi);
                             self.kinematics.set_group_mode(part_group, KinematicMode::Ik);
@@ -4280,7 +4300,85 @@ impl AnimApp {
                 self.draw_pose_tools_section(ui);
                 ui.separator();
                 self.draw_cleanup_section(ui);
+                ui.separator();
+                self.draw_humanize_section(ui);
             });
+    }
+
+    fn draw_humanize_section(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Humanize (자연스럽게)", |ui| {
+            ui.label("컷마다 찍은 포즈를 사람처럼 풀어 줍니다. 결과는 \"Humanize\" 레이어에 들어가고 원본 키는 그대로입니다.");
+            let c = &mut self.humanize_cfg;
+            ui.checkbox(&mut c.smooth_spacing, "Smooth Spacing (가속·감속)")
+                .on_hover_text("키 사이를 같은 속도로 직선 이동하지 않고, 커브 에디터에 보이는 Auto 곡선대로 천천히 출발해 천천히 멈춥니다.");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.overlap, "Overlap (따라오기)")
+                    .on_hover_text("척추 → 목 → 머리, 어깨 → 팔 → 손 순서로 관절마다 조금씩 늦게 따라옵니다. 발이 미끄러지지 않게 다리는 제외합니다.");
+                ui.add_enabled(
+                    c.overlap,
+                    egui::DragValue::new(&mut c.overlap_frames)
+                        .speed(0.05)
+                        .range(0.0..=3.0)
+                        .max_decimals(2)
+                        .suffix(" f/관절"),
+                )
+                .on_hover_text("관절 하나당 늦어지는 프레임 수. 골반에서 멀수록 쌓입니다 (최대 6관절).");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.life, "Life (숨쉬기·흔들림)")
+                    .on_hover_text("가만히 있는 포즈에도 숨쉬기, 좌우 체중 이동, 머리·팔의 미세한 흔들림을 넣습니다. 발은 제자리에 고정됩니다.");
+                ui.add_enabled(
+                    c.life,
+                    egui::DragValue::new(&mut c.life_strength)
+                        .speed(0.05)
+                        .range(0.0..=3.0)
+                        .max_decimals(2)
+                        .prefix("세기 "),
+                )
+                .on_hover_text("1이 기본(작게 보이는 정도)입니다.");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.detwin, "De-twin (좌우 어긋나게)")
+                    .on_hover_text("오른팔을 왼팔보다 조금 늦게 움직여 양팔이 거울처럼 똑같이 움직이지 않게 합니다.");
+                ui.add_enabled(
+                    c.detwin,
+                    egui::DragValue::new(&mut c.detwin_frames)
+                        .speed(0.1)
+                        .range(0.0..=8.0)
+                        .max_decimals(1)
+                        .suffix(" f"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut c.seed).prefix("Seed "))
+                    .on_hover_text("흔들림 패턴을 바꿉니다. 같은 클립을 여러 캐릭터가 쓸 때 값을 다르게 주면 똑같이 흔들리지 않습니다.");
+                ui.checkbox(&mut c.seamless_loop, "Loop 맞춤")
+                    .on_hover_text("반복 재생할 클립이면 켜세요. 끝과 처음이 끊기지 않게 흔들림 주기와 지연을 맞춥니다.");
+            });
+
+            let ready = self.model.is_some() && self.active_stack.is_some();
+            if !ui
+                .add_enabled(ready, egui::Button::new("Humanize"))
+                .on_hover_text("현재 클립에 적용합니다. 다시 누르면 Humanize 레이어를 새로 만듭니다. 포즈를 고친 뒤에는 다시 누르세요. 세기는 레이어 Weight로도 조절할 수 있습니다.")
+                .on_disabled_hover_text("먼저 모델과 활성 클립을 준비하세요.")
+                .clicked()
+            {
+                return;
+            }
+            let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) else {
+                return;
+            };
+            let cfg = self.humanize_cfg.clone();
+            self.record_history("Humanize");
+            match self.current_stack_mut().map(|st| bake_humanize_to_layer(&skel, st, &cfg)) {
+                Some(Ok((li, frames))) => {
+                    self.sync_working_pose();
+                    self.status_msg = format!("Humanize 완료: 레이어 #{li} ({frames}프레임)");
+                }
+                Some(Err(e)) => self.status_msg = format!("Humanize 실패: {e}"),
+                None => {}
+            }
+        });
     }
 
     fn draw_cleanup_section(&mut self, ui: &mut egui::Ui) {
@@ -4558,14 +4656,14 @@ impl AnimApp {
         ui.collapsing("Pose Tools (IK / Floor / Mirror / Copy)", |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(self.kinematics.all_fk_enabled(), "All FK")
+                    .selectable_label(!self.kinematics.free_move && self.kinematics.all_fk_enabled(), "All FK")
                     .on_hover_text("모든 부위를 FK 모드로 전환합니다.")
                     .clicked()
                 {
                     self.kinematics.set_all(KinematicMode::Fk);
                 }
                 if ui
-                    .selectable_label(self.kinematics.all_ik_enabled(), "All IK (K)")
+                    .selectable_label(!self.kinematics.free_move && self.kinematics.all_ik_enabled(), "All IK (K)")
                     .on_hover_text("모든 부위를 IK 모드로 전환합니다 (단축키: K).")
                     .clicked()
                 {
@@ -4601,16 +4699,17 @@ impl AnimApp {
                         (BodyPartGroup::RightLeg, "오른다리"),
                     ];
                     for (group, label) in rows {
-                        let cur = self.kinematics.mode_for_group(group);
+                        // In Free mode no part shows as FK or IK.
+                        let cur = (!self.kinematics.free_move).then(|| self.kinematics.mode_for_group(group));
                         ui.label(label);
                         if ui
-                            .selectable_label(cur == KinematicMode::Fk, "FK")
+                            .selectable_label(cur == Some(KinematicMode::Fk), "FK")
                             .clicked()
                         {
                             self.kinematics.set_group_mode(group, KinematicMode::Fk);
                         }
                         if ui
-                            .selectable_label(cur == KinematicMode::Ik, "IK")
+                            .selectable_label(cur == Some(KinematicMode::Ik), "IK")
                             .clicked()
                         {
                             self.kinematics.set_group_mode(group, KinematicMode::Ik);

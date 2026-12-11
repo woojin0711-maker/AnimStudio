@@ -74,6 +74,9 @@ pub struct PartKinematicConfig {
     pub full_body_pull: bool,
     pub body_pull_strength: f32,
     pub apply_limits: bool,
+    /// Move drags translate the grabbed bones themselves, ignoring FK/IK. Any FK/IK switch turns it off.
+    #[serde(default)]
+    pub free_move: bool,
 }
 
 impl Default for PartKinematicConfig {
@@ -94,12 +97,14 @@ impl Default for PartKinematicConfig {
             full_body_pull: true,
             body_pull_strength: 1.0,
             apply_limits: true,
+            free_move: false,
         }
     }
 }
 
 impl PartKinematicConfig {
     pub fn set_all(&mut self, mode: KinematicMode) {
+        self.free_move = false;
         self.torso = mode;
         self.left_arm = mode;
         self.right_arm = mode;
@@ -123,6 +128,7 @@ impl PartKinematicConfig {
     }
 
     pub fn set_group_mode(&mut self, group: BodyPartGroup, mode: KinematicMode) {
+        self.free_move = false;
         match group {
             BodyPartGroup::Torso => self.torso = mode,
             BodyPartGroup::LeftArm => self.left_arm = mode,
@@ -510,7 +516,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn translate_bone_world(
+pub(crate) fn translate_bone_world(
     skeleton: &Skeleton,
     pose: &mut [Transform],
     bone_idx: usize,
@@ -535,7 +541,7 @@ fn translate_bone_world(
     pose[bone_idx].translation += delta_local;
 }
 
-fn apply_world_rotation_delta(
+pub(crate) fn apply_world_rotation_delta(
     skeleton: &Skeleton,
     pose: &mut [Transform],
     bone_idx: usize,
@@ -1381,6 +1387,26 @@ pub fn solve_viewport_translate_drag(
         return base_pose.to_vec();
     }
 
+    // Free routing: move the grabbed bones themselves (joints may separate), no FK swing or IK solve.
+    if cfg.free_move {
+        let targets: &[usize] = if target_bones.len() > 1 {
+            target_bones
+        } else {
+            std::slice::from_ref(&active_bone)
+        };
+        let mut pose = base_pose.to_vec();
+        for &b in targets {
+            // A moved ancestor already carries this bone along.
+            let carried = targets
+                .iter()
+                .any(|&a| a != b && is_strict_descendant(skeleton, b, a));
+            if b < pose.len() && !carried {
+                translate_bone_world(skeleton, &mut pose, b, delta_world);
+            }
+        }
+        return apply_pinned_limbs_ik_except(skeleton, base_pose, &pose, cfg, Some(active_bone));
+    }
+
     let chains = detect_humanoid_chains(skeleton);
     let mode = cfg.mode_for_bone(skeleton, active_bone);
 
@@ -1540,7 +1566,7 @@ pub fn solve_viewport_translate_drag(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::skeleton::Bone;
 
@@ -1631,7 +1657,7 @@ mod tests {
         }
     }
 
-    fn humanoid_skeleton() -> Skeleton {
+    pub(crate) fn humanoid_skeleton() -> Skeleton {
         // Y-up humanoid with Armature -> root -> pelvis -> spine/head/arms/legs.
         // Arms orient local +Y along the limb (matching standard Blender/Mixamo rigs and infer_joint_limit).
         let rot_l_arm = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
@@ -1707,6 +1733,44 @@ mod tests {
         );
         assert!(solved[0].rotation.angle_between(rest[0].rotation) < 1e-5);
         assert!(solved[1].rotation.angle_between(rest[1].rotation) < 1e-5);
+    }
+
+    #[test]
+    fn free_move_translates_grabbed_bone_only_once_and_rotates_nothing() {
+        let skel = humanoid_skeleton();
+        let rest = skel.rest_pose();
+        let base_world = skel.compute_world_matrices(&rest);
+        let (lowerarm_l, hand_l) = (10, 11);
+        let pos = |w: &[Mat4], b: usize| w[b].transform_point3(Vec3::ZERO);
+        let mut cfg = PartKinematicConfig::default();
+        cfg.free_move = true;
+        let delta = Vec3::new(0.1, -0.05, 0.2);
+
+        // Hand alone: the hand moves by delta, the forearm and every rotation stay put.
+        let solved = solve_viewport_translate_drag(
+            &skel, &rest, &base_world, &[hand_l], hand_l, delta, &cfg, None,
+        );
+        let w = skel.compute_world_matrices(&solved);
+        assert!(((pos(&w, hand_l) - pos(&base_world, hand_l)) - delta).length() < 1e-5);
+        assert!((pos(&w, lowerarm_l) - pos(&base_world, lowerarm_l)).length() < 1e-6);
+        for (a, b) in solved.iter().zip(&rest) {
+            assert!(a.rotation.angle_between(b.rotation) < 1e-6);
+        }
+
+        // Forearm and hand together: the hand rides along with the forearm, not moved twice.
+        let solved = solve_viewport_translate_drag(
+            &skel, &rest, &base_world, &[lowerarm_l, hand_l], hand_l, delta, &cfg, None,
+        );
+        let w = skel.compute_world_matrices(&solved);
+        assert!(((pos(&w, hand_l) - pos(&base_world, hand_l)) - delta).length() < 1e-5);
+        assert!(((pos(&w, lowerarm_l) - pos(&base_world, lowerarm_l)) - delta).length() < 1e-5);
+
+        // Picking FK or IK leaves Free mode.
+        cfg.set_all(KinematicMode::Ik);
+        assert!(!cfg.free_move);
+        cfg.free_move = true;
+        cfg.set_group_mode(BodyPartGroup::LeftArm, KinematicMode::Fk);
+        assert!(!cfg.free_move);
     }
 
     #[test]

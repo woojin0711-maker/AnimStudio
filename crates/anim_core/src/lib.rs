@@ -3,6 +3,7 @@ pub mod cleanup;
 pub mod clip;
 pub mod curve;
 pub mod history;
+pub mod humanize;
 pub mod ik;
 pub mod io;
 pub mod layer;
