@@ -30,7 +30,17 @@ impl RpcBridge {
 
         std::thread::spawn(move || {
             let addr = format!("127.0.0.1:{port}");
-            let Ok(listener) = TcpListener::bind(&addr) else {
+            // After "update and restart" the old process still holds the port for a moment;
+            // giving up at once left the new app without MCP until a manual restart.
+            let mut listener = TcpListener::bind(&addr);
+            for _ in 0..100 {
+                if listener.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                listener = TcpListener::bind(&addr);
+            }
+            let Ok(listener) = listener else {
                 return;
             };
             for stream in listener.incoming().flatten() {

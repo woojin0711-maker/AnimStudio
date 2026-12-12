@@ -14,22 +14,55 @@ fn rpc_port() -> u16 {
         .unwrap_or(18745)
 }
 
-fn try_forward_to_gui(req: &RpcRequest) -> Option<RpcResponse> {
-    let addr: SocketAddr = format!("127.0.0.1:{}", rpc_port()).parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
+/// What happened when the request was offered to a running AnimStudio window.
+enum GuiForward {
+    /// Nothing listens on the port: work headless.
+    NotRunning,
+    Replied(RpcResponse),
+    /// The app took the request but gave no answer. Running it headless as well would act on an
+    /// empty session (or export twice), so this is reported instead.
+    Failed(String),
+}
+
+fn try_forward_to_gui(req: &RpcRequest) -> GuiForward {
+    let Ok(addr) = format!("127.0.0.1:{}", rpc_port()).parse::<SocketAddr>() else {
+        return GuiForward::NotRunning;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) else {
+        return GuiForward::NotRunning;
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let payload = serde_json::to_string(req).ok()?;
-    writeln!(stream, "{payload}").ok()?;
-    stream.flush().ok()?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let failed = |why: &str| {
+        GuiForward::Failed(format!(
+            "AnimStudio 창이 요청에 응답하지 않았습니다({why}). 창이 최소화되었거나 파일 대화상자가 열려 있으면 닫고 다시 시도하세요."
+        ))
+    };
+    let Ok(payload) = serde_json::to_string(req) else {
+        return failed("요청 직렬화 실패");
+    };
+    if writeln!(stream, "{payload}").and_then(|_| stream.flush()).is_err() {
+        return failed("전송 실패");
+    }
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    serde_json::from_str::<RpcResponse>(line.trim()).ok()
+    match reader.read_line(&mut line) {
+        Ok(0) => failed("앱이 연결을 닫음"),
+        Ok(_) => match serde_json::from_str::<RpcResponse>(line.trim()) {
+            Ok(resp) => GuiForward::Replied(resp),
+            Err(_) => failed("응답 해석 실패"),
+        },
+        Err(_) => failed("30초 안에 응답 없음"),
+    }
 }
 
 fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, String> {
-    let proj = session.to_project()?;
+    let mut proj = session.to_project()?;
+    // The temporary project is written to %TEMP%, where a relative model path would not resolve.
+    if let Ok(abs) = std::path::absolute(&proj.model_path) {
+        proj.model_path = abs.display().to_string();
+    }
     let out_path = params["path"]
         .as_str()
         .map(PathBuf::from)
@@ -514,16 +547,16 @@ fn handle_jsonrpc_message(session: &mut AnimSession, msg: &Value, next_rpc_id: &
                 params: args.clone(),
             };
 
-            let call_res = if let Some(gui_resp) = try_forward_to_gui(&rpc_req) {
-                if gui_resp.ok {
-                    Ok(gui_resp.result)
-                } else {
+            let call_res = match try_forward_to_gui(&rpc_req) {
+                GuiForward::Replied(gui_resp) if gui_resp.ok => Ok(gui_resp.result),
+                GuiForward::Replied(gui_resp) => {
                     Err(gui_resp.error.unwrap_or_else(|| "GUI RPC 오류".to_string()))
                 }
-            } else if tool_name == "capture_viewport" {
-                capture_headless(session, &args)
-            } else {
-                session.execute_rpc(&tool_name, &args)
+                GuiForward::Failed(e) => Err(e),
+                GuiForward::NotRunning if tool_name == "capture_viewport" => {
+                    capture_headless(session, &args)
+                }
+                GuiForward::NotRunning => session.execute_rpc(&tool_name, &args),
             };
 
             let payload = match call_res {
@@ -573,6 +606,15 @@ fn main() {
                     let _ = out.flush();
                 }
             }
+        } else {
+            // JSON-RPC: unreadable input still gets an answer, or the client waits forever.
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Parse error" }
+            });
+            let _ = writeln!(out, "{resp}");
+            let _ = out.flush();
         }
     }
 }
@@ -584,6 +626,8 @@ mod tests {
 
     #[test]
     fn mcp_jsonrpc_workflow_headless() {
+        // Never reach a real AnimStudio window: it would load the test model over the user's work.
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
         let mut session = AnimSession::default();
         let mut next_id = 0;
 

@@ -65,11 +65,47 @@ pub fn relaunch() {
 }
 
 /// Deletes the `.old` files a previous update left behind (they were still running then).
+/// Retries for a few seconds in the background: right after "update and restart" the old
+/// process may not have exited yet.
 pub fn cleanup_old() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(with_suffix(&exe, "old"));
-        let _ = std::fs::remove_file(with_suffix(&exe.with_file_name(MCP_ASSET), "old"));
-    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let targets = [exe.clone(), exe.with_file_name(MCP_ASSET)];
+        for _ in 0..20 {
+            let mut left = false;
+            for t in &targets {
+                for p in old_slots(t) {
+                    if p.exists() && std::fs::remove_file(&p).is_err() {
+                        left = true;
+                    }
+                }
+            }
+            if !left {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+}
+
+/// `<name>.old`, then numbered spares used when an older copy is still running and locked.
+fn old_slots(target: &Path) -> Vec<PathBuf> {
+    std::iter::once(with_suffix(target, "old"))
+        .chain((1..10).map(|n| with_suffix(target, &format!("old{n}"))))
+        .collect()
+}
+
+/// A free place to move the running exe to. An MCP client keeps `anim_mcp.exe.old` running
+/// after one update, so the next update cannot delete or overwrite it and needs a spare.
+fn free_old_slot(target: &Path) -> PathBuf {
+    let slots = old_slots(target);
+    slots
+        .iter()
+        .find(|p| !p.exists() || std::fs::remove_file(p).is_ok())
+        .cloned()
+        .unwrap_or_else(|| slots[0].clone())
 }
 
 fn fetch_latest() -> Result<Option<Release>, String> {
@@ -119,7 +155,7 @@ fn fetch_latest() -> Result<Option<Release>, String> {
 /// but not overwritten, so the current one moves to `<name>.old` and is deleted on the next start.
 fn install_asset(url: &str, target: &Path) -> Result<(), String> {
     let new = with_suffix(target, "new");
-    let old = with_suffix(target, "old");
+    let old = free_old_slot(target);
     let status = curl()
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(&new)
@@ -134,7 +170,6 @@ fn install_asset(url: &str, target: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(&new);
         return Err("내려받은 파일이 실행 파일이 아닙니다.".to_string());
     }
-    let _ = std::fs::remove_file(&old);
     std::fs::rename(target, &old).map_err(|e| {
         let _ = std::fs::remove_file(&new);
         format!("기존 파일을 옮기지 못했습니다 (설치 폴더에 쓰기 권한이 있는지 확인하세요): {e}")
@@ -214,10 +249,24 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), fake_exe(2));
         assert_eq!(std::fs::read(with_suffix(&target, "old")).unwrap(), fake_exe(1));
 
+        // `.old` still running (an MCP client keeps the old anim_mcp.exe open): use a spare slot.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(with_suffix(&target, "old"))
+                .unwrap();
+            std::fs::write(&source, fake_exe(3)).unwrap();
+            install_asset(&url, &target).expect("install while .old is locked");
+            assert_eq!(std::fs::read(&target).unwrap(), fake_exe(3));
+            assert_eq!(std::fs::read(with_suffix(&target, "old1")).unwrap(), fake_exe(2));
+        }
+
         // A download that is not an executable must leave the current file alone.
         std::fs::write(&source, vec![b'x'; 4096]).unwrap();
         assert!(install_asset(&url, &target).is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), fake_exe(2));
+        assert_eq!(std::fs::read(&target).unwrap(), fake_exe(3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

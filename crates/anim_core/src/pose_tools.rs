@@ -111,8 +111,10 @@ pub fn apply_world_pin_to_range(
     let blend = blend_time.max(0.0);
     let mut keyed = 0;
 
-    for i in 0..=steps {
-        let t = t0 + span * (i as f64 / steps as f64);
+    let times: Vec<f64> = (0..=steps).map(|i| t0 + span * (i as f64 / steps as f64)).collect();
+    // Sample everything before writing: each written key changes how the next frame interpolates.
+    let source: Vec<Vec<Transform>> = times.iter().map(|&t| stack.evaluate(skeleton, t)).collect();
+    for (&t, cur_pose) in times.iter().zip(&source) {
         let w = if blend > 1e-5 && span > 2e-5 {
             let w_in = ((t - t0) / blend).clamp(0.0, 1.0);
             let w_out = ((t1 - t) / blend).clamp(0.0, 1.0);
@@ -121,10 +123,9 @@ pub fn apply_world_pin_to_range(
             1.0
         };
 
-        let cur_pose = stack.evaluate(skeleton, t);
         let solved = solve_two_bone_ik(
             skeleton,
-            &cur_pose,
+            cur_pose,
             root_b,
             mid_b,
             end_bone,
@@ -782,23 +783,24 @@ pub fn align_bone_with_parent(
     let Some(parent_idx) = skeleton.bones.get(bone_index).and_then(|b| b.parent) else {
         return out;
     };
-    let Some(gp_idx) = skeleton.bones.get(parent_idx).and_then(|b| b.parent) else {
-        return out;
-    };
 
-    // Find a direct child of `bone_index` to measure current aim direction
-    let child_idx = skeleton
-        .bones
-        .iter()
-        .position(|b| b.parent == Some(bone_index));
+    let children: Vec<usize> = (0..skeleton.bones.len())
+        .filter(|&i| skeleton.bones[i].parent == Some(bone_index))
+        .collect();
     let world = skeleton.compute_world_matrices(&out);
-    let p_gp = world[gp_idx].transform_point3(Vec3::ZERO);
     let p_p = world[parent_idx].transform_point3(Vec3::ZERO);
     let p_b = world[bone_index].transform_point3(Vec3::ZERO);
-    let parent_dir = (p_b - p_gp).normalize_or(p_b - p_p).normalize_or(Vec3::Y);
+    // The parent bone runs from its joint to this one (the forearm for a wrist), not from the grandparent.
+    let gp_dir = skeleton.bones[parent_idx]
+        .parent
+        .map(|gp| p_b - world[gp].transform_point3(Vec3::ZERO))
+        .unwrap_or(Vec3::Y);
+    let parent_dir = (p_b - p_p).normalize_or(gp_dir.normalize_or(Vec3::Y));
 
-    let cur_dir = if let Some(ci) = child_idx {
-        let p_c = world[ci].transform_point3(Vec3::ZERO);
+    let cur_dir = if !children.is_empty() {
+        // The mean of the children (all finger roots for a hand), not just the first one (the thumb).
+        let p_c = children.iter().map(|&c| world[c].transform_point3(Vec3::ZERO)).sum::<Vec3>()
+            / children.len() as f32;
         (p_c - p_b).normalize_or(parent_dir)
     } else {
         // Fallback: align local rotation toward parent's identity offset
@@ -1258,26 +1260,36 @@ pub fn bake_floor_collision_to_stack(
     let dur = stack.duration();
     let fps = stack.fps().max(1.0) as f64;
     let steps = ((dur * fps).round() as usize).max(1);
-    let mut keyed = 0;
+    let times: Vec<f64> = (0..=steps)
+        .map(|i| if i == steps { dur } else { (i as f64 / fps).min(dur) })
+        .collect();
 
-    for i in 0..=steps {
-        let t = if i == steps {
-            dur
-        } else {
-            (i as f64 / fps).min(dur)
-        };
-        let cur = stack.evaluate(skeleton, t);
-        let fixed = enforce_floor_collision(skeleton, &cur, bone_hulls, floor_y, limb_slide, false);
-        let mut any_frame_key = false;
-        for (bi, (&a, &b)) in cur.iter().zip(fixed.iter()).enumerate() {
-            let pos_d = (a.translation - b.translation).length();
-            let rot_d = 1.0 - a.rotation.normalize().dot(b.rotation.normalize()).abs();
-            if pos_d > 1e-4 || rot_d > 1e-5 {
-                stack.set_bone_pose_at(skeleton, t, bi, b, 1e-3);
-                any_frame_key = true;
-            }
+    // Sample all frames first: keys written at one frame change how later frames interpolate.
+    let frames: Vec<(Vec<Transform>, Vec<Transform>)> = times
+        .iter()
+        .map(|&t| {
+            let cur = stack.evaluate(skeleton, t);
+            let fixed = enforce_floor_collision(skeleton, &cur, bone_hulls, floor_y, limb_slide, false);
+            (cur, fixed)
+        })
+        .collect();
+    let differs = |a: &Transform, b: &Transform| {
+        (a.translation - b.translation).length() > 1e-4
+            || 1.0 - a.rotation.normalize().dot(b.rotation.normalize()).abs() > 1e-5
+    };
+    let n = skeleton.bones.len();
+    let changed: Vec<usize> = (0..n)
+        .filter(|&bi| frames.iter().any(|(c, f)| matches!((c.get(bi), f.get(bi)), (Some(a), Some(b)) if differs(a, b))))
+        .collect();
+
+    // A corrected bone gets a key on every frame: sparse keys would bend the motion between them,
+    // and in a layer they would hold the last correction past the contact.
+    let mut keyed = 0;
+    for (&t, (cur, fixed)) in times.iter().zip(&frames) {
+        for &bi in &changed {
+            stack.set_bone_pose_at(skeleton, t, bi, fixed[bi], 1e-3);
         }
-        if any_frame_key {
+        if changed.iter().any(|&bi| differs(&cur[bi], &fixed[bi])) {
             keyed += 1;
         }
     }
@@ -1456,6 +1468,59 @@ mod tests {
     use super::*;
     use crate::clip::Clip;
     use crate::skeleton::Bone;
+
+    fn chain(names: &[(&str, Option<usize>, Vec3)]) -> Skeleton {
+        Skeleton {
+            bones: names
+                .iter()
+                .map(|&(n, p, t)| Bone {
+                    name: n.into(),
+                    parent: p,
+                    rest_local: Transform::new(t, Quat::IDENTITY, Vec3::ONE),
+                    inverse_bind: Mat4::IDENTITY,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn align_wrist_follows_the_forearm_not_the_shoulder_to_wrist_line() {
+        // Shoulder at the origin, elbow bent 90 degrees, then the hand with two fingers.
+        let skel = chain(&[
+            ("upperarm", None, Vec3::ZERO),
+            ("lowerarm", Some(0), Vec3::X),
+            ("hand", Some(1), Vec3::X),
+            ("thumb", Some(2), Vec3::new(0.1, 0.1, 0.0)),
+            ("middle", Some(2), Vec3::new(0.1, -0.1, 0.0)),
+        ]);
+        let mut pose = skel.rest_pose();
+        pose[1].rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        pose[2].rotation = Quat::from_rotation_z(0.6);
+        let out = align_bone_with_parent(&skel, &pose, 2);
+        let w = skel.compute_world_matrices(&out);
+        let p = |i: usize| w[i].transform_point3(Vec3::ZERO);
+        let forearm = (p(2) - p(1)).normalize();
+        let fingers = ((p(3) + p(4)) * 0.5 - p(2)).normalize();
+        assert!(forearm.dot(fingers) > 0.999, "hand {fingers} vs forearm {forearm}");
+    }
+
+    #[test]
+    fn baking_the_floor_keeps_the_motion_outside_the_contact() {
+        let skel = chain(&[("pelvis", None, Vec3::ZERO), ("foot", Some(0), Vec3::new(0.0, -0.5, 0.0))]);
+        let mut base = Clip::new_empty("fall", 1.0, 30.0);
+        base.set_bone_key_channels(0, 0.0, Some(Vec3::new(0.0, 1.0, 0.0)), None, None, 1e-4);
+        base.set_bone_key_channels(0, 1.0, Some(Vec3::new(0.0, -1.0, 0.0)), None, None, 1e-4);
+        let mut stack = LayerStack::from_base(base);
+        bake_floor_collision_to_stack(&skel, &mut stack, None, 0.0, false);
+        // Frame 3 never touched the floor: it must stay on the original line, not bend toward
+        // the first corrected key.
+        let y = |t: f64| stack.evaluate(&skel, t)[0].translation.y;
+        assert!((y(3.0 / 30.0) - 0.8).abs() < 1e-4, "frame 3 moved to {}", y(3.0 / 30.0));
+        for f in 0..=30 {
+            let foot = skel.compute_world_matrices(&stack.evaluate(&skel, f as f64 / 30.0))[1];
+            assert!(foot.transform_point3(Vec3::ZERO).y > -1e-3, "foot under the floor at frame {f}");
+        }
+    }
 
     fn leg_skeleton() -> Skeleton {
         Skeleton {

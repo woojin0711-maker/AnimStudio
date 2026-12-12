@@ -1,3 +1,7 @@
+// Release builds start without a console window; closing that console used to kill the app
+// without its exit autosave. Debug builds keep it for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod gizmo;
 mod physics_ui;
@@ -10,7 +14,9 @@ mod updater;
 
 use std::path::PathBuf;
 
-use anim_core::{load_clips_for_skeleton, load_model, load_project, sample_pose, OrbitCamera};
+use anim_core::{
+    apply_bone_edits, load_clips_for_skeleton, load_model, load_project, sample_pose, OrbitCamera,
+};
 use eframe::egui;
 use eframe::egui_wgpu::wgpu;
 
@@ -66,8 +72,9 @@ fn parse_args() -> CliArgs {
                 if let Some(s) = args.next() {
                     if let Some((w, h)) = s.split_once('x') {
                         if let (Ok(wi), Ok(hi)) = (w.parse::<u32>(), h.parse::<u32>()) {
-                            out.width = wi.max(64);
-                            out.height = hi.max(64);
+                            // Same limits as the in-app capture; the GPU caps textures at 8K.
+                            out.width = wi.clamp(64, 4096);
+                            out.height = hi.clamp(64, 4096);
                         }
                     }
                 }
@@ -87,7 +94,10 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
                 mpath = dir.join(&mpath);
             }
         }
-        let model = load_model(&mpath).map_err(|e| format!("모델 로드 실패: {e}"))?;
+        let mut model = load_model(&mpath).map_err(|e| format!("모델 로드 실패: {e}"))?;
+        // The saved clips use the edited bone indices, as the app and MCP session do.
+        apply_bone_edits(&mut model, &proj.bone_edits)
+            .map_err(|e| format!("본 편집 적용 실패: {e}"))?;
         let pose = proj
             .active_stack
             .and_then(|i| proj.stacks.get(i))

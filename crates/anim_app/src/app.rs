@@ -30,7 +30,7 @@ use anim_core::rig::{
     apply_rig, fit_humanoid_template, interior_point, paint_weights, ray_hits, skinned_positions,
     RigDraft,
 };
-use anim_core::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
+use anim_core::{add_bone, apply_bone_edits, cut_clip_for_stitch, remove_bone, BoneEdit};
 use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
@@ -204,7 +204,18 @@ fn autosave_slots() -> Vec<PathBuf> {
 
 /// A rig made in the app but not saved yet is written next to its autosave.
 fn autosave_rig_path(slot: &Path) -> PathBuf {
-    slot.with_extension("").with_extension("rig.glb")
+    rig_glb_path(slot)
+}
+
+/// `<name>.rig.glb` beside a `<name>.animproj.json` or `<name>.json` project. Stripping only the
+/// last extension would turn `hero.v1.json` and `hero.v2.json` into the same `hero.rig.glb`.
+fn rig_glb_path(project: &Path) -> PathBuf {
+    let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    match [".animproj.json", ".json"].iter().find(|s| lower.ends_with(*s)) {
+        Some(s) => project.with_file_name(format!("{}.rig.glb", &name[..name.len() - s.len()])),
+        None => project.with_extension("").with_extension("rig.glb"),
+    }
 }
 
 /// Autosaves on disk with their times, newest first.
@@ -613,6 +624,12 @@ impl AnimApp {
                 self.bone_edits.clear();
                 self.bone_remove_confirm = None;
                 self.rig_ui.reset_for_new_model();
+                self.abandon_clip_edits(None);
+                self.reset_bone_indexed_state();
+                // The prop hung off a bone of the old skeleton.
+                self.attached_prop = None;
+                self.render_opts.prop_world_matrix = None;
+                self.renderer.upload_prop(&render_state.device, &render_state.queue, None);
                 self.model_path = Some(path.to_path_buf());
                 self.project_path = None;
                 self.status_msg = format!(
@@ -693,6 +710,8 @@ impl AnimApp {
                         self.bone_edits = proj.bone_edits;
                         self.bone_remove_confirm = None;
                         self.rig_ui.reset_for_new_model();
+                        self.abandon_clip_edits(None);
+                        self.reset_bone_indexed_state();
                         self.active_stack = proj
                             .active_stack
                             .filter(|&i| i < self.stacks.len())
@@ -839,7 +858,7 @@ impl AnimApp {
     fn save_project_to_path(&mut self, save_path: &Path) {
         if self.rig_ui.unsaved {
             // The project points at the rig GLB saved next to it; bone edits are baked into it.
-            let glb = save_path.with_extension("").with_extension("rig.glb");
+            let glb = rig_glb_path(save_path);
             if let Err(e) = self.write_rig_glb(&glb) {
                 self.status_msg = format!("리그 저장 실패: {e}");
                 return;
@@ -1290,7 +1309,7 @@ impl AnimApp {
                 "bones": self.render_opts.show_bones,
                 "silhouette": self.render_opts.silhouette,
             });
-            let resp = self.handle_capture_viewport_rpc(&params, rs);
+            let resp = self.handle_capture_viewport_rpc(0, &params, rs);
             self.status_msg = if resp.ok {
                 format!("스크린샷 저장 완료: {}", path.display())
             } else {
@@ -1969,6 +1988,8 @@ impl AnimApp {
                     self.status_msg = format!("소품 프리셋 부착 완료: {}", prop.name);
                     self.attached_prop = Some(prop);
                 } else {
+                    self.abandon_clip_edits(self.active_stack);
+                    self.reset_bone_indexed_state();
                     let prev_model = self.model.clone();
                     let prev_stacks = self.stacks.clone();
                     let prev_active = self.active_stack;
@@ -2008,6 +2029,11 @@ impl AnimApp {
                     self.bone_hulls = loaded.compute_bone_local_hulls();
                     let name = loaded.name.clone();
                     self.model = Some(loaded);
+                    // Saving must point at the preset's mesh, not the model that was open before.
+                    self.model_path = Some(self.preset_drawer.store.mesh_glb_path(&id));
+                    self.bone_edits.clear();
+                    self.bone_remove_confirm = None;
+                    self.rig_ui.reset_for_new_model();
                     self.stacks = new_stacks;
                     self.active_stack = prev_active
                         .filter(|&i| i < self.stacks.len())
@@ -2079,6 +2105,8 @@ impl AnimApp {
                     self.record_history("Stitch Anim Preset");
                     let mut cur = self.current_stack().unwrap().clone();
                     cur.bake_to_base(&skel);
+                    let cf = self.production_ui.crossfade_cfg.crossfade_sec;
+                    cut_clip_for_stitch(&mut cur.base, stitch_at_time, cf);
                     let stitched = stitch_clips_crossfade(
                         &skel,
                         &cur.base,
@@ -2542,6 +2570,7 @@ impl AnimApp {
             self.status_msg = "전환할 애니메이션 클립이 없습니다.".to_string();
             return;
         }
+        self.abandon_clip_edits(self.active_stack);
         let next = match self.active_stack {
             Some(cur) => (cur as isize + delta).rem_euclid(len as isize) as usize,
             None => {
@@ -3067,6 +3096,48 @@ impl AnimApp {
         self.tl_view_end = dur;
     }
 
+    /// After the active clip was replaced or switched: key selection and ranges of the old one go.
+    fn reset_clip_view(&mut self) {
+        self.selected_keys.clear();
+        let dur = self.current_stack().map(|s| s.duration()).unwrap_or(2.0);
+        self.work_start = 0.0;
+        self.work_end = dur;
+        self.reset_timeline_view();
+    }
+
+    /// Call before the active clip changes. A half-done timeline key move/scale and a gizmo drag
+    /// both hold a copy of the clip they started on and would write it into whatever clip is
+    /// active next; this puts that copy back into `idx` (the clip they belong to) and stops them.
+    fn abandon_clip_edits(&mut self, idx: Option<usize>) {
+        let restore = |stacks: &mut Vec<LayerStack>, snap: LayerStack| {
+            if let Some(slot) = idx.and_then(|i| stacks.get_mut(i)) {
+                *slot = snap;
+            }
+        };
+        match self.timeline_key_action.take() {
+            Some(TimelineKeyAction::Move { base_stack, .. })
+            | Some(TimelineKeyAction::Scale { base_stack, .. }) => restore(&mut self.stacks, base_stack),
+            None => {}
+        }
+        if let Some(snap) = self.gizmo_drag_snapshot.take() {
+            restore(&mut self.stacks, snap);
+        }
+        self.gizmo.active_drag = None;
+        self.ik_drag_start_pose = None;
+        self.gizmo_drag_start_world = None;
+        self.inspector_drag_snapshot = None;
+        self.weight_drag_snapshot = None;
+        self.curve_drag_snapshot = None;
+    }
+
+    /// Bone indices kept outside the clips, which mean nothing once the skeleton is another one.
+    fn reset_bone_indexed_state(&mut self) {
+        self.kinematics.bone_overrides.clear();
+        self.pose_clipboard = None;
+        self.production_ui.last_mapping.clear();
+        self.render_opts.ghost_bone_filter = None;
+    }
+
     fn snap_time_if_enabled(&self, t: f64, alt_bypass: bool) -> f64 {
         let t = t.max(0.0);
         if self.timeline_snap_frames && !alt_bypass {
@@ -3133,6 +3204,7 @@ impl AnimApp {
     fn handle_dropped_file(&mut self, path: &Path, shift_held: bool, render_state: &egui_wgpu::RenderState) {
         let s = path.to_string_lossy().to_ascii_lowercase();
         if s.ends_with(".json") {
+            self.stash_unsaved_work(None);
             self.open_project_file(path, render_state);
             return;
         }
@@ -3148,6 +3220,8 @@ impl AnimApp {
                 }
             }
         }
+        // Dropping a model replaces the open work, as File > Import does.
+        self.stash_unsaved_work(None);
         self.open_model_file(path, render_state);
     }
 
@@ -3228,6 +3302,7 @@ impl AnimApp {
         let Some(idx) = self.active_stack else {
             return;
         };
+        self.abandon_clip_edits(Some(idx));
         let Some(cur) = self.stacks.get(idx).cloned() else {
             return;
         };
@@ -3242,6 +3317,7 @@ impl AnimApp {
         let Some(idx) = self.active_stack else {
             return;
         };
+        self.abandon_clip_edits(Some(idx));
         let Some(cur) = self.stacks.get(idx).cloned() else {
             return;
         };
@@ -3278,7 +3354,7 @@ impl AnimApp {
             // The session saves only a model path: write an in-app rig out first, as Ctrl+S does.
             let rig_save_err = if req.method == "save_project" && self.rig_ui.unsaved {
                 req.params["path"].as_str().and_then(|p| {
-                    let glb = Path::new(p).with_extension("").with_extension("rig.glb");
+                    let glb = rig_glb_path(Path::new(p));
                     match self.write_rig_glb(&glb) {
                         Ok(()) => {
                             self.model_path = Some(glb);
@@ -3300,8 +3376,15 @@ impl AnimApp {
                     error: Some(e),
                 }
             } else if req.method == "capture_viewport" {
-                self.handle_capture_viewport_rpc(&req.params, render_state)
+                self.handle_capture_viewport_rpc(req_id, &req.params, render_state)
             } else {
+                if matches!(req.method.as_str(), "load_model" | "open_project") {
+                    // Same as opening from the File menu: unsaved work goes to an autosave first.
+                    self.stash_unsaved_work(None);
+                }
+                self.abandon_clip_edits(self.active_stack);
+                let prev_active = self.active_stack;
+                let prev_dur = self.current_stack().map(|s| s.duration());
                 let mut sess = AnimSession {
                     model: self.model.take(),
                     model_path: self.model_path.take(),
@@ -3349,6 +3432,14 @@ impl AnimApp {
                     }
                     self.init_model_helpers();
                     self.rig_ui.reset_for_new_model();
+                    self.reset_bone_indexed_state();
+                    if req.method == "load_model" {
+                        self.attached_prop = None;
+                        self.render_opts.prop_world_matrix = None;
+                        if let Some(rs) = render_state {
+                            self.renderer.upload_prop(&rs.device, &rs.queue, None);
+                        }
+                    }
                     if req.method == "open_project" {
                         if let Some(rs) = render_state {
                             if let Some(w) = self.restore_prop_and_colliders(sess.colliders, sess.prop, rs) {
@@ -3361,6 +3452,19 @@ impl AnimApp {
                     && matches!(req.method.as_str(), "load_model" | "open_project" | "save_project")
                 {
                     self.mark_saved();
+                }
+                if rpc_res.is_ok()
+                    && (reload_gpu
+                        || self.active_stack != prev_active
+                        || self.current_stack().map(|s| s.duration()) != prev_dur)
+                {
+                    self.reset_clip_view();
+                }
+                if rpc_res.is_ok()
+                    && self.preset_drawer.expanded
+                    && matches!(req.method.as_str(), "save_mesh_preset" | "save_anim_preset")
+                {
+                    let _ = self.preset_drawer.store.refresh_index();
                 }
 
                 match rpc_res {
@@ -3388,12 +3492,13 @@ impl AnimApp {
 
     fn handle_capture_viewport_rpc(
         &self,
+        id: u64,
         params: &serde_json::Value,
         render_state: Option<&egui_wgpu::RenderState>,
     ) -> RpcResponse {
         let Some(rs) = render_state else {
             return RpcResponse {
-                id: 0,
+                id,
                 ok: false,
                 result: serde_json::Value::Null,
                 error: Some("wgpu render_state가 없습니다.".to_string()),
@@ -3409,6 +3514,9 @@ impl AnimApp {
         let mut temp_renderer = ViewportRenderer::new(&rs.device, &rs.queue, w, h);
         if let Some(model) = &self.model {
             temp_renderer.upload_model(&rs.device, &rs.queue, model);
+        }
+        if let Some(prop) = self.attached_prop.as_ref().filter(|p| p.visible) {
+            temp_renderer.upload_prop(&rs.device, &rs.queue, Some(&prop.model));
         }
         let mut cam = self.camera.clone();
         if let Some(y) = params["yaw"].as_f64() {
@@ -3426,7 +3534,13 @@ impl AnimApp {
             selected_bone: self.render_opts.selected_bone,
             selected_bones: self.render_opts.selected_bones.clone(),
             all_bones_selected: self.render_opts.all_bones_selected,
-            ..Default::default()
+            // What the viewport shows: weapon, weight colours, onion skins and trail.
+            ghost_poses: self.render_opts.ghost_poses.clone(),
+            ghost_meshes: self.render_opts.ghost_meshes.clone(),
+            ghost_bone_filter: self.render_opts.ghost_bone_filter.clone(),
+            motion_trail: self.render_opts.motion_trail.clone(),
+            prop_world_matrix: self.render_opts.prop_world_matrix,
+            weight_bone: self.render_opts.weight_bone,
         };
         let aspect = (w as f32) / (h as f32).max(1.0);
         temp_renderer.render(
@@ -3450,13 +3564,13 @@ impl AnimApp {
             .and_then(|img| img.save(&out_path).map_err(|e| e.to_string()))
         {
             Ok(()) => RpcResponse {
-                id: 0,
+                id,
                 ok: true,
                 result: serde_json::json!({ "path": out_path.display().to_string() }),
                 error: None,
             },
             Err(e) => RpcResponse {
-                id: 0,
+                id,
                 ok: false,
                 result: serde_json::Value::Null,
                 error: Some(e),
@@ -4191,6 +4305,8 @@ impl eframe::App for AnimApp {
 impl AnimApp {
     /// Adds or removes a bone and fixes every bone index the app holds.
     fn apply_bone_edit(&mut self, edit: BoneEdit, rs: Option<&egui_wgpu::RenderState>) {
+        // Pending clip edits hold copies with the old bone indices.
+        self.abandon_clip_edits(self.active_stack);
         let Some(model) = self.model.as_mut() else {
             return;
         };
@@ -4253,6 +4369,8 @@ impl AnimApp {
                 self.selected_keys.clear();
                 self.pose_clipboard = None;
                 self.render_opts.ghost_bone_filter = None;
+                // Paint-stroke snapshots still name the old joint indices.
+                self.rig_ui.stroke_undo.clear();
                 // Undo snapshots still use the old indices.
                 self.history.clear();
                 self.status_msg = format!("본 삭제: {name} (자식과 스킨은 부모로 옮김, 되돌리기 기록 초기화)");
@@ -4339,6 +4457,7 @@ impl AnimApp {
         st.unsaved = true;
         st.rev += 1;
         // Every bone index the app held belonged to the old skeleton.
+        self.abandon_clip_edits(None);
         self.stacks.clear();
         self.active_stack = None;
         self.bone_edits.clear();
@@ -4373,6 +4492,7 @@ impl AnimApp {
         }
         self.bone_hulls = model.compute_bone_local_hulls();
         self.rig_ui.needs_upload = true;
+        self.rig_ui.unsaved = true;
         self.rig_ui.rev += 1;
         self.checked_rev = self.checked_rev.wrapping_sub(1);
         self.status_msg = "마지막 칠을 되돌렸습니다.".to_string();
@@ -4506,11 +4626,13 @@ impl AnimApp {
         }
         let start = !alt && (response.drag_started_by(primary) || response.clicked_by(primary));
         let stroke = start || (!alt && response.dragged_by(primary));
-        let (Some(h), true) = (hit, stroke) else {
+        let stop = response.drag_stopped() || response.clicked_by(primary);
+        if !stroke && !stop {
             return;
-        };
+        }
         let model = self.model.as_mut().expect("checked above");
         let st = &mut self.rig_ui;
+        // Snapshot on press even off the mesh: the drag may reach the mesh later.
         if start {
             let snap: WeightSnapshot = model
                 .primitives
@@ -4524,17 +4646,25 @@ impl AnimApp {
             st.last_dab = None;
         }
         // Space the dabs by distance, not by frame, so the stroke does not depend on frame rate.
-        if st.last_dab.map_or(true, |l| l.distance(h) >= radius * 0.3) {
-            let (strength, subtract) = (st.brush_strength, st.brush_subtract);
-            if paint_weights(model, &posed, h, radius, strength, bone, subtract) > 0 {
-                st.needs_upload = true;
-                st.unsaved = true;
-                st.rev += 1;
+        if let (Some(h), true) = (hit, stroke) {
+            if st.last_dab.map_or(true, |l| l.distance(h) >= radius * 0.3) {
+                let (strength, subtract) = (st.brush_strength, st.brush_subtract);
+                if paint_weights(model, &posed, h, radius, strength, bone, subtract) > 0 {
+                    st.needs_upload = true;
+                    st.unsaved = true;
+                    st.rev += 1;
+                }
+                st.last_dab = Some(h);
+                ctx.request_repaint();
             }
-            st.last_dab = Some(h);
-            ctx.request_repaint();
         }
-        if response.drag_stopped() || response.clicked_by(primary) {
+        if stop {
+            if st.last_dab.is_none() {
+                // The stroke never touched the mesh: its snapshot would undo nothing.
+                st.stroke_undo.pop();
+            }
+            // Closes the stroke, so a later release that started no stroke (Alt orbit) pops nothing.
+            st.last_dab = Some(Vec3::ZERO);
             self.bone_hulls = model.compute_bone_local_hulls();
             self.checked_rev = self.checked_rev.wrapping_sub(1);
         }
@@ -6023,6 +6153,7 @@ impl AnimApp {
                 .unwrap_or_else(|| "Bind Pose".to_string());
 
             let mut stack_switched = false;
+            let prev_active = self.active_stack;
             let has_clips = !self.stacks.is_empty();
             if ui
                 .add_enabled(has_clips, egui::Button::new("◀").small())
@@ -6063,6 +6194,7 @@ impl AnimApp {
                 self.cycle_clip(1);
             }
             if stack_switched {
+                self.abandon_clip_edits(prev_active);
                 self.history.clear();
                 self.selected_keys.clear();
                 if let Some(dur) = self.current_stack().map(|s| s.duration()) {
@@ -6087,12 +6219,12 @@ impl AnimApp {
                 .on_disabled_hover_text("먼저 모델을 불러오세요.")
                 .clicked()
             {
+                self.abandon_clip_edits(self.active_stack);
                 let name = format!("Clip_{}", self.stacks.len() + 1);
                 self.stacks.push(LayerStack::from_base(Clip::new_empty(name, 2.0, 30.0)));
                 self.active_stack = Some(self.stacks.len() - 1);
                 self.play_time = 0.0;
-                self.work_start = 0.0;
-                self.work_end = 2.0;
+                self.reset_clip_view();
                 self.playing = false;
                 self.history.clear();
                 self.sync_working_pose();
@@ -6105,12 +6237,14 @@ impl AnimApp {
                 .on_disabled_hover_text("복제할 활성 클립이 없습니다.")
                 .clicked()
             {
+                self.abandon_clip_edits(self.active_stack);
                 if let Some(mut dup) = self.current_stack().cloned() {
                     dup.base.name = format!("{}_copy", dup.base.name);
                     self.stacks.push(dup);
                     self.active_stack = Some(self.stacks.len() - 1);
                     self.playing = false;
                     self.history.clear();
+                    self.reset_clip_view();
                     self.sync_working_pose();
                     self.status_msg = "클립 복제 완료".to_string();
                 }
@@ -6123,6 +6257,7 @@ impl AnimApp {
             {
                 if let Some(idx) = self.active_stack {
                     if idx < self.stacks.len() {
+                        self.abandon_clip_edits(None);
                         self.stacks.remove(idx);
                         self.active_stack = if self.stacks.is_empty() {
                             None
@@ -6132,6 +6267,7 @@ impl AnimApp {
                         self.playing = false;
                         self.play_time = 0.0;
                         self.history.clear();
+                        self.reset_clip_view();
                         self.sync_working_pose();
                         self.status_msg = "클립 삭제 완료".to_string();
                     }
@@ -6407,10 +6543,10 @@ impl AnimApp {
                         .changed()
                     {
                         st.base.duration = dur;
+                        // Layers follow both ways, or a longer layer keeps the clip from shrinking.
                         for l in &mut st.layers {
-                            if l.clip.duration < dur {
-                                l.clip.duration = dur;
-                            }
+                            let last_key = l.clip.all_key_times().last().copied().unwrap_or(0.0);
+                            l.clip.duration = dur.max(last_key);
                         }
                     }
                     if ui
@@ -9047,6 +9183,16 @@ fn install_korean_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_glb_sits_beside_the_project_and_keeps_dotted_names_apart() {
+        let p = |s: &str| rig_glb_path(Path::new(s));
+        assert_eq!(p(r"C:\w\animation.animproj.json"), Path::new(r"C:\w\animation.rig.glb"));
+        assert_eq!(p(r"C:\w\Hero.ANIMPROJ.JSON"), Path::new(r"C:\w\Hero.rig.glb"));
+        assert_eq!(p(r"C:\w\autosave_2.animproj.json"), Path::new(r"C:\w\autosave_2.rig.glb"));
+        assert_ne!(p(r"C:\w\hero.v1.json"), p(r"C:\w\hero.v2.json"));
+        assert_eq!(p(r"C:\w\hero.v1.json"), Path::new(r"C:\w\hero.v1.rig.glb"));
+    }
 
     #[test]
     fn korean_font_registered_and_resolves_hangul() {

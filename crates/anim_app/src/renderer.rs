@@ -123,8 +123,9 @@ pub struct ViewportRenderer {
 
 impl ViewportRenderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
-        let width = width.max(1);
-        let height = height.max(1);
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let width = width.clamp(1, max_dim);
+        let height = height.clamp(1, max_dim);
         let (msaa_color_tex, msaa_color_view, color_tex, color_view, depth_tex, depth_view) =
             create_offscreen_targets(device, width, height);
 
@@ -477,8 +478,10 @@ impl ViewportRenderer {
 
     /// Resizes offscreen color & depth targets if dimensions changed. Returns true if recreated.
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
-        let width = width.max(1);
-        let height = height.max(1);
+        // A viewport wider than the GPU's texture limit (8K on a big high-DPI screen) would panic.
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let width = width.clamp(1, max_dim);
+        let height = height.clamp(1, max_dim);
         if width == self.width && height == self.height {
             return false;
         }
@@ -1012,6 +1015,31 @@ fn create_material_bind_group(
     base_color: [f32; 4],
     has_texture: bool,
 ) -> wgpu::BindGroup {
+    const WHITE: [u8; 4] = [255; 4];
+    // Textures above the GPU limit (16K maps) are scaled down, and a pixel buffer that does not
+    // match its size falls back to plain colour; either would make wgpu panic.
+    let max_dim = device.limits().max_texture_dimension_2d;
+    let valid = width > 0 && height > 0 && rgba.len() == 4 * width as usize * height as usize;
+    let scaled;
+    let (width, height, rgba, has_texture) = if !valid {
+        (1, 1, &WHITE[..], false)
+    } else if width > max_dim || height > max_dim {
+        let s = max_dim as f32 / width.max(height) as f32;
+        let (nw, nh) = (
+            ((width as f32 * s) as u32).clamp(1, max_dim),
+            ((height as f32 * s) as u32).clamp(1, max_dim),
+        );
+        match image::RgbaImage::from_raw(width, height, rgba.to_vec()) {
+            Some(img) => {
+                scaled = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
+                    .into_raw();
+                (nw, nh, &scaled[..], has_texture)
+            }
+            None => (1, 1, &WHITE[..], false),
+        }
+    } else {
+        (width, height, rgba, has_texture)
+    };
     let size = wgpu::Extent3d {
         width: width.max(1),
         height: height.max(1),

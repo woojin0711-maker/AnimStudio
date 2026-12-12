@@ -1301,6 +1301,19 @@ fn extract_yaw_y(q: Quat) -> f32 {
     }
 }
 
+/// Cuts `base` at `at` before a crossfade stitch, so a clip dropped mid-timeline continues from
+/// that time instead of after the end. Times within one frame (plus the crossfade) of either end
+/// keep the whole clip, which appends at the end as before.
+pub fn cut_clip_for_stitch(base: &mut Clip, at: Option<f64>, crossfade_sec: f64) {
+    let Some(t) = at else {
+        return;
+    };
+    let frame = 1.0 / base.fps.max(1.0) as f64;
+    if t > crossfade_sec.max(0.0) + frame && t < base.duration - frame {
+        crate::cleanup::trim_clip(base, 0.0, t);
+    }
+}
+
 /// Stitches `clip_a` followed by `clip_b` with a smooth crossfade of `cfg.crossfade_sec`
 /// and optional root XZ / yaw alignment so the transition has no position or facing snap.
 pub fn stitch_clips_crossfade(
@@ -1473,6 +1486,20 @@ fn enforce_quaternion_continuity(clip: &mut Clip) {
 mod tests {
     use super::*;
     use std::f32::consts::FRAC_PI_4;
+
+    #[test]
+    fn stitch_cut_only_inside_the_clip() {
+        let mut a = Clip::new_empty("a", 2.0, 30.0);
+        a.set_bone_key(0, 2.0, Transform::IDENTITY, 1e-4);
+        let mut c = a.clone();
+        cut_clip_for_stitch(&mut c, Some(1.0), 0.2);
+        assert!((c.duration - 1.0).abs() < 1e-6, "dropped at 1 s: continue from there");
+        for at in [None, Some(0.0), Some(0.1), Some(2.0)] {
+            let mut c = a.clone();
+            cut_clip_for_stitch(&mut c, at, 0.2);
+            assert!((c.duration - 2.0).abs() < 1e-6, "{at:?} keeps the whole clip");
+        }
+    }
 
     fn make_bone(name: &str, parent: Option<usize>, rest_local: Transform) -> Bone {
         Bone {

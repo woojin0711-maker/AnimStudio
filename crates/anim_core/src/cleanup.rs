@@ -116,6 +116,8 @@ pub fn smooth_bone_range(
 }
 
 pub fn trim_clip(clip: &mut Clip, t_start: f64, t_end: f64) {
+    // S and E typed the wrong way round would otherwise cut the clip down to 0.05 s.
+    let (t_start, t_end) = (t_start.min(t_end), t_start.max(t_end));
     let ts = t_start.clamp(0.0, clip.duration);
     let te = t_end.clamp(ts + 0.05, clip.duration.max(ts + 0.05));
     let new_dur = (te - ts).max(0.05);
@@ -173,8 +175,8 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
     }
     let mut segs: Vec<RetimeSegment> = segments
         .iter()
+        .map(|s| RetimeSegment { start: s.start.min(s.end), end: s.start.max(s.end), speed: s.speed })
         .filter(|s| s.end > s.start && s.speed > 0.01)
-        .copied()
         .collect();
     segs.sort_by(|a, b| a.start.total_cmp(&b.start));
     if segs.is_empty() {
@@ -623,6 +625,9 @@ mod tests {
 
         trim_clip(&mut clip, 0.5, 1.5);
         assert!((clip.duration - 1.0).abs() < 1e-5);
+        let mut swapped = clip.clone();
+        trim_clip(&mut swapped, 0.75, 0.25);
+        assert!((swapped.duration - 0.5).abs() < 1e-5, "S > E trims the same span, not 0.05 s");
         let skel = Skeleton {
             bones: vec![Bone {
                 name: "root".into(),

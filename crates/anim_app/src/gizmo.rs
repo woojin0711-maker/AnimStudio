@@ -53,7 +53,12 @@ pub struct ActiveDrag {
     pub start_local: Transform,
     pub start_mouse: egui::Pos2,
     pub start_angle: f32,
-    pub start_ray_param: f32,
+    /// `None` while the axis pointed at the camera when the drag began; set on the first usable frame.
+    pub start_ray_param: Option<f32>,
+    /// Last good move, kept for frames where the axis lines up with the view ray.
+    pub last_delta_world: Vec3,
+    /// Ring seen edge-on: drag along this screen direction (unit, radius in px) instead of around the pivot.
+    pub edge_on: Option<(Vec2, f32)>,
     pub dirty: bool,
 }
 
@@ -281,13 +286,14 @@ pub fn draw_and_interact_gizmo(
     let rsize = Vec2::new(viewport_rect.width(), viewport_rect.height());
     let cam_forward = (cam_target - cam_eye).normalize_or(Vec3::NEG_Z);
 
-    let axes: [(GizmoAxis, Vec3); 3] = match state.space {
-        GizmoSpace::World => [
+    // Scale edits the bone's own x/y/z, so its handles always follow the bone axes.
+    let axes: [(GizmoAxis, Vec3); 3] = match (state.space, state.mode) {
+        (GizmoSpace::World, GizmoMode::Rotate | GizmoMode::Translate) => [
             (GizmoAxis::X, Vec3::X),
             (GizmoAxis::Y, Vec3::Y),
             (GizmoAxis::Z, Vec3::Z),
         ],
-        GizmoSpace::Local => [
+        _ => [
             (GizmoAxis::X, bone_world.x_axis.truncate().normalize_or(Vec3::X)),
             (GizmoAxis::Y, bone_world.y_axis.truncate().normalize_or(Vec3::Y)),
             (GizmoAxis::Z, bone_world.z_axis.truncate().normalize_or(Vec3::Z)),
@@ -359,7 +365,11 @@ pub fn draw_and_interact_gizmo(
         let delta = match state.mode {
             GizmoMode::Rotate => {
                 let mut signed_angle = 0.0_f32;
-                if let Some((piv_s, _)) = project_point(drag.pivot_world, view_proj, rmin, rsize) {
+                if let Some((dir, radius_px)) = drag.edge_on {
+                    // Rotating by +a moves the ring's near side along -dir on screen.
+                    let moved = Vec2::new(mpos.x - drag.start_mouse.x, mpos.y - drag.start_mouse.y);
+                    signed_angle = -moved.dot(dir) / radius_px.max(1.0);
+                } else if let Some((piv_s, _)) = project_point(drag.pivot_world, view_proj, rmin, rsize) {
                     let cur_ang = (mpos.y - piv_s.y).atan2(mpos.x - piv_s.x);
                     let mut d_ang = cur_ang - drag.start_angle;
                     while d_ang > std::f32::consts::PI {
@@ -374,6 +384,8 @@ pub fn draw_and_interact_gizmo(
                         1.0
                     };
                     signed_angle = d_ang * sign;
+                }
+                if signed_angle != 0.0 {
                     let world_delta = Quat::from_axis_angle(drag.axis_world, signed_angle);
                     let parent_rot = mat4_rotation_quat(drag.parent_world);
                     new_local.rotation =
@@ -388,19 +400,27 @@ pub fn draw_and_interact_gizmo(
                 }
             }
             GizmoMode::Translate => {
-                let mut delta_world = Vec3::ZERO;
+                // Frames where the axis lines up with the view ray keep the last move instead of
+                // snapping back to the start.
+                let mut delta_world = drag.last_delta_world;
                 let cursor_v = Vec2::new(mpos.x, mpos.y);
                 if let Some((ro, rd)) = screen_ray(cursor_v, rmin, rsize, view_proj) {
                     if let Some(t) =
                         closest_param_on_axis(drag.pivot_world, drag.axis_world, ro, rd)
                     {
-                        let delta_w = drag.axis_world * (t - drag.start_ray_param);
-                        let delta_local = drag.parent_world.inverse().transform_vector3(delta_w);
-                        if delta_local.is_finite() {
+                        let start = *drag.start_ray_param.get_or_insert(t);
+                        // Near the edge-on limit the hit runs off fast; cap it to a sane reach.
+                        let reach = (cam_eye - drag.pivot_world).length().max(1.0) * 4.0;
+                        let delta_w = drag.axis_world * (t - start).clamp(-reach, reach);
+                        if drag.parent_world.inverse().transform_vector3(delta_w).is_finite() {
                             delta_world = delta_w;
-                            new_local.translation = drag.start_local.translation + delta_local;
+                            drag.last_delta_world = delta_w;
                         }
                     }
+                }
+                let delta_local = drag.parent_world.inverse().transform_vector3(delta_world);
+                if delta_local.is_finite() {
+                    new_local.translation = drag.start_local.translation + delta_local;
                 }
                 GizmoDragDelta::Translate { delta_world }
             }
@@ -477,8 +497,18 @@ pub fn draw_and_interact_gizmo(
                 .map(|(ps, _)| (mpos.y - ps.y).atan2(mpos.x - ps.x))
                 .unwrap_or(0.0);
             let start_ray_param = screen_ray(Vec2::new(mpos.x, mpos.y), rmin, rsize, view_proj)
-                .and_then(|(ro, rd)| closest_param_on_axis(pivot_world, axis_world, ro, rd))
-                .unwrap_or(0.0);
+                .and_then(|(ro, rd)| closest_param_on_axis(pivot_world, axis_world, ro, rd));
+            // A ring whose axis is nearly perpendicular to the view shows as a line through the
+            // pivot, where the angle around the pivot is stuck at 0 or 180 degrees.
+            let edge_on = (state.mode == GizmoMode::Rotate && axis_world.dot(cam_forward).abs() < 0.2)
+                .then(|| {
+                    let side = axis_world.cross(cam_forward).normalize_or_zero();
+                    let a = project_point(pivot_world, view_proj, rmin, rsize)?.0;
+                    let b = project_point(pivot_world + side * gizmo_scale, view_proj, rmin, rsize)?.0;
+                    let v = b - a;
+                    (v.length() > 1.0).then(|| (v.normalize(), v.length()))
+                })
+                .flatten();
 
             state.active_drag = Some(ActiveDrag {
                 bone_index: bone_idx,
@@ -490,6 +520,8 @@ pub fn draw_and_interact_gizmo(
                 start_mouse: mpos,
                 start_angle,
                 start_ray_param,
+                last_delta_world: Vec3::ZERO,
+                edge_on,
                 dirty: false,
             });
             return GizmoOutcome::DragStarted;
@@ -644,7 +676,8 @@ fn closest_param_on_axis(
     let d2 = ray_dir.normalize_or_zero();
     let b = d1.dot(d2);
     let denom = 1.0 - b * b;
-    if denom.abs() < 1e-4 {
+    // sin^2 of the angle: below ~6 degrees the closest point jumps metres per pixel.
+    if denom.abs() < 0.01 {
         return None;
     }
     let r = axis_origin - ray_origin;

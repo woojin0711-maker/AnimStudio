@@ -369,7 +369,8 @@ impl PresetStore {
         self.root_dir.join("anims")
     }
 
-    fn mesh_glb_path(&self, id: &str) -> PathBuf {
+    /// Where a mesh preset's GLB lives, so a project using it can point there.
+    pub fn mesh_glb_path(&self, id: &str) -> PathBuf {
         self.meshes_dir().join(format!("{id}.glb"))
     }
 

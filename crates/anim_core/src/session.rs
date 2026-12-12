@@ -20,8 +20,9 @@ use crate::io::{export_fbx, export_glb, load_clips_for_skeleton, load_model, Fbx
 use crate::layer::{LayerMode, LayerStack};
 use crate::mesh::Model;
 use crate::motion_ops::{
-    auto_map_skeletons, bake_detected_foot_plants, detect_foot_plants, load_and_retarget_clips,
-    retarget_clip, stitch_clips_crossfade, AutoFootLockConfig, CrossfadeConfig, RetargetConfig,
+    auto_map_skeletons, bake_detected_foot_plants, cut_clip_for_stitch, detect_foot_plants,
+    load_and_retarget_clips, retarget_clip, stitch_clips_crossfade, AutoFootLockConfig,
+    CrossfadeConfig, RetargetConfig,
 };
 use crate::physics::{
     auto_generate_colliders, bake_spring_chains_to_layer, BodyCollider, PhysicsRangeConfig,
@@ -755,6 +756,9 @@ impl AnimSession {
                         })
                     })
                     .collect();
+                if segs.len() != arr.len() {
+                    return Err("segments의 각 항목에는 숫자 start, end, speed가 필요합니다.".to_string());
+                }
                 self.record_history("MCP Retime");
                 let st = self
                     .current_stack_mut()
@@ -960,7 +964,11 @@ impl AnimSession {
                         align_root_xz: params["align_root_xz"].as_bool().unwrap_or(true),
                         align_root_yaw: params["align_root_yaw"].as_bool().unwrap_or(true),
                     };
-                    let stitched = stitch_clips_crossfade(&skel, &cur.base, &clip, &cfg);
+                    let stitched = {
+                        let mut a = cur.base;
+                        cut_clip_for_stitch(&mut a, params["stitch_at_time"].as_f64(), cfg.crossfade_sec);
+                        stitch_clips_crossfade(&skel, &a, &clip, &cfg)
+                    };
                     let dur = stitched.duration;
                     if let Some(st) = self.current_stack_mut() {
                         *st = LayerStack::from_base(stitched);
@@ -1085,7 +1093,12 @@ impl AnimSession {
                     .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
                 let skel = model.skeleton.clone();
                 let hulls = model.compute_bone_local_hulls();
-                let colliders = auto_generate_colliders(&skel, &hulls);
+                // The colliders edited in the Physics tab (or saved in the project) win over fresh ones.
+                let colliders = self
+                    .colliders
+                    .clone()
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| auto_generate_colliders(&skel, &hulls));
                 let bones: Vec<usize> = if let Some(arr) = params["bones"].as_array() {
                     let mut list = Vec::new();
                     for v in arr {

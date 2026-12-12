@@ -36,11 +36,20 @@ struct VsOut {
 fn vs_main(v: VsIn) -> VsOut {
     let w = v.weights;
     let j = v.joints;
-    let skin_mat =
+    var skin_mat =
         skin_mats[j.x] * w.x +
         skin_mats[j.y] * w.y +
         skin_mats[j.z] * w.z +
         skin_mats[j.w] * w.w;
+    // A vertex with no weight would collapse to w = 0 (NaN on screen): leave it unskinned.
+    if (w.x + w.y + w.z + w.w <= 1e-6) {
+        skin_mat = mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0)
+        );
+    }
 
     let world_p4 = skin_mat * vec4<f32>(v.position, 1.0);
     let n_mat = mat3x3<f32>(
