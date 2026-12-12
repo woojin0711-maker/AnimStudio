@@ -3,13 +3,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod features;
 mod gizmo;
+mod help;
 mod physics_ui;
 mod preset_drawer;
 mod production_ui;
 mod renderer;
 mod rig_ui;
 mod rpc;
+mod shortcuts;
 mod updater;
 
 use std::path::PathBuf;
@@ -214,9 +217,23 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
     Ok(())
 }
 
+/// Release builds have no console of their own; print into the terminal that started us.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: no pointers involved; it only fails when the parent has no console or we have one.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
 fn main() {
     let cli = parse_args();
     if let Some(out_path) = &cli.snapshot {
+        #[cfg(windows)]
+        attach_parent_console();
         if let Err(e) = run_headless_snapshot(&cli, out_path) {
             eprintln!("Error: {e}");
             std::process::exit(1);

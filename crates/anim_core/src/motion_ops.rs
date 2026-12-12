@@ -1049,8 +1049,10 @@ pub fn bake_two_hand_grip_lock(
     let blend = blend_time.max(0.0);
     let mut keyed = 0;
 
-    for i in 0..=steps {
-        let t = t0 + span * (i as f64 / steps as f64);
+    let times: Vec<f64> = (0..=steps).map(|i| t0 + span * (i as f64 / steps as f64)).collect();
+    // Sample everything before writing: each written key changes how the next frame interpolates.
+    let source: Vec<Vec<Transform>> = times.iter().map(|&t| stack.evaluate(skeleton, t)).collect();
+    for (&t, cur_pose) in times.iter().zip(&source) {
         let w = if blend > 1e-5 && span > 2e-5 {
             let w_in = ((t - t0) / blend).clamp(0.0, 1.0);
             let w_out = ((t1 - t) / blend).clamp(0.0, 1.0);
@@ -1059,13 +1061,12 @@ pub fn bake_two_hand_grip_lock(
             1.0
         };
 
-        let cur_pose = stack.evaluate(skeleton, t);
-        let cur_world = skeleton.compute_world_matrices(&cur_pose);
+        let cur_world = skeleton.compute_world_matrices(cur_pose);
         let target_world = cur_world[primary_hand].transform_point3(offset_local);
 
         let solved = solve_two_bone_ik(
             skeleton,
-            &cur_pose,
+            cur_pose,
             root_b,
             mid_b,
             secondary_hand,

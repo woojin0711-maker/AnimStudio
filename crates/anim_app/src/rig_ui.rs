@@ -198,7 +198,7 @@ pub fn draw_rig_panel(
             if ui
                 .add_enabled(
                     !st.stroke_undo.is_empty(),
-                    egui::Button::new("마지막 칠 되돌리기 (Ctrl+Z)"),
+                    egui::Button::new("마지막 칠 되돌리기"),
                 )
                 .clicked()
             {
@@ -210,7 +210,7 @@ pub fn draw_rig_panel(
         ui.separator();
         ui.colored_label(
             WARN,
-            "리그가 아직 저장되지 않았습니다. 프로젝트를 저장(Ctrl+S)하면 리그가 GLB로 함께 저장됩니다.",
+            "리그가 아직 저장되지 않았습니다. 프로젝트를 저장하면 리그가 GLB로 함께 저장됩니다.",
         );
     }
     action

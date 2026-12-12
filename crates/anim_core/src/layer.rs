@@ -183,6 +183,7 @@ impl LayerStack {
         self.evaluate_up_to(skeleton, time_sec, self.layers.len())
     }
 
+    /// Keys the active clip so that the whole stack, layers above included, shows `desired_local`.
     pub fn set_bone_pose_at(
         &mut self,
         skeleton: &Skeleton,
@@ -192,52 +193,122 @@ impl LayerStack {
         eps: f64,
     ) {
         let time_sec = time_sec.max(0.0);
-        match self.active_layer {
-            None => {
-                self.base.set_bone_key(bone_index, time_sec, desired_local, eps);
+        let active = self.active_layer.filter(|&i| i < self.layers.len());
+        let (target, hidden) =
+            self.remove_upper_layers(time_sec, bone_index, desired_local, active.map_or(0, |i| i + 1));
+        let under = self
+            .evaluate_up_to(skeleton, time_sec, active.unwrap_or(0))
+            .get(bone_index)
+            .copied()
+            .unwrap_or_else(|| {
+                skeleton
+                    .bones
+                    .get(bone_index)
+                    .map(|b| b.rest_local)
+                    .unwrap_or(Transform::IDENTITY)
+            });
+        let additive = active.is_some_and(|i| self.layers[i].mode == LayerMode::Additive);
+        let mut key = if additive {
+            Transform::new(
+                target.translation - under.translation,
+                (under.rotation.normalize().inverse() * target.rotation.normalize()).normalize(),
+                Vec3::new(
+                    safe_div(target.scale.x, under.scale.x),
+                    safe_div(target.scale.y, under.scale.y),
+                    safe_div(target.scale.z, under.scale.z),
+                ),
+            )
+        } else {
+            target
+        };
+
+        let clip = self.active_clip_mut();
+        // A channel fully covered by a layer above cannot show the edit: keep what the clip has.
+        let (t, r, s) = clip
+            .sample_track_transform(bone_index, time_sec)
+            .unwrap_or_default();
+        let unkeyed = if additive { Transform::IDENTITY } else { under };
+        if hidden[0] {
+            key.translation = t.unwrap_or(unkeyed.translation);
+        }
+        if hidden[1] {
+            key.rotation = r.unwrap_or(unkeyed.rotation);
+        }
+        if hidden[2] {
+            key.scale = s.unwrap_or(unkeyed.scale);
+        }
+        clip.set_bone_key(bone_index, time_sec, key, eps);
+    }
+
+    /// Inverse of the blending in `evaluate_up_to` for `layers[first..]`: the pose below them that
+    /// makes them output `pose`. The flags mark translation/rotation/scale that a full-weight
+    /// override replaces, where no such pose exists.
+    fn remove_upper_layers(
+        &self,
+        time_sec: f64,
+        bone: usize,
+        mut pose: Transform,
+        first: usize,
+    ) -> (Transform, [bool; 3]) {
+        let mut hidden = [false; 3];
+        for layer in self.layers[first..].iter().rev() {
+            if !layer.enabled
+                || layer.weight <= 0.0
+                || (!layer.bone_mask.is_empty() && !layer.bone_mask.contains(&bone))
+            {
+                continue;
             }
-            Some(li) if li < self.layers.len() => {
-                let mode = self.layers[li].mode;
-                match mode {
-                    LayerMode::Override => {
-                        self.layers[li]
-                            .clip
-                            .set_bone_key(bone_index, time_sec, desired_local, eps);
+            let Some((t, r, s)) = layer.clip.sample_track_transform(bone, time_sec) else {
+                continue;
+            };
+            let w = layer.weight.min(1.0);
+            match layer.mode {
+                LayerMode::Override => {
+                    let rest = 1.0 - w;
+                    if rest < 1e-3 {
+                        hidden[0] |= t.is_some();
+                        hidden[1] |= r.is_some();
+                        hidden[2] |= s.is_some();
+                        continue;
                     }
-                    LayerMode::Additive => {
-                        let under = self
-                            .evaluate_up_to(skeleton, time_sec, li)
-                            .get(bone_index)
-                            .copied()
-                            .unwrap_or_else(|| {
-                                skeleton
-                                    .bones
-                                    .get(bone_index)
-                                    .map(|b| b.rest_local)
-                                    .unwrap_or(Transform::IDENTITY)
-                            });
-                        let delta_t = desired_local.translation - under.translation;
-                        let delta_r = (under.rotation.normalize().inverse()
-                            * desired_local.rotation.normalize())
-                        .normalize();
-                        let delta_s = Vec3::new(
-                            safe_div(desired_local.scale.x, under.scale.x),
-                            safe_div(desired_local.scale.y, under.scale.y),
-                            safe_div(desired_local.scale.z, under.scale.z),
-                        );
-                        self.layers[li].clip.set_bone_key(
-                            bone_index,
-                            time_sec,
-                            Transform::new(delta_t, delta_r, delta_s),
-                            eps,
+                    if let Some(t) = t {
+                        pose.translation = (pose.translation - t * w) / rest;
+                    }
+                    if let Some(r) = r {
+                        let r = r.normalize();
+                        let mut d = (r.inverse() * pose.rotation).normalize();
+                        if d.w < 0.0 {
+                            d = -d;
+                        }
+                        let (axis, angle) = d.to_axis_angle();
+                        // The blend takes the short way, so nothing past half a turn is reachable.
+                        let angle = (angle / rest).min(std::f32::consts::PI);
+                        pose.rotation = (r * Quat::from_axis_angle(axis, angle)).normalize();
+                    }
+                    if let Some(s) = s {
+                        pose.scale = (pose.scale - s * w) / rest;
+                    }
+                }
+                LayerMode::Additive => {
+                    if let Some(dt) = t {
+                        pose.translation -= dt * w;
+                    }
+                    if let Some(dr) = r {
+                        let delta = slerp_shortest(Quat::IDENTITY, dr, w);
+                        pose.rotation = (pose.rotation * delta.inverse()).normalize();
+                    }
+                    if let Some(ds) = s {
+                        let k = Vec3::ONE.lerp(ds, w);
+                        pose.scale = Vec3::new(
+                            safe_div(pose.scale.x, k.x),
+                            safe_div(pose.scale.y, k.y),
+                            safe_div(pose.scale.z, k.z),
                         );
                     }
                 }
             }
-            _ => {
-                self.base.set_bone_key(bone_index, time_sec, desired_local, eps);
-            }
         }
+        (pose, hidden)
     }
 
     pub fn bake_to_base(&mut self, skeleton: &Skeleton) {
@@ -368,6 +439,52 @@ mod tests {
         assert!((evaluated.translation - desired.translation).length() < 1e-4);
         assert!(evaluated.rotation.dot(desired.rotation).abs() > 0.9999);
         assert!((evaluated.scale - desired.scale).length() < 1e-4);
+    }
+
+    #[test]
+    fn keying_below_other_layers_still_shows_the_desired_pose() {
+        let skel = test_skeleton();
+        let tf = |x: f32, rot: f32, s: f32| {
+            Transform::new(Vec3::new(x, 1.0, 0.0), Quat::from_rotation_z(rot), Vec3::splat(s))
+        };
+        let build = |upper_weight: f32| {
+            let mut base = Clip::new_empty("base", 1.0, 30.0);
+            base.set_bone_key(1, 0.0, tf(0.0, 0.4, 1.0), 1e-4);
+            let mut stack = LayerStack::from_base(base);
+            let low = stack.add_layer("low", LayerMode::Additive);
+            let over = stack.add_layer("over", LayerMode::Override);
+            stack.layers[over].clip.set_bone_key(1, 0.0, tf(0.3, 1.0, 1.5), 1e-4);
+            stack.layers[over].weight = upper_weight;
+            let add = stack.add_layer("add", LayerMode::Additive);
+            let delta = Transform::new(Vec3::X * 0.2, Quat::from_rotation_x(0.5), Vec3::splat(1.2));
+            stack.layers[add].clip.set_bone_key(1, 0.0, delta, 1e-4);
+            stack.layers[add].weight = 0.5;
+            (stack, low)
+        };
+        let close = |a: Transform, b: Transform| {
+            (a.translation - b.translation).length() < 1e-3
+                && a.rotation.dot(b.rotation).abs() > 0.9999
+                && (a.scale - b.scale).length() < 1e-3
+        };
+
+        let (mut stack, low) = build(0.5);
+        for active in [None, Some(low)] {
+            stack.active_layer = active;
+            // Re-keying what is already shown must not move anything.
+            let shown = stack.evaluate(&skel, 0.0)[1];
+            stack.set_bone_pose_at(&skel, 0.0, 1, shown, 1e-4);
+            assert!(close(stack.evaluate(&skel, 0.0)[1], shown), "re-key, active {active:?}");
+            let desired = tf(0.4, 0.9, 1.3);
+            stack.set_bone_pose_at(&skel, 0.0, 1, desired, 1e-4);
+            assert!(close(stack.evaluate(&skel, 0.0)[1], desired), "edit, active {active:?}");
+        }
+
+        // Fully covered: the pose of the upper layers must not leak into the clip below.
+        let (mut stack, _) = build(1.0);
+        stack.active_layer = None;
+        let shown = stack.evaluate(&skel, 0.0)[1];
+        stack.set_bone_pose_at(&skel, 0.0, 1, shown, 1e-4);
+        assert!(close(sample_pose(&skel, &stack.base, 0.0)[1], tf(0.0, 0.4, 1.0)));
     }
 
     #[test]

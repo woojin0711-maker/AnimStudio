@@ -37,18 +37,21 @@ use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use image::{ExtendedColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
 
+use crate::features::{feature_checkboxes, Feature};
 use crate::gizmo::{
     apply_gizmo_delta_to_pose, draw_and_interact_gizmo, draw_control_points,
     draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSpace, GizmoState,
 };
+use crate::help::{HelpTopic, HelpUi};
 use crate::physics_ui::{
     draw_colliders_3d_overlay, draw_physics_panel, PhysicsUiAction, PhysicsUiState,
 };
 use crate::preset_drawer::{PresetDrawerAction, PresetDrawerState};
-use crate::production_ui::{draw_production_panel, ProductionUiAction, ProductionUiState};
+use crate::production_ui::{draw_production_panel, draw_retarget_settings, ProductionUiAction, ProductionUiState};
 use crate::renderer::{RenderOptions, ViewportRenderer};
 use crate::rig_ui::{draw_rig_panel, RigUiAction, RigUiState, WeightSnapshot};
 use crate::rpc::RpcBridge;
+use crate::shortcuts::{pressed_chords, Action, Shortcuts};
 use crate::updater;
 
 const KEY_EPS: f64 = 1e-3;
@@ -153,6 +156,10 @@ struct UiPrefs {
     show_edit_tools: bool,
     show_display_toggles: bool,
     show_camera_tools: bool,
+    hidden_features: Vec<Feature>,
+    shortcuts: Shortcuts,
+    /// Thin out the keys right after Bake Floor instead of leaving one on every frame.
+    floor_bake_auto_reduce: bool,
 }
 
 impl Default for UiPrefs {
@@ -172,6 +179,9 @@ impl Default for UiPrefs {
             show_edit_tools: true,
             show_display_toggles: true,
             show_camera_tools: true,
+            hidden_features: Vec::new(),
+            shortcuts: Shortcuts::default(),
+            floor_bake_auto_reduce: true,
         }
     }
 }
@@ -216,6 +226,27 @@ fn rig_glb_path(project: &Path) -> PathBuf {
         Some(s) => project.with_file_name(format!("{}.rig.glb", &name[..name.len() - s.len()])),
         None => project.with_extension("").with_extension("rig.glb"),
     }
+}
+
+fn json_hash(v: &impl serde::Serialize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(v).unwrap_or_default().hash(&mut h);
+    h.finish()
+}
+
+/// Names are edited in place, without a history entry.
+fn stack_names(stacks: &[LayerStack]) -> Vec<(&str, Vec<&str>, Vec<&str>)> {
+    stacks
+        .iter()
+        .map(|s| {
+            (
+                s.base.name.as_str(),
+                s.layers.iter().map(|l| l.name.as_str()).collect(),
+                s.markers.iter().map(|m| m.name.as_str()).collect(),
+            )
+        })
+        .collect()
 }
 
 /// Autosaves on disk with their times, newest first.
@@ -334,6 +365,8 @@ pub struct AnimApp {
     active_stack: Option<usize>,
     working_pose: Vec<Transform>,
     history: EditHistory<LayerStack>,
+    /// Deleted clips with their old position; undo brings them back once `history` is used up.
+    deleted_clips: Vec<(usize, LayerStack)>,
     gizmo: GizmoState,
 
     playing: bool,
@@ -351,7 +384,10 @@ pub struct AnimApp {
     show_com: bool,
     show_ghosts: bool,
     show_ghost_settings: bool,
-    show_shortcuts_window: bool,
+    help_ui: HelpUi,
+    show_shortcut_editor: bool,
+    /// The shortcut slot waiting for a key press in the editor.
+    shortcut_capture: Option<(Action, usize)>,
     ghost_settings: GhostSettings,
     show_trail: bool,
     play_time: f64,
@@ -425,7 +461,7 @@ pub struct AnimApp {
 
     /// Hash of the content at the last save/load; `None` means unsaved (e.g. after recovery).
     saved_hash: Option<u64>,
-    checked_rev: u64,
+    checked_key: u64,
     last_autosave: Instant,
     recovery_prompt: bool,
 
@@ -505,7 +541,9 @@ impl AnimApp {
             show_com: true,
             show_ghosts: false,
             show_ghost_settings: false,
-            show_shortcuts_window: false,
+            help_ui: HelpUi::default(),
+            show_shortcut_editor: false,
+            shortcut_capture: None,
             ghost_settings: prefs.ghost_settings.clone(),
             show_trail: false,
             play_time: 0.0,
@@ -571,7 +609,8 @@ impl AnimApp {
             last_timeline_hover_time: None,
             last_live_physics_time: 0.0,
             saved_hash: None,
-            checked_rev: 0,
+            checked_key: 0,
+            deleted_clips: Vec::new(),
             last_autosave: Instant::now(),
             recovery_prompt: !existing_autosaves().is_empty(),
             reduce_pos_tol: 0.001,
@@ -917,8 +956,7 @@ impl AnimApp {
 
     /// Hashes only what a project file stores, so switching clips or moving the camera is not "unsaved work".
     fn content_hash(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let json = serde_json::to_string(&(
+        json_hash(&(
             &self.stacks,
             &self.pose_library,
             &self.physics_ui.colliders,
@@ -926,15 +964,25 @@ impl AnimApp {
             &self.bone_edits,
             self.rig_ui.rev,
         ))
-        .unwrap_or_default();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        json.hash(&mut h);
-        h.finish()
+    }
+
+    /// Changes whenever `content_hash` may have, without serializing every key: clip edits bump
+    /// the history revision, the rest (names, colliders, pose library...) leaves no history entry.
+    fn edit_key(&self) -> u64 {
+        json_hash(&(
+            self.history.revision(),
+            stack_names(&self.stacks),
+            &self.pose_library,
+            &self.physics_ui.colliders,
+            self.saved_prop(),
+            &self.bone_edits,
+            self.rig_ui.rev,
+        ))
     }
 
     fn mark_saved(&mut self) {
         self.saved_hash = Some(self.content_hash());
-        self.checked_rev = self.history.revision();
+        self.checked_key = self.edit_key();
     }
 
     fn has_unsaved_work(&self) -> bool {
@@ -982,18 +1030,19 @@ impl AnimApp {
             return;
         }
         let interval = Duration::from_secs(self.prefs.autosave_minutes.max(1) * 60);
-        let rev = self.history.revision();
-        if rev == self.checked_rev {
-            return;
-        }
         let elapsed = self.last_autosave.elapsed();
         if elapsed < interval {
             // egui only redraws on input, so wake up on our own when the interval is over.
             ctx.request_repaint_after(interval - elapsed);
             return;
         }
-        self.checked_rev = rev;
         self.last_autosave = Instant::now();
+        ctx.request_repaint_after(interval);
+        let key = self.edit_key();
+        if key == self.checked_key {
+            return;
+        }
+        self.checked_key = key;
         if self.has_unsaved_work() {
             self.write_autosave(None);
         }
@@ -1008,7 +1057,7 @@ impl AnimApp {
             // Recovered from the autosave rig: the next save must write it next to the project.
             self.rig_ui.unsaved = self.model_path.as_deref() == Some(autosave_rig_path(path).as_path());
             self.status_msg =
-                "자동 저장본에서 복구했습니다. 저장(Ctrl+S)해야 프로젝트 파일에 반영됩니다.".to_string();
+                "자동 저장본에서 복구했습니다. 저장해야 프로젝트 파일에 반영됩니다.".to_string();
         }
     }
 
@@ -1046,10 +1095,238 @@ impl AnimApp {
         }
     }
 
+    /// Shortcuts that act on the keys under the mouse. `false` lets the normal shortcut run instead.
+    fn run_timeline_action(&mut self, action: Action, ctx: &egui::Context) -> bool {
+        let busy = self.timeline_key_action.is_some();
+        match action {
+            Action::TimelineSelectAll => self.toggle_select_all_keys_in_clip(),
+            Action::TimelineMove | Action::TimelineDuplicate => {
+                if busy || self.selected_keys.is_empty() {
+                    return false;
+                }
+                let duplicate = action == Action::TimelineDuplicate;
+                if let Some(base) = self.current_stack().cloned() {
+                    let anchor = self
+                        .selected_keys
+                        .iter()
+                        .map(|&(_, t)| t)
+                        .fold(f64::INFINITY, f64::min);
+                    self.playing = false;
+                    self.timeline_key_action = Some(TimelineKeyAction::Move {
+                        anchor_time: if anchor.is_finite() { anchor } else { self.play_time },
+                        items: self.selected_keys.clone(),
+                        duplicate,
+                        modal: true,
+                        base_stack: base,
+                        changed: false,
+                    });
+                    self.status_msg = if duplicate {
+                        "키 복제 이동 중 (마우스 이동 후 좌클릭/Enter 확정, 우클릭/Esc 취소)".to_string()
+                    } else {
+                        "키 이동 중 (마우스 이동 후 좌클릭/Enter 확정, 우클릭/Esc 취소)".to_string()
+                    };
+                }
+            }
+            Action::TimelineScale => {
+                if busy {
+                    return false;
+                }
+                if let (Some((t_mn, t_mx)), Some(base)) =
+                    (self.selected_key_time_bounds(), self.current_stack().cloned())
+                {
+                    let start_mouse_x = ctx
+                        .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+                        .map(|p| p.x)
+                        .unwrap_or(0.0);
+                    let has_before = self.has_keys_before_on_selected_bones(t_mn);
+                    self.playing = false;
+                    self.timeline_key_action = Some(TimelineKeyAction::Scale {
+                        edge: ScaleEdge::ModalFromRight,
+                        orig_min: t_mn,
+                        orig_max: t_mx,
+                        start_mouse_x,
+                        orig_play_time: self.play_time,
+                        has_keys_before_min: has_before,
+                        items: self.selected_keys.clone(),
+                        base_stack: base,
+                        changed: false,
+                        cur_min: t_mn,
+                        cur_max: t_mx,
+                    });
+                    self.status_msg = "구간 늘리기/줄이기 모드 (마우스 좌우 이동 후 좌클릭/Enter 확정, 우클릭/Esc 취소)".to_string();
+                } else {
+                    self.status_msg = "늘리거나 줄일 구간(2프레임 이상)을 먼저 타임라인에서 드래그해 선택하세요.".to_string();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn run_action(&mut self, action: Action, ctx: &egui::Context) {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        match action {
+            Action::Help => self.help_ui.open = !self.help_ui.open,
+            Action::Save => self.quick_save_project(),
+            Action::SaveAs => self.save_project_dialog(),
+            Action::Undo => {
+                if self.rig_ui.paint && !self.rig_ui.stroke_undo.is_empty() {
+                    self.undo_paint_stroke();
+                } else {
+                    self.perform_undo();
+                }
+            }
+            Action::Redo => self.perform_redo(),
+            Action::CopyPose => {
+                let sub = self.has_any_bone_selected() && !self.all_bones_selected;
+                self.copy_pose_to_clipboard(ctx, sub, true);
+            }
+            Action::CopyPoseAll => self.copy_pose_to_clipboard(ctx, false, false),
+            Action::PastePose => self.paste_pose_from_clipboard(false),
+            Action::PastePoseFlipped => self.paste_pose_from_clipboard(true),
+            Action::SelectAll => self.select_all_bones(!self.all_bones_selected),
+            Action::Deselect => {
+                // The same key cancels a drag, which must not drop the selection as well.
+                if self.gizmo.is_dragging() || self.gizmo_cancelled_frame || self.timeline_key_action.is_some() {
+                    return;
+                }
+                let had_any = self.has_any_bone_selected() || !self.selected_keys.is_empty();
+                self.select_single_bone(None);
+                self.vp_box_select_start = None;
+                self.vp_box_select_cur = None;
+                self.selected_keys.clear();
+                if had_any {
+                    self.status_msg = "선택 해제".to_string();
+                }
+            }
+            Action::ParentBone => self.select_parent_bone(),
+            Action::ChildBone => self.select_child_bone(),
+            Action::MirrorBone => self.select_mirror_bone(),
+            Action::Rotate => self.gizmo.mode = GizmoMode::Rotate,
+            Action::Move => self.gizmo.mode = GizmoMode::Translate,
+            Action::Scale => self.gizmo.mode = GizmoMode::Scale,
+            Action::ToggleIk => {
+                if self.kinematics.any_ik_enabled() {
+                    self.kinematics.set_all(KinematicMode::Fk);
+                    self.status_msg = "전신 키네마틱스 전환: All FK".to_string();
+                } else {
+                    self.kinematics.set_all(KinematicMode::Ik);
+                    self.gizmo.mode = GizmoMode::Translate;
+                    self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
+                }
+            }
+            Action::ToggleIkPart => {
+                if let (Some(model), Some(bi)) = (&self.model, self.effective_gizmo_bone())
+                {
+                    let group = classify_bone_part(&model.skeleton, bi);
+                    let next_mode = if group == BodyPartGroup::Other {
+                        let cur = self.kinematics.mode_for_bone(&model.skeleton, bi);
+                        let next = match cur {
+                            KinematicMode::Fk => KinematicMode::Ik,
+                            KinematicMode::Ik => KinematicMode::Fk,
+                        };
+                        self.kinematics.bone_overrides.insert(bi, next);
+                        self.kinematics.free_move = false;
+                        next
+                    } else {
+                        self.kinematics.bone_overrides.remove(&bi);
+                        self.kinematics.toggle_group_mode(group)
+                    };
+                    if next_mode == KinematicMode::Ik {
+                        self.gizmo.mode = GizmoMode::Translate;
+                    }
+                    let mode_str = match next_mode {
+                        KinematicMode::Fk => "FK",
+                        KinematicMode::Ik => "IK",
+                    };
+                    self.status_msg = format!("{} 모드 전환: {}", group.label_ko(), mode_str);
+                }
+            }
+            Action::ResetRotation => self.reset_transform_channels(false, true, false, self.all_bones_selected),
+            Action::ResetLocation => self.reset_transform_channels(true, false, false, self.all_bones_selected),
+            Action::ResetScale => self.reset_transform_channels(false, false, true, self.all_bones_selected),
+            Action::ResetRotationAll => self.reset_transform_channels(false, true, false, true),
+            Action::ResetLocationAll => self.reset_transform_channels(true, false, false, true),
+            Action::ResetScaleAll => self.reset_transform_channels(false, false, true, true),
+            Action::KeySelected => {
+                if self.all_bones_selected {
+                    self.key_all_bones_at_current_time();
+                } else if self.has_any_bone_selected() {
+                    self.key_selected_bones_at_current_time();
+                }
+            }
+            Action::KeyAll => self.key_all_bones_at_current_time(),
+            Action::DeleteKeys | Action::DeleteKeysAll => {
+                if !self.delete_selected_keys() {
+                    self.delete_keys_at_current_time(action == Action::DeleteKeysAll || self.all_bones_selected);
+                }
+            }
+            Action::PlayPause => {
+                if self.active_stack.is_some() {
+                    self.playing = !self.playing;
+                }
+            }
+            Action::PrevFrame => self.step_frame(-1),
+            Action::NextFrame => self.step_frame(1),
+            Action::GoStart => {
+                self.playing = false;
+                self.play_time = if self.use_work_range { self.work_start } else { 0.0 };
+                self.sync_working_pose();
+            }
+            Action::GoEnd => {
+                if let Some(dur) = self.current_stack().map(|s| s.duration()) {
+                    self.playing = false;
+                    self.play_time = if self.use_work_range { self.work_end.min(dur) } else { dur };
+                    self.sync_working_pose();
+                }
+            }
+            Action::RangeIn => {
+                self.work_start = self.play_time;
+                if self.work_end <= self.work_start {
+                    self.work_end = self.current_stack().map(|s| s.duration()).unwrap_or(self.work_start + 0.5);
+                }
+                self.use_work_range = true;
+                self.status_msg = format!("작업 구간 시작(In): {:.2}s", self.work_start);
+            }
+            Action::RangeOut => {
+                self.work_end = self.play_time;
+                if self.work_end <= self.work_start {
+                    self.work_start = 0.0;
+                }
+                self.use_work_range = true;
+                self.status_msg = format!("작업 구간 끝(Out): {:.2}s", self.work_end);
+            }
+            Action::AddMarker => self.add_marker_at_current_time(),
+            Action::NextClip => self.cycle_clip(1),
+            Action::PrevClip => self.cycle_clip(-1),
+            Action::FocusBone if !self.all_bones_selected => self.focus_selected_bone(),
+            Action::FrameAll | Action::FocusBone => {
+                if let Some(m) = &self.model {
+                    self.camera.frame_bounds(m.bounds_min, m.bounds_max);
+                }
+            }
+            Action::ViewFront => self.camera.set_view_preset(0.0, 0.0),
+            Action::ViewBack => self.camera.set_view_preset(PI, 0.0),
+            Action::ViewSide => self.camera.set_view_preset(FRAC_PI_2, 0.0),
+            Action::ViewSideOpposite => self.camera.set_view_preset(-FRAC_PI_2, 0.0),
+            Action::ViewTop => self.camera.set_view_preset(0.0, 1.44),
+            Action::ViewBottom => self.camera.set_view_preset(0.0, -1.44),
+            // Only reached through `run_timeline_action`.
+            Action::TimelineSelectAll
+            | Action::TimelineMove
+            | Action::TimelineDuplicate
+            | Action::TimelineScale => {}
+        }
+    }
+
+    fn shown(&self, f: Feature) -> bool {
+        !self.prefs.hidden_features.contains(&f)
+    }
+
     fn draw_edit_tools(&mut self, ui: &mut egui::Ui) {
         if ui
-            .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
-            .on_hover_text("마지막 편집을 취소합니다 (Ctrl+Z).")
+            .add_enabled(self.history.can_undo() || !self.deleted_clips.is_empty(), egui::Button::new("Undo"))
+            .on_hover_text(format!("마지막 편집을 취소합니다 ({}).", self.prefs.shortcuts.text(Action::Undo)))
             .on_disabled_hover_text("취소할 편집 내역이 없습니다.")
             .clicked()
         {
@@ -1057,7 +1334,7 @@ impl AnimApp {
         }
         if ui
             .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
-            .on_hover_text("취소한 편집을 다시 실행합니다 (Ctrl+Y / Ctrl+Shift+Z).")
+            .on_hover_text(format!("취소한 편집을 다시 실행합니다 ({}).", self.prefs.shortcuts.text(Action::Redo)))
             .on_disabled_hover_text("다시 실행할 내역이 없습니다.")
             .clicked()
         {
@@ -1065,12 +1342,12 @@ impl AnimApp {
         }
 
         ui.separator();
-        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Rotate, "Rotate (R)")
-            .on_hover_text("회전 기즈모 모드 (단축키: R)");
-        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Translate, "Move (G)")
-            .on_hover_text("이동 기즈모 모드 (단축키: G)");
-        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Scale, "Scale (S)")
-            .on_hover_text("크기 기즈모 모드 (단축키: S)");
+        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Rotate, format!("Rotate ({})", self.prefs.shortcuts.text(Action::Rotate)))
+            .on_hover_text(format!("회전 기즈모 모드 (단축키: {})", self.prefs.shortcuts.text(Action::Rotate)));
+        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Translate, format!("Move ({})", self.prefs.shortcuts.text(Action::Move)))
+            .on_hover_text(format!("이동 기즈모 모드 (단축키: {})", self.prefs.shortcuts.text(Action::Move)));
+        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Scale, format!("Scale ({})", self.prefs.shortcuts.text(Action::Scale)))
+            .on_hover_text(format!("크기 기즈모 모드 (단축키: {})", self.prefs.shortcuts.text(Action::Scale)));
         let free = self.kinematics.free_move;
         let all_fk = !free && self.kinematics.all_fk_enabled();
         let all_ik = !free && self.kinematics.all_ik_enabled();
@@ -1092,8 +1369,12 @@ impl AnimApp {
             }
         }
         if ui
-            .selectable_label(all_ik, "IK (K)")
-            .on_hover_text(format!("전신 IK 모드 전환 (단축키: K, 선택 부위만 전환: Shift+K).\n{OFF_TIP}"))
+            .selectable_label(all_ik, format!("IK ({})", self.prefs.shortcuts.text(Action::ToggleIk)))
+            .on_hover_text(format!(
+                "전신 IK 모드 전환 (단축키: {}, 선택 부위만 전환: {}).\n{OFF_TIP}",
+                self.prefs.shortcuts.text(Action::ToggleIk),
+                self.prefs.shortcuts.text(Action::ToggleIkPart)
+            ))
             .clicked()
         {
             if all_ik {
@@ -1120,7 +1401,7 @@ impl AnimApp {
             };
             if ui
                 .selectable_label(true, badge_txt)
-                .on_hover_text("부위별 혼합 IK/FK 활성 상태입니다. 클릭하면 선택 부위의 IK/FK를 전환합니다 (Shift+K).")
+                .on_hover_text(format!("부위별 혼합 IK/FK 활성 상태입니다. 클릭하면 선택 부위의 IK/FK를 전환합니다 ({}).", self.prefs.shortcuts.text(Action::ToggleIkPart)))
                 .clicked()
             {
                 if let (Some(model), Some(bi)) = (&self.model, self.effective_gizmo_bone())
@@ -1180,7 +1461,7 @@ impl AnimApp {
         ui.checkbox(&mut self.show_ghosts, "Ghost")
             .on_hover_text("이전·이후 프레임 잔상(Onion Skin) 표시 켜기/끄기");
         if ui
-            .small_button("⚙")
+            .small_button("설정")
             .on_hover_text("잔상(Onion Skin) 세부 설정 창 열기 (개수·간격·메쉬/본·투명도·색상)")
             .clicked()
         {
@@ -1201,81 +1482,66 @@ impl AnimApp {
             .on_hover_text("포즈 실루엣 가독성을 확인하는 단색 실루엣 모드");
     }
 
-    fn draw_camera_mode_combo(&mut self, ui: &mut egui::Ui) {
-        let cam_mode_label = match self.camera_nav_mode {
-            CameraNavMode::BlenderCursorZoom => "Cam: Blender(마우스줌)",
-            CameraNavMode::BlenderClassic => "Cam: Blender(기본)",
-            CameraNavMode::Unreal => "Cam: Unreal",
-        };
-        let cam_tip = match self.camera_nav_mode {
-            CameraNavMode::BlenderCursorZoom => {
-                "카메라 방식: Blender(마우스 줌)\n휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 커서 위치 기준 확대/축소"
-            }
-            CameraNavMode::BlenderClassic => {
-                "카메라 방식: Blender(기본)\n휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 화면 중앙(피벗) 기준 확대/축소"
-            }
-            CameraNavMode::Unreal => {
-                "카메라 방식: Unreal\n우클릭 드래그(+WASD/QE, Shift 가속): 둘러보기·비행\n휠클릭 드래그: 이동 | Alt+좌클릭: 피벗 회전\nAlt+우클릭 / 휠: 줌 (우클릭 중 휠은 비행 속도 조절)"
-            }
-        };
-        let prev_cam_mode = self.camera_nav_mode;
-        egui::ComboBox::from_id_salt("cam_nav_mode")
-            .selected_text(cam_mode_label)
-            .width(150.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut self.camera_nav_mode,
-                    CameraNavMode::BlenderCursorZoom,
-                    "Blender (마우스 줌)",
-                )
-                .on_hover_text("마우스 커서 위치를 기준으로 확대/축소되는 블렌더 방식입니다.");
-                ui.selectable_value(
-                    &mut self.camera_nav_mode,
-                    CameraNavMode::BlenderClassic,
-                    "Blender (기본)",
-                )
-                .on_hover_text("피벗(화면 중앙)을 기준으로 확대/축소되는 기존 블렌더 방식입니다.");
-                ui.selectable_value(
-                    &mut self.camera_nav_mode,
-                    CameraNavMode::Unreal,
-                    "Unreal",
-                )
-                .on_hover_text("우클릭 둘러보기+WASD/QE 비행, 휠클릭 이동, Alt+좌클릭 회전의 언리얼 방식입니다.");
-            })
-            .response
-            .on_hover_text(cam_tip);
-        if self.camera_nav_mode != prev_cam_mode {
-            self.persist_ui_prefs();
+    /// Set once per user, so it lives in Settings rather than beside the viewport.
+    fn camera_settings(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        for (mode, label, tip) in [
+            (
+                CameraNavMode::BlenderCursorZoom,
+                "Blender (마우스 줌)",
+                "휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 커서 위치 기준 확대/축소",
+            ),
+            (
+                CameraNavMode::BlenderClassic,
+                "Blender (기본)",
+                "휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 화면 중앙(피벗) 기준 확대/축소",
+            ),
+            (
+                CameraNavMode::Unreal,
+                "Unreal",
+                "우클릭 드래그(+WASD/QE, Shift 가속): 둘러보기·비행\n휠클릭 드래그: 이동 | Alt+좌클릭: 피벗 회전\nAlt+우클릭 / 휠: 줌 (우클릭 중 휠은 비행 속도 조절)",
+            ),
+        ] {
+            changed |= ui
+                .radio_value(&mut self.camera_nav_mode, mode, label)
+                .on_hover_text(tip)
+                .changed();
         }
+        ui.add_enabled_ui(self.camera_nav_mode == CameraNavMode::Unreal, |ui| {
+            changed |= ui
+                .add(egui::Slider::new(&mut self.fly_speed, 0.3..=20.0).text("비행 속도 (m/s)"))
+                .changed();
+        });
+        changed
     }
 
     fn draw_view_buttons(&mut self, ui: &mut egui::Ui) {
         let has_model = self.model.is_some();
         if ui
             .small_button("Front")
-            .on_hover_text("정면 시점 (단축키: 1, Ctrl+1 후면)")
+            .on_hover_text(format!("정면 시점 (단축키: {}, 후면: {})", self.prefs.shortcuts.text(Action::ViewFront), self.prefs.shortcuts.text(Action::ViewBack)))
             .clicked()
         {
             self.camera.set_view_preset(0.0, 0.0);
         }
         if ui
             .small_button("Side")
-            .on_hover_text("측면 시점 (단축키: 3, Ctrl+3 반대 측면)")
+            .on_hover_text(format!("측면 시점 (단축키: {}, 반대 측면: {})", self.prefs.shortcuts.text(Action::ViewSide), self.prefs.shortcuts.text(Action::ViewSideOpposite)))
             .clicked()
         {
             self.camera.set_view_preset(std::f32::consts::FRAC_PI_2, 0.0);
         }
         if ui
             .small_button("Top")
-            .on_hover_text("상단 시점 (단축키: 7, Ctrl+7 하단)")
+            .on_hover_text(format!("상단 시점 (단축키: {}, 하단: {})", self.prefs.shortcuts.text(Action::ViewTop), self.prefs.shortcuts.text(Action::ViewBottom)))
             .clicked()
         {
             self.camera.set_view_preset(0.0, 1.44);
         }
 
         if ui
-            .add_enabled(has_model, egui::Button::new("Cam (F)"))
-            .on_hover_text("모델 전체가 보이도록 카메라를 맞춥니다 (단축키: F).")
+            .add_enabled(has_model, egui::Button::new(format!("Cam ({})", self.prefs.shortcuts.text(Action::FrameAll))))
+            .on_hover_text(format!("모델 전체가 보이도록 카메라를 맞춥니다 (단축키: {}).", self.prefs.shortcuts.text(Action::FrameAll)))
             .on_disabled_hover_text("먼저 모델을 불러오세요.")
             .clicked()
         {
@@ -1288,7 +1554,7 @@ impl AnimApp {
                 has_model && self.has_any_bone_selected(),
                 egui::Button::new("Focus Bone"),
             )
-            .on_hover_text("선택한 본이 뷰 중앙에 오도록 카메라를 포커스합니다 (단축키: Shift+F).")
+            .on_hover_text(format!("선택한 본이 뷰 중앙에 오도록 카메라를 포커스합니다 (단축키: {}).", self.prefs.shortcuts.text(Action::FocusBone)))
             .on_disabled_hover_text("먼저 본을 선택하세요.")
             .clicked()
         {
@@ -1341,14 +1607,14 @@ impl AnimApp {
                 ui.menu_button("Autosaves", |ui| self.autosaves_menu(ui, rs));
                 ui.separator();
                 if ui
-                    .add_enabled(has_model, egui::Button::new("Save").shortcut_text("Ctrl+S"))
+                    .add_enabled(has_model, egui::Button::new("Save").shortcut_text(self.prefs.shortcuts.text(Action::Save)))
                     .clicked()
                 {
                     ui.close();
                     self.quick_save_project();
                 }
                 if ui
-                    .add_enabled(has_model, egui::Button::new("Save As...").shortcut_text("Ctrl+Shift+S"))
+                    .add_enabled(has_model, egui::Button::new("Save As...").shortcut_text(self.prefs.shortcuts.text(Action::SaveAs)))
                     .clicked()
                 {
                     ui.close();
@@ -1373,6 +1639,19 @@ impl AnimApp {
                         ui.close();
                         self.import_anim_dialog();
                     }
+                    ui.menu_button("Retarget", |ui| {
+                        let bone_names: Vec<String> = self
+                            .model
+                            .as_ref()
+                            .map(|m| m.skeleton.bones.iter().map(|b| b.name.clone()).collect())
+                            .unwrap_or_default();
+                        if let Some(act) =
+                            draw_retarget_settings(ui, &mut self.production_ui, has_model, &bone_names)
+                        {
+                            ui.close();
+                            self.handle_production_ui_action(act, rs);
+                        }
+                    });
                 });
                 ui.menu_button("Export", |ui| {
                     let mut pick = None;
@@ -1422,6 +1701,7 @@ impl AnimApp {
             });
             ui.menu_button("Settings", |ui| self.settings_menu(ui));
             ui.menu_button("Window", |ui| self.window_menu(ui));
+            ui.menu_button("Help", |ui| self.help_menu(ui));
             // Inside the bar on purpose: MenuBar takes the full row width, so anything placed
             // after it in the same row ends up past the right edge of the window.
             ui.separator();
@@ -1555,27 +1835,27 @@ impl AnimApp {
         }
     }
 
+    /// Things set once and rarely touched again, one submenu per kind.
     fn settings_menu(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        ui.strong("Auto Save");
-        changed |= ui
-            .checkbox(&mut self.prefs.autosave_enabled, "자동 저장")
-            .on_hover_text("저장하지 않은 작업을 정한 간격마다 저장합니다. 꺼 두어도 저장하지 않고 닫을 때는 복구용으로 한 번 저장합니다.")
-            .changed();
-        ui.add_enabled_ui(self.prefs.autosave_enabled, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("간격");
-                for m in [1, 2, 5, 10] {
-                    changed |= ui
-                        .radio_value(&mut self.prefs.autosave_minutes, m, format!("{m}분"))
-                        .changed();
-                }
+        ui.menu_button("자동 저장", |ui| {
+            changed |= ui
+                .checkbox(&mut self.prefs.autosave_enabled, "자동 저장")
+                .on_hover_text("저장하지 않은 작업을 정한 간격마다 저장합니다. 꺼 두어도 저장하지 않고 닫을 때는 복구용으로 한 번 저장합니다.")
+                .changed();
+            ui.add_enabled_ui(self.prefs.autosave_enabled, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("간격");
+                    for m in [1, 2, 5, 10] {
+                        changed |= ui
+                            .radio_value(&mut self.prefs.autosave_minutes, m, format!("{m}분"))
+                            .changed();
+                    }
+                });
             });
+            ui.weak(format!("최근 {AUTOSAVE_SLOTS}개를 압축해 보관하고, 저장하면 지웁니다."));
         });
-        ui.weak(format!("최근 {AUTOSAVE_SLOTS}개를 압축해 보관하고, 저장하면 지웁니다."));
-        ui.separator();
-        ui.strong("UI Scale");
-        ui.horizontal(|ui| {
+        ui.menu_button("화면 크기", |ui| {
             for s in [0.8_f32, 0.9, 1.0, 1.1, 1.25, 1.5] {
                 if ui
                     .radio_value(&mut self.prefs.ui_scale, s, format!("{:.0}%", s * 100.0))
@@ -1586,41 +1866,46 @@ impl AnimApp {
                 }
             }
         });
+        ui.menu_button("카메라", |ui| changed |= self.camera_settings(ui));
+        ui.menu_button("편집", |ui| {
+            ui.strong("Bake Floor 뒤 키 정리");
+            changed |= ui
+                .radio_value(&mut self.prefs.floor_bake_auto_reduce, true, "자동")
+                .on_hover_text("바닥에 맞춰 보정한 본의 키를 바로 줄입니다. Clip Cleanup의 Pos±, Rot± 만큼 어긋날 수 있습니다.")
+                .changed();
+            changed |= ui
+                .radio_value(&mut self.prefs.floor_bake_auto_reduce, false, "수동")
+                .on_hover_text("모든 프레임에 키를 남깁니다. 필요할 때 Clip Cleanup의 Reduce Keys로 직접 줄입니다.")
+                .changed();
+        });
+        ui.menu_button("업데이트", |ui| {
+            changed |= ui
+                .checkbox(&mut self.prefs.check_updates_on_start, "시작할 때 업데이트 확인")
+                .on_hover_text("켜면 앱을 시작할 때 GitHub에서 새 버전을 확인합니다.")
+                .changed();
+            if ui
+                .add_enabled(self.update_check.is_none(), egui::Button::new("지금 확인"))
+                .clicked()
+            {
+                self.update_check = Some(updater::spawn_check(ui.ctx().clone()));
+                self.update_check_manual = true;
+                self.status_msg = "업데이트 확인 중...".to_string();
+            }
+        });
         ui.separator();
-        ui.strong("Updates");
-        changed |= ui
-            .checkbox(&mut self.prefs.check_updates_on_start, "시작할 때 업데이트 확인")
-            .on_hover_text("켜면 앱을 시작할 때 GitHub에서 새 버전을 확인합니다.")
-            .changed();
-        if ui
-            .add_enabled(self.update_check.is_none(), egui::Button::new("지금 확인"))
-            .clicked()
-        {
-            self.update_check = Some(updater::spawn_check(ui.ctx().clone()));
-            self.update_check_manual = true;
-            self.status_msg = "업데이트 확인 중...".to_string();
+        if ui.button("단축키...").clicked() {
+            ui.close();
+            self.show_shortcut_editor = true;
         }
         if changed {
             self.persist_ui_prefs();
         }
     }
 
+    /// Which parts of the editor are on screen.
     fn window_menu(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        ui.menu_button("Viewport", |ui| self.draw_display_toggles(ui));
-        ui.menu_button("Camera", |ui| {
-            for (mode, label) in [
-                (CameraNavMode::BlenderCursorZoom, "Blender (마우스 줌)"),
-                (CameraNavMode::BlenderClassic, "Blender (기본)"),
-                (CameraNavMode::Unreal, "Unreal"),
-            ] {
-                changed |= ui.radio_value(&mut self.camera_nav_mode, mode, label).changed();
-            }
-            ui.separator();
-            ui.horizontal(|ui| self.draw_view_buttons(ui));
-        });
-        ui.separator();
-        ui.strong("Panels");
+        ui.strong("패널");
         changed |= ui
             .checkbox(&mut self.prefs.show_outliner, "Skeleton · Bone Inspector (왼쪽)")
             .changed();
@@ -1635,20 +1920,62 @@ impl AnimApp {
             self.preset_drawer.set_expanded(presets);
         }
         ui.separator();
-        ui.strong("Toolbar");
+        ui.strong("도구 줄");
         changed |= ui
             .checkbox(&mut self.prefs.show_edit_tools, "편집 도구 (Undo · Rotate/Move/Scale · FK/IK)")
             .changed();
         changed |= ui
-            .checkbox(&mut self.prefs.show_display_toggles, "표시 토글 (Mesh · Bones · Ghost …)")
+            .checkbox(&mut self.prefs.show_display_toggles, "뷰포트 표시 (Mesh · Bones · Ghost …)")
             .changed();
         changed |= ui
-            .checkbox(&mut self.prefs.show_camera_tools, "카메라 (방식 · 시점 버튼)")
+            .checkbox(&mut self.prefs.show_camera_tools, "뷰포트 시점 (Front · Side · Top …)")
             .changed();
         ui.separator();
-        ui.checkbox(&mut self.show_shortcuts_window, "단축키 도움말 (F1)");
+        ui.menu_button("기능 고르기", |ui| {
+            // Placed joints exist only in the Rig tab; hiding it would leave them stuck on screen.
+            let locked = self
+                .rig_ui
+                .draft
+                .is_some()
+                .then_some((Feature::RigTab, "배치 중인 관절을 먼저 적용하거나 취소하세요."));
+            if feature_checkboxes(ui, &mut self.prefs.hidden_features, locked) {
+                self.stop_hidden_features();
+                changed = true;
+            }
+        });
         if changed {
             self.persist_ui_prefs();
+        }
+    }
+
+    /// A mode left on inside a hidden tool could not be turned off again.
+    fn stop_hidden_features(&mut self) {
+        if !self.shown(Feature::PhysicsTab) {
+            self.physics_ui.live_preview = false;
+            self.physics_ui.show_colliders = false;
+            self.sync_working_pose();
+        }
+        if !self.shown(Feature::RigTab) {
+            self.rig_ui.paint = false;
+        }
+        if !self.shown(Feature::WorkRange) {
+            self.use_work_range = false;
+        }
+        if !self.shown(Feature::GraphEditor) {
+            self.bottom_tab = BottomTab::Timeline;
+        }
+    }
+
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        for (label, topic) in [
+            ("사용 예시", HelpTopic::Example(0)),
+            ("설명서", HelpTopic::Manual(0)),
+            ("단축키", HelpTopic::Shortcuts),
+        ] {
+            if ui.button(label).clicked() {
+                ui.close();
+                self.help_ui = HelpUi { open: true, topic };
+            }
         }
     }
 
@@ -2275,6 +2602,7 @@ impl AnimApp {
                 {
                     match load_and_retarget_clips(&path, &skel, &self.production_ui.retarget_cfg) {
                         Ok((clips, mapping)) => {
+                            self.abandon_clip_edits(self.active_stack);
                             let first_new = self.stacks.len();
                             let count = clips.len();
                             let mapped = mapping.len();
@@ -3008,7 +3336,7 @@ impl AnimApp {
         if !picked.is_empty() {
             let n = picked.len();
             self.selected_keys = picked;
-            self.status_msg = format!("전체 본 구간 키 {n}개로 확장됨 (양끝 ◄/► 핸들 드래그 또는 S 키로 늘리기/줄이기)");
+            self.status_msg = format!("전체 본 구간 키 {n}개로 확장됨 (양끝 ◀/▶ 핸들 드래그 또는 S 키로 늘리기/줄이기)");
         }
     }
 
@@ -3133,6 +3461,7 @@ impl AnimApp {
     /// Bone indices kept outside the clips, which mean nothing once the skeleton is another one.
     fn reset_bone_indexed_state(&mut self) {
         self.kinematics.bone_overrides.clear();
+        self.deleted_clips.clear();
         self.pose_clipboard = None;
         self.production_ui.last_mapping.clear();
         self.render_opts.ghost_bone_filter = None;
@@ -3164,7 +3493,7 @@ impl AnimApp {
         } else {
             let n = all.len();
             self.selected_keys = all;
-            self.status_msg = format!("전체 키 {n}개 선택됨 (드래그/G 이동 · Shift+D 복제 · Del 삭제)");
+            self.status_msg = format!("전체 키 {n}개 선택됨 (드래그로 이동)");
         }
     }
 
@@ -3299,6 +3628,10 @@ impl AnimApp {
     }
 
     fn perform_undo(&mut self) {
+        if !self.history.can_undo() && !self.deleted_clips.is_empty() {
+            self.restore_deleted_clip();
+            return;
+        }
         let Some(idx) = self.active_stack else {
             return;
         };
@@ -3311,6 +3644,27 @@ impl AnimApp {
             self.sync_working_pose();
             self.status_msg = format!("실행 취소: {label}");
         }
+    }
+
+    fn restore_deleted_clip(&mut self) {
+        let Some((idx, stack)) = self.deleted_clips.pop() else {
+            return;
+        };
+        self.abandon_clip_edits(self.active_stack);
+        self.status_msg = format!("클립 삭제 취소: {}", stack.base.name);
+        let at = idx.min(self.stacks.len());
+        self.stacks.insert(at, stack);
+        if self.history.can_redo() {
+            // The redo entries belong to the active clip, so stay on it.
+            self.active_stack = self.active_stack.map(|i| if i >= at { i + 1 } else { i });
+            return;
+        }
+        self.active_stack = Some(at);
+        self.playing = false;
+        self.play_time = 0.0;
+        self.history.clear();
+        self.reset_clip_view();
+        self.sync_working_pose();
     }
 
     fn perform_redo(&mut self) {
@@ -3382,7 +3736,13 @@ impl AnimApp {
                     // Same as opening from the File menu: unsaved work goes to an autosave first.
                     self.stash_unsaved_work(None);
                 }
-                self.abandon_clip_edits(self.active_stack);
+                // Read-only calls leave a drag in progress alone.
+                if !matches!(
+                    req.method.as_str(),
+                    "get_scene_info" | "get_bone_pose" | "list_presets" | "check_loop"
+                ) {
+                    self.abandon_clip_edits(self.active_stack);
+                }
                 let prev_active = self.active_stack;
                 let prev_dur = self.current_stack().map(|s| s.duration());
                 let mut sess = AnimSession {
@@ -3657,274 +4017,43 @@ impl eframe::App for AnimApp {
         // Keyboard shortcuts (suppress single-key gizmo hotkeys while Unreal RMB fly is active)
         let unreal_rmb_flying = self.camera_nav_mode == CameraNavMode::Unreal
             && ctx.input(|i| i.pointer.secondary_down() && !i.modifiers.alt);
-        if !ctx.egui_wants_keyboard_input() {
-            let (ctrl, shift, alt, has_copy_ev, has_paste_ev) = ctx.input(|i| {
-                (
-                    i.modifiers.ctrl || i.modifiers.command,
-                    i.modifiers.shift,
-                    i.modifiers.alt,
-                    i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-                    i.events
-                        .iter()
-                        .any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_))),
-                )
-            });
-
-            if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
-                self.show_shortcuts_window = !self.show_shortcuts_window;
-            } else if !self.gizmo.is_dragging()
-                && !self.gizmo_cancelled_frame
-                && self.timeline_key_action.is_none()
-                && (ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                    || (alt && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::A))))
-            {
-                let had_any = self.has_any_bone_selected()
-                    || !self.selected_keys.is_empty();
-                self.select_single_bone(None);
-                self.vp_box_select_start = None;
-                self.vp_box_select_cur = None;
-                self.selected_keys.clear();
-                if had_any {
-                    self.status_msg = "선택 해제".to_string();
-                }
-            } else if alt && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::R)) {
-                self.reset_transform_channels(false, true, false, shift || self.all_bones_selected);
-            } else if alt && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::G)) {
-                self.reset_transform_channels(true, false, false, shift || self.all_bones_selected);
-            } else if alt && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::S)) {
-                self.reset_transform_channels(false, false, true, shift || self.all_bones_selected);
-            } else if ctrl
-                && !shift
-                && self.rig_ui.paint
-                && !self.rig_ui.stroke_undo.is_empty()
-                && ctx.input(|i| i.key_pressed(egui::Key::Z))
-            {
-                self.undo_paint_stroke();
-            } else if ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-                if shift {
-                    self.perform_redo();
-                } else {
-                    self.perform_undo();
-                }
-            } else if ctrl && ctx.input(|i| i.key_pressed(egui::Key::Y)) {
-                self.perform_redo();
-            } else if ctrl && ctx.input(|i| i.key_pressed(egui::Key::S)) {
-                if shift {
-                    self.save_project_dialog();
-                } else {
-                    self.quick_save_project();
-                }
-            } else if has_copy_ev || (ctrl && !shift && ctx.input(|i| i.key_pressed(egui::Key::C))) {
-                let sub = self.has_any_bone_selected() && !self.all_bones_selected;
-                self.copy_pose_to_clipboard(&ctx, sub, true);
-            } else if ctrl && shift && ctx.input(|i| i.key_pressed(egui::Key::C)) {
-                self.copy_pose_to_clipboard(&ctx, false, false);
-            } else if ctrl && shift && ctx.input(|i| i.key_pressed(egui::Key::V)) {
-                self.paste_pose_from_clipboard(true);
-            } else if has_paste_ev || (ctrl && !shift && ctx.input(|i| i.key_pressed(egui::Key::V))) {
-                self.paste_pose_from_clipboard(false);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
-                if !self.delete_selected_keys() {
-                    self.delete_keys_at_current_time(shift || self.all_bones_selected);
-                }
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Backslash)) {
-                self.select_mirror_bone();
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Space)) && self.active_stack.is_some() {
-                self.playing = !self.playing;
-            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::Comma)) {
-                self.step_frame(-1);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Period)) {
-                self.step_frame(1);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                self.select_parent_bone();
-            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                self.select_child_bone();
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
-                self.playing = false;
-                self.play_time = if self.use_work_range { self.work_start } else { 0.0 };
-                self.sync_working_pose();
-            } else if ctx.input(|i| i.key_pressed(egui::Key::End)) {
-                if let Some(dur) = self.current_stack().map(|s| s.duration()) {
-                    self.playing = false;
-                    self.play_time = if self.use_work_range {
-                        self.work_end.min(dur)
-                    } else {
-                        dur
+        if let Some((action, slot)) = self.shortcut_capture {
+            if let Some(&chord) = ctx.input(pressed_chords).first() {
+                self.shortcut_capture = None;
+                if chord.text() != "Esc" {
+                    let taken = self.prefs.shortcuts.bind(action, slot, chord);
+                    self.persist_ui_prefs();
+                    self.status_msg = match taken {
+                        Some(from) => format!("단축키 {} 지정: '{from}'에서 쓰던 키를 옮겼습니다.", chord.text()),
+                        None => format!("단축키 {} 지정", chord.text()),
                     };
-                    self.sync_working_pose();
                 }
-            } else if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
-                self.work_start = self.play_time;
-                if self.work_end <= self.work_start {
-                    self.work_end = self.current_stack().map(|s| s.duration()).unwrap_or(self.work_start + 0.5);
-                }
-                self.use_work_range = true;
-                self.status_msg = format!("작업 구간 시작(In): {:.2}s", self.work_start);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
-                self.work_end = self.play_time;
-                if self.work_end <= self.work_start {
-                    self.work_start = 0.0;
-                }
-                self.use_work_range = true;
-                self.status_msg = format!("작업 구간 끝(Out): {:.2}s", self.work_end);
-            } else if !ctrl && ctx.input(|i| i.key_pressed(egui::Key::M)) {
-                self.add_marker_at_current_time();
-            } else if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
-                self.cycle_clip(1);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
-                self.cycle_clip(-1);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
-                self.camera.set_view_preset(if ctrl { std::f32::consts::PI } else { 0.0 }, 0.0);
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
-                self.camera.set_view_preset(
-                    if ctrl { -std::f32::consts::FRAC_PI_2 } else { std::f32::consts::FRAC_PI_2 },
-                    0.0,
-                );
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Num7)) {
-                self.camera.set_view_preset(0.0, if ctrl { -1.44 } else { 1.44 });
-            } else if !unreal_rmb_flying && !alt {
-                let in_tl = self.timeline_hovered && self.bottom_tab == BottomTab::Timeline;
-                if in_tl && ctx.input(|i| i.key_pressed(egui::Key::A)) && !ctrl {
-                    self.toggle_select_all_keys_in_clip();
-                } else if in_tl
-                    && !ctrl
-                    && !self.selected_keys.is_empty()
-                    && self.timeline_key_action.is_none()
-                    && (ctx.input(|i| i.key_pressed(egui::Key::G))
-                        || (shift && ctx.input(|i| i.key_pressed(egui::Key::D))))
-                {
-                    let duplicate = shift && ctx.input(|i| i.key_pressed(egui::Key::D));
-                    if let Some(base) = self.current_stack().cloned() {
-                        let anchor = self
-                            .selected_keys
-                            .iter()
-                            .map(|&(_, t)| t)
-                            .fold(f64::INFINITY, f64::min);
-                        self.playing = false;
-                        self.timeline_key_action = Some(TimelineKeyAction::Move {
-                            anchor_time: if anchor.is_finite() { anchor } else { self.play_time },
-                            items: self.selected_keys.clone(),
-                            duplicate,
-                            modal: true,
-                            base_stack: base,
-                            changed: false,
-                        });
-                        self.status_msg = if duplicate {
-                            "키 복제 이동 중 (마우스 이동 후 좌클릭/Enter 확정, 우클릭/Esc 취소)".to_string()
-                        } else {
-                            "키 이동 중 (마우스 이동 후 좌클릭/Enter 확정, 우클릭/Esc 취소)".to_string()
-                        };
-                    }
-                } else if in_tl
-                    && !ctrl
-                    && self.timeline_key_action.is_none()
-                    && ctx.input(|i| i.key_pressed(egui::Key::S))
-                {
-                    if let (Some((t_mn, t_mx)), Some(base)) =
-                        (self.selected_key_time_bounds(), self.current_stack().cloned())
-                    {
-                        let start_mouse_x = ctx
-                            .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
-                            .map(|p| p.x)
-                            .unwrap_or(0.0);
-                        let has_before = self.has_keys_before_on_selected_bones(t_mn);
-                        self.playing = false;
-                        self.timeline_key_action = Some(TimelineKeyAction::Scale {
-                            edge: ScaleEdge::ModalFromRight,
-                            orig_min: t_mn,
-                            orig_max: t_mx,
-                            start_mouse_x,
-                            orig_play_time: self.play_time,
-                            has_keys_before_min: has_before,
-                            items: self.selected_keys.clone(),
-                            base_stack: base,
-                            changed: false,
-                            cur_min: t_mn,
-                            cur_max: t_mx,
-                        });
-                        self.status_msg = "구간 늘리기/줄이기 모드 (마우스 좌우 이동 후 좌클릭/Enter 확정, 우클릭/Esc 취소)".to_string();
-                    } else {
-                        self.status_msg = "늘리거나 줄일 구간(2프레임 이상)을 먼저 타임라인에서 드래그해 선택하세요.".to_string();
-                    }
-                } else if ctx.input(|i| i.key_pressed(egui::Key::A)) && !ctrl {
-                    self.select_all_bones(!self.all_bones_selected);
-                } else if ctx.input(|i| i.key_pressed(egui::Key::F)) {
-                    if shift && !self.all_bones_selected {
-                        self.focus_selected_bone();
-                    } else if let Some(m) = &self.model {
-                        self.camera.frame_bounds(m.bounds_min, m.bounds_max);
-                    }
-                } else if ctx.input(|i| i.key_pressed(egui::Key::R)) {
-                    self.gizmo.mode = GizmoMode::Rotate;
-                } else if ctx.input(|i| i.key_pressed(egui::Key::G)) {
-                    self.gizmo.mode = GizmoMode::Translate;
-                } else if ctx.input(|i| i.key_pressed(egui::Key::S)) && !ctrl {
-                    self.gizmo.mode = GizmoMode::Scale;
-                } else if ctx.input(|i| i.key_pressed(egui::Key::K)) {
-                    if shift {
-                        if let (Some(model), Some(bi)) = (&self.model, self.effective_gizmo_bone())
-                        {
-                            let group = classify_bone_part(&model.skeleton, bi);
-                            let next_mode = if group == BodyPartGroup::Other {
-                                let cur = self.kinematics.mode_for_bone(&model.skeleton, bi);
-                                let next = match cur {
-                                    KinematicMode::Fk => KinematicMode::Ik,
-                                    KinematicMode::Ik => KinematicMode::Fk,
-                                };
-                                self.kinematics.bone_overrides.insert(bi, next);
-                                self.kinematics.free_move = false;
-                                next
-                            } else {
-                                self.kinematics.bone_overrides.remove(&bi);
-                                self.kinematics.toggle_group_mode(group)
-                            };
-                            if next_mode == KinematicMode::Ik {
-                                self.gizmo.mode = GizmoMode::Translate;
-                            }
-                            let mode_str = match next_mode {
-                                KinematicMode::Fk => "FK",
-                                KinematicMode::Ik => "IK",
-                            };
-                            self.status_msg = format!("{} 모드 전환: {}", group.label_ko(), mode_str);
-                        }
-                    } else if self.kinematics.any_ik_enabled() {
-                        self.kinematics.set_all(KinematicMode::Fk);
-                        self.status_msg = "전신 키네마틱스 전환: All FK".to_string();
-                    } else {
-                        self.kinematics.set_all(KinematicMode::Ik);
-                        self.gizmo.mode = GizmoMode::Translate;
-                        self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
-                    }
-                } else if ctx.input(|i| i.key_pressed(egui::Key::N)) && !ctrl {
-                    self.cycle_clip(if shift { -1 } else { 1 });
-                } else if ctx.input(|i| i.key_pressed(egui::Key::P)) && !ctrl {
-                    self.cycle_clip(-1);
-                } else if ctx.input(|i| i.key_pressed(egui::Key::I)) {
-                    if shift || self.all_bones_selected {
-                        self.key_all_bones_at_current_time();
-                    } else if self.has_any_bone_selected() {
-                        self.key_selected_bones_at_current_time();
+                // The key was an answer, not a command: nothing else may react to it.
+                ctx.input_mut(|i| i.events.clear());
+            }
+        } else if !ctx.egui_wants_keyboard_input() {
+            let in_tl = self.timeline_hovered && self.bottom_tab == BottomTab::Timeline;
+            let chord = ctx
+                .input(pressed_chords)
+                .into_iter()
+                .find(|c| !(unreal_rmb_flying && c.is_plain_letter()));
+            if let Some(chord) = chord {
+                let on_timeline = in_tl.then(|| self.prefs.shortcuts.find(chord, true)).flatten();
+                if !on_timeline.is_some_and(|a| self.run_timeline_action(a, &ctx)) {
+                    if let Some(a) = self.prefs.shortcuts.find(chord, false) {
+                        self.run_action(a, &ctx);
                     }
                 }
             }
         }
         self.gizmo_cancelled_frame = false;
 
-        // Top: the File / Settings / Window menus, then the toolbar groups picked in Window > Toolbar.
+        // Top: the menus (things set once or used at the start and end), then the edit tools.
         egui::Panel::top("top_bar").show(ui, |ui| {
             self.draw_menu_bar(ui, frame.wgpu_render_state());
             ui.horizontal_wrapped(|ui| {
                 if self.prefs.show_edit_tools {
                     self.draw_edit_tools(ui);
-                    ui.separator();
-                }
-                if self.prefs.show_display_toggles {
-                    self.draw_display_toggles(ui);
-                    ui.separator();
-                }
-                if self.prefs.show_camera_tools {
-                    self.draw_camera_mode_combo(ui);
-                    self.draw_view_buttons(ui);
                     ui.separator();
                 }
                 if ui
@@ -3937,13 +4066,6 @@ impl eframe::App for AnimApp {
                     let next = !self.preset_drawer.expanded;
                     self.preset_drawer.set_expanded(next);
                 }
-                if ui
-                    .selectable_label(self.show_shortcuts_window, "?")
-                    .on_hover_text("전체 단축키 및 카메라·편집 조작 도움말 창 열기 (단축키: F1)")
-                    .clicked()
-                {
-                    self.show_shortcuts_window = !self.show_shortcuts_window;
-                }
             });
         });
 
@@ -3954,40 +4076,24 @@ impl eframe::App for AnimApp {
             self.draw_update_window(&ctx);
         }
 
-        // Floating Shortcut Help window (F1 / ?)
-        if self.show_shortcuts_window {
-            let mut open = self.show_shortcuts_window;
-            egui::Window::new("단축키 & 조작 도움말 (F1)")
+        self.help_ui.show(&ctx, &self.prefs.shortcuts);
+
+        if self.show_shortcut_editor {
+            let mut open = true;
+            egui::Window::new("단축키 설정")
                 .open(&mut open)
-                .resizable(false)
-                .collapsible(false)
+                .default_size([460.0, 520.0])
                 .show(&ctx, |ui| {
-                    egui::Grid::new("shortcut_help_grid")
-                        .num_columns(2)
-                        .striped(true)
-                        .spacing([14.0, 4.0])
-                        .show(ui, |ui| {
-                            let rows = [
-                                ("본 선택 / 전체 / 해제", "좌클릭 · Shift/Ctrl+클릭(다중) · 뷰포트 드래그(박스 선택, Shift 추가/Ctrl 제외) · A(전체) · 빈 공간 클릭/Esc 해제"),
-                                ("기즈모 모드 / 취소", "R(회전) · G(이동) · S(크기) · K(IK) · 켜진 FK/IK를 다시 눌러 끄면 본 자체 이동 / 드래그 중 우클릭·Esc 취소"),
-                                ("포즈 초기화", "Alt+R(회전) · Alt+G(이동) · Alt+S(크기) (+Shift 전신)"),
-                                ("본 탐색 / 대칭 전환", "↑(부모) · ↓(자식) · \\(좌우 대칭 본) · Shift+F(본 포커스)"),
-                                ("포즈 복사 / 붙여넣기", "Ctrl+C(하위) · Ctrl+Shift+C(전체) · Ctrl+V · Ctrl+Shift+V(대칭)"),
-                                ("재생 / 프레임 이동", "Space(재생) · ←/→ 또는 ,/.(1F) · Home/End · [/] 작업구간 · M(현재 시간에 마커 추가)"),
-                                ("타임라인 (블렌더 방식)", "위쪽 헤더 드래그(시간 이동) · 아래쪽 빈공간 드래그(박스 다중 선택, Shift 추가 / Ctrl 빼기) · 휠(줌) · 휠클릭/우클릭 드래그(팬)"),
-                                ("키프레임 편집", "I(키) · Shift+I(전신 키) · Del(삭제) · 타임라인 위 A(전체 키) / G(이동) / Shift+D(복제) / S 또는 양끝 ◄·► 핸들 드래그(구간 늘리기·줄이기, Ripple 연동)"),
-                                ("클립 전환", "PageDown / N (다음 클립) · PageUp / P / Shift+N (이전 클립)"),
-                                ("카메라 / 시점", "F(전체 맞춤) · 1/3/7(정면/측면/상단, Ctrl 반대) · 상단 Cam 모드 선택"),
-                                ("저장 / 실행 취소", "Ctrl+S(빠른 저장) · Ctrl+Shift+S(다른 이름) · Ctrl+Z / Ctrl+Y"),
-                            ];
-                            for (k, v) in rows {
-                                ui.strong(k);
-                                ui.label(v);
-                                ui.end_row();
-                            }
-                        });
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        if self.prefs.shortcuts.editor(ui, &mut self.shortcut_capture) {
+                            self.persist_ui_prefs();
+                        }
+                    });
                 });
-            self.show_shortcuts_window = open;
+            if !open {
+                self.show_shortcut_editor = false;
+                self.shortcut_capture = None;
+            }
         }
 
         // Floating Onion Skin (Ghost) settings window
@@ -4106,8 +4212,10 @@ impl eframe::App for AnimApp {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.bottom_tab, BottomTab::Timeline, "Timeline")
                             .on_hover_text("타임라인·키프레임 및 도프시트 편집 탭 (위쪽 경계를 드래그해 창 높이를 키울 수 있습니다)");
-                        ui.selectable_value(&mut self.bottom_tab, BottomTab::GraphEditor, "Graph Editor")
-                            .on_hover_text("선택 본의 채널별(T/R/S) 애니메이션 커브 편집 탭");
+                        if self.shown(Feature::GraphEditor) {
+                            ui.selectable_value(&mut self.bottom_tab, BottomTab::GraphEditor, "Graph Editor")
+                                .on_hover_text("선택 본의 채널별(T/R/S) 애니메이션 커브 편집 탭");
+                        }
                     });
                     ui.separator();
                     match self.bottom_tab {
@@ -4155,27 +4263,46 @@ impl eframe::App for AnimApp {
                 .default_size(310.0)
                 .min_size(235.0)
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(
-                            &mut self.right_tab,
+                    let tabs: Vec<_> = [
+                        (
+                            Feature::LayersTab,
                             RightPanelTab::LayersAndPose,
                             "Layers & Pose",
-                        )
-                        .on_hover_text("애니메이션 레이어, 포즈 툴, 클립 클린업");
-                        ui.selectable_value(
-                            &mut self.right_tab,
+                            "애니메이션 레이어, 포즈 툴, 클립 클린업",
+                        ),
+                        (
+                            Feature::PhysicsTab,
                             RightPanelTab::Physics,
                             "Physics",
-                        )
-                        .on_hover_text("스프링·포물선 착지·래그돌·자가충돌·무기 관성 물리 시뮬레이션");
-                        ui.selectable_value(
-                            &mut self.right_tab,
+                            "스프링·포물선 착지·래그돌·자가충돌·무기 관성 물리 시뮬레이션",
+                        ),
+                        (
+                            Feature::StudioTab,
                             RightPanelTab::StudioTools,
                             "Studio Tools",
-                        )
-                        .on_hover_text("스켈레톤 리타게팅, 3D 소품·양손 그립, 자동 발 고정, 클립 연결");
-                        ui.selectable_value(&mut self.right_tab, RightPanelTab::Rig, "Rig")
-                            .on_hover_text("메시에 본 넣기: 사람 템플릿, 클릭으로 관절 추가, 자동 가중치, 가중치 칠하기");
+                            "3D 소품·양손 그립, 자동 발 고정, 클립 연결",
+                        ),
+                        (
+                            Feature::RigTab,
+                            RightPanelTab::Rig,
+                            "Rig",
+                            "메시에 본 넣기: 사람 템플릿, 클릭으로 관절 추가, 자동 가중치, 가중치 칠하기",
+                        ),
+                    ]
+                    .into_iter()
+                    .filter(|(f, ..)| self.shown(*f))
+                    .collect();
+                    if !tabs.iter().any(|(_, t, ..)| *t == self.right_tab) {
+                        let Some((_, first, ..)) = tabs.first() else {
+                            ui.weak("모든 탭이 꺼져 있습니다. Window > 기능 고르기에서 켜세요.");
+                            return;
+                        };
+                        self.right_tab = *first;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for (_, tab, label, tip) in tabs {
+                            ui.selectable_value(&mut self.right_tab, tab, label).on_hover_text(tip);
+                        }
                     });
                     ui.separator();
                     match self.right_tab {
@@ -4224,6 +4351,7 @@ impl eframe::App for AnimApp {
                                         ui,
                                         &mut self.production_ui,
                                         &mut self.attached_prop,
+                                        &self.prefs.hidden_features,
                                         has_model_now,
                                         has_stack_now,
                                         &bone_names,
@@ -4266,6 +4394,23 @@ impl eframe::App for AnimApp {
                 .show(ui, |ui| {
                     pending_bone_edit = self.draw_outliner_and_inspector(ui);
                 });
+        }
+
+        // Viewport header: what changes the picture sits right above it, like Blender's.
+        if self.prefs.show_display_toggles || self.prefs.show_camera_tools {
+            egui::Panel::top("viewport_header").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.prefs.show_display_toggles {
+                        self.draw_display_toggles(ui);
+                    }
+                    if self.prefs.show_display_toggles && self.prefs.show_camera_tools {
+                        ui.separator();
+                    }
+                    if self.prefs.show_camera_tools {
+                        self.draw_view_buttons(ui);
+                    }
+                });
+            });
         }
 
         // Central 3D viewport
@@ -4373,6 +4518,7 @@ impl AnimApp {
                 self.rig_ui.stroke_undo.clear();
                 // Undo snapshots still use the old indices.
                 self.history.clear();
+                self.deleted_clips.clear();
                 self.status_msg = format!("본 삭제: {name} (자식과 스킨은 부모로 옮김, 되돌리기 기록 초기화)");
                 Some(parent)
             }
@@ -4386,8 +4532,6 @@ impl AnimApp {
         self.bone_remove_confirm = None;
         self.select_single_bone(select);
         self.sync_working_pose();
-        // Adding a bone leaves no history entry, so nudge autosave to look again.
-        self.checked_rev = self.checked_rev.wrapping_sub(1);
     }
 
     fn handle_rig_action(&mut self, action: RigUiAction, rs: Option<&egui_wgpu::RenderState>) {
@@ -4467,16 +4611,15 @@ impl AnimApp {
         self.pose_clipboard = None;
         self.render_opts.ghost_bone_filter = None;
         self.history.clear();
+        self.deleted_clips.clear();
         self.init_model_helpers();
         if let Some(prop) = &mut self.attached_prop {
             prop.socket_bone = self.production_ui.prop_socket_bone.unwrap_or(0);
         }
         self.select_single_bone(None);
         self.sync_working_pose();
-        // No history entry: nudge autosave to look again.
-        self.checked_rev = self.checked_rev.wrapping_sub(1);
         self.status_msg = format!(
-            "리그 적용: 본 {bones}개, 자동 가중치 완료. '가중치 칠하기'로 다듬고 Ctrl+S로 저장하세요."
+            "리그 적용: 본 {bones}개, 자동 가중치 완료. '가중치 칠하기'로 다듬고 프로젝트를 저장하세요."
         );
     }
 
@@ -4494,7 +4637,6 @@ impl AnimApp {
         self.rig_ui.needs_upload = true;
         self.rig_ui.unsaved = true;
         self.rig_ui.rev += 1;
-        self.checked_rev = self.checked_rev.wrapping_sub(1);
         self.status_msg = "마지막 칠을 되돌렸습니다.".to_string();
     }
 
@@ -4666,7 +4808,6 @@ impl AnimApp {
             // Closes the stroke, so a later release that started no stroke (Alt orbit) pops nothing.
             st.last_dab = Some(Vec3::ZERO);
             self.bone_hulls = model.compute_bone_local_hulls();
-            self.checked_rev = self.checked_rev.wrapping_sub(1);
         }
     }
 
@@ -4677,8 +4818,8 @@ impl AnimApp {
             if let Some(model) = &self.model {
                 let n = model.skeleton.bones.len();
                 if ui
-                    .selectable_label(self.all_bones_selected, "All (A)")
-                    .on_hover_text("전체 본 선택/해제 (단축키: A). 뷰포트에서는 루트/골반 기준으로 캐릭터 전체를 움직이고, 타임라인에서는 모든 본 키를 함께 편집합니다.")
+                    .selectable_label(self.all_bones_selected, format!("All ({})", self.prefs.shortcuts.text(Action::SelectAll)))
+                    .on_hover_text(format!("전체 본 선택/해제 (단축키: {}). 뷰포트에서는 루트/골반 기준으로 캐릭터 전체를 움직이고, 타임라인에서는 모든 본 키를 함께 편집합니다.", self.prefs.shortcuts.text(Action::SelectAll)))
                     .clicked()
                 {
                     self.select_all_bones(!self.all_bones_selected);
@@ -4750,7 +4891,7 @@ impl AnimApp {
             if let Some(name) = self.bone_remove_confirm.clone() {
                 ui.colored_label(
                     egui::Color32::from_rgb(240, 170, 80),
-                    format!("'{name}'을 지울까요? 이 본의 키는 사라지고, 되돌리기(Ctrl+Z) 기록이 초기화됩니다."),
+                    format!("'{name}'을 지울까요? 이 본의 키는 사라지고, 되돌리기 기록이 초기화됩니다."),
                 );
                 ui.horizontal(|ui| {
                     if ui.button("삭제").clicked() {
@@ -4858,7 +4999,7 @@ impl AnimApp {
             if self.has_any_bone_selected() {
                 if ui
                     .small_button("Deselect")
-                    .on_hover_text("본 선택을 해제합니다 (단축키: Esc / Alt+A / 뷰포트 빈 공간 클릭)")
+                    .on_hover_text(format!("본 선택을 해제합니다 (단축키: {} / 뷰포트 빈 공간 클릭)", self.prefs.shortcuts.text(Action::Deselect)))
                     .clicked()
                 {
                     self.select_single_bone(None);
@@ -4867,35 +5008,35 @@ impl AnimApp {
             if let Some(bi) = self.render_opts.selected_bone {
                 if ui
                     .small_button("L↔R")
-                    .on_hover_text("좌우 반대쪽 대칭 본으로 선택을 전환합니다 (단축키: \\)")
+                    .on_hover_text(format!("좌우 반대쪽 대칭 본으로 선택을 전환합니다 (단축키: {})", self.prefs.shortcuts.text(Action::MirrorBone)))
                     .clicked()
                 {
                     self.select_mirror_bone();
                 }
                 if ui
                     .small_button("↑P")
-                    .on_hover_text("부모 본 선택 (단축키: ↑)")
+                    .on_hover_text(format!("부모 본 선택 (단축키: {})", self.prefs.shortcuts.text(Action::ParentBone)))
                     .clicked()
                 {
                     self.select_parent_bone();
                 }
                 if ui
                     .small_button("↓C")
-                    .on_hover_text("첫 번째 자식 본 선택 (단축키: ↓)")
+                    .on_hover_text(format!("첫 번째 자식 본 선택 (단축키: {})", self.prefs.shortcuts.text(Action::ChildBone)))
                     .clicked()
                 {
                     self.select_child_bone();
                 }
                 if ui
                     .small_button("Focus")
-                    .on_hover_text("선택한 본을 뷰포트 중앙으로 포커스합니다 (단축키: Shift+F)")
+                    .on_hover_text(format!("선택한 본을 뷰포트 중앙으로 포커스합니다 (단축키: {})", self.prefs.shortcuts.text(Action::FocusBone)))
                     .clicked()
                 {
                     self.focus_selected_bone();
                 }
                 if ui
                     .small_button("Reset")
-                    .on_hover_text("선택한 본(들)의 위치·회전·크기를 기본(Rest) 포즈로 되돌립니다 (단축키: Alt+G/R/S).")
+                    .on_hover_text(format!("선택한 본(들)의 위치·회전·크기를 기본(Rest) 포즈로 되돌립니다 (하나씩: 위치 {}, 회전 {}, 크기 {}).", self.prefs.shortcuts.text(Action::ResetLocation), self.prefs.shortcuts.text(Action::ResetRotation), self.prefs.shortcuts.text(Action::ResetScale)))
                     .clicked()
                 {
                     let _ = bi;
@@ -5304,12 +5445,18 @@ impl AnimApp {
                     }
                 }
 
-                ui.separator();
-                self.draw_pose_tools_section(ui);
-                ui.separator();
-                self.draw_cleanup_section(ui);
-                ui.separator();
-                self.draw_humanize_section(ui);
+                if self.shown(Feature::PoseTools) {
+                    ui.separator();
+                    self.draw_pose_tools_section(ui);
+                }
+                if self.shown(Feature::ClipCleanup) {
+                    ui.separator();
+                    self.draw_cleanup_section(ui);
+                }
+                if self.shown(Feature::Humanize) {
+                    ui.separator();
+                    self.draw_humanize_section(ui);
+                }
             });
     }
 
@@ -5671,8 +5818,8 @@ impl AnimApp {
                     self.kinematics.set_all(KinematicMode::Fk);
                 }
                 if ui
-                    .selectable_label(!self.kinematics.free_move && self.kinematics.all_ik_enabled(), "All IK (K)")
-                    .on_hover_text("모든 부위를 IK 모드로 전환합니다 (단축키: K).")
+                    .selectable_label(!self.kinematics.free_move && self.kinematics.all_ik_enabled(), format!("All IK ({})", self.prefs.shortcuts.text(Action::ToggleIk)))
+                    .on_hover_text(format!("모든 부위를 IK 모드로 전환합니다 (단축키: {}).", self.prefs.shortcuts.text(Action::ToggleIk)))
                     .clicked()
                 {
                     self.kinematics.set_all(KinematicMode::Ik);
@@ -5693,7 +5840,7 @@ impl AnimApp {
                 .on_hover_text("전신 당김 강도 (0.0 = 팔다리만, 1.0 = 전신 최대 추종)");
             });
 
-            ui.small("부위별 IK / FK & 월드 고정 (Shift+K로 선택 부위 전환):");
+            ui.small(format!("부위별 IK / FK & 월드 고정 (선택 부위 전환: {}):", self.prefs.shortcuts.text(Action::ToggleIkPart)));
             egui::Grid::new("part_kinematics_grid")
                 .num_columns(4)
                 .spacing([6.0, 3.0])
@@ -5871,7 +6018,7 @@ impl AnimApp {
                         has_model && self.active_stack.is_some(),
                         egui::Button::new("Bake Floor"),
                     )
-                    .on_hover_text("전신 바닥 통과 방지를 활성 클립 전체 프레임에 키로 베이크합니다.")
+                    .on_hover_text("전신 바닥 통과 방지를 활성 클립에 키로 베이크합니다. 뒤이어 키를 줄일지는 Settings > 편집에서 자동/수동으로 고릅니다.")
                     .on_disabled_hover_text("먼저 모델과 활성 클립을 준비하세요.")
                     .clicked()
                 {
@@ -5882,9 +6029,19 @@ impl AnimApp {
                             if let Some(st) = self.stacks.get_mut(idx) {
                                 let hulls = (!self.bone_hulls.is_empty())
                                     .then_some(self.bone_hulls.as_slice());
-                                let n = bake_floor_collision_to_stack(&skel, st, hulls, fy, slide);
+                                let (n, bones) = bake_floor_collision_to_stack(&skel, st, hulls, fy, slide);
                                 self.status_msg =
-                                    format!("전신 바닥 충돌 베이크 완료 ({n}프레임 보정)");
+                                    format!("바닥 베이크: {n}프레임 보정");
+                                // An empty list would mean every bone to `reduce_keys`.
+                                if self.prefs.floor_bake_auto_reduce && !bones.is_empty() {
+                                    let (before, after) = reduce_keys(
+                                        st.active_clip_mut(),
+                                        &bones,
+                                        self.reduce_pos_tol,
+                                        self.reduce_rot_tol_deg,
+                                    );
+                                    self.status_msg += &format!(", 키 {before}개 → {after}개");
+                                }
                             }
                         }
                         self.sync_working_pose();
@@ -5893,12 +6050,12 @@ impl AnimApp {
             });
 
             ui.separator();
-            ui.label("Pose Clipboard (Ctrl+C / V / Shift+V):");
+            ui.label(format!("Pose Clipboard ({} · {} · {}):", self.prefs.shortcuts.text(Action::CopyPose), self.prefs.shortcuts.text(Action::PastePose), self.prefs.shortcuts.text(Action::PastePoseFlipped)));
             ui.horizontal_wrapped(|ui| {
                 let ctx = ui.ctx().clone();
                 if ui
                     .add_enabled(has_model, egui::Button::new("Copy All"))
-                    .on_hover_text("현재 프레임의 전체 스켈레톤 포즈를 복사합니다 (Ctrl+Shift+C).")
+                    .on_hover_text(format!("현재 프레임의 전체 스켈레톤 포즈를 복사합니다 ({}).", self.prefs.shortcuts.text(Action::CopyPoseAll)))
                     .on_disabled_hover_text("먼저 모델을 불러오세요.")
                     .clicked()
                 {
@@ -5906,7 +6063,7 @@ impl AnimApp {
                 }
                 if ui
                     .add_enabled(has_model && sel_bone.is_some(), egui::Button::new("Copy Sub"))
-                    .on_hover_text("선택한 본과 자식 본(예: 왼팔 전체)의 포즈만 복사합니다 (Ctrl+C).")
+                    .on_hover_text(format!("선택한 본과 자식 본(예: 왼팔 전체)의 포즈만 복사합니다 ({}).", self.prefs.shortcuts.text(Action::CopyPose)))
                     .on_disabled_hover_text("복사할 기준 본을 먼저 선택하세요.")
                     .clicked()
                 {
@@ -5915,7 +6072,7 @@ impl AnimApp {
                 let has_cb = self.pose_clipboard.is_some();
                 if ui
                     .add_enabled(has_model && has_cb, egui::Button::new("Paste"))
-                    .on_hover_text("복사한 포즈를 현재 시간에 그대로 붙여넣습니다 (Ctrl+V).")
+                    .on_hover_text(format!("복사한 포즈를 현재 시간에 그대로 붙여넣습니다 ({}).", self.prefs.shortcuts.text(Action::PastePose)))
                     .on_disabled_hover_text("먼저 포즈를 복사하세요.")
                     .clicked()
                 {
@@ -5923,7 +6080,7 @@ impl AnimApp {
                 }
                 if ui
                     .add_enabled(has_model && has_cb, egui::Button::new("Paste Flip"))
-                    .on_hover_text("복사한 포즈를 좌우 대칭 반전해 반대쪽 본(예: 왼팔→오른팔)에 붙여넣습니다 (Ctrl+Shift+V).")
+                    .on_hover_text(format!("복사한 포즈를 좌우 대칭 반전해 반대쪽 본(예: 왼팔→오른팔)에 붙여넣습니다 ({}).", self.prefs.shortcuts.text(Action::PastePoseFlipped)))
                     .on_disabled_hover_text("먼저 포즈를 복사하세요.")
                     .clicked()
                 {
@@ -6157,7 +6314,7 @@ impl AnimApp {
             let has_clips = !self.stacks.is_empty();
             if ui
                 .add_enabled(has_clips, egui::Button::new("◀").small())
-                .on_hover_text("이전 애니메이션 클립으로 이동 (단축키: PageUp 또는 P / Shift+N)")
+                .on_hover_text(format!("이전 애니메이션 클립으로 이동 (단축키: {})", self.prefs.shortcuts.text(Action::PrevClip)))
                 .on_disabled_hover_text("전환할 애니메이션 클립이 없습니다.")
                 .clicked()
             {
@@ -6184,10 +6341,10 @@ impl AnimApp {
                     }
                 })
                 .response
-                .on_hover_text("편집할 애니메이션 클립을 선택합니다 (PageUp/PageDown 또는 P/N으로 전환).");
+                .on_hover_text("편집할 애니메이션 클립을 선택합니다.");
             if ui
                 .add_enabled(has_clips, egui::Button::new("▶").small())
-                .on_hover_text("다음 애니메이션 클립으로 이동 (단축키: PageDown 또는 N)")
+                .on_hover_text(format!("다음 애니메이션 클립으로 이동 (단축키: {})", self.prefs.shortcuts.text(Action::NextClip)))
                 .on_disabled_hover_text("전환할 애니메이션 클립이 없습니다.")
                 .clicked()
             {
@@ -6257,8 +6414,8 @@ impl AnimApp {
             {
                 if let Some(idx) = self.active_stack {
                     if idx < self.stacks.len() {
-                        self.abandon_clip_edits(None);
-                        self.stacks.remove(idx);
+                        self.abandon_clip_edits(Some(idx));
+                        self.deleted_clips.push((idx, self.stacks.remove(idx)));
                         self.active_stack = if self.stacks.is_empty() {
                             None
                         } else {
@@ -6269,16 +6426,20 @@ impl AnimApp {
                         self.history.clear();
                         self.reset_clip_view();
                         self.sync_working_pose();
-                        self.status_msg = "클립 삭제 완료".to_string();
+                        self.status_msg = format!("클립 삭제 완료 (복구: {})", self.prefs.shortcuts.text(Action::Undo));
                     }
                 }
             }
 
             ui.separator();
-            let play_txt = if self.playing { "Pause (Space)" } else { "Play (Space)" };
+            let play_txt = format!(
+                "{} ({})",
+                if self.playing { "Pause" } else { "Play" },
+                self.prefs.shortcuts.text(Action::PlayPause)
+            );
             if ui
                 .add_enabled(has_stack, egui::Button::new(play_txt))
-                .on_hover_text("애니메이션 재생/일시정지 (단축키: Space)")
+                .on_hover_text(format!("애니메이션 재생/일시정지 (단축키: {})", self.prefs.shortcuts.text(Action::PlayPause)))
                 .on_disabled_hover_text("재생할 활성 클립이 없습니다.")
                 .clicked()
             {
@@ -6286,7 +6447,7 @@ impl AnimApp {
             }
             if ui
                 .add_enabled(has_stack, egui::Button::new("< 1F"))
-                .on_hover_text("1프레임 이전으로 이동 (단축키: ← 또는 ,)")
+                .on_hover_text(format!("1프레임 이전으로 이동 (단축키: {})", self.prefs.shortcuts.text(Action::PrevFrame)))
                 .on_disabled_hover_text("활성 클립이 없습니다.")
                 .clicked()
             {
@@ -6294,7 +6455,7 @@ impl AnimApp {
             }
             if ui
                 .add_enabled(has_stack, egui::Button::new("1F >"))
-                .on_hover_text("1프레임 다음으로 이동 (단축키: → 또는 .)")
+                .on_hover_text(format!("1프레임 다음으로 이동 (단축키: {})", self.prefs.shortcuts.text(Action::NextFrame)))
                 .on_disabled_hover_text("활성 클립이 없습니다.")
                 .clicked()
             {
@@ -6314,77 +6475,81 @@ impl AnimApp {
 
             ui.checkbox(&mut self.looping, "Loop")
                 .on_hover_text("끝에 도달하면 처음부터 반복 재생합니다.");
-            ui.checkbox(&mut self.use_work_range, "Range")
-                .on_hover_text("작업 구간 [In, Out]만 반복 재생합니다.");
-            if ui
-                .add_enabled(has_stack, egui::Button::new("[ In"))
-                .on_hover_text("현재 시간을 작업 구간 시작(In)으로 설정합니다 (단축키: [).")
-                .on_disabled_hover_text("활성 클립이 없습니다.")
-                .clicked()
-            {
-                self.work_start = self.play_time;
-                if self.work_end <= self.work_start {
-                    self.work_end = self.current_stack().map(|s| s.duration()).unwrap_or(self.work_start + 0.5);
+            if self.shown(Feature::WorkRange) {
+                ui.checkbox(&mut self.use_work_range, "Range")
+                    .on_hover_text("작업 구간 [In, Out]만 반복 재생합니다.");
+                if ui
+                    .add_enabled(has_stack, egui::Button::new("[ In"))
+                    .on_hover_text(format!("현재 시간을 작업 구간 시작(In)으로 설정합니다 (단축키: {}).", self.prefs.shortcuts.text(Action::RangeIn)))
+                    .on_disabled_hover_text("활성 클립이 없습니다.")
+                    .clicked()
+                {
+                    self.work_start = self.play_time;
+                    if self.work_end <= self.work_start {
+                        self.work_end = self.current_stack().map(|s| s.duration()).unwrap_or(self.work_start + 0.5);
+                    }
+                    self.use_work_range = true;
                 }
-                self.use_work_range = true;
-            }
-            if ui
-                .add_enabled(has_stack, egui::Button::new("Out ]"))
-                .on_hover_text("현재 시간을 작업 구간 끝(Out)으로 설정합니다 (단축키: ]).")
-                .on_disabled_hover_text("활성 클립이 없습니다.")
-                .clicked()
-            {
-                self.work_end = self.play_time;
-                if self.work_end <= self.work_start {
-                    self.work_start = 0.0;
+                if ui
+                    .add_enabled(has_stack, egui::Button::new("Out ]"))
+                    .on_hover_text(format!("현재 시간을 작업 구간 끝(Out)으로 설정합니다 (단축키: {}).", self.prefs.shortcuts.text(Action::RangeOut)))
+                    .on_disabled_hover_text("활성 클립이 없습니다.")
+                    .clicked()
+                {
+                    self.work_end = self.play_time;
+                    if self.work_end <= self.work_start {
+                        self.work_start = 0.0;
+                    }
+                    self.use_work_range = true;
                 }
-                self.use_work_range = true;
             }
 
-            ui.separator();
-            if ui
-                .add_enabled(has_stack, egui::Button::new("+ Marker"))
-                .on_hover_text("현재 시간에 마커를 추가합니다 (단축키: M). '발 닿음', '타격'처럼 중요한 순간을 표시해 둡니다.")
-                .on_disabled_hover_text("활성 클립이 없습니다.")
-                .clicked()
-            {
-                self.add_marker_at_current_time();
-            }
-            let marker_count = self.current_stack().map_or(0, |s| s.markers.len());
-            let (mut jump_to, mut delete_idx) = (None, None);
-            ui.add_enabled_ui(marker_count > 0, |ui| {
-                ui.menu_button(format!("Markers ({marker_count})"), |ui| {
-                    if let Some(st) = self.active_stack.and_then(|i| self.stacks.get_mut(i)) {
-                        for (i, m) in st.markers.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(110.0))
-                                    .on_hover_text("마커 이름");
-                                if ui
-                                    .button(format!("{:.2}s", m.time))
-                                    .on_hover_text("이 마커 시간으로 이동")
-                                    .clicked()
-                                {
-                                    jump_to = Some(m.time);
-                                }
-                                if ui.small_button("✕").on_hover_text("마커 삭제").clicked() {
-                                    delete_idx = Some(i);
-                                }
-                            });
+            if self.shown(Feature::Markers) {
+                ui.separator();
+                if ui
+                    .add_enabled(has_stack, egui::Button::new("+ Marker"))
+                    .on_hover_text(format!("현재 시간에 마커를 추가합니다 (단축키: {}). '발 닿음', '타격'처럼 중요한 순간을 표시해 둡니다.", self.prefs.shortcuts.text(Action::AddMarker)))
+                    .on_disabled_hover_text("활성 클립이 없습니다.")
+                    .clicked()
+                {
+                    self.add_marker_at_current_time();
+                }
+                let marker_count = self.current_stack().map_or(0, |s| s.markers.len());
+                let (mut jump_to, mut delete_idx) = (None, None);
+                ui.add_enabled_ui(marker_count > 0, |ui| {
+                    ui.menu_button(format!("Markers ({marker_count})"), |ui| {
+                        if let Some(st) = self.active_stack.and_then(|i| self.stacks.get_mut(i)) {
+                            for (i, m) in st.markers.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(110.0))
+                                        .on_hover_text("마커 이름");
+                                    if ui
+                                        .button(format!("{:.2}s", m.time))
+                                        .on_hover_text("이 마커 시간으로 이동")
+                                        .clicked()
+                                    {
+                                        jump_to = Some(m.time);
+                                    }
+                                    if ui.small_button("×").on_hover_text("마커 삭제").clicked() {
+                                        delete_idx = Some(i);
+                                    }
+                                });
+                            }
                         }
+                    })
+                    .response
+                    .on_hover_text("마커 목록: 이름 변경, 이동, 삭제");
+                });
+                if let Some(t) = jump_to {
+                    self.playing = false;
+                    self.play_time = t;
+                    self.sync_working_pose();
+                }
+                if let Some(i) = delete_idx {
+                    self.record_history("Delete Marker");
+                    if let Some(st) = self.current_stack_mut() {
+                        st.markers.remove(i);
                     }
-                })
-                .response
-                .on_hover_text("마커 목록: 이름 변경, 이동, 삭제");
-            });
-            if let Some(t) = jump_to {
-                self.playing = false;
-                self.play_time = t;
-                self.sync_working_pose();
-            }
-            if let Some(i) = delete_idx {
-                self.record_history("Delete Marker");
-                if let Some(st) = self.current_stack_mut() {
-                    st.markers.remove(i);
                 }
             }
 
@@ -6394,7 +6559,7 @@ impl AnimApp {
             ui.checkbox(&mut self.timeline_snap_frames, "Snap")
                 .on_hover_text("시간 스크럽 및 키프레임 이동·스케일 시 정수 프레임 눈금에 맞춥니다 (드래그 중 Alt 키를 누르면 미세 이동).");
             ui.checkbox(&mut self.timeline_ripple_scale, "Ripple")
-                .on_hover_text("구간을 늘리거나 줄일 때(선택 박스 양끝 ◄/► 핸들 드래그 또는 S 키) 뒤쪽 키프레임과 클립 길이를 자동으로 함께 밀거나 당깁니다.");
+                .on_hover_text("구간을 늘리거나 줄일 때(선택 박스 양끝 ◀/▶ 핸들 드래그) 뒤쪽 키프레임과 클립 길이를 자동으로 함께 밀거나 당깁니다.");
             ui.checkbox(&mut self.dopesheet_only_selected, "Only Sel")
                 .on_hover_text("켜면 현재 선택한 본의 트랙만 도프시트에 표시합니다.");
             if ui
@@ -6407,16 +6572,16 @@ impl AnimApp {
 
             let can_key_action = self.has_any_bone_selected();
             if ui
-                .add_enabled(can_key_action, egui::Button::new("Key (I)"))
-                .on_hover_text("선택한 본(들)(전체 본 선택 시 전신)의 현재 포즈를 키프레임으로 기록합니다 (단축키: I).")
-                .on_disabled_hover_text("먼저 본(또는 A로 전체 본)을 선택하세요.")
+                .add_enabled(can_key_action, egui::Button::new(format!("Key ({})", self.prefs.shortcuts.text(Action::KeySelected))))
+                .on_hover_text(format!("선택한 본(들)(전체 본 선택 시 전신)의 현재 포즈를 키프레임으로 기록합니다 (단축키: {}).", self.prefs.shortcuts.text(Action::KeySelected)))
+                .on_disabled_hover_text("먼저 본을 선택하세요.")
                 .clicked()
             {
                 self.key_selected_bones_at_current_time();
             }
             if ui
                 .add_enabled(self.model.is_some(), egui::Button::new("Key All"))
-                .on_hover_text("현재 프레임의 전신 모든 본을 한 번에 키프레임으로 기록합니다 (단축키: Shift+I).")
+                .on_hover_text(format!("현재 프레임의 전신 모든 본을 한 번에 키프레임으로 기록합니다 (단축키: {}).", self.prefs.shortcuts.text(Action::KeyAll)))
                 .on_disabled_hover_text("먼저 모델을 불러오세요.")
                 .clicked()
             {
@@ -6426,7 +6591,7 @@ impl AnimApp {
             let can_del_key = has_stack && (can_key_action || !self.selected_keys.is_empty());
             if ui
                 .add_enabled(can_del_key, egui::Button::new("Del Key"))
-                .on_hover_text("박스 선택된 키가 있으면 모두 삭제하고, 아니면 현재 시간의 선택 본(전체 본 선택 시 전신) 키를 삭제합니다 (단축키: Delete).")
+                .on_hover_text(format!("박스 선택된 키가 있으면 모두 삭제하고, 아니면 현재 시간의 선택 본(전체 본 선택 시 전신) 키를 삭제합니다 (단축키: {}).", self.prefs.shortcuts.text(Action::DeleteKeys)))
                 .on_disabled_hover_text("활성 클립과 삭제할 키/본을 선택하세요.")
                 .clicked()
             {
@@ -6435,43 +6600,45 @@ impl AnimApp {
                 }
             }
 
-            let toolbar_sel_bounds = self.selected_key_time_bounds();
-            let can_stretch_sel = has_stack && toolbar_sel_bounds.is_some();
-            if ui
-                .add_enabled(can_stretch_sel, egui::Button::new("◀ 줄이기").small())
-                .on_hover_text("선택한 구간을 약 20%(최소 1프레임) 짧게 줄여 빠르게 만듭니다. 타임라인 선택 박스 양끝 ◄/► 핸들 드래그 또는 S 키로 원하는 길이만큼 직접 조절할 수 있습니다.")
-                .on_disabled_hover_text("타임라인 아래 영역을 드래그해 2프레임 이상 구간을 먼저 선택하세요.")
-                .clicked()
-            {
-                self.apply_quick_stretch_selected(0.8);
-            }
-            if ui
-                .add_enabled(can_stretch_sel, egui::Button::new("늘리기 ►").small())
-                .on_hover_text("선택한 구간을 약 25%(최소 1프레임) 길게 늘려 느리게 만듭니다. 타임라인 선택 박스 양끝 ◄/► 핸들 드래그 또는 S 키로 원하는 길이만큼 직접 조절할 수 있습니다.")
-                .on_disabled_hover_text("타임라인 아래 영역을 드래그해 2프레임 이상 구간을 먼저 선택하세요.")
-                .clicked()
-            {
-                self.apply_quick_stretch_selected(1.25);
-            }
-            if let Some((t_mn, t_mx)) = toolbar_sel_bounds {
-                let sel_bones: std::collections::BTreeSet<usize> =
-                    self.selected_keys.iter().map(|&(b, _)| b).collect();
-                let is_partial_bones = self.current_stack().is_some_and(|st| {
-                    st.active_clip().tracks.iter().any(|tr| {
-                        !sel_bones.contains(&tr.bone_index)
-                            && tr
-                                .key_times()
-                                .into_iter()
-                                .any(|kt| kt >= t_mn - KEY_EPS && kt <= t_mx + KEY_EPS)
-                    })
-                });
-                if is_partial_bones
-                    && ui
-                        .small_button("전체 본 확장")
-                        .on_hover_text("현재 선택한 시간 구간을 모든 본 트랙으로 확장해 캐릭터 전체 모션 구간을 함께 늘리거나 줄입니다.")
-                        .clicked()
+            if self.shown(Feature::StretchButtons) {
+                let toolbar_sel_bounds = self.selected_key_time_bounds();
+                let can_stretch_sel = has_stack && toolbar_sel_bounds.is_some();
+                if ui
+                    .add_enabled(can_stretch_sel, egui::Button::new("◀ 줄이기").small())
+                    .on_hover_text("선택한 구간을 약 20%(최소 1프레임) 짧게 줄여 빠르게 만듭니다. 타임라인 선택 박스 양끝 ◀/▶ 핸들 드래그로 원하는 길이만큼 직접 조절할 수 있습니다.")
+                    .on_disabled_hover_text("타임라인 아래 영역을 드래그해 2프레임 이상 구간을 먼저 선택하세요.")
+                    .clicked()
                 {
-                    self.expand_selection_to_all_bones_in_range(t_mn, t_mx);
+                    self.apply_quick_stretch_selected(0.8);
+                }
+                if ui
+                    .add_enabled(can_stretch_sel, egui::Button::new("늘리기 ▶").small())
+                    .on_hover_text("선택한 구간을 약 25%(최소 1프레임) 길게 늘려 느리게 만듭니다. 타임라인 선택 박스 양끝 ◀/▶ 핸들 드래그로 원하는 길이만큼 직접 조절할 수 있습니다.")
+                    .on_disabled_hover_text("타임라인 아래 영역을 드래그해 2프레임 이상 구간을 먼저 선택하세요.")
+                    .clicked()
+                {
+                    self.apply_quick_stretch_selected(1.25);
+                }
+                if let Some((t_mn, t_mx)) = toolbar_sel_bounds {
+                    let sel_bones: std::collections::BTreeSet<usize> =
+                        self.selected_keys.iter().map(|&(b, _)| b).collect();
+                    let is_partial_bones = self.current_stack().is_some_and(|st| {
+                        st.active_clip().tracks.iter().any(|tr| {
+                            !sel_bones.contains(&tr.bone_index)
+                                && tr
+                                    .key_times()
+                                    .into_iter()
+                                    .any(|kt| kt >= t_mn - KEY_EPS && kt <= t_mx + KEY_EPS)
+                        })
+                    });
+                    if is_partial_bones
+                        && ui
+                            .small_button("전체 본 확장")
+                            .on_hover_text("현재 선택한 시간 구간을 모든 본 트랙으로 확장해 캐릭터 전체 모션 구간을 함께 늘리거나 줄입니다.")
+                            .clicked()
+                    {
+                        self.expand_selection_to_all_bones_in_range(t_mn, t_mx);
+                    }
                 }
             }
 
@@ -6997,7 +7164,7 @@ impl AnimApp {
             }
         }
 
-        // Full-Height Selection Stretch Box & Prominent ◄ / ► Left/Right Grip Handles
+        // Full-Height Selection Stretch Box & Prominent ◀ / ▶ Left/Right Grip Handles
         let sel_box_bottom = if !show_dopesheet || all_range_bones_selected {
             (body_bottom - 1.0).max(summary_y0 + row_h)
         } else {
@@ -7079,7 +7246,7 @@ impl AnimApp {
                     painter.text(
                         egui::pos2(hx, summary_cy),
                         egui::Align2::CENTER_CENTER,
-                        if is_left { "◄" } else { "►" },
+                        if is_left { "◀" } else { "▶" },
                         egui::FontId::proportional(9.5),
                         egui::Color32::from_rgb(24, 24, 30),
                     );
@@ -7553,7 +7720,7 @@ impl AnimApp {
                 {
                     let mut started_action = false;
 
-                    // (a) Full-Height Selection Stretch Handles ◄ / ►
+                    // (a) Full-Height Selection Stretch Handles ◀ / ▶
                     if let (Some((t_mn, t_mx)), Some(lx), Some(rx)) =
                         (sel_time_bounds, scale_handle_l, scale_handle_r)
                     {
@@ -8016,7 +8183,7 @@ impl AnimApp {
                             self.selected_keys = picked;
                         }
                         self.status_msg = format!(
-                            "키 {}개 선택됨 (드래그/G 이동 · Shift+드래그/Shift+D 복제 · 끝 핸들 스케일 · Del 삭제)",
+                            "키 {}개 선택됨 (드래그 이동 · Shift+드래그 복제 · 끝 핸들 스케일)",
                             self.selected_keys.len()
                         );
                     }
@@ -9192,6 +9359,22 @@ mod tests {
         assert_eq!(p(r"C:\w\autosave_2.animproj.json"), Path::new(r"C:\w\autosave_2.rig.glb"));
         assert_ne!(p(r"C:\w\hero.v1.json"), p(r"C:\w\hero.v2.json"));
         assert_eq!(p(r"C:\w\hero.v1.json"), Path::new(r"C:\w\hero.v1.rig.glb"));
+    }
+
+    #[test]
+    fn renaming_a_clip_layer_or_marker_changes_the_autosave_key() {
+        let mut stacks = vec![LayerStack::from_base(Clip::new_empty("a", 1.0, 30.0))];
+        stacks[0].add_layer("l", LayerMode::Additive);
+        stacks[0].add_marker(0.5, "m");
+        let mut seen = vec![json_hash(&stack_names(&stacks))];
+        stacks[0].base.name = "b".into();
+        seen.push(json_hash(&stack_names(&stacks)));
+        stacks[0].layers[0].name = "l2".into();
+        seen.push(json_hash(&stack_names(&stacks)));
+        stacks[0].markers[0].name = "m2".into();
+        seen.push(json_hash(&stack_names(&stacks)));
+        seen.dedup();
+        assert_eq!(seen.len(), 4);
     }
 
     #[test]

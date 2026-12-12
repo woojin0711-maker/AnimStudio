@@ -1217,8 +1217,13 @@ pub fn enforce_floor_collision(
     }
 
     let world = skeleton.compute_world_matrices(&out);
+    let hip = find_pelvis_or_root_bone(skeleton);
     let mut global_min_y = f32::INFINITY;
     for i in 0..n {
+        // The lift moves only the hip's subtree: a root bone resting at y=0 must not add to it.
+        if !hip.is_some_and(|h| is_in_subtree(skeleton, i, h)) {
+            continue;
+        }
         let lp = bone_lowest_world_point(i, world[i], bone_hulls);
         if lp.y.is_finite() {
             global_min_y = global_min_y.min(lp.y);
@@ -1227,7 +1232,7 @@ pub fn enforce_floor_collision(
 
     if global_min_y < floor_y - 1e-4 {
         let lift = floor_y - global_min_y;
-        if let Some(hip) = find_pelvis_or_root_bone(skeleton) {
+        if let Some(hip) = hip {
             if hip < n {
                 let parent_w = skeleton.bones[hip]
                     .parent
@@ -1250,13 +1255,14 @@ pub fn enforce_floor_collision(
     out
 }
 
+/// Returns how many frames needed a correction and which bones were keyed.
 pub fn bake_floor_collision_to_stack(
     skeleton: &Skeleton,
     stack: &mut LayerStack,
     bone_hulls: Option<&[Vec<Vec3>]>,
     floor_y: f32,
     limb_slide: bool,
-) -> usize {
+) -> (usize, Vec<usize>) {
     let dur = stack.duration();
     let fps = stack.fps().max(1.0) as f64;
     let steps = ((dur * fps).round() as usize).max(1);
@@ -1293,7 +1299,7 @@ pub fn bake_floor_collision_to_stack(
             keyed += 1;
         }
     }
-    keyed
+    (keyed, changed)
 }
 
 fn blend_transform(a: Transform, b: Transform, w: f32) -> Transform {
@@ -1511,7 +1517,8 @@ mod tests {
         base.set_bone_key_channels(0, 0.0, Some(Vec3::new(0.0, 1.0, 0.0)), None, None, 1e-4);
         base.set_bone_key_channels(0, 1.0, Some(Vec3::new(0.0, -1.0, 0.0)), None, None, 1e-4);
         let mut stack = LayerStack::from_base(base);
-        bake_floor_collision_to_stack(&skel, &mut stack, None, 0.0, false);
+        let (_, bones) = bake_floor_collision_to_stack(&skel, &mut stack, None, 0.0, false);
+        assert_eq!(bones, [0], "only the lifted pelvis is keyed");
         // Frame 3 never touched the floor: it must stay on the original line, not bend toward
         // the first corrected key.
         let y = |t: f64| stack.evaluate(&skel, t)[0].translation.y;
@@ -1519,6 +1526,14 @@ mod tests {
         for f in 0..=30 {
             let foot = skel.compute_world_matrices(&stack.evaluate(&skel, f as f64 / 30.0))[1];
             assert!(foot.transform_point3(Vec3::ZERO).y > -1e-3, "foot under the floor at frame {f}");
+        }
+
+        // The automatic clean-up afterwards: a straight fall and a flat rest need very few keys.
+        let (before, after) = crate::cleanup::reduce_keys(stack.active_clip_mut(), &bones, 0.001, 0.25);
+        assert!(after * 4 < before, "{before} -> {after}");
+        for f in 0..=30 {
+            let foot = skel.compute_world_matrices(&stack.evaluate(&skel, f as f64 / 30.0))[1];
+            assert!(foot.transform_point3(Vec3::ZERO).y > -2.1e-3, "reduced keys sink at frame {f}");
         }
     }
 
@@ -1770,6 +1785,25 @@ mod tests {
         for wm in &w2 {
             assert!(wm.transform_point3(Vec3::ZERO).y >= -0.002);
         }
+    }
+
+    #[test]
+    fn raised_floor_ignores_the_root_bone_the_lift_cannot_move() {
+        let bone = |name: &str, parent, y| Bone {
+            name: name.into(),
+            parent,
+            rest_local: Transform::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let skel = Skeleton {
+            bones: vec![bone("root", None, 0.0), bone("pelvis", Some(0), 1.0), bone("foot_l", Some(1), -0.9)],
+        };
+        let foot_y = |floor: f32| {
+            let fixed = enforce_floor_collision(&skel, &skel.rest_pose(), None, floor, false, false);
+            skel.compute_world_matrices(&fixed)[2].transform_point3(Vec3::ZERO).y
+        };
+        assert!((foot_y(0.2) - 0.2).abs() < 1e-4, "the foot lands on the floor: {}", foot_y(0.2));
+        assert!((foot_y(0.05) - 0.1).abs() < 1e-4, "a foot above the floor stays: {}", foot_y(0.05));
     }
 
     #[test]
