@@ -4,6 +4,7 @@ mod physics_ui;
 mod preset_drawer;
 mod production_ui;
 mod renderer;
+mod rig_ui;
 mod rpc;
 mod updater;
 

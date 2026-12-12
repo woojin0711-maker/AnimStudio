@@ -25,6 +25,11 @@ use anim_core::{
     PROJECT_VERSION,
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
+use anim_core::camera::screen_ray;
+use anim_core::rig::{
+    apply_rig, fit_humanoid_template, interior_point, paint_weights, ray_hits, skinned_positions,
+    RigDraft,
+};
 use anim_core::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -42,6 +47,7 @@ use crate::physics_ui::{
 use crate::preset_drawer::{PresetDrawerAction, PresetDrawerState};
 use crate::production_ui::{draw_production_panel, ProductionUiAction, ProductionUiState};
 use crate::renderer::{RenderOptions, ViewportRenderer};
+use crate::rig_ui::{draw_rig_panel, RigUiAction, RigUiState, WeightSnapshot};
 use crate::rpc::RpcBridge;
 use crate::updater;
 
@@ -52,6 +58,7 @@ enum RightPanelTab {
     LayersAndPose,
     Physics,
     StudioTools,
+    Rig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +154,15 @@ impl Default for UiPrefs {
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 // shortcut: one file for all running instances, so two open windows overwrite each other's autosave.
+fn autosave_rig_path() -> PathBuf {
+    autosave_path().with_extension("").with_extension("rig.glb")
+}
+
+fn remove_autosave_files() {
+    let _ = std::fs::remove_file(autosave_path());
+    let _ = std::fs::remove_file(autosave_rig_path());
+}
+
 fn autosave_path() -> PathBuf {
     ui_prefs_path().with_file_name("autosave.animproj.json")
 }
@@ -336,6 +352,7 @@ pub struct AnimApp {
     new_bone_name: String,
     /// Name of the bone waiting for a delete confirmation.
     bone_remove_confirm: Option<String>,
+    rig_ui: RigUiState,
 
     update_check: Option<Receiver<Result<Option<updater::Release>, String>>>,
     update_available: Option<updater::Release>,
@@ -474,6 +491,7 @@ impl AnimApp {
             bone_edits: Vec::new(),
             new_bone_name: String::new(),
             bone_remove_confirm: None,
+            rig_ui: RigUiState::default(),
             update_check: Some(updater::spawn_check(cc.egui_ctx.clone())),
             update_available: None,
             show_update_window: false,
@@ -512,6 +530,7 @@ impl AnimApp {
                 self.history.clear();
                 self.bone_edits.clear();
                 self.bone_remove_confirm = None;
+                self.rig_ui.reset_for_new_model();
                 self.model_path = Some(path.to_path_buf());
                 self.project_path = None;
                 self.status_msg = format!(
@@ -590,6 +609,7 @@ impl AnimApp {
                         self.stacks = proj.stacks;
                         self.bone_edits = proj.bone_edits;
                         self.bone_remove_confirm = None;
+                        self.rig_ui.reset_for_new_model();
                         self.active_stack = proj
                             .active_stack
                             .filter(|&i| i < self.stacks.len())
@@ -712,7 +732,24 @@ impl AnimApp {
         }
     }
 
+    /// A rig made in the app exists only in memory until it is written out as a GLB.
+    fn write_rig_glb(&self, path: &Path) -> Result<(), String> {
+        let model = self.model.as_ref().ok_or("모델이 없습니다.")?;
+        export_glb(path, model, &[]).map_err(|e| e.to_string())
+    }
+
     fn save_project_to_path(&mut self, save_path: &Path) {
+        if self.rig_ui.unsaved {
+            // The project points at the rig GLB saved next to it; bone edits are baked into it.
+            let glb = save_path.with_extension("").with_extension("rig.glb");
+            if let Err(e) = self.write_rig_glb(&glb) {
+                self.status_msg = format!("리그 저장 실패: {e}");
+                return;
+            }
+            self.model_path = Some(glb);
+            self.bone_edits.clear();
+            self.rig_ui.unsaved = false;
+        }
         let Some(proj) = self.build_project() else {
             self.status_msg = "저장할 모델이 없습니다.".to_string();
             return;
@@ -721,7 +758,7 @@ impl AnimApp {
             Ok(()) => {
                 self.project_path = Some(save_path.to_path_buf());
                 self.mark_saved();
-                let _ = std::fs::remove_file(autosave_path());
+                remove_autosave_files();
                 self.status_msg = format!("저장 완료: {}", save_path.display());
             }
             Err(e) => {
@@ -769,6 +806,7 @@ impl AnimApp {
             &self.physics_ui.colliders,
             self.saved_prop(),
             &self.bone_edits,
+            self.rig_ui.rev,
         ))
         .unwrap_or_default();
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -794,6 +832,14 @@ impl AnimApp {
             proj.model_path = abs.display().to_string();
         }
         proj.source_project = self.project_path.as_ref().map(|p| p.display().to_string());
+        if self.rig_ui.unsaved {
+            if let Err(e) = self.write_rig_glb(&autosave_rig_path()) {
+                self.status_msg = format!("자동 저장 실패: {e}");
+                return;
+            }
+            proj.model_path = autosave_rig_path().display().to_string();
+            proj.bone_edits.clear();
+        }
         if let Err(e) = save_project(&autosave_path(), &proj) {
             self.status_msg = format!("자동 저장 실패: {e}");
         }
@@ -829,6 +875,8 @@ impl AnimApp {
         if self.project_path.as_deref() == Some(path.as_path()) {
             self.project_path = source.map(PathBuf::from);
             self.saved_hash = None;
+            // Recovered from the autosave rig: the next save must write it next to the project.
+            self.rig_ui.unsaved = self.model_path.as_deref() == Some(autosave_rig_path().as_path());
             self.status_msg =
                 "자동 저장본에서 복구했습니다. 저장(Ctrl+S)해야 프로젝트 파일에 반영됩니다.".to_string();
         }
@@ -865,7 +913,7 @@ impl AnimApp {
             }
         } else if discard {
             self.recovery_prompt = false;
-            let _ = std::fs::remove_file(autosave_path());
+            remove_autosave_files();
         }
     }
 
@@ -2500,7 +2548,31 @@ impl AnimApp {
         while let Some(pending) = self.rpc.try_recv() {
             let req = pending.req;
             let req_id = req.id;
-            let resp = if req.method == "capture_viewport" {
+            // The session saves only a model path: write an in-app rig out first, as Ctrl+S does.
+            let rig_save_err = if req.method == "save_project" && self.rig_ui.unsaved {
+                req.params["path"].as_str().and_then(|p| {
+                    let glb = Path::new(p).with_extension("").with_extension("rig.glb");
+                    match self.write_rig_glb(&glb) {
+                        Ok(()) => {
+                            self.model_path = Some(glb);
+                            self.bone_edits.clear();
+                            self.rig_ui.unsaved = false;
+                            None
+                        }
+                        Err(e) => Some(format!("리그 저장 실패: {e}")),
+                    }
+                })
+            } else {
+                None
+            };
+            let resp = if let Some(e) = rig_save_err {
+                RpcResponse {
+                    id: req_id,
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: Some(e),
+                }
+            } else if req.method == "capture_viewport" {
                 self.handle_capture_viewport_rpc(&req.params, render_state)
             } else {
                 let mut sess = AnimSession {
@@ -2549,6 +2621,7 @@ impl AnimApp {
                         self.bone_hulls = model.compute_bone_local_hulls();
                     }
                     self.init_model_helpers();
+                    self.rig_ui.reset_for_new_model();
                     if req.method == "open_project" {
                         if let Some(rs) = render_state {
                             if let Some(w) = self.restore_prop_and_colliders(sess.colliders, sess.prop, rs) {
@@ -2672,7 +2745,7 @@ impl eframe::App for AnimApp {
             if self.has_unsaved_work() {
                 self.write_autosave();
             } else {
-                let _ = std::fs::remove_file(autosave_path());
+                remove_autosave_files();
             }
         }
         if self.restart_after_exit {
@@ -2778,6 +2851,13 @@ impl eframe::App for AnimApp {
                 self.reset_transform_channels(true, false, false, shift || self.all_bones_selected);
             } else if alt && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::S)) {
                 self.reset_transform_channels(false, false, true, shift || self.all_bones_selected);
+            } else if ctrl
+                && !shift
+                && self.rig_ui.paint
+                && !self.rig_ui.stroke_undo.is_empty()
+                && ctx.input(|i| i.key_pressed(egui::Key::Z))
+            {
+                self.undo_paint_stroke();
             } else if ctrl && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
                 if shift {
                     self.perform_redo();
@@ -3602,6 +3682,7 @@ impl eframe::App for AnimApp {
         let mut pending_physics_action: Option<PhysicsUiAction> = None;
         let mut pending_bone_edit: Option<BoneEdit> = None;
         let mut pending_prod_action: Option<ProductionUiAction> = None;
+        let mut pending_rig_action: Option<RigUiAction> = None;
         egui::Panel::right("layers_panel")
             .resizable(true)
             .default_size(310.0)
@@ -3626,6 +3707,8 @@ impl eframe::App for AnimApp {
                         "Studio Tools",
                     )
                     .on_hover_text("스켈레톤 리타게팅, 3D 소품·양손 그립, 자동 발 고정, 클립 연결");
+                    ui.selectable_value(&mut self.right_tab, RightPanelTab::Rig, "Rig")
+                        .on_hover_text("메시에 본 넣기: 사람 템플릿, 클릭으로 관절 추가, 자동 가중치, 가중치 칠하기");
                 });
                 ui.separator();
                 match self.right_tab {
@@ -3682,6 +3765,27 @@ impl eframe::App for AnimApp {
                                 );
                             });
                     }
+                    RightPanelTab::Rig => {
+                        let has_model_now = self.model.is_some();
+                        let clip_count = self.stacks.len();
+                        let paint_bone = self
+                            .model
+                            .as_ref()
+                            .zip(self.render_opts.selected_bone)
+                            .and_then(|(m, b)| m.skeleton.bones.get(b))
+                            .map(|b| b.name.clone());
+                        egui::ScrollArea::vertical()
+                            .id_salt("rig_panel_scroll")
+                            .show(ui, |ui| {
+                                pending_rig_action = draw_rig_panel(
+                                    ui,
+                                    &mut self.rig_ui,
+                                    has_model_now,
+                                    clip_count,
+                                    paint_bone.as_deref(),
+                                );
+                            });
+                    }
                 }
             });
 
@@ -3721,6 +3825,9 @@ impl eframe::App for AnimApp {
         }
         if let Some(edit) = pending_bone_edit {
             self.apply_bone_edit(edit, rs);
+        }
+        if let Some(act) = pending_rig_action {
+            self.handle_rig_action(act, rs);
         }
     }
 }
@@ -3807,6 +3914,274 @@ impl AnimApp {
         self.sync_working_pose();
         // Adding a bone leaves no history entry, so nudge autosave to look again.
         self.checked_rev = self.checked_rev.wrapping_sub(1);
+    }
+
+    fn handle_rig_action(&mut self, action: RigUiAction, rs: Option<&egui_wgpu::RenderState>) {
+        let Some(model) = self.model.as_ref() else {
+            return;
+        };
+        let st = &mut self.rig_ui;
+        match action {
+            RigUiAction::Apply => self.apply_rig_draft(rs),
+            RigUiAction::UndoStroke => self.undo_paint_stroke(),
+            RigUiAction::Template | RigUiAction::Blank | RigUiAction::EditCurrent => {
+                st.draft = Some(match action {
+                    RigUiAction::Template => fit_humanoid_template(model),
+                    RigUiAction::Blank => RigDraft::default(),
+                    _ => RigDraft::from_model(model),
+                });
+                st.chain_mode = matches!(action, RigUiAction::Blank);
+                st.selected = None;
+                st.dragging = None;
+                st.paint = false;
+                self.playing = false;
+                self.status_msg = if st.chain_mode {
+                    "메시를 클릭해 관절을 넣으세요. 첫 관절이 루트입니다.".to_string()
+                } else {
+                    "관절 점을 끌어 메시에 맞춘 뒤 '자동 가중치로 적용'을 누르세요.".to_string()
+                };
+            }
+            RigUiAction::Cancel => {
+                st.draft = None;
+                st.chain_mode = false;
+                st.apply_confirm = false;
+                st.selected = None;
+                st.dragging = None;
+            }
+            RigUiAction::DeleteJoint => {
+                if let (Some(d), Some(i)) = (st.draft.as_mut(), st.selected) {
+                    let parent = d.joints.get(i).and_then(|j| j.parent);
+                    match d.remove_joint(i) {
+                        Ok(()) => st.selected = parent,
+                        Err(e) => self.status_msg = e,
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_rig_draft(&mut self, rs: Option<&egui_wgpu::RenderState>) {
+        let (Some(draft), Some(model)) = (self.rig_ui.draft.clone(), self.model.as_mut()) else {
+            return;
+        };
+        if let Err(e) = apply_rig(model, &draft) {
+            self.status_msg = format!("리그 적용 실패: {e}");
+            return;
+        }
+        let bones = model.skeleton.bones.len();
+        self.bone_hulls = model.compute_bone_local_hulls();
+        if let Some(rs) = rs {
+            self.renderer.upload_model(&rs.device, &rs.queue, model);
+        }
+        let st = &mut self.rig_ui;
+        st.draft = None;
+        st.selected = None;
+        st.dragging = None;
+        st.chain_mode = false;
+        st.apply_confirm = false;
+        st.stroke_undo.clear();
+        st.unsaved = true;
+        st.rev += 1;
+        // Every bone index the app held belonged to the old skeleton.
+        self.stacks.clear();
+        self.active_stack = None;
+        self.bone_edits.clear();
+        self.kinematics.bone_overrides.clear();
+        self.production_ui.last_mapping.clear();
+        self.selected_keys.clear();
+        self.pose_clipboard = None;
+        self.render_opts.ghost_bone_filter = None;
+        self.history.clear();
+        self.init_model_helpers();
+        if let Some(prop) = &mut self.attached_prop {
+            prop.socket_bone = self.production_ui.prop_socket_bone.unwrap_or(0);
+        }
+        self.select_single_bone(None);
+        self.sync_working_pose();
+        // No history entry: nudge autosave to look again.
+        self.checked_rev = self.checked_rev.wrapping_sub(1);
+        self.status_msg = format!(
+            "리그 적용: 본 {bones}개, 자동 가중치 완료. '가중치 칠하기'로 다듬고 Ctrl+S로 저장하세요."
+        );
+    }
+
+    fn undo_paint_stroke(&mut self) {
+        let (Some(snap), Some(model)) = (self.rig_ui.stroke_undo.pop(), self.model.as_mut()) else {
+            return;
+        };
+        for (prim, ws) in model.primitives.iter_mut().zip(snap) {
+            for (v, (j, w)) in prim.vertices.iter_mut().zip(ws) {
+                v.joints = j;
+                v.weights = w;
+            }
+        }
+        self.bone_hulls = model.compute_bone_local_hulls();
+        self.rig_ui.needs_upload = true;
+        self.rig_ui.rev += 1;
+        self.checked_rev = self.checked_rev.wrapping_sub(1);
+        self.status_msg = "마지막 칠을 되돌렸습니다.".to_string();
+    }
+
+    /// Left mouse in the viewport while placing joints (drag, click to add) or painting weights.
+    fn rig_viewport_input(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        rect: egui::Rect,
+        view_proj: Mat4,
+        painter: &egui::Painter,
+        skin_mats: &[Mat4],
+    ) {
+        let Some(model) = self.model.as_ref() else {
+            return;
+        };
+        let rmin = Vec2::new(rect.min.x, rect.min.y);
+        let rsize = Vec2::new(rect.width(), rect.height());
+        let to_screen = |p: Vec3| {
+            project_point(p, view_proj, rmin, rsize).map(|(s, _)| egui::pos2(s.x, s.y))
+        };
+        let ray = |p: egui::Pos2| screen_ray(Vec2::new(p.x, p.y), rmin, rsize, view_proj);
+        let alt = ctx.input(|i| i.modifiers.alt);
+        let primary = egui::PointerButton::Primary;
+        let view_dir = (self.camera.target - self.camera.eye()).normalize_or_zero();
+        let size = (model.bounds_max - model.bounds_min).length().max(1e-6);
+        let st = &mut self.rig_ui;
+
+        if let Some(draft) = st.draft.as_mut() {
+            let screen: Vec<Option<egui::Pos2>> = draft.joints.iter().map(|j| to_screen(j.pos)).collect();
+            for (j, a) in draft.joints.iter().zip(&screen) {
+                if let (Some(p), Some(a)) = (j.parent, a) {
+                    if let Some(b) = screen[p] {
+                        painter.line_segment([b, *a], egui::Stroke::new(2.0, egui::Color32::from_rgb(220, 220, 230)));
+                    }
+                }
+            }
+            for (i, (j, a)) in draft.joints.iter().zip(&screen).enumerate() {
+                let Some(a) = *a else { continue };
+                let selected = st.selected == Some(i);
+                let fill = if selected {
+                    egui::Color32::from_rgb(255, 214, 60)
+                } else if j.deform {
+                    egui::Color32::from_rgb(70, 200, 255)
+                } else {
+                    egui::Color32::from_gray(140)
+                };
+                painter.circle_filled(a, 6.0, fill);
+                painter.circle_stroke(a, 6.0, egui::Stroke::new(1.0, egui::Color32::BLACK));
+                if selected {
+                    painter.text(
+                        a + egui::vec2(9.0, -9.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        &j.name,
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+            let pick = |p: egui::Pos2| {
+                screen
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.map(|s| (i, s.distance(p))))
+                    .filter(|&(_, d)| d <= 10.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i)
+            };
+
+            if !alt && response.drag_started_by(primary) {
+                st.dragging = ctx.input(|i| i.pointer.press_origin()).and_then(pick);
+                if st.dragging.is_some() {
+                    st.selected = st.dragging;
+                }
+            }
+            if let Some(i) = st.dragging {
+                // Drag in the plane facing the camera through the joint; depth stays put.
+                if let Some((o, d)) = response.interact_pointer_pos().and_then(ray) {
+                    let denom = d.dot(view_dir);
+                    if let Some(j) = draft.joints.get(i).filter(|_| denom.abs() > 1e-6) {
+                        let to = o + d * ((j.pos - o).dot(view_dir) / denom);
+                        let mirror_x = draft
+                            .mirror_x
+                            .unwrap_or((model.bounds_min.x + model.bounds_max.x) * 0.5);
+                        draft.move_joint(i, to, st.mirror.then_some(mirror_x));
+                    }
+                }
+                if response.drag_stopped() {
+                    st.dragging = None;
+                }
+            }
+            if !alt && response.clicked_by(primary) {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    if let Some(i) = pick(pos) {
+                        st.selected = Some(i);
+                    } else if st.chain_mode {
+                        let rest = skinned_positions(model, skin_mats);
+                        let inside = ray(pos)
+                            .and_then(|(o, d)| interior_point(&ray_hits(model, &rest, o, d), o, d));
+                        match inside {
+                            Some(p) => {
+                                let i = draft.add_joint(&st.chain_name, st.selected, p);
+                                st.selected = Some(i);
+                            }
+                            None => self.status_msg = "관절은 메시 위를 클릭해서 넣습니다.".to_string(),
+                        }
+                    } else {
+                        st.selected = None;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Weight painting on the mesh as it is posed now.
+        let Some(bone) = self.render_opts.selected_bone else {
+            return;
+        };
+        let Some(pos) = response.hover_pos().or_else(|| response.interact_pointer_pos()) else {
+            return;
+        };
+        let posed = skinned_positions(model, skin_mats);
+        let hit = ray(pos).and_then(|(o, d)| ray_hits(model, &posed, o, d).first().map(|&t| o + d * t));
+        let radius = st.brush_size * size;
+        if let Some(h) = hit {
+            if let (Some(c), Some(e)) = (to_screen(h), to_screen(h + view_dir.any_orthonormal_vector() * radius)) {
+                painter.circle_stroke(c, c.distance(e), egui::Stroke::new(1.5, egui::Color32::WHITE));
+            }
+        }
+        let start = !alt && (response.drag_started_by(primary) || response.clicked_by(primary));
+        let stroke = start || (!alt && response.dragged_by(primary));
+        let (Some(h), true) = (hit, stroke) else {
+            return;
+        };
+        let model = self.model.as_mut().expect("checked above");
+        let st = &mut self.rig_ui;
+        if start {
+            let snap: WeightSnapshot = model
+                .primitives
+                .iter()
+                .map(|p| p.vertices.iter().map(|v| (v.joints, v.weights)).collect())
+                .collect();
+            if st.stroke_undo.len() >= 30 {
+                st.stroke_undo.remove(0);
+            }
+            st.stroke_undo.push(snap);
+            st.last_dab = None;
+        }
+        // Space the dabs by distance, not by frame, so the stroke does not depend on frame rate.
+        if st.last_dab.map_or(true, |l| l.distance(h) >= radius * 0.3) {
+            let (strength, subtract) = (st.brush_strength, st.brush_subtract);
+            if paint_weights(model, &posed, h, radius, strength, bone, subtract) > 0 {
+                st.needs_upload = true;
+                st.unsaved = true;
+                st.rev += 1;
+            }
+            st.last_dab = Some(h);
+            ctx.request_repaint();
+        }
+        if response.drag_stopped() || response.clicked_by(primary) {
+            self.bone_hulls = model.compute_bone_local_hulls();
+            self.checked_rev = self.checked_rev.wrapping_sub(1);
+        }
     }
 
     fn draw_outliner_and_inspector(&mut self, ui: &mut egui::Ui) -> Option<BoneEdit> {
@@ -7526,7 +7901,28 @@ impl AnimApp {
                     );
             }
 
-            let (world_mats, skin_mats) = self.current_pose_matrices();
+            // Joints are rest positions, so they are placed on the rest shape.
+            let (world_mats, skin_mats) = match (&self.rig_ui.draft, &self.model) {
+                (Some(_), Some(m)) => {
+                    let rest = m.skeleton.rest_pose();
+                    (
+                        m.skeleton.compute_world_matrices(&rest),
+                        m.skeleton.compute_skin_matrices(&rest),
+                    )
+                }
+                _ => self.current_pose_matrices(),
+            };
+            if self.rig_ui.needs_upload {
+                if let Some(m) = &self.model {
+                    self.renderer.update_vertices(&render_state.queue, m);
+                }
+                self.rig_ui.needs_upload = false;
+            }
+            self.render_opts.weight_bone = if self.rig_ui.paint && self.rig_ui.draft.is_none() {
+                self.render_opts.selected_bone
+            } else {
+                None
+            };
             let mut ghosts = Vec::new();
             let mut ghost_meshes = Vec::new();
             let mut ghost_bone_filter = None;
@@ -7726,7 +8122,9 @@ impl AnimApp {
                 _ => None,
             };
             let mut gizmo_busy = self.gizmo.is_dragging();
-            if self.show_controls {
+            // Placing joints or painting weights owns the left mouse button.
+            let rig_mode = self.rig_ui.draft.is_some() || self.rig_ui.paint;
+            if self.show_controls && !rig_mode {
                 if let Some(model) = &self.model {
                     let skel_clone = model.skeleton.clone();
                     draw_control_points(
@@ -7905,7 +8303,7 @@ impl AnimApp {
                 )
             });
             let mut vp_box_finished_this_frame = false;
-            if gizmo_busy || self.gizmo.is_dragging() || alt {
+            if gizmo_busy || self.gizmo.is_dragging() || alt || rig_mode {
                 self.vp_box_select_start = None;
                 self.vp_box_select_cur = None;
             } else {
@@ -8011,6 +8409,7 @@ impl AnimApp {
                 && !self.gizmo.is_dragging()
                 && !vp_box_finished_this_frame
                 && !alt
+                && !rig_mode
                 && response.clicked_by(egui::PointerButton::Primary)
             {
                 if let Some(pos) = response.interact_pointer_pos() {
@@ -8040,6 +8439,10 @@ impl AnimApp {
                         self.status_msg = "본 선택 해제".to_string();
                     }
                 }
+            }
+
+            if rig_mode {
+                self.rig_viewport_input(ctx, &response, rect, view_proj, &vp_painter, &skin_mats);
             }
 
             // Selectable Camera Navigation: BlenderCursorZoom / BlenderClassic / Unreal

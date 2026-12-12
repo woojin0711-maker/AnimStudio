@@ -14,6 +14,7 @@ pub mod physics;
 pub mod pose_tools;
 pub mod presets;
 pub mod project;
+pub mod rig;
 pub mod session;
 pub mod skeleton;
 

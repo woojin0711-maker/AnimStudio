@@ -1,7 +1,7 @@
 struct SceneUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
-    flags: vec4<f32>,      // x = silhouette_mode, y = ghost_tint_mix
+    flags: vec4<f32>,      // x = silhouette_mode, y = ghost_tint_mix, z = weight view, w = its bone
     tint_color: vec4<f32>, // rgb = tint color, a = output alpha
 };
 
@@ -29,6 +29,7 @@ struct VsOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) bone_weight: f32,
 };
 
 @vertex
@@ -55,6 +56,9 @@ fn vs_main(v: VsIn) -> VsOut {
     out.world_pos = world_p4.xyz;
     out.world_normal = world_n;
     out.uv = v.uv;
+    let hb = u32(u.flags.w);
+    out.bone_weight = select(0.0, w.x, j.x == hb) + select(0.0, w.y, j.y == hb)
+        + select(0.0, w.z, j.z == hb) + select(0.0, w.w, j.w == hb);
     return out;
 }
 
@@ -82,6 +86,15 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
 
     // 3-point studio lighting (key + fill + rim + ambient)
     let key_dir = normalize(vec3<f32>(0.55, 0.80, 0.65));
+
+    if (u.flags.z > 0.5) {
+        // Weight view: blue (0) -> green -> red (1), lightly shaded so the shape still reads.
+        let t = clamp(in.bone_weight, 0.0, 1.0);
+        let heat = vec3<f32>(smoothstep(0.4, 0.8, t), sin(t * 3.14159), 1.0 - smoothstep(0.2, 0.6, t));
+        let shade = 0.45 + 0.55 * max(dot(n, key_dir), 0.0);
+        return vec4<f32>(heat * shade, 1.0);
+    }
+
     let fill_dir = normalize(vec3<f32>(-0.75, 0.35, 0.25));
     let rim_dir = normalize(vec3<f32>(-0.20, 0.45, -0.85));
 

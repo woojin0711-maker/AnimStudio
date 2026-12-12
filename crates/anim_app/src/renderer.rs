@@ -48,6 +48,8 @@ pub struct RenderOptions {
     pub ghost_bone_filter: Option<Vec<usize>>,
     pub motion_trail: Vec<Vec<Vec3>>,
     pub prop_world_matrix: Option<Mat4>,
+    /// Weight painting: colour the mesh by this bone's skin weight instead of its material.
+    pub weight_bone: Option<usize>,
 }
 
 impl Default for RenderOptions {
@@ -65,6 +67,7 @@ impl Default for RenderOptions {
             ghost_bone_filter: None,
             motion_trail: Vec::new(),
             prop_world_matrix: None,
+            weight_bone: None,
         }
     }
 }
@@ -500,7 +503,7 @@ impl ViewportRenderer {
                 let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&p.name),
                     contents: bytemuck::cast_slice(&p.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 });
                 let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&p.name),
@@ -585,6 +588,21 @@ impl ViewportRenderer {
         self.gpu_model = Some(self.build_gpu_model(device, queue, model));
     }
 
+    /// Rewrites vertex data in place (weight painting) without re-uploading textures.
+    pub fn update_vertices(&self, queue: &wgpu::Queue, model: &Model) {
+        let Some(gpu) = &self.gpu_model else {
+            return;
+        };
+        // Same filter as `build_gpu_model`, so GPU and CPU primitives line up.
+        let prims = model
+            .primitives
+            .iter()
+            .filter(|p| !p.vertices.is_empty() && !p.indices.is_empty());
+        for (gp, p) in gpu.primitives.iter().zip(prims) {
+            queue.write_buffer(&gp.vertex_buffer, 0, bytemuck::cast_slice(&p.vertices));
+        }
+    }
+
     pub fn upload_prop(
         &mut self,
         device: &wgpu::Device,
@@ -612,7 +630,12 @@ impl ViewportRenderer {
             bytemuck::bytes_of(&SceneUniforms {
                 view_proj: view_proj.to_cols_array_2d(),
                 camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
-                flags: [if opts.silhouette { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                flags: [
+                    if opts.silhouette { 1.0 } else { 0.0 },
+                    0.0,
+                    if opts.weight_bone.is_some() { 1.0 } else { 0.0 },
+                    opts.weight_bone.unwrap_or(0) as f32,
+                ],
                 tint_color: [1.0, 1.0, 1.0, 1.0],
             }),
         );
@@ -818,7 +841,10 @@ impl ViewportRenderer {
                     }
                 }
 
-                if let (Some(prop_gpu), Some(_)) = (&self.prop_gpu, opts.prop_world_matrix) {
+                // The prop shares the scene uniform, so it would show weight colours too.
+                if let (Some(prop_gpu), Some(_), None) =
+                    (&self.prop_gpu, opts.prop_world_matrix, opts.weight_bone)
+                {
                     pass.set_pipeline(&self.mesh_pipeline);
                     pass.set_bind_group(0, &prop_gpu.mesh_bind_group, &[]);
                     for prim in &prop_gpu.primitives {
