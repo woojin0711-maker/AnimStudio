@@ -1403,6 +1403,23 @@ impl AnimApp {
             });
             ui.menu_button("Settings", |ui| self.settings_menu(ui));
             ui.menu_button("Window", |ui| self.window_menu(ui));
+            // Inside the bar on purpose: MenuBar takes the full row width, so anything placed
+            // after it in the same row ends up past the right edge of the window.
+            ui.separator();
+            ui.strong("AnimStudio");
+            ui.weak(format!("v{}", updater::CURRENT_VERSION));
+            if let Some(rel) = &self.update_available {
+                if ui
+                    .button(
+                        egui::RichText::new(format!("⬆ v{} 업데이트", rel.version))
+                            .color(egui::Color32::from_rgb(120, 220, 140)),
+                    )
+                    .on_hover_text("새 버전이 있습니다. 눌러서 변경 내용을 보고 업데이트합니다.")
+                    .clicked()
+                {
+                    self.show_update_window = true;
+                }
+            }
         });
     }
 
@@ -3781,24 +3798,7 @@ impl eframe::App for AnimApp {
 
         // Top: the File / Settings / Window menus, then the toolbar groups picked in Window > Toolbar.
         egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                self.draw_menu_bar(ui, frame.wgpu_render_state());
-                ui.separator();
-                ui.strong("AnimStudio");
-                ui.weak(format!("v{}", updater::CURRENT_VERSION));
-                if let Some(rel) = &self.update_available {
-                    if ui
-                        .button(
-                            egui::RichText::new(format!("⬆ v{} 업데이트", rel.version))
-                                .color(egui::Color32::from_rgb(120, 220, 140)),
-                        )
-                        .on_hover_text("새 버전이 있습니다. 눌러서 변경 내용을 보고 업데이트합니다.")
-                        .clicked()
-                    {
-                        self.show_update_window = true;
-                    }
-                }
-            });
+            self.draw_menu_bar(ui, frame.wgpu_render_state());
             ui.horizontal_wrapped(|ui| {
                 if self.prefs.show_edit_tools {
                     self.draw_edit_tools(ui);
