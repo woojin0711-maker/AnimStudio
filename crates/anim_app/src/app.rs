@@ -17,7 +17,7 @@ use anim_core::{
     load_clips_for_skeleton, load_model, load_project, make_in_place, make_seamless_loop,
     mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
     project_point, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_clip_segments,
-    save_project, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
+    save_project, save_project_compressed, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
     trim_clip, tween_pose, AnimProject, AnimSession, AttachedProp, BodyCollider, BodyPartGroup,
     CameraNavMode, Clip, CurveKey, EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack,
     Model, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
@@ -134,11 +134,25 @@ impl Default for GhostSettings {
     }
 }
 
+/// Saved to `ui_prefs.json`; fields missing from an older file take their defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct UiPrefs {
     camera_nav_mode: CameraNavMode,
     fly_speed: f32,
     ghost_settings: GhostSettings,
+    /// Projects and models opened or saved, newest first.
+    recent_files: Vec<PathBuf>,
+    autosave_enabled: bool,
+    autosave_minutes: u64,
+    ui_scale: f32,
+    check_updates_on_start: bool,
+    show_outliner: bool,
+    show_right_panel: bool,
+    show_timeline: bool,
+    show_edit_tools: bool,
+    show_display_toggles: bool,
+    show_camera_tools: bool,
 }
 
 impl Default for UiPrefs {
@@ -147,24 +161,84 @@ impl Default for UiPrefs {
             camera_nav_mode: CameraNavMode::BlenderCursorZoom,
             fly_speed: 2.5,
             ghost_settings: GhostSettings::default(),
+            recent_files: Vec::new(),
+            autosave_enabled: true,
+            autosave_minutes: 1,
+            ui_scale: 1.0,
+            check_updates_on_start: true,
+            show_outliner: true,
+            show_right_panel: true,
+            show_timeline: true,
+            show_edit_tools: true,
+            show_display_toggles: true,
+            show_camera_tools: true,
         }
     }
 }
 
-const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(60);
+/// How many autosaves are kept; each new one overwrites the oldest.
+const AUTOSAVE_SLOTS: usize = 10;
+const MAX_RECENT_FILES: usize = 10;
 
-// shortcut: one file for all running instances, so two open windows overwrite each other's autosave.
-fn autosave_rig_path() -> PathBuf {
-    autosave_path().with_extension("").with_extension("rig.glb")
+fn autosave_age(time: std::time::SystemTime) -> String {
+    match time.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0) {
+        0 => "1분 안".to_string(),
+        m if m < 60 => format!("{m}분 전"),
+        m if m < 60 * 24 => format!("{}시간 {}분 전", m / 60, m % 60),
+        m => format!("{}일 전", m / (60 * 24)),
+    }
+}
+
+// shortcut: one set of slots for all running instances, so two open windows overwrite each
+// other's autosaves.
+/// The slot files. The first keeps the old single-file name, so an autosave left by an older
+/// version is still offered back.
+fn autosave_slots() -> Vec<PathBuf> {
+    (1..=AUTOSAVE_SLOTS)
+        .map(|i| match i {
+            1 => ui_prefs_path().with_file_name("autosave.animproj.json"),
+            _ => ui_prefs_path().with_file_name(format!("autosave_{i}.animproj.json")),
+        })
+        .collect()
+}
+
+/// A rig made in the app but not saved yet is written next to its autosave.
+fn autosave_rig_path(slot: &Path) -> PathBuf {
+    slot.with_extension("").with_extension("rig.glb")
+}
+
+/// Autosaves on disk with their times, newest first.
+fn existing_autosaves() -> Vec<(PathBuf, std::time::SystemTime)> {
+    let mut v: Vec<_> = autosave_slots()
+        .into_iter()
+        .filter_map(|p| {
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((p, t))
+        })
+        .collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
+}
+
+/// An empty slot if there is one, otherwise the one holding the oldest autosave. `avoid` is a
+/// slot about to be recovered from, which must not be overwritten first.
+fn next_autosave_slot(avoid: Option<&Path>) -> PathBuf {
+    let slots = autosave_slots();
+    let usable = |p: &PathBuf| Some(p.as_path()) != avoid;
+    let oldest = existing_autosaves().into_iter().rev().map(|(p, _)| p).find(usable);
+    slots
+        .iter()
+        .find(|p| !p.exists() && usable(p))
+        .cloned()
+        .or(oldest)
+        .unwrap_or_else(|| slots[0].clone())
 }
 
 fn remove_autosave_files() {
-    let _ = std::fs::remove_file(autosave_path());
-    let _ = std::fs::remove_file(autosave_rig_path());
-}
-
-fn autosave_path() -> PathBuf {
-    ui_prefs_path().with_file_name("autosave.animproj.json")
+    for p in autosave_slots() {
+        let _ = std::fs::remove_file(autosave_rig_path(&p));
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 fn ui_prefs_path() -> PathBuf {
@@ -360,6 +434,9 @@ pub struct AnimApp {
     update_install: Option<Receiver<Result<(), String>>>,
     update_error: Option<String>,
     restart_after_exit: bool,
+    /// A check started from the Settings menu reports "up to date" too.
+    update_check_manual: bool,
+    prefs: UiPrefs,
 }
 
 impl AnimApp {
@@ -384,6 +461,7 @@ impl AnimApp {
         );
 
         let prefs = load_ui_prefs();
+        cc.egui_ctx.set_zoom_factor(prefs.ui_scale);
         let mut app = Self {
             model: None,
             bone_hulls: Vec::new(),
@@ -417,7 +495,7 @@ impl AnimApp {
             show_ghosts: false,
             show_ghost_settings: false,
             show_shortcuts_window: false,
-            ghost_settings: prefs.ghost_settings,
+            ghost_settings: prefs.ghost_settings.clone(),
             show_trail: false,
             play_time: 0.0,
             last_frame: Instant::now(),
@@ -484,7 +562,7 @@ impl AnimApp {
             saved_hash: None,
             checked_rev: 0,
             last_autosave: Instant::now(),
-            recovery_prompt: autosave_path().exists(),
+            recovery_prompt: !existing_autosaves().is_empty(),
             reduce_pos_tol: 0.001,
             reduce_rot_tol_deg: 0.25,
             humanize_cfg: HumanizeConfig::default(),
@@ -492,12 +570,16 @@ impl AnimApp {
             new_bone_name: String::new(),
             bone_remove_confirm: None,
             rig_ui: RigUiState::default(),
-            update_check: Some(updater::spawn_check(cc.egui_ctx.clone())),
+            update_check: prefs
+                .check_updates_on_start
+                .then(|| updater::spawn_check(cc.egui_ctx.clone())),
             update_available: None,
             show_update_window: false,
             update_install: None,
             update_error: None,
             restart_after_exit: false,
+            update_check_manual: false,
+            prefs,
         };
 
         if let Some(proj) = initial_project {
@@ -555,6 +637,7 @@ impl AnimApp {
                 }
                 self.sync_working_pose();
                 self.mark_saved();
+                self.add_recent(path);
             }
             Err(e) => {
                 self.status_msg = format!("모델 로드 실패: {e}");
@@ -641,6 +724,7 @@ impl AnimApp {
                             self.restore_prop_and_colliders(proj.colliders, proj.prop, render_state);
                         self.sync_working_pose();
                         self.mark_saved();
+                        self.add_recent(path);
                         self.status_msg = format!("프로젝트 로드 완료: {}", path.display());
                         if let Some(w) = prop_warning {
                             self.status_msg = format!("{} (주의: {w})", self.status_msg);
@@ -658,11 +742,25 @@ impl AnimApp {
     }
 
     fn persist_ui_prefs(&self) {
+        // These three are edited on the app itself; everything else lives in `self.prefs`.
         save_ui_prefs(&UiPrefs {
             camera_nav_mode: self.camera_nav_mode,
             fly_speed: self.fly_speed,
             ghost_settings: self.ghost_settings.clone(),
+            ..self.prefs.clone()
         });
+    }
+
+    fn add_recent(&mut self, path: &Path) {
+        // Autosaves are listed under File > Autosaves, not with the user's own files.
+        if autosave_slots().iter().any(|s| s == path) {
+            return;
+        }
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.prefs.recent_files.retain(|p| p != &path);
+        self.prefs.recent_files.insert(0, path);
+        self.prefs.recent_files.truncate(MAX_RECENT_FILES);
+        self.persist_ui_prefs();
     }
 
     fn saved_prop(&self) -> Option<SavedProp> {
@@ -759,6 +857,7 @@ impl AnimApp {
                 self.project_path = Some(save_path.to_path_buf());
                 self.mark_saved();
                 remove_autosave_files();
+                self.add_recent(save_path);
                 self.status_msg = format!("저장 완료: {}", save_path.display());
             }
             Err(e) => {
@@ -823,7 +922,7 @@ impl AnimApp {
         self.model.is_some() && self.saved_hash != Some(self.content_hash())
     }
 
-    fn write_autosave(&mut self) {
+    fn write_autosave(&mut self, avoid: Option<&Path>) {
         let Some(mut proj) = self.build_project() else {
             return;
         };
@@ -832,88 +931,688 @@ impl AnimApp {
             proj.model_path = abs.display().to_string();
         }
         proj.source_project = self.project_path.as_ref().map(|p| p.display().to_string());
+        let slot = next_autosave_slot(avoid);
+        let rig = autosave_rig_path(&slot);
         if self.rig_ui.unsaved {
-            if let Err(e) = self.write_rig_glb(&autosave_rig_path()) {
+            if let Err(e) = self.write_rig_glb(&rig) {
                 self.status_msg = format!("자동 저장 실패: {e}");
                 return;
             }
-            proj.model_path = autosave_rig_path().display().to_string();
+            proj.model_path = rig.display().to_string();
             proj.bone_edits.clear();
+        } else {
+            // Do not leave the previous occupant's rig beside a save that no longer uses it.
+            let _ = std::fs::remove_file(&rig);
         }
-        if let Err(e) = save_project(&autosave_path(), &proj) {
+        if let Err(e) = save_project_compressed(&slot, &proj) {
             self.status_msg = format!("자동 저장 실패: {e}");
         }
     }
 
-    /// Called every frame: at most once per `AUTOSAVE_INTERVAL`, and only after an edit.
+    /// Before something replaces the open work, keep unsaved edits as the newest autosave.
+    fn stash_unsaved_work(&mut self, avoid: Option<&Path>) {
+        if self.has_unsaved_work() {
+            self.write_autosave(avoid);
+        }
+    }
+
+    /// Called every frame: at most once per the chosen interval, and only after an edit.
     fn tick_autosave(&mut self, ctx: &egui::Context) {
         // Never overwrite an autosave the user has not decided about yet.
-        if self.recovery_prompt || self.model.is_none() {
+        if self.recovery_prompt || self.model.is_none() || !self.prefs.autosave_enabled {
             return;
         }
+        let interval = Duration::from_secs(self.prefs.autosave_minutes.max(1) * 60);
         let rev = self.history.revision();
         if rev == self.checked_rev {
             return;
         }
         let elapsed = self.last_autosave.elapsed();
-        if elapsed < AUTOSAVE_INTERVAL {
+        if elapsed < interval {
             // egui only redraws on input, so wake up on our own when the interval is over.
-            ctx.request_repaint_after(AUTOSAVE_INTERVAL - elapsed);
+            ctx.request_repaint_after(interval - elapsed);
             return;
         }
         self.checked_rev = rev;
         self.last_autosave = Instant::now();
         if self.has_unsaved_work() {
-            self.write_autosave();
+            self.write_autosave(None);
         }
     }
 
-    fn recover_autosave(&mut self, rs: &egui_wgpu::RenderState) {
-        let path = autosave_path();
-        let source = load_project(&path).ok().and_then(|p| p.source_project);
-        self.open_project_file(&path, rs);
-        if self.project_path.as_deref() == Some(path.as_path()) {
+    fn recover_autosave(&mut self, path: &Path, rs: &egui_wgpu::RenderState) {
+        let source = load_project(path).ok().and_then(|p| p.source_project);
+        self.open_project_file(path, rs);
+        if self.project_path.as_deref() == Some(path) {
             self.project_path = source.map(PathBuf::from);
             self.saved_hash = None;
             // Recovered from the autosave rig: the next save must write it next to the project.
-            self.rig_ui.unsaved = self.model_path.as_deref() == Some(autosave_rig_path().as_path());
+            self.rig_ui.unsaved = self.model_path.as_deref() == Some(autosave_rig_path(path).as_path());
             self.status_msg =
                 "자동 저장본에서 복구했습니다. 저장(Ctrl+S)해야 프로젝트 파일에 반영됩니다.".to_string();
         }
     }
 
     fn draw_recovery_window(&mut self, ctx: &egui::Context, rs: Option<&egui_wgpu::RenderState>) {
-        let age = std::fs::metadata(autosave_path())
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|d| format!("{}분 전", d.as_secs() / 60))
-            .unwrap_or_else(|| "알 수 없음".to_string());
-        let (mut recover, mut discard) = (false, false);
+        let saves = existing_autosaves();
+        let (mut recover, mut discard) = (None, false);
         egui::Window::new("작업 복구")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label("저장하지 않은 작업이 자동 저장되어 있습니다.");
-                ui.label(format!("마지막 자동 저장: {age}"));
+                ui.label("저장하지 않은 작업이 자동 저장되어 있습니다. 복구할 시점을 고르세요.");
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    recover = ui.button("복구").clicked();
-                    discard = ui
-                        .button("버리기")
-                        .on_hover_text("자동 저장본을 삭제합니다. 되돌릴 수 없습니다.")
-                        .clicked();
-                });
+                for (k, (path, time)) in saves.iter().enumerate() {
+                    let age = autosave_age(*time);
+                    let latest = if k == 0 { " (가장 최근)" } else { "" };
+                    if ui.button(format!("{}. {age}{latest} 복구", k + 1)).clicked() {
+                        recover = Some(path.clone());
+                    }
+                }
+                ui.add_space(6.0);
+                discard = ui
+                    .button("모두 버리기")
+                    .on_hover_text("자동 저장본을 모두 삭제합니다. 되돌릴 수 없습니다.")
+                    .clicked();
             });
-        if recover {
+        if let Some(path) = recover {
             if let Some(rs) = rs {
                 self.recovery_prompt = false;
-                self.recover_autosave(rs);
+                self.recover_autosave(&path, rs);
             }
         } else if discard {
             self.recovery_prompt = false;
             remove_autosave_files();
+        }
+    }
+
+    fn draw_edit_tools(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+            .on_hover_text("마지막 편집을 취소합니다 (Ctrl+Z).")
+            .on_disabled_hover_text("취소할 편집 내역이 없습니다.")
+            .clicked()
+        {
+            self.perform_undo();
+        }
+        if ui
+            .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+            .on_hover_text("취소한 편집을 다시 실행합니다 (Ctrl+Y / Ctrl+Shift+Z).")
+            .on_disabled_hover_text("다시 실행할 내역이 없습니다.")
+            .clicked()
+        {
+            self.perform_redo();
+        }
+
+        ui.separator();
+        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Rotate, "Rotate (R)")
+            .on_hover_text("회전 기즈모 모드 (단축키: R)");
+        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Translate, "Move (G)")
+            .on_hover_text("이동 기즈모 모드 (단축키: G)");
+        ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Scale, "Scale (S)")
+            .on_hover_text("크기 기즈모 모드 (단축키: S)");
+        let free = self.kinematics.free_move;
+        let all_fk = !free && self.kinematics.all_fk_enabled();
+        let all_ik = !free && self.kinematics.all_ik_enabled();
+        // Clicking the lit FK or IK again turns both off: Move(G) then drags the bone itself.
+        const OFF_TIP: &str = "켜져 있을 때 다시 누르면 FK·IK가 모두 꺼집니다. 그때 Move(G)로 끌면 본 자체가 그 위치로 옮겨집니다(관절이 떨어질 수 있으니 얼굴 본·무기 본·늘어나는 표현에 씁니다).";
+        if ui
+            .selectable_label(all_fk, "FK")
+            .on_hover_text(format!("전신 FK 모드: 관절을 직접 회전·스윙합니다 (Move 드래그 시 탈구 없이 스윙).\n{OFF_TIP}"))
+            .clicked()
+        {
+            if all_fk {
+                self.kinematics.free_move = true;
+                self.gizmo.mode = GizmoMode::Translate;
+                self.status_msg = "FK·IK 끔: Move(G)로 본 자체를 옮깁니다".to_string();
+            } else {
+                self.kinematics.set_all(KinematicMode::Fk);
+                self.gizmo.mode = GizmoMode::Rotate;
+                self.status_msg = "전신 키네마틱스 전환: All FK".to_string();
+            }
+        }
+        if ui
+            .selectable_label(all_ik, "IK (K)")
+            .on_hover_text(format!("전신 IK 모드 전환 (단축키: K, 선택 부위만 전환: Shift+K).\n{OFF_TIP}"))
+            .clicked()
+        {
+            if all_ik {
+                self.kinematics.free_move = true;
+                self.status_msg = "FK·IK 끔: Move(G)로 본 자체를 옮깁니다".to_string();
+            } else {
+                self.kinematics.set_all(KinematicMode::Ik);
+                self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
+            }
+            self.gizmo.mode = GizmoMode::Translate;
+        }
+        if !free && !all_fk && !all_ik {
+            let badge_txt = if let (Some(model), Some(bi)) =
+                (&self.model, self.effective_gizmo_bone())
+            {
+                let g = classify_bone_part(&model.skeleton, bi);
+                let m = match self.kinematics.mode_for_bone(&model.skeleton, bi) {
+                    KinematicMode::Fk => "FK",
+                    KinematicMode::Ik => "IK",
+                };
+                format!("Part IK/FK ({}:{m})", g.short_label())
+            } else {
+                "Part IK/FK".to_string()
+            };
+            if ui
+                .selectable_label(true, badge_txt)
+                .on_hover_text("부위별 혼합 IK/FK 활성 상태입니다. 클릭하면 선택 부위의 IK/FK를 전환합니다 (Shift+K).")
+                .clicked()
+            {
+                if let (Some(model), Some(bi)) = (&self.model, self.effective_gizmo_bone())
+                {
+                    let group = classify_bone_part(&model.skeleton, bi);
+                    let next_mode = if group == BodyPartGroup::Other {
+                        let cur = self.kinematics.mode_for_bone(&model.skeleton, bi);
+                        let next = match cur {
+                            KinematicMode::Fk => KinematicMode::Ik,
+                            KinematicMode::Ik => KinematicMode::Fk,
+                        };
+                        self.kinematics.bone_overrides.insert(bi, next);
+                        self.kinematics.free_move = false;
+                        next
+                    } else {
+                        self.kinematics.bone_overrides.remove(&bi);
+                        self.kinematics.toggle_group_mode(group)
+                    };
+                    if next_mode == KinematicMode::Ik {
+                        self.gizmo.mode = GizmoMode::Translate;
+                    }
+                }
+            }
+        }
+        if ui
+            .selectable_label(self.kinematics.full_body_pull, "Pull Body")
+            .on_hover_text("전신 당김 (Body Pull): 손을 멀리 당기면 팔 → 어깨(쇄골) → 상체(척추) → 골반/전신 순으로 자연스럽게 따라옵니다.")
+            .clicked()
+        {
+            self.kinematics.full_body_pull = !self.kinematics.full_body_pull;
+        }
+        let space_lbl = match self.gizmo.space {
+            GizmoSpace::Local => "Local",
+            GizmoSpace::World => "World",
+        };
+        if ui
+            .button(space_lbl)
+            .on_hover_text("기즈모 좌표계를 로컬(본 축) / 월드(전역 축)로 전환합니다.")
+            .clicked()
+        {
+            self.gizmo.space = match self.gizmo.space {
+                GizmoSpace::Local => GizmoSpace::World,
+                GizmoSpace::World => GizmoSpace::Local,
+            };
+        }
+    }
+
+    fn draw_display_toggles(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.render_opts.show_mesh, "Mesh")
+            .on_hover_text("캐릭터 3D 메쉬 표시 켜기/끄기");
+        ui.checkbox(&mut self.render_opts.show_bones, "Bones")
+            .on_hover_text("스켈레톤 본 라인(X-Ray) 표시 켜기/끄기");
+        ui.checkbox(&mut self.show_controls, "Controls")
+            .on_hover_text("관절 선택 점과 3D 기즈모 표시 켜기/끄기");
+        ui.checkbox(&mut self.show_com, "CoM")
+            .on_hover_text("무게중심(CoM)과 지지 발 위치(초록=균형, 빨강=불균형) 표시");
+        ui.checkbox(&mut self.show_ghosts, "Ghost")
+            .on_hover_text("이전·이후 프레임 잔상(Onion Skin) 표시 켜기/끄기");
+        if ui
+            .small_button("⚙")
+            .on_hover_text("잔상(Onion Skin) 세부 설정 창 열기 (개수·간격·메쉬/본·투명도·색상)")
+            .clicked()
+        {
+            self.show_ghost_settings = !self.show_ghost_settings;
+        }
+        ui.checkbox(&mut self.show_trail, "Trail")
+            .on_hover_text("선택한 본의 전체 시간 이동 궤적(Motion Trail) 표시");
+        if ui
+            .checkbox(&mut self.floor_collision_enabled, "Floor")
+            .on_hover_text("전신 바닥 통과 방지 ON/OFF: 발뿐 아니라 머리·가슴·손·무릎 등 모든 부위가 바닥 아래로 내려가지 않게 막습니다.")
+            .changed()
+        {
+            self.sync_working_pose();
+        }
+        ui.checkbox(&mut self.render_opts.show_grid, "Grid")
+            .on_hover_text("바닥 그리드 및 X/Z 원점 축 표시");
+        ui.checkbox(&mut self.render_opts.silhouette, "Silhouette")
+            .on_hover_text("포즈 실루엣 가독성을 확인하는 단색 실루엣 모드");
+    }
+
+    fn draw_camera_mode_combo(&mut self, ui: &mut egui::Ui) {
+        let cam_mode_label = match self.camera_nav_mode {
+            CameraNavMode::BlenderCursorZoom => "Cam: Blender(마우스줌)",
+            CameraNavMode::BlenderClassic => "Cam: Blender(기본)",
+            CameraNavMode::Unreal => "Cam: Unreal",
+        };
+        let cam_tip = match self.camera_nav_mode {
+            CameraNavMode::BlenderCursorZoom => {
+                "카메라 방식: Blender(마우스 줌)\n휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 커서 위치 기준 확대/축소"
+            }
+            CameraNavMode::BlenderClassic => {
+                "카메라 방식: Blender(기본)\n휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 화면 중앙(피벗) 기준 확대/축소"
+            }
+            CameraNavMode::Unreal => {
+                "카메라 방식: Unreal\n우클릭 드래그(+WASD/QE, Shift 가속): 둘러보기·비행\n휠클릭 드래그: 이동 | Alt+좌클릭: 피벗 회전\nAlt+우클릭 / 휠: 줌 (우클릭 중 휠은 비행 속도 조절)"
+            }
+        };
+        let prev_cam_mode = self.camera_nav_mode;
+        egui::ComboBox::from_id_salt("cam_nav_mode")
+            .selected_text(cam_mode_label)
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.camera_nav_mode,
+                    CameraNavMode::BlenderCursorZoom,
+                    "Blender (마우스 줌)",
+                )
+                .on_hover_text("마우스 커서 위치를 기준으로 확대/축소되는 블렌더 방식입니다.");
+                ui.selectable_value(
+                    &mut self.camera_nav_mode,
+                    CameraNavMode::BlenderClassic,
+                    "Blender (기본)",
+                )
+                .on_hover_text("피벗(화면 중앙)을 기준으로 확대/축소되는 기존 블렌더 방식입니다.");
+                ui.selectable_value(
+                    &mut self.camera_nav_mode,
+                    CameraNavMode::Unreal,
+                    "Unreal",
+                )
+                .on_hover_text("우클릭 둘러보기+WASD/QE 비행, 휠클릭 이동, Alt+좌클릭 회전의 언리얼 방식입니다.");
+            })
+            .response
+            .on_hover_text(cam_tip);
+        if self.camera_nav_mode != prev_cam_mode {
+            self.persist_ui_prefs();
+        }
+    }
+
+    fn draw_view_buttons(&mut self, ui: &mut egui::Ui) {
+        let has_model = self.model.is_some();
+        if ui
+            .small_button("Front")
+            .on_hover_text("정면 시점 (단축키: 1, Ctrl+1 후면)")
+            .clicked()
+        {
+            self.camera.set_view_preset(0.0, 0.0);
+        }
+        if ui
+            .small_button("Side")
+            .on_hover_text("측면 시점 (단축키: 3, Ctrl+3 반대 측면)")
+            .clicked()
+        {
+            self.camera.set_view_preset(std::f32::consts::FRAC_PI_2, 0.0);
+        }
+        if ui
+            .small_button("Top")
+            .on_hover_text("상단 시점 (단축키: 7, Ctrl+7 하단)")
+            .clicked()
+        {
+            self.camera.set_view_preset(0.0, 1.44);
+        }
+
+        if ui
+            .add_enabled(has_model, egui::Button::new("Cam (F)"))
+            .on_hover_text("모델 전체가 보이도록 카메라를 맞춥니다 (단축키: F).")
+            .on_disabled_hover_text("먼저 모델을 불러오세요.")
+            .clicked()
+        {
+            if let Some(m) = &self.model {
+                self.camera.frame_bounds(m.bounds_min, m.bounds_max);
+            }
+        }
+        if ui
+            .add_enabled(
+                has_model && self.has_any_bone_selected(),
+                egui::Button::new("Focus Bone"),
+            )
+            .on_hover_text("선택한 본이 뷰 중앙에 오도록 카메라를 포커스합니다 (단축키: Shift+F).")
+            .on_disabled_hover_text("먼저 본을 선택하세요.")
+            .clicked()
+        {
+            self.focus_selected_bone();
+        }
+    }
+
+    fn save_png_dialog(&mut self, rs: Option<&egui_wgpu::RenderState>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PNG Image", &["png"])
+            .set_file_name("animstudio_capture.png")
+            .save_file()
+        {
+            let params = serde_json::json!({
+                "path": path.to_string_lossy(),
+                "width": 1920,
+                "height": 1080,
+                "bones": self.render_opts.show_bones,
+                "silhouette": self.render_opts.silhouette,
+            });
+            let resp = self.handle_capture_viewport_rpc(&params, rs);
+            self.status_msg = if resp.ok {
+                format!("스크린샷 저장 완료: {}", path.display())
+            } else {
+                format!(
+                    "스크린샷 저장 실패: {}",
+                    resp.error.unwrap_or_else(|| "알 수 없는 오류".to_string())
+                )
+            };
+        }
+    }
+
+    fn draw_menu_bar(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
+        let has_model = self.model.is_some();
+        // Settings and Window are lists of checkboxes, so a click inside must not close them;
+        // the File items close the menu themselves.
+        let config = egui::containers::menu::MenuConfig::default()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::MenuBar::new().config(config).ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui
+                    .button("Open Project...")
+                    .on_hover_text("저장된 .animproj.json 프로젝트를 엽니다.")
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_project_dialog(rs);
+                }
+                ui.menu_button("Open Recent", |ui| self.recent_files_menu(ui, rs));
+                ui.menu_button("Autosaves", |ui| self.autosaves_menu(ui, rs));
+                ui.separator();
+                if ui
+                    .add_enabled(has_model, egui::Button::new("Save").shortcut_text("Ctrl+S"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.quick_save_project();
+                }
+                if ui
+                    .add_enabled(has_model, egui::Button::new("Save As...").shortcut_text("Ctrl+Shift+S"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.save_project_dialog();
+                }
+                ui.separator();
+                ui.menu_button("Import", |ui| {
+                    if ui
+                        .button("Model (GLB/GLTF/FBX)...")
+                        .on_hover_text("캐릭터 모델을 엽니다. 지금 작업은 이 모델로 바뀝니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.import_model_dialog(rs);
+                    }
+                    if ui
+                        .add_enabled(has_model, egui::Button::new("Animation (FBX/GLB)..."))
+                        .on_hover_text("현재 스켈레톤에 외부 애니메이션 클립을 추가합니다.")
+                        .on_disabled_hover_text("먼저 모델을 불러오세요.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.import_anim_dialog();
+                    }
+                });
+                ui.menu_button("Export", |ui| {
+                    let mut pick = None;
+                    if ui
+                        .add_enabled(has_model, egui::Button::new("GLB..."))
+                        .on_hover_text("모델과 베이크된 애니메이션 클립을 GLB로 내보냅니다.")
+                        .clicked()
+                    {
+                        pick = Some(None);
+                    }
+                    if ui
+                        .add_enabled(has_model, egui::Button::new("FBX (Unreal)..."))
+                        .on_hover_text("Blender를 거쳐 언리얼 설정의 FBX로 내보냅니다.")
+                        .clicked()
+                    {
+                        pick = Some(Some(FbxPreset::Unreal));
+                    }
+                    if ui
+                        .add_enabled(has_model, egui::Button::new("FBX (Unity)..."))
+                        .on_hover_text("Blender를 거쳐 유니티 설정의 FBX로 내보냅니다.")
+                        .clicked()
+                    {
+                        pick = Some(Some(FbxPreset::Unity));
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(has_model, egui::Button::new("Viewport PNG..."))
+                        .on_hover_text("현재 3D 뷰포트 화면을 PNG 이미지로 저장합니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.save_png_dialog(rs);
+                    }
+                    if let Some(preset) = pick {
+                        ui.close();
+                        self.export_dialog(preset);
+                    }
+                });
+                ui.separator();
+                if ui
+                    .button("Quit")
+                    .on_hover_text("앱을 닫습니다. 저장하지 않은 작업은 자동 저장본으로 남습니다.")
+                    .clicked()
+                {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Settings", |ui| self.settings_menu(ui));
+            ui.menu_button("Window", |ui| self.window_menu(ui));
+        });
+    }
+
+    fn open_project_dialog(&mut self, rs: Option<&egui_wgpu::RenderState>) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("AnimStudio Project", &["json"])
+            .pick_file();
+        if let (Some(path), Some(rs)) = (picked, rs) {
+            self.stash_unsaved_work(None);
+            self.open_project_file(&path, rs);
+        }
+    }
+
+    fn import_model_dialog(&mut self, rs: Option<&egui_wgpu::RenderState>) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("3D Model", &["glb", "gltf", "fbx"])
+            .pick_file();
+        if let (Some(path), Some(rs)) = (picked, rs) {
+            self.stash_unsaved_work(None);
+            self.open_model_file(&path, rs);
+        }
+    }
+
+    fn import_anim_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Animation", &["fbx", "glb", "gltf"])
+            .pick_file()
+        {
+            self.open_anim_file(&path);
+        }
+    }
+
+    /// `None` exports GLB, `Some(preset)` FBX through Blender.
+    fn export_dialog(&mut self, preset: Option<FbxPreset>) {
+        let (label, ext, name) = match preset {
+            None => ("GLB", "glb", "export.glb"),
+            Some(FbxPreset::Unreal) => ("FBX(UE)", "fbx", "export_ue.fbx"),
+            Some(FbxPreset::Unity) => ("FBX(Unity)", "fbx", "export_unity.fbx"),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(label, &[ext])
+            .set_file_name(name)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(model) = &self.model else {
+            return;
+        };
+        let result = match preset {
+            None => export_glb(&path, model, &self.stacks).map_err(|e| e.to_string()),
+            Some(p) => export_fbx(&path, model, &self.stacks, p).map_err(|e| e.to_string()),
+        };
+        self.status_msg = match result {
+            Ok(()) => format!("{label} 내보내기 완료: {}", path.display()),
+            Err(e) => format!("{label} 내보내기 실패: {e}"),
+        };
+    }
+
+    fn recent_files_menu(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
+        if self.prefs.recent_files.is_empty() {
+            ui.weak("최근 파일 없음");
+            return;
+        }
+        let mut open = None;
+        for p in &self.prefs.recent_files {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if ui
+                .add_enabled(p.exists(), egui::Button::new(name))
+                .on_hover_text(p.display().to_string())
+                .on_disabled_hover_text(format!("파일이 없습니다: {}", p.display()))
+                .clicked()
+            {
+                open = Some(p.clone());
+            }
+        }
+        ui.separator();
+        if ui.button("Clear Recent Files List").clicked() {
+            ui.close();
+            self.prefs.recent_files.clear();
+            self.persist_ui_prefs();
+        }
+        if let (Some(p), Some(rs)) = (open, rs) {
+            ui.close();
+            self.stash_unsaved_work(None);
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                self.open_project_file(&p, rs);
+            } else {
+                self.open_model_file(&p, rs);
+            }
+        }
+    }
+
+    fn autosaves_menu(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
+        let saves = existing_autosaves();
+        if saves.is_empty() {
+            ui.weak("자동 저장본 없음");
+            return;
+        }
+        let mut pick = None;
+        for (k, (path, time)) in saves.iter().enumerate() {
+            if ui
+                .button(format!("{}. {}", k + 1, autosave_age(*time)))
+                .on_hover_text("이 시점으로 복구합니다. 지금 저장하지 않은 작업은 먼저 자동 저장본으로 남깁니다.")
+                .clicked()
+            {
+                pick = Some(path.clone());
+            }
+        }
+        if let (Some(p), Some(rs)) = (pick, rs) {
+            ui.close();
+            self.stash_unsaved_work(Some(&p));
+            self.recover_autosave(&p, rs);
+        }
+    }
+
+    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.strong("Auto Save");
+        changed |= ui
+            .checkbox(&mut self.prefs.autosave_enabled, "자동 저장")
+            .on_hover_text("저장하지 않은 작업을 정한 간격마다 저장합니다. 꺼 두어도 저장하지 않고 닫을 때는 복구용으로 한 번 저장합니다.")
+            .changed();
+        ui.add_enabled_ui(self.prefs.autosave_enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("간격");
+                for m in [1, 2, 5, 10] {
+                    changed |= ui
+                        .radio_value(&mut self.prefs.autosave_minutes, m, format!("{m}분"))
+                        .changed();
+                }
+            });
+        });
+        ui.weak(format!("최근 {AUTOSAVE_SLOTS}개를 압축해 보관하고, 저장하면 지웁니다."));
+        ui.separator();
+        ui.strong("UI Scale");
+        ui.horizontal(|ui| {
+            for s in [0.8_f32, 0.9, 1.0, 1.1, 1.25, 1.5] {
+                if ui
+                    .radio_value(&mut self.prefs.ui_scale, s, format!("{:.0}%", s * 100.0))
+                    .changed()
+                {
+                    ui.ctx().set_zoom_factor(s);
+                    changed = true;
+                }
+            }
+        });
+        ui.separator();
+        ui.strong("Updates");
+        changed |= ui
+            .checkbox(&mut self.prefs.check_updates_on_start, "시작할 때 업데이트 확인")
+            .on_hover_text("켜면 앱을 시작할 때 GitHub에서 새 버전을 확인합니다.")
+            .changed();
+        if ui
+            .add_enabled(self.update_check.is_none(), egui::Button::new("지금 확인"))
+            .clicked()
+        {
+            self.update_check = Some(updater::spawn_check(ui.ctx().clone()));
+            self.update_check_manual = true;
+            self.status_msg = "업데이트 확인 중...".to_string();
+        }
+        if changed {
+            self.persist_ui_prefs();
+        }
+    }
+
+    fn window_menu(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.menu_button("Viewport", |ui| self.draw_display_toggles(ui));
+        ui.menu_button("Camera", |ui| {
+            for (mode, label) in [
+                (CameraNavMode::BlenderCursorZoom, "Blender (마우스 줌)"),
+                (CameraNavMode::BlenderClassic, "Blender (기본)"),
+                (CameraNavMode::Unreal, "Unreal"),
+            ] {
+                changed |= ui.radio_value(&mut self.camera_nav_mode, mode, label).changed();
+            }
+            ui.separator();
+            ui.horizontal(|ui| self.draw_view_buttons(ui));
+        });
+        ui.separator();
+        ui.strong("Panels");
+        changed |= ui
+            .checkbox(&mut self.prefs.show_outliner, "Skeleton · Bone Inspector (왼쪽)")
+            .changed();
+        changed |= ui
+            .checkbox(&mut self.prefs.show_right_panel, "Layers · Physics · Studio Tools · Rig (오른쪽)")
+            .changed();
+        changed |= ui
+            .checkbox(&mut self.prefs.show_timeline, "Timeline · Graph Editor (아래)")
+            .changed();
+        let mut presets = self.preset_drawer.expanded;
+        if ui.checkbox(&mut presets, "Presets (아래)").changed() {
+            self.preset_drawer.set_expanded(presets);
+        }
+        ui.separator();
+        ui.strong("Toolbar");
+        changed |= ui
+            .checkbox(&mut self.prefs.show_edit_tools, "편집 도구 (Undo · Rotate/Move/Scale · FK/IK)")
+            .changed();
+        changed |= ui
+            .checkbox(&mut self.prefs.show_display_toggles, "표시 토글 (Mesh · Bones · Ghost …)")
+            .changed();
+        changed |= ui
+            .checkbox(&mut self.prefs.show_camera_tools, "카메라 (방식 · 시점 버튼)")
+            .changed();
+        ui.separator();
+        ui.checkbox(&mut self.show_shortcuts_window, "단축키 도움말 (F1)");
+        if changed {
+            self.persist_ui_prefs();
         }
     }
 
@@ -922,13 +1621,24 @@ impl AnimApp {
         if let Some(rx) = &self.update_check {
             match rx.try_recv() {
                 Ok(Ok(found)) => {
+                    if self.update_check_manual {
+                        self.status_msg = match &found {
+                            Some(r) => format!("새 버전 v{}이 있습니다. 상단의 업데이트 버튼을 누르세요.", r.version),
+                            None => format!("최신 버전입니다 (v{}).", updater::CURRENT_VERSION),
+                        };
+                    }
                     self.update_available = found;
                     self.update_check = None;
+                    self.update_check_manual = false;
                 }
                 // A failed check is not worth interrupting anyone; try again next start.
                 Ok(Err(e)) => {
                     eprintln!("update check failed: {e}");
+                    if self.update_check_manual {
+                        self.status_msg = format!("업데이트 확인 실패: {e}");
+                    }
                     self.update_check = None;
+                    self.update_check_manual = false;
                 }
                 Err(TryRecvError::Disconnected) => self.update_check = None,
                 Err(TryRecvError::Empty) => {}
@@ -2742,8 +3452,9 @@ impl eframe::App for AnimApp {
     fn on_exit(&mut self) {
         // Unsaved work stays in the autosave and is offered back on the next start.
         if !self.recovery_prompt {
+            // Kept even with Auto Save off: closing never asks to save, so this is the only copy.
             if self.has_unsaved_work() {
-                self.write_autosave();
+                self.write_autosave(None);
             } else {
                 remove_autosave_files();
             }
@@ -3068,10 +3779,12 @@ impl eframe::App for AnimApp {
         }
         self.gizmo_cancelled_frame = false;
 
-        // Top toolbar
+        // Top: the File / Settings / Window menus, then the toolbar groups picked in Window > Toolbar.
         egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("AnimStudio");
+            ui.horizontal(|ui| {
+                self.draw_menu_bar(ui, frame.wgpu_render_state());
+                ui.separator();
+                ui.strong("AnimStudio");
                 ui.weak(format!("v{}", updater::CURRENT_VERSION));
                 if let Some(rel) = &self.update_available {
                     if ui
@@ -3085,361 +3798,21 @@ impl eframe::App for AnimApp {
                         self.show_update_window = true;
                     }
                 }
-                ui.separator();
-
-                if ui
-                    .button("Open Model")
-                    .on_hover_text("GLB / GLTF / FBX 캐릭터 모델을 불러옵니다.")
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("3D Model", &["glb", "gltf", "fbx"])
-                        .pick_file()
-                    {
-                        if let Some(rs) = frame.wgpu_render_state() {
-                            self.open_model_file(&path, rs);
-                        }
-                    }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if self.prefs.show_edit_tools {
+                    self.draw_edit_tools(ui);
+                    ui.separator();
                 }
-
-                let has_model = self.model.is_some();
-                if ui
-                    .add_enabled(has_model, egui::Button::new("Load Anim"))
-                    .on_hover_text("현재 스켈레톤에 외부 FBX/GLB 애니메이션 클립을 추가합니다.")
-                    .on_disabled_hover_text("먼저 캐릭터 모델을 불러오세요.")
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Animation", &["fbx", "glb", "gltf"])
-                        .pick_file()
-                    {
-                        self.open_anim_file(&path);
-                    }
+                if self.prefs.show_display_toggles {
+                    self.draw_display_toggles(ui);
+                    ui.separator();
                 }
-
-                if ui
-                    .add_enabled(has_model, egui::Button::new("Save (Ctrl+S)"))
-                    .on_hover_text("현재 프로젝트를 저장합니다(Ctrl+S 빠른 저장, Ctrl+Shift+S 다른 이름으로 저장).")
-                    .on_disabled_hover_text("저장할 모델이 없습니다.")
-                    .clicked()
-                {
-                    self.quick_save_project();
+                if self.prefs.show_camera_tools {
+                    self.draw_camera_mode_combo(ui);
+                    self.draw_view_buttons(ui);
+                    ui.separator();
                 }
-                if ui
-                    .button("Open Project")
-                    .on_hover_text("저장된 .animproj.json 프로젝트를 불러옵니다.")
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("AnimStudio Project", &["json"])
-                        .pick_file()
-                    {
-                        if let Some(rs) = frame.wgpu_render_state() {
-                            self.open_project_file(&path, rs);
-                        }
-                    }
-                }
-                if ui
-                    .add_enabled(has_model, egui::Button::new("Export GLB"))
-                    .on_hover_text("현재 모델과 베이크된 애니메이션 클립을 GLB 파일로 내보냅니다.")
-                    .on_disabled_hover_text("먼저 모델을 불러오세요.")
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("glTF Binary", &["glb"])
-                        .set_file_name("export.glb")
-                        .save_file()
-                    {
-                        if let Some(model) = &self.model {
-                            match export_glb(&path, model, &self.stacks) {
-                                Ok(()) => self.status_msg = format!("GLB 내보내기 완료: {}", path.display()),
-                                Err(e) => self.status_msg = format!("GLB 내보내기 실패: {e}"),
-                            }
-                        }
-                    }
-                }
-                if ui
-                    .add_enabled(has_model, egui::Button::new("Export FBX (UE)"))
-                    .on_hover_text("Blender CLI를 통해 언리얼 엔진 프리셋 FBX로 내보냅니다.")
-                    .on_disabled_hover_text("먼저 모델을 불러오세요.")
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("FBX", &["fbx"])
-                        .set_file_name("export_ue.fbx")
-                        .save_file()
-                    {
-                        if let Some(model) = &self.model {
-                            match export_fbx(&path, model, &self.stacks, FbxPreset::Unreal) {
-                                Ok(()) => self.status_msg = format!("FBX(UE) 내보내기 완료: {}", path.display()),
-                                Err(e) => self.status_msg = format!("FBX 내보내기 실패: {e}"),
-                            }
-                        }
-                    }
-                }
-                if ui
-                    .add_enabled(has_model, egui::Button::new("Export FBX (Unity)"))
-                    .on_hover_text("Blender CLI를 통해 유니티 프리셋 FBX로 내보냅니다.")
-                    .on_disabled_hover_text("먼저 모델을 불러오세요.")
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("FBX", &["fbx"])
-                        .set_file_name("export_unity.fbx")
-                        .save_file()
-                    {
-                        if let Some(model) = &self.model {
-                            match export_fbx(&path, model, &self.stacks, FbxPreset::Unity) {
-                                Ok(()) => self.status_msg = format!("FBX(Unity) 내보내기 완료: {}", path.display()),
-                                Err(e) => self.status_msg = format!("FBX 내보내기 실패: {e}"),
-                            }
-                        }
-                    }
-                }
-
-                ui.separator();
-                if ui
-                    .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
-                    .on_hover_text("마지막 편집을 취소합니다 (Ctrl+Z).")
-                    .on_disabled_hover_text("취소할 편집 내역이 없습니다.")
-                    .clicked()
-                {
-                    self.perform_undo();
-                }
-                if ui
-                    .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
-                    .on_hover_text("취소한 편집을 다시 실행합니다 (Ctrl+Y / Ctrl+Shift+Z).")
-                    .on_disabled_hover_text("다시 실행할 내역이 없습니다.")
-                    .clicked()
-                {
-                    self.perform_redo();
-                }
-
-                ui.separator();
-                ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Rotate, "Rotate (R)")
-                    .on_hover_text("회전 기즈모 모드 (단축키: R)");
-                ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Translate, "Move (G)")
-                    .on_hover_text("이동 기즈모 모드 (단축키: G)");
-                ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Scale, "Scale (S)")
-                    .on_hover_text("크기 기즈모 모드 (단축키: S)");
-                let free = self.kinematics.free_move;
-                let all_fk = !free && self.kinematics.all_fk_enabled();
-                let all_ik = !free && self.kinematics.all_ik_enabled();
-                if ui
-                    .selectable_label(all_fk, "FK")
-                    .on_hover_text("전신 FK 모드: 관절을 직접 회전·스윙합니다 (Move 드래그 시 탈구 없이 스윙).")
-                    .clicked()
-                {
-                    self.kinematics.set_all(KinematicMode::Fk);
-                    self.gizmo.mode = GizmoMode::Rotate;
-                    self.status_msg = "전신 키네마틱스 전환: All FK".to_string();
-                }
-                if ui
-                    .selectable_label(all_ik, "IK (K)")
-                    .on_hover_text("전신 IK 모드 전환 (단축키: K, 선택 부위만 전환: Shift+K).")
-                    .clicked()
-                {
-                    self.kinematics.set_all(KinematicMode::Ik);
-                    self.gizmo.mode = GizmoMode::Translate;
-                    self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
-                }
-                if ui
-                    .selectable_label(free, "Free")
-                    .on_hover_text("Free 모드: Move(G)로 끌면 FK 스윙이나 IK 계산 없이 본 자체가 그 위치로 옮겨집니다. 관절이 떨어질 수 있으니 얼굴 본·무기 본·늘어나는 표현에 씁니다. 다시 누르거나 FK/IK를 고르면 꺼집니다.")
-                    .clicked()
-                {
-                    self.kinematics.free_move = !free;
-                    if !free {
-                        self.gizmo.mode = GizmoMode::Translate;
-                    }
-                    self.status_msg = if free { "Free 이동 끔" } else { "Free 이동: 본 자체를 옮깁니다" }.to_string();
-                }
-                if !free && !all_fk && !all_ik {
-                    let badge_txt = if let (Some(model), Some(bi)) =
-                        (&self.model, self.effective_gizmo_bone())
-                    {
-                        let g = classify_bone_part(&model.skeleton, bi);
-                        let m = match self.kinematics.mode_for_bone(&model.skeleton, bi) {
-                            KinematicMode::Fk => "FK",
-                            KinematicMode::Ik => "IK",
-                        };
-                        format!("Part IK/FK ({}:{m})", g.short_label())
-                    } else {
-                        "Part IK/FK".to_string()
-                    };
-                    if ui
-                        .selectable_label(true, badge_txt)
-                        .on_hover_text("부위별 혼합 IK/FK 활성 상태입니다. 클릭하면 선택 부위의 IK/FK를 전환합니다 (Shift+K).")
-                        .clicked()
-                    {
-                        if let (Some(model), Some(bi)) = (&self.model, self.effective_gizmo_bone())
-                        {
-                            let group = classify_bone_part(&model.skeleton, bi);
-                            let next_mode = if group == BodyPartGroup::Other {
-                                let cur = self.kinematics.mode_for_bone(&model.skeleton, bi);
-                                let next = match cur {
-                                    KinematicMode::Fk => KinematicMode::Ik,
-                                    KinematicMode::Ik => KinematicMode::Fk,
-                                };
-                                self.kinematics.bone_overrides.insert(bi, next);
-                                self.kinematics.free_move = false;
-                                next
-                            } else {
-                                self.kinematics.bone_overrides.remove(&bi);
-                                self.kinematics.toggle_group_mode(group)
-                            };
-                            if next_mode == KinematicMode::Ik {
-                                self.gizmo.mode = GizmoMode::Translate;
-                            }
-                        }
-                    }
-                }
-                if ui
-                    .selectable_label(self.kinematics.full_body_pull, "Pull Body")
-                    .on_hover_text("전신 당김 (Body Pull): 손을 멀리 당기면 팔 → 어깨(쇄골) → 상체(척추) → 골반/전신 순으로 자연스럽게 따라옵니다.")
-                    .clicked()
-                {
-                    self.kinematics.full_body_pull = !self.kinematics.full_body_pull;
-                }
-                let space_lbl = match self.gizmo.space {
-                    GizmoSpace::Local => "Local",
-                    GizmoSpace::World => "World",
-                };
-                if ui
-                    .button(space_lbl)
-                    .on_hover_text("기즈모 좌표계를 로컬(본 축) / 월드(전역 축)로 전환합니다.")
-                    .clicked()
-                {
-                    self.gizmo.space = match self.gizmo.space {
-                        GizmoSpace::Local => GizmoSpace::World,
-                        GizmoSpace::World => GizmoSpace::Local,
-                    };
-                }
-
-                ui.separator();
-                ui.checkbox(&mut self.render_opts.show_mesh, "Mesh")
-                    .on_hover_text("캐릭터 3D 메쉬 표시 켜기/끄기");
-                ui.checkbox(&mut self.render_opts.show_bones, "Bones")
-                    .on_hover_text("스켈레톤 본 라인(X-Ray) 표시 켜기/끄기");
-                ui.checkbox(&mut self.show_controls, "Controls")
-                    .on_hover_text("관절 선택 점과 3D 기즈모 표시 켜기/끄기");
-                ui.checkbox(&mut self.show_com, "CoM")
-                    .on_hover_text("무게중심(CoM)과 지지 발 위치(초록=균형, 빨강=불균형) 표시");
-                ui.checkbox(&mut self.show_ghosts, "Ghost")
-                    .on_hover_text("이전·이후 프레임 잔상(Onion Skin) 표시 켜기/끄기");
-                if ui
-                    .small_button("⚙")
-                    .on_hover_text("잔상(Onion Skin) 세부 설정 창 열기 (개수·간격·메쉬/본·투명도·색상)")
-                    .clicked()
-                {
-                    self.show_ghost_settings = !self.show_ghost_settings;
-                }
-                ui.checkbox(&mut self.show_trail, "Trail")
-                    .on_hover_text("선택한 본의 전체 시간 이동 궤적(Motion Trail) 표시");
-                if ui
-                    .checkbox(&mut self.floor_collision_enabled, "Floor")
-                    .on_hover_text("전신 바닥 통과 방지 ON/OFF: 발뿐 아니라 머리·가슴·손·무릎 등 모든 부위가 바닥 아래로 내려가지 않게 막습니다.")
-                    .changed()
-                {
-                    self.sync_working_pose();
-                }
-                ui.checkbox(&mut self.render_opts.show_grid, "Grid")
-                    .on_hover_text("바닥 그리드 및 X/Z 원점 축 표시");
-                ui.checkbox(&mut self.render_opts.silhouette, "Silhouette")
-                    .on_hover_text("포즈 실루엣 가독성을 확인하는 단색 실루엣 모드");
-
-                ui.separator();
-                let cam_mode_label = match self.camera_nav_mode {
-                    CameraNavMode::BlenderCursorZoom => "Cam: Blender(마우스줌)",
-                    CameraNavMode::BlenderClassic => "Cam: Blender(기본)",
-                    CameraNavMode::Unreal => "Cam: Unreal",
-                };
-                let cam_tip = match self.camera_nav_mode {
-                    CameraNavMode::BlenderCursorZoom => {
-                        "카메라 방식: Blender(마우스 줌)\n휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 커서 위치 기준 확대/축소"
-                    }
-                    CameraNavMode::BlenderClassic => {
-                        "카메라 방식: Blender(기본)\n휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 화면 중앙(피벗) 기준 확대/축소"
-                    }
-                    CameraNavMode::Unreal => {
-                        "카메라 방식: Unreal\n우클릭 드래그(+WASD/QE, Shift 가속): 둘러보기·비행\n휠클릭 드래그: 이동 | Alt+좌클릭: 피벗 회전\nAlt+우클릭 / 휠: 줌 (우클릭 중 휠은 비행 속도 조절)"
-                    }
-                };
-                let prev_cam_mode = self.camera_nav_mode;
-                egui::ComboBox::from_id_salt("cam_nav_mode")
-                    .selected_text(cam_mode_label)
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.camera_nav_mode,
-                            CameraNavMode::BlenderCursorZoom,
-                            "Blender (마우스 줌)",
-                        )
-                        .on_hover_text("마우스 커서 위치를 기준으로 확대/축소되는 블렌더 방식입니다.");
-                        ui.selectable_value(
-                            &mut self.camera_nav_mode,
-                            CameraNavMode::BlenderClassic,
-                            "Blender (기본)",
-                        )
-                        .on_hover_text("피벗(화면 중앙)을 기준으로 확대/축소되는 기존 블렌더 방식입니다.");
-                        ui.selectable_value(
-                            &mut self.camera_nav_mode,
-                            CameraNavMode::Unreal,
-                            "Unreal",
-                        )
-                        .on_hover_text("우클릭 둘러보기+WASD/QE 비행, 휠클릭 이동, Alt+좌클릭 회전의 언리얼 방식입니다.");
-                    })
-                    .response
-                    .on_hover_text(cam_tip);
-                if self.camera_nav_mode != prev_cam_mode {
-                    self.persist_ui_prefs();
-                }
-
-                if ui
-                    .small_button("Front")
-                    .on_hover_text("정면 시점 (단축키: 1, Ctrl+1 후면)")
-                    .clicked()
-                {
-                    self.camera.set_view_preset(0.0, 0.0);
-                }
-                if ui
-                    .small_button("Side")
-                    .on_hover_text("측면 시점 (단축키: 3, Ctrl+3 반대 측면)")
-                    .clicked()
-                {
-                    self.camera.set_view_preset(std::f32::consts::FRAC_PI_2, 0.0);
-                }
-                if ui
-                    .small_button("Top")
-                    .on_hover_text("상단 시점 (단축키: 7, Ctrl+7 하단)")
-                    .clicked()
-                {
-                    self.camera.set_view_preset(0.0, 1.44);
-                }
-
-                if ui
-                    .add_enabled(has_model, egui::Button::new("Cam (F)"))
-                    .on_hover_text("모델 전체가 보이도록 카메라를 맞춥니다 (단축키: F).")
-                    .on_disabled_hover_text("먼저 모델을 불러오세요.")
-                    .clicked()
-                {
-                    if let Some(m) = &self.model {
-                        self.camera.frame_bounds(m.bounds_min, m.bounds_max);
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        has_model && self.has_any_bone_selected(),
-                        egui::Button::new("Focus Bone"),
-                    )
-                    .on_hover_text("선택한 본이 뷰 중앙에 오도록 카메라를 포커스합니다 (단축키: Shift+F).")
-                    .on_disabled_hover_text("먼저 본을 선택하세요.")
-                    .clicked()
-                {
-                    self.focus_selected_bone();
-                }
-
-                ui.separator();
                 if ui
                     .selectable_label(self.preset_drawer.expanded, "Presets")
                     .on_hover_text(
@@ -3449,38 +3822,6 @@ impl eframe::App for AnimApp {
                 {
                     let next = !self.preset_drawer.expanded;
                     self.preset_drawer.set_expanded(next);
-                }
-
-                ui.separator();
-                if ui
-                    .add_enabled(has_model, egui::Button::new("Snap PNG"))
-                    .on_hover_text("현재 3D 뷰포트 화면을 PNG 이미지로 저장합니다.")
-                    .on_disabled_hover_text("먼저 모델을 불러오세요.")
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("PNG Image", &["png"])
-                        .set_file_name("animstudio_capture.png")
-                        .save_file()
-                    {
-                        let params = serde_json::json!({
-                            "path": path.to_string_lossy(),
-                            "width": 1920,
-                            "height": 1080,
-                            "bones": self.render_opts.show_bones,
-                            "silhouette": self.render_opts.silhouette,
-                        });
-                        let resp =
-                            self.handle_capture_viewport_rpc(&params, frame.wgpu_render_state());
-                        self.status_msg = if resp.ok {
-                            format!("스크린샷 저장 완료: {}", path.display())
-                        } else {
-                            format!(
-                                "스크린샷 저장 실패: {}",
-                                resp.error.unwrap_or_else(|| "알 수 없는 오류".to_string())
-                            )
-                        };
-                    }
                 }
                 if ui
                     .selectable_label(self.show_shortcuts_window, "?")
@@ -3514,7 +3855,7 @@ impl eframe::App for AnimApp {
                         .show(ui, |ui| {
                             let rows = [
                                 ("본 선택 / 전체 / 해제", "좌클릭 · Shift/Ctrl+클릭(다중) · 뷰포트 드래그(박스 선택, Shift 추가/Ctrl 제외) · A(전체) · 빈 공간 클릭/Esc 해제"),
-                                ("기즈모 모드 / 취소", "R(회전) · G(이동) · S(크기) · K(IK) · 상단 Free(본 자체 이동) / 드래그 중 우클릭·Esc 취소"),
+                                ("기즈모 모드 / 취소", "R(회전) · G(이동) · S(크기) · K(IK) · 켜진 FK/IK를 다시 눌러 끄면 본 자체 이동 / 드래그 중 우클릭·Esc 취소"),
                                 ("포즈 초기화", "Alt+R(회전) · Alt+G(이동) · Alt+S(크기) (+Shift 전신)"),
                                 ("본 탐색 / 대칭 전환", "↑(부모) · ↓(자식) · \\(좌우 대칭 본) · Shift+F(본 포커스)"),
                                 ("포즈 복사 / 붙여넣기", "Ctrl+C(하위) · Ctrl+Shift+C(전체) · Ctrl+V · Ctrl+Shift+V(대칭)"),
@@ -3632,29 +3973,38 @@ impl eframe::App for AnimApp {
         }
 
         // Bottom timeline / graph editor panel (resizable upward!)
+        if !self.prefs.show_timeline {
+            // Keeps preset drops from targeting a timeline that is no longer on screen.
+            self.last_timeline_rect = None;
+        }
         let bottom_min = if self.bottom_tab == BottomTab::GraphEditor {
             195.0
         } else {
             120.0
         };
-        egui::Panel::bottom("timeline_bar")
-            .resizable(true)
-            .default_size(190.0)
-            .min_size(bottom_min)
-            .max_size(640.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Timeline, "Timeline")
-                        .on_hover_text("타임라인·키프레임 및 도프시트 편집 탭 (위쪽 경계를 드래그해 창 높이를 키울 수 있습니다)");
-                    ui.selectable_value(&mut self.bottom_tab, BottomTab::GraphEditor, "Graph Editor")
-                        .on_hover_text("선택 본의 채널별(T/R/S) 애니메이션 커브 편집 탭");
+        if self.prefs.show_timeline {
+            egui::Panel::bottom("timeline_bar")
+                .resizable(true)
+                .default_size(190.0)
+                .min_size(bottom_min)
+                .max_size(640.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.bottom_tab, BottomTab::Timeline, "Timeline")
+                            .on_hover_text("타임라인·키프레임 및 도프시트 편집 탭 (위쪽 경계를 드래그해 창 높이를 키울 수 있습니다)");
+                        ui.selectable_value(&mut self.bottom_tab, BottomTab::GraphEditor, "Graph Editor")
+                            .on_hover_text("선택 본의 채널별(T/R/S) 애니메이션 커브 편집 탭");
+                    });
+                    ui.separator();
+                    match self.bottom_tab {
+                        BottomTab::Timeline => self.draw_timeline_panel(ui),
+                        BottomTab::GraphEditor => self.draw_graph_editor_panel(ui),
+                    }
+                    // egui stores the height the contents used, so a short tab (no bone selected)
+                    // would snap the panel back to its minimum: claim the rest of the dragged height.
+                    ui.allocate_space(ui.available_size());
                 });
-                ui.separator();
-                match self.bottom_tab {
-                    BottomTab::Timeline => self.draw_timeline_panel(ui),
-                    BottomTab::GraphEditor => self.draw_graph_editor_panel(ui),
-                }
-            });
+        }
 
         // Collapsible Preset Library Drawer (when collapsed, zero preset work or memory)
         let mut pending_preset_action: Option<PresetDrawerAction> = None;
@@ -3683,120 +4033,124 @@ impl eframe::App for AnimApp {
         let mut pending_bone_edit: Option<BoneEdit> = None;
         let mut pending_prod_action: Option<ProductionUiAction> = None;
         let mut pending_rig_action: Option<RigUiAction> = None;
-        egui::Panel::right("layers_panel")
-            .resizable(true)
-            .default_size(310.0)
-            .min_size(235.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(
-                        &mut self.right_tab,
-                        RightPanelTab::LayersAndPose,
-                        "Layers & Pose",
-                    )
-                    .on_hover_text("애니메이션 레이어, 포즈 툴, 클립 클린업");
-                    ui.selectable_value(
-                        &mut self.right_tab,
-                        RightPanelTab::Physics,
-                        "Physics",
-                    )
-                    .on_hover_text("스프링·포물선 착지·래그돌·자가충돌·무기 관성 물리 시뮬레이션");
-                    ui.selectable_value(
-                        &mut self.right_tab,
-                        RightPanelTab::StudioTools,
-                        "Studio Tools",
-                    )
-                    .on_hover_text("스켈레톤 리타게팅, 3D 소품·양손 그립, 자동 발 고정, 클립 연결");
-                    ui.selectable_value(&mut self.right_tab, RightPanelTab::Rig, "Rig")
-                        .on_hover_text("메시에 본 넣기: 사람 템플릿, 클릭으로 관절 추가, 자동 가중치, 가중치 칠하기");
+        if self.prefs.show_right_panel {
+            egui::Panel::right("layers_panel")
+                .resizable(true)
+                .default_size(310.0)
+                .min_size(235.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(
+                            &mut self.right_tab,
+                            RightPanelTab::LayersAndPose,
+                            "Layers & Pose",
+                        )
+                        .on_hover_text("애니메이션 레이어, 포즈 툴, 클립 클린업");
+                        ui.selectable_value(
+                            &mut self.right_tab,
+                            RightPanelTab::Physics,
+                            "Physics",
+                        )
+                        .on_hover_text("스프링·포물선 착지·래그돌·자가충돌·무기 관성 물리 시뮬레이션");
+                        ui.selectable_value(
+                            &mut self.right_tab,
+                            RightPanelTab::StudioTools,
+                            "Studio Tools",
+                        )
+                        .on_hover_text("스켈레톤 리타게팅, 3D 소품·양손 그립, 자동 발 고정, 클립 연결");
+                        ui.selectable_value(&mut self.right_tab, RightPanelTab::Rig, "Rig")
+                            .on_hover_text("메시에 본 넣기: 사람 템플릿, 클릭으로 관절 추가, 자동 가중치, 가중치 칠하기");
+                    });
+                    ui.separator();
+                    match self.right_tab {
+                        RightPanelTab::LayersAndPose => self.draw_layers_panel(ui),
+                        RightPanelTab::Physics => {
+                            let has_model_now = self.model.is_some();
+                            let has_stack_now = self.current_stack().is_some();
+                            let selected = self.effective_selected_bones();
+                            let bone_names: Vec<String> = self
+                                .model
+                                .as_ref()
+                                .map(|m| m.skeleton.bones.iter().map(|b| b.name.clone()).collect())
+                                .unwrap_or_default();
+                            let clip_dur = self.current_stack().map(|s| s.duration()).unwrap_or(2.0);
+                            let play_t = self.play_time;
+                            egui::ScrollArea::vertical()
+                                .id_salt("physics_panel_scroll")
+                                .show(ui, |ui| {
+                                    pending_physics_action = draw_physics_panel(
+                                        ui,
+                                        &mut self.physics_ui,
+                                        has_model_now,
+                                        has_stack_now,
+                                        &selected,
+                                        &bone_names,
+                                        play_t,
+                                        clip_dur,
+                                    );
+                                });
+                        }
+                        RightPanelTab::StudioTools => {
+                            let has_model_now = self.model.is_some();
+                            let has_stack_now = self.current_stack().is_some();
+                            let bone_names: Vec<String> = self
+                                .model
+                                .as_ref()
+                                .map(|m| m.skeleton.bones.iter().map(|b| b.name.clone()).collect())
+                                .unwrap_or_default();
+                            let clip_names: Vec<String> =
+                                self.stacks.iter().map(|s| s.base.name.clone()).collect();
+                            let play_t = self.play_time;
+                            egui::ScrollArea::vertical()
+                                .id_salt("studio_tools_panel_scroll")
+                                .show(ui, |ui| {
+                                    pending_prod_action = draw_production_panel(
+                                        ui,
+                                        &mut self.production_ui,
+                                        &mut self.attached_prop,
+                                        has_model_now,
+                                        has_stack_now,
+                                        &bone_names,
+                                        &clip_names,
+                                        play_t,
+                                    );
+                                });
+                        }
+                        RightPanelTab::Rig => {
+                            let has_model_now = self.model.is_some();
+                            let clip_count = self.stacks.len();
+                            let paint_bone = self
+                                .model
+                                .as_ref()
+                                .zip(self.render_opts.selected_bone)
+                                .and_then(|(m, b)| m.skeleton.bones.get(b))
+                                .map(|b| b.name.clone());
+                            egui::ScrollArea::vertical()
+                                .id_salt("rig_panel_scroll")
+                                .show(ui, |ui| {
+                                    pending_rig_action = draw_rig_panel(
+                                        ui,
+                                        &mut self.rig_ui,
+                                        has_model_now,
+                                        clip_count,
+                                        paint_bone.as_deref(),
+                                    );
+                                });
+                        }
+                    }
                 });
-                ui.separator();
-                match self.right_tab {
-                    RightPanelTab::LayersAndPose => self.draw_layers_panel(ui),
-                    RightPanelTab::Physics => {
-                        let has_model_now = self.model.is_some();
-                        let has_stack_now = self.current_stack().is_some();
-                        let selected = self.effective_selected_bones();
-                        let bone_names: Vec<String> = self
-                            .model
-                            .as_ref()
-                            .map(|m| m.skeleton.bones.iter().map(|b| b.name.clone()).collect())
-                            .unwrap_or_default();
-                        let clip_dur = self.current_stack().map(|s| s.duration()).unwrap_or(2.0);
-                        let play_t = self.play_time;
-                        egui::ScrollArea::vertical()
-                            .id_salt("physics_panel_scroll")
-                            .show(ui, |ui| {
-                                pending_physics_action = draw_physics_panel(
-                                    ui,
-                                    &mut self.physics_ui,
-                                    has_model_now,
-                                    has_stack_now,
-                                    &selected,
-                                    &bone_names,
-                                    play_t,
-                                    clip_dur,
-                                );
-                            });
-                    }
-                    RightPanelTab::StudioTools => {
-                        let has_model_now = self.model.is_some();
-                        let has_stack_now = self.current_stack().is_some();
-                        let bone_names: Vec<String> = self
-                            .model
-                            .as_ref()
-                            .map(|m| m.skeleton.bones.iter().map(|b| b.name.clone()).collect())
-                            .unwrap_or_default();
-                        let clip_names: Vec<String> =
-                            self.stacks.iter().map(|s| s.base.name.clone()).collect();
-                        let play_t = self.play_time;
-                        egui::ScrollArea::vertical()
-                            .id_salt("studio_tools_panel_scroll")
-                            .show(ui, |ui| {
-                                pending_prod_action = draw_production_panel(
-                                    ui,
-                                    &mut self.production_ui,
-                                    &mut self.attached_prop,
-                                    has_model_now,
-                                    has_stack_now,
-                                    &bone_names,
-                                    &clip_names,
-                                    play_t,
-                                );
-                            });
-                    }
-                    RightPanelTab::Rig => {
-                        let has_model_now = self.model.is_some();
-                        let clip_count = self.stacks.len();
-                        let paint_bone = self
-                            .model
-                            .as_ref()
-                            .zip(self.render_opts.selected_bone)
-                            .and_then(|(m, b)| m.skeleton.bones.get(b))
-                            .map(|b| b.name.clone());
-                        egui::ScrollArea::vertical()
-                            .id_salt("rig_panel_scroll")
-                            .show(ui, |ui| {
-                                pending_rig_action = draw_rig_panel(
-                                    ui,
-                                    &mut self.rig_ui,
-                                    has_model_now,
-                                    clip_count,
-                                    paint_bone.as_deref(),
-                                );
-                            });
-                    }
-                }
-            });
+        }
 
         // Left panel: Skeleton Outliner + Editable Bone Inspector (resizable)
-        egui::Panel::left("outliner_panel")
-            .resizable(true)
-            .default_size(270.0)
-            .min_size(185.0)
-            .show(ui, |ui| {
-                pending_bone_edit = self.draw_outliner_and_inspector(ui);
-            });
+        if self.prefs.show_outliner {
+            egui::Panel::left("outliner_panel")
+                .resizable(true)
+                .default_size(270.0)
+                .min_size(185.0)
+                .show(ui, |ui| {
+                    pending_bone_edit = self.draw_outliner_and_inspector(ui);
+                });
+        }
 
         // Central 3D viewport
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -4202,26 +4556,14 @@ impl AnimApp {
                     .on_hover_text("스켈레톤 트리의 모든 본을 펼칩니다.")
                     .clicked()
                 {
-                    for i in 0..n {
-                        let id = ui.make_persistent_id(format!("bone_{i}"));
-                        if let Some(mut st) = egui::collapsing_header::CollapsingState::load(ui.ctx(), id) {
-                            st.set_open(true);
-                            st.store(ui.ctx());
-                        }
-                    }
+                    set_bone_tree_open(ui.ctx(), n, true);
                 }
                 if ui
                     .small_button("Collapse")
                     .on_hover_text("스켈레톤 트리의 모든 본을 접습니다.")
                     .clicked()
                 {
-                    for i in 0..n {
-                        let id = ui.make_persistent_id(format!("bone_{i}"));
-                        if let Some(mut st) = egui::collapsing_header::CollapsingState::load(ui.ctx(), id) {
-                            st.set_open(false);
-                            st.store(ui.ctx());
-                        }
-                    }
+                    set_bone_tree_open(ui.ctx(), n, false);
                 }
             }
         });
@@ -8599,6 +8941,22 @@ fn draw_diamond(painter: &egui::Painter, center: egui::Pos2, r: f32, color: egui
 }
 
 #[allow(clippy::too_many_arguments)]
+/// One id per bone, independent of where the row is drawn: ids made from the surrounding `Ui`
+/// change with every nesting level, so the Expand/Collapse buttons could never find them.
+fn bone_tree_id(bone_idx: usize) -> egui::Id {
+    egui::Id::unique(("bone_tree", bone_idx))
+}
+
+/// Opens or closes every row, including ones never drawn yet (they have no stored state).
+fn set_bone_tree_open(ctx: &egui::Context, bone_count: usize, open: bool) {
+    for i in 0..bone_count {
+        let mut st =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ctx, bone_tree_id(i), i < 4);
+        st.set_open(open);
+        st.store(ctx);
+    }
+}
+
 fn draw_bone_tree(
     ui: &mut egui::Ui,
     model: &Model,
@@ -8626,12 +8984,10 @@ fn draw_bone_tree(
             *clicked_out = Some(bone_idx);
         }
     } else {
-        let id = ui.make_persistent_id(format!("bone_{bone_idx}"));
-        let default_open = bone_idx < 4;
         egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
-            id,
-            default_open,
+            bone_tree_id(bone_idx),
+            bone_idx < 4,
         )
         .show_header(ui, |ui| {
             if ui.selectable_label(is_sel, label).clicked() {

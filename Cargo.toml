@@ -22,3 +22,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard"] }
 rfd = "0.18"
 pollster = "0.4"
+flate2 = "1"

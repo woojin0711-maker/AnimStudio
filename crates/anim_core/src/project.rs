@@ -53,19 +53,46 @@ pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError>
     }
     let json = serde_json::to_string_pretty(project)
         .map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
-    // Write then rename, so a crash mid-write never leaves a half-written project behind.
+    write_then_rename(path, json.as_bytes())
+}
+
+/// Gzip-compressed compact JSON, for autosaves: they are written every few minutes and kept
+/// ten deep, and baked layers make a project about 14 times smaller compressed.
+/// `load_project` reads these as well.
+pub fn save_project_compressed(path: &Path, project: &AnimProject) -> Result<(), LoadError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    serde_json::to_writer(&mut gz, project)
+        .map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
+    write_then_rename(path, &gz.finish()?)
+}
+
+/// Write then rename, so a crash mid-write never leaves a half-written project behind.
+fn write_then_rename(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    std::fs::write(&tmp, json)?;
+    std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
 pub fn load_project(path: &Path) -> Result<AnimProject, LoadError> {
+    use std::io::Read;
     if !path.exists() {
         return Err(LoadError::NotFound(path.display().to_string()));
     }
-    let text = std::fs::read_to_string(path)?;
+    let bytes = std::fs::read(path)?;
+    let text = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut s = String::new();
+        flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut s)?;
+        s
+    } else {
+        String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+    };
     serde_json::from_str(&text)
         .map_err(|e| LoadError::Gltf(format!("프로젝트 역직렬화 실패: {e}")))
 }
@@ -77,6 +104,41 @@ mod tests {
     use crate::layer::LayerMode;
     use crate::skeleton::Transform;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn compressed_project_loads_back_and_is_smaller() {
+        let mut stack = LayerStack::from_base(Clip::new_empty("walk", 2.0, 30.0));
+        for f in 0..60 {
+            stack.active_clip_mut().set_bone_key(
+                1,
+                f as f64 / 30.0,
+                Transform::new(Vec3::ZERO, Quat::from_rotation_y(f as f32 * 0.01), Vec3::ONE),
+                1e-6,
+            );
+        }
+        let proj = AnimProject {
+            version: PROJECT_VERSION,
+            model_path: "m.glb".to_string(),
+            active_stack: Some(0),
+            stacks: vec![stack],
+            pose_library: PoseLibrary::default(),
+            colliders: None,
+            prop: None,
+            source_project: Some("work.animproj.json".to_string()),
+            bone_edits: Vec::new(),
+        };
+        let dir = std::env::temp_dir();
+        let (gz, plain) = (dir.join("animstudio_test.animproj.json.gz"), dir.join("animstudio_test_plain.animproj.json"));
+        save_project_compressed(&gz, &proj).unwrap();
+        save_project(&plain, &proj).unwrap();
+        let (gz_len, plain_len) = (std::fs::metadata(&gz).unwrap().len(), std::fs::metadata(&plain).unwrap().len());
+        let loaded = load_project(&gz).unwrap();
+        let _ = (std::fs::remove_file(&gz), std::fs::remove_file(&plain));
+        assert!(gz_len * 4 < plain_len, "compressed {gz_len} vs plain {plain_len}");
+        assert_eq!(loaded.source_project.as_deref(), Some("work.animproj.json"));
+        // Plain JSON also rounds the last digit of some times, so compare the keys, not the text.
+        assert_eq!(loaded.stacks[0].base.tracks[0].rotations.len(), 60);
+    }
 
     #[test]
     fn project_json_save_load_roundtrip() {

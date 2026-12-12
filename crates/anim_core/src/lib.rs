@@ -66,6 +66,6 @@ pub use pose_tools::{
 pub use presets::{
     AnimPresetPayload, AnimPresetSummary, MeshPresetSummary, PresetKind, PresetStore,
 };
-pub use project::{load_project, save_project, AnimProject, SavedProp, PROJECT_VERSION};
+pub use project::{load_project, save_project, save_project_compressed, AnimProject, SavedProp, PROJECT_VERSION};
 pub use session::{AnimSession, RpcRequest, RpcResponse};
 pub use skeleton::{Bone, Skeleton, Transform};
