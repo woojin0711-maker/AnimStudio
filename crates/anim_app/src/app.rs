@@ -4001,8 +4001,10 @@ impl eframe::App for AnimApp {
                         BottomTab::GraphEditor => self.draw_graph_editor_panel(ui),
                     }
                     // egui stores the height the contents used, so a short tab (no bone selected)
-                    // would snap the panel back to its minimum: claim the rest of the dragged height.
-                    ui.allocate_space(ui.available_size());
+                    // would snap the panel back to its minimum. Mark the whole panel as used, as
+                    // egui's CentralPanel does: allocating the leftover space instead adds item
+                    // spacing past the edge, and the panel then grows a few pixels every frame.
+                    ui.expand_to_include_rect(ui.max_rect());
                 });
         }
 
