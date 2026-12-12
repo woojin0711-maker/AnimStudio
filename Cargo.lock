@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "anim_app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anim_core",
  "bytemuck",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "anim_core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bytemuck",
  "glam",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "anim_mcp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anim_core",
  "serde",
