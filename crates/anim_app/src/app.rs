@@ -160,6 +160,8 @@ struct UiPrefs {
     shortcuts: Shortcuts,
     /// Thin out the keys right after Bake Floor instead of leaving one on every frame.
     floor_bake_auto_reduce: bool,
+    /// Keys in an additive layer leave the motion past the work range's In and Out unchanged.
+    fence_additive_to_range: bool,
 }
 
 impl Default for UiPrefs {
@@ -182,6 +184,7 @@ impl Default for UiPrefs {
             hidden_features: Vec::new(),
             shortcuts: Shortcuts::default(),
             floor_bake_auto_reduce: true,
+            fence_additive_to_range: true,
         }
     }
 }
@@ -3618,6 +3621,9 @@ impl AnimApp {
             return;
         };
         let t = self.play_time;
+        if self.prefs.fence_additive_to_range && self.use_work_range && self.work_end > self.work_start + 1e-3 {
+            self.stacks[stack_idx].fence_additive_key(bone_index, t, self.work_start, self.work_end, KEY_EPS);
+        }
         self.stacks[stack_idx].set_bone_pose_at(&model.skeleton, t, bone_index, desired_local, KEY_EPS);
     }
 
@@ -5254,6 +5260,14 @@ impl AnimApp {
                         }
                     }
                 });
+                if self.shown(Feature::WorkRange)
+                    && ui
+                        .checkbox(&mut self.prefs.fence_additive_to_range, "Additive는 In/Out 구간 안에서만 편집")
+                        .on_hover_text("타임라인에서 In과 Out을 정하면(Range 켜짐), Additive 레이어에 키를 찍을 때 구간 양끝에 지금 값을 지키는 키를 자동으로 넣어 구간 밖의 동작이 바뀌지 않게 합니다.")
+                        .changed()
+                {
+                    self.persist_ui_prefs();
+                }
                 ui.separator();
 
                 if !has_stack {

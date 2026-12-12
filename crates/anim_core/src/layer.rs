@@ -240,6 +240,39 @@ impl LayerStack {
         clip.set_bone_key(bone_index, time_sec, key, eps);
     }
 
+    /// Call before keying `bone` at `time` in an additive layer: keys the layer's present value where
+    /// the part of the clip holding `time` ends, so the new key changes nothing past it. `start` and
+    /// `end` split the clip into before, inside and after. Base and override layers are left alone.
+    pub fn fence_additive_key(&mut self, bone: usize, time: f64, start: f64, end: f64, eps: f64) {
+        let (dur, frame) = (self.duration(), 1.0 / self.fps() as f64);
+        let Some(layer) = self.active_layer.and_then(|i| self.layers.get_mut(i)) else {
+            return;
+        };
+        if layer.mode != LayerMode::Additive {
+            return;
+        }
+        // An edit on the wall itself belongs inside, so the wall moves one frame out.
+        let lo = if (time - start).abs() <= eps { start - frame } else { start };
+        let hi = if (time - end).abs() <= eps { end + frame } else { end };
+        let walls = if time < start - eps {
+            [None, Some(start)]
+        } else if time > end + eps {
+            [Some(end), None]
+        } else {
+            [Some(lo), Some(hi)]
+        };
+        for t in walls.into_iter().flatten().filter(|t| (-eps..=dur + eps).contains(t)) {
+            // A key on the existing curve does not bend it, and a layer without keys adds nothing.
+            let (tr, rot, sc) = layer.clip.sample_track_transform(bone, t).unwrap_or_default();
+            let now = Transform::new(
+                tr.unwrap_or(Vec3::ZERO),
+                rot.unwrap_or(Quat::IDENTITY),
+                sc.unwrap_or(Vec3::ONE),
+            );
+            layer.clip.set_bone_key(bone, t, now, eps);
+        }
+    }
+
     /// Inverse of the blending in `evaluate_up_to` for `layers[first..]`: the pose below them that
     /// makes them output `pose`. The flags mark translation/rotation/scale that a full-weight
     /// override replaces, where no such pose exists.
@@ -485,6 +518,51 @@ mod tests {
         let shown = stack.evaluate(&skel, 0.0)[1];
         stack.set_bone_pose_at(&skel, 0.0, 1, shown, 1e-4);
         assert!(close(sample_pose(&skel, &stack.base, 0.0)[1], tf(0.0, 0.4, 1.0)));
+    }
+
+    #[test]
+    fn fenced_additive_edits_stay_inside_their_section() {
+        let skel = test_skeleton();
+        let tf = |x: f32, rot: f32| {
+            Transform::new(Vec3::new(x, 1.0, 0.0), Quat::from_rotation_z(rot), Vec3::ONE)
+        };
+        let mut base = Clip::new_empty("base", 4.0, 30.0);
+        base.set_bone_key(1, 0.0, tf(0.0, 0.0), 1e-3);
+        base.set_bone_key(1, 4.0, tf(1.0, 1.0), 1e-3);
+        let mut stack = LayerStack::from_base(base);
+        stack.add_layer("fix", LayerMode::Additive);
+        let (start, end, frame) = (1.0, 2.0, 1.0 / 30.0);
+
+        // Into an empty layer, again over the first edit, on both walls, then outside the range.
+        for (time, lo, hi) in [
+            (1.5, start, end),
+            (1.3, start, end),
+            (start, start - frame, end),
+            (end, start, end + frame),
+            (3.0, end, 5.0),
+            (0.5, -1.0, start),
+        ] {
+            let before = stack.clone();
+            let desired = tf(0.7 + time as f32, 2.0);
+            stack.fence_additive_key(1, time, start, end, 1e-3);
+            stack.set_bone_pose_at(&skel, time, 1, desired, 1e-3);
+            let shown = stack.evaluate(&skel, time)[1];
+            assert!((shown.translation - desired.translation).length() < 1e-3, "edit at {time}");
+            for f in 0..=120 {
+                let t = f as f64 / 30.0;
+                if t > lo + 1e-3 && t < hi - 1e-3 {
+                    continue;
+                }
+                let (a, b) = (before.evaluate(&skel, t)[1], stack.evaluate(&skel, t)[1]);
+                assert!((a.translation - b.translation).length() < 1e-3, "edit at {time} moved {t}");
+                assert!(a.rotation.dot(b.rotation).abs() > 0.9999, "edit at {time} turned {t}");
+            }
+        }
+
+        // Other layers keep their keys as they are.
+        stack.active_layer = None;
+        stack.fence_additive_key(1, 1.5, start, end, 1e-3);
+        assert_eq!(stack.base.tracks[0].translations.len(), 2);
     }
 
     #[test]
