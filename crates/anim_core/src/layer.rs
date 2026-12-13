@@ -21,6 +21,57 @@ pub struct AnimLayer {
     pub clip: Clip,
     #[serde(default)]
     pub bone_mask: Vec<usize>,
+    /// Seconds `(start, end)` the layer acts in. Outside them it adds nothing, so edits made
+    /// later to the layers below show through. `None` means the whole timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_range: Option<(f64, f64)>,
+    /// Keys `(time, factor 0..1)` that scale `weight` over time: linear between keys, held
+    /// before the first and after the last. Empty means a constant `weight`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weight_keys: Vec<(f64, f32)>,
+}
+
+impl AnimLayer {
+    /// The layer's blend weight at `time_sec`, with its range and weight keys applied.
+    pub fn weight_at(&self, time_sec: f64) -> f32 {
+        if let Some((a, b)) = self.active_range {
+            if time_sec < a.min(b) - 1e-6 || time_sec > a.max(b) + 1e-6 {
+                return 0.0;
+            }
+        }
+        let base = self.weight.clamp(0.0, 1.0);
+        if self.weight_keys.is_empty() {
+            return base;
+        }
+        base * weight_curve_at(&self.weight_keys, time_sec)
+    }
+
+    /// Adds or replaces the weight key at `time_sec` (keys stay sorted by time).
+    pub fn set_weight_key(&mut self, time_sec: f64, factor: f32) {
+        let factor = factor.clamp(0.0, 1.0);
+        if let Some(k) = self.weight_keys.iter_mut().find(|k| (k.0 - time_sec).abs() < 1e-4) {
+            k.1 = factor;
+            return;
+        }
+        let pos = self.weight_keys.partition_point(|k| k.0 < time_sec);
+        self.weight_keys.insert(pos, (time_sec, factor));
+    }
+}
+
+fn weight_curve_at(keys: &[(f64, f32)], t: f64) -> f32 {
+    let first = keys[0];
+    if t <= first.0 {
+        return first.1.clamp(0.0, 1.0);
+    }
+    for w in keys.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if t <= b.0 {
+            let span = b.0 - a.0;
+            let u = if span > 1e-9 { ((t - a.0) / span) as f32 } else { 1.0 };
+            return (a.1 + (b.1 - a.1) * u).clamp(0.0, 1.0);
+        }
+    }
+    keys[keys.len() - 1].1.clamp(0.0, 1.0)
 }
 
 /// A named point in time on the timeline ("foot down", "hit"), kept sorted by time.
@@ -84,6 +135,8 @@ impl LayerStack {
             weight: 1.0,
             clip: Clip::new_empty("layer", self.base.duration, self.base.fps),
             bone_mask: Vec::new(),
+            active_range: None,
+            weight_keys: Vec::new(),
         };
         self.layers.push(layer);
         let idx = self.layers.len() - 1;
@@ -133,10 +186,13 @@ impl LayerStack {
         let limit = max_layer_exclusive.min(self.layers.len());
 
         for layer in &self.layers[..limit] {
-            if !layer.enabled || layer.weight <= 0.0 {
+            if !layer.enabled {
                 continue;
             }
-            let w = layer.weight.clamp(0.0, 1.0);
+            let w = layer.weight_at(time_sec);
+            if w <= 0.0 {
+                continue;
+            }
             for track in &layer.clip.tracks {
                 let b = track.bone_index;
                 if !layer.bone_mask.is_empty() && !layer.bone_mask.contains(&b) {
@@ -286,7 +342,7 @@ impl LayerStack {
         let mut hidden = [false; 3];
         for layer in self.layers[first..].iter().rev() {
             if !layer.enabled
-                || layer.weight <= 0.0
+                || layer.weight_at(time_sec) <= 0.0
                 || (!layer.bone_mask.is_empty() && !layer.bone_mask.contains(&bone))
             {
                 continue;
@@ -294,7 +350,7 @@ impl LayerStack {
             let Some((t, r, s)) = layer.clip.sample_track_transform(bone, time_sec) else {
                 continue;
             };
-            let w = layer.weight.min(1.0);
+            let w = layer.weight_at(time_sec).min(1.0);
             match layer.mode {
                 LayerMode::Override => {
                     let rest = 1.0 - w;
@@ -597,5 +653,43 @@ mod tests {
         assert!(stack.active_layer.is_none());
         let after_mid = stack.evaluate(&skel, 0.5)[1];
         assert!(before_mid.rotation.dot(after_mid.rotation).abs() > 0.999);
+    }
+
+    #[test]
+    fn layer_range_and_weight_keys_shape_the_blend() {
+        let skel = test_skeleton();
+        let mut base = Clip::new_empty("base", 2.0, 30.0);
+        base.set_bone_key(1, 0.0, Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE), 1e-4);
+        let mut stack = LayerStack::from_base(base);
+        let idx = stack.add_layer("ovr", LayerMode::Override);
+        stack.layers[idx].clip.set_bone_key(
+            1,
+            0.0,
+            Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::from_rotation_z(1.0), Vec3::ONE),
+            1e-4,
+        );
+        stack.layers[idx].active_range = Some((0.5, 1.5));
+        // Outside the range the layer below shows through untouched.
+        assert!(stack.evaluate(&skel, 0.2)[1].rotation.dot(Quat::IDENTITY).abs() > 0.9999);
+        assert!(stack.evaluate(&skel, 1.8)[1].rotation.dot(Quat::IDENTITY).abs() > 0.9999);
+        assert!(stack.evaluate(&skel, 1.0)[1].rotation.dot(Quat::from_rotation_z(1.0)).abs() > 0.9999);
+
+        // Weight keys ramp the layer in: factor 0 at 0.5 s, 1 at 1.5 s, so half way at 1.0 s.
+        stack.layers[idx].set_weight_key(1.5, 1.0);
+        stack.layers[idx].set_weight_key(0.5, 0.0);
+        assert_eq!(stack.layers[idx].weight_keys[0].0, 0.5);
+        assert!((stack.layers[idx].weight_at(1.0) - 0.5).abs() < 1e-5);
+        assert!(stack.evaluate(&skel, 1.0)[1].rotation.dot(Quat::from_rotation_z(0.5)).abs() > 0.9999);
+        assert!(stack.layers[idx].weight_at(0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn layers_from_older_files_load_without_range_or_keys() {
+        let json = r#"{"name":"old","mode":"Override","enabled":true,"weight":0.7,
+            "clip":{"name":"c","duration":1.0,"fps":30.0,"tracks":[]}}"#;
+        let layer: AnimLayer = serde_json::from_str(json).expect("older layer json loads");
+        assert!(layer.active_range.is_none());
+        assert!(layer.weight_keys.is_empty());
+        assert!((layer.weight_at(0.3) - 0.7).abs() < 1e-6);
     }
 }

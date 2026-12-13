@@ -54,7 +54,7 @@ pub use motion_ops::{
 pub use physics::{
     auto_generate_colliders, bake_ballistic_impact_to_layer, bake_partial_ragdoll_to_layer,
     bake_self_collision_to_layer, bake_spring_chains_to_layer, bake_weapon_inertia_to_layer,
-    resolve_self_collision_pose, BallisticConfig, BodyCollider, PhysicsRangeConfig,
+    char_scale, resolve_self_collision_pose, BallisticConfig, BodyCollider, PhysicsRangeConfig,
     PhysicsToolMode, RagdollConfig, SelfCollisionConfig, SpringChainConfig, SpringLiveState,
     WeaponInertiaConfig,
 };

@@ -204,6 +204,8 @@ fn rewrite_stack(
             let l = &mut forced.layers[level - 1];
             l.enabled = true;
             l.weight = 1.0;
+            l.weight_keys.clear();
+            l.active_range = None;
             l.mode == LayerMode::Additive
         };
         let tr_r = level_tracks(stack, level, r);
