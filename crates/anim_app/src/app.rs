@@ -3573,6 +3573,9 @@ impl AnimApp {
         self.pose_clipboard = None;
         self.production_ui.last_mapping.clear();
         self.render_opts.ghost_bone_filter = None;
+        // Both name bones by index, so they mean other bones on a different model.
+        self.physics_ui.self_col_cfg.ignore_pairs.clear();
+        self.physics_preview = None;
     }
 
     fn snap_time_if_enabled(&self, t: f64, alt_bypass: bool) -> f64 {
@@ -4609,6 +4612,12 @@ impl AnimApp {
                     c.bone_index = re(c.bone_index).unwrap_or(c.bone_index);
                 }
                 self.physics_ui.spring_live.reset();
+                // Collision exceptions follow their bones; a pair with the removed bone goes.
+                self.physics_ui.self_col_cfg.ignore_pairs = std::mem::take(&mut self.physics_ui.self_col_cfg.ignore_pairs)
+                    .into_iter()
+                    .filter(|&(a, b)| a != i && b != i)
+                    .filter_map(|(a, b)| Some((re(a)?, re(b)?)))
+                    .collect();
                 let pu = &mut self.production_ui;
                 pu.last_mapping.clear();
                 pu.detected_plants.clear();
@@ -4641,6 +4650,8 @@ impl AnimApp {
         }
         self.bone_edits.push(edit);
         self.bone_remove_confirm = None;
+        // The baked preview copy was made with the old skeleton.
+        self.physics_preview = None;
         self.select_single_bone(select);
         self.sync_working_pose();
     }
