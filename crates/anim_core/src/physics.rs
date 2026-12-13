@@ -2378,11 +2378,17 @@ mod tests {
         assert!(stack.layers[layer_idx].bone_mask.contains(&5));
         assert!(frames >= 20);
 
-        let mid_pose = stack.evaluate(&skel, 0.5);
-        let mid_w = skel.compute_world_matrices(&mid_pose);
-        let hand_p = mid_w[5].transform_point3(Vec3::ZERO);
-        assert!(hand_p.y >= cfg.floor_y - 1e-3);
-        assert!(hand_p.z < -0.05, "arm did not react to -Z impulse: {hand_p:?}");
+        // Right after the hit the arm is thrown along the impulse (-Z). Later it swings on
+        // around the shoulder, as a real pendulum does, so only the first frames are checked.
+        let early_pose = stack.evaluate(&skel, 0.17);
+        let early_hand = skel.compute_world_matrices(&early_pose)[5].transform_point3(Vec3::ZERO);
+        assert!(early_hand.z < -0.05, "arm did not react to -Z impulse: {early_hand:?}");
+        for f in 0..=27 {
+            let t = 0.1 + f as f64 / 30.0;
+            let w = skel.compute_world_matrices(&stack.evaluate(&skel, t));
+            let hand_p = w[5].transform_point3(Vec3::ZERO);
+            assert!(hand_p.y >= cfg.floor_y - 1e-3, "hand below floor at {t}: {hand_p:?}");
+        }
     }
 
     #[test]

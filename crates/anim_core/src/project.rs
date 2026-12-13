@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -5,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use glam::Vec3;
 
 use crate::bone_edit::BoneEdit;
+use crate::ik::JointLimit;
 use crate::io::LoadError;
 use crate::layer::LayerStack;
 use crate::motion_ops::PropSource;
@@ -43,6 +45,9 @@ pub struct AnimProject {
     /// Added/removed bones, replayed on the model file at load. `stacks` already use the edited indices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bone_edits: Vec<BoneEdit>,
+    /// Joint limits the user set by hand, by bone name (replace the name-based guess).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub joint_limits: BTreeMap<String, JointLimit>,
 }
 
 pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError> {
@@ -123,6 +128,7 @@ mod tests {
             stacks: vec![stack],
             pose_library: PoseLibrary::default(),
             colliders: None,
+            joint_limits: BTreeMap::new(),
             prop: None,
             source_project: Some("work.animproj.json".to_string()),
             bone_edits: Vec::new(),
@@ -156,6 +162,7 @@ mod tests {
             active_stack: Some(0),
             stacks: vec![stack],
             pose_library: PoseLibrary::default(),
+            joint_limits: BTreeMap::new(),
             colliders: Some(vec![BodyCollider {
                 bone_index: 2,
                 offset: Vec3::ZERO,

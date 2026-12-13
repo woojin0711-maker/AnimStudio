@@ -461,6 +461,9 @@ pub struct AnimApp {
     last_timeline_rect: Option<egui::Rect>,
     last_timeline_hover_time: Option<f64>,
     last_live_physics_time: f64,
+    /// Live preview of the baked physics modes: (settings key, baked copy of the clip and the
+    /// bones its physics layer drives). `None` inside means that bake failed for that key.
+    physics_preview: Option<(u64, Option<(LayerStack, Vec<usize>)>)>,
 
     /// Hash of the content at the last save/load; `None` means unsaved (e.g. after recovery).
     saved_hash: Option<u64>,
@@ -611,6 +614,7 @@ impl AnimApp {
             last_timeline_rect: None,
             last_timeline_hover_time: None,
             last_live_physics_time: 0.0,
+            physics_preview: None,
             saved_hash: None,
             checked_key: 0,
             deleted_clips: Vec::new(),
@@ -674,6 +678,8 @@ impl AnimApp {
                 self.renderer.upload_prop(&render_state.device, &render_state.queue, None);
                 self.model_path = Some(path.to_path_buf());
                 self.project_path = None;
+                // Hand-set joint limits belonged to the previous model's project.
+                anim_core::set_joint_limit_overrides(Default::default());
                 self.status_msg = format!(
                     "로드 완료: {} (본 {}, 정점 {}, 클립 {})",
                     model.name,
@@ -771,6 +777,7 @@ impl AnimApp {
                         self.bone_hulls = model.compute_bone_local_hulls();
                         self.model = Some(model);
                         self.init_model_helpers();
+                        anim_core::set_joint_limit_overrides(proj.joint_limits);
                         if let Some(dur) = self.current_stack().map(|s| s.duration()) {
                             self.work_start = 0.0;
                             self.work_end = dur;
@@ -846,6 +853,7 @@ impl AnimApp {
             prop: self.saved_prop(),
             source_project: None,
             bone_edits: self.bone_edits.clone(),
+            joint_limits: anim_core::joint_limit_overrides(),
         })
     }
 
@@ -966,6 +974,7 @@ impl AnimApp {
             self.saved_prop(),
             &self.bone_edits,
             self.rig_ui.rev,
+            anim_core::joint_limit_overrides(),
         ))
     }
 
@@ -980,6 +989,7 @@ impl AnimApp {
             self.saved_prop(),
             &self.bone_edits,
             self.rig_ui.rev,
+            anim_core::joint_limit_overrides(),
         ))
     }
 
@@ -2164,6 +2174,14 @@ impl AnimApp {
     }
 
     fn apply_live_physics_preview(&mut self, dt: f32) {
+        let mode = self.physics_ui.mode;
+        if matches!(
+            mode,
+            PhysicsToolMode::BallisticImpact | PhysicsToolMode::Ragdoll | PhysicsToolMode::WeaponInertia
+        ) {
+            self.apply_baked_physics_preview(mode);
+            return;
+        }
         let Some(model) = &self.model else {
             return;
         };
@@ -2194,6 +2212,93 @@ impl AnimApp {
                 self.working_pose = next;
             }
             _ => {}
+        }
+    }
+
+    /// Changes whenever anything that the baked preview of `mode` depends on changes.
+    fn baked_preview_key(&self, mode: PhysicsToolMode) -> Option<u64> {
+        let stack_idx = self.active_stack.filter(|&i| i < self.stacks.len())?;
+        let sel = self.effective_selected_bones();
+        let hit = self.render_opts.selected_bone.or_else(|| sel.first().copied());
+        let cfg = match mode {
+            PhysicsToolMode::BallisticImpact => serde_json::to_value(&self.physics_ui.ballistic_cfg),
+            PhysicsToolMode::Ragdoll => serde_json::to_value(&self.physics_ui.ragdoll_cfg),
+            PhysicsToolMode::WeaponInertia => serde_json::to_value(&self.physics_ui.weapon_cfg),
+            _ => return None,
+        }
+        .ok()?;
+        Some(json_hash(&(
+            self.history.revision(),
+            stack_idx,
+            mode,
+            cfg,
+            sel,
+            hit,
+            &self.physics_ui.range,
+            &self.physics_ui.colliders,
+            self.kinematics.apply_limits,
+            anim_core::joint_limit_overrides(),
+        )))
+    }
+
+    /// Ragdoll, ballistic and weapon inertia are simulated over the whole range at once, so
+    /// their live preview bakes into a copy of the clip (only when a setting changes) and
+    /// shows that copy at the current time. Nothing is written to the real clip.
+    fn apply_baked_physics_preview(&mut self, mode: PhysicsToolMode) {
+        let Some(key) = self.baked_preview_key(mode) else {
+            return;
+        };
+        let fresh = matches!(&self.physics_preview, Some((k, _)) if *k == key);
+        if !fresh {
+            let baked = (|| {
+                let model = self.model.as_ref()?;
+                let stack_idx = self.active_stack.filter(|&i| i < self.stacks.len())?;
+                let skel = &model.skeleton;
+                let mut st = self.stacks[stack_idx].clone();
+                let sel = self.effective_selected_bones();
+                let hit = self.render_opts.selected_bone.or_else(|| sel.first().copied());
+                let range = &self.physics_ui.range;
+                let res = match mode {
+                    PhysicsToolMode::BallisticImpact => bake_ballistic_impact_to_layer(
+                        skel,
+                        &mut st,
+                        &self.physics_ui.ballistic_cfg,
+                        range.start_time,
+                        range.end_time,
+                        range.blend_sec,
+                        self.kinematics.apply_limits,
+                    ),
+                    PhysicsToolMode::Ragdoll => bake_partial_ragdoll_to_layer(
+                        skel,
+                        &mut st,
+                        &sel,
+                        hit,
+                        &self.physics_ui.ragdoll_cfg,
+                        &self.physics_ui.colliders,
+                        range,
+                    ),
+                    PhysicsToolMode::WeaponInertia => bake_weapon_inertia_to_layer(
+                        skel,
+                        &mut st,
+                        &sel,
+                        &self.physics_ui.weapon_cfg,
+                        range,
+                    ),
+                    _ => return None,
+                };
+                let (li, _) = res.ok()?;
+                let mask = st.layers[li].bone_mask.clone();
+                Some((st, mask))
+            })();
+            self.physics_preview = Some((key, baked));
+        }
+        if let (Some((_, Some((st, mask)))), Some(model)) = (&self.physics_preview, &self.model) {
+            let pose = st.evaluate(&model.skeleton, self.play_time);
+            for &b in mask {
+                if let (Some(dst), Some(src)) = (self.working_pose.get_mut(b), pose.get(b)) {
+                    *dst = *src;
+                }
+            }
         }
     }
 
@@ -5203,7 +5308,90 @@ impl AnimApp {
         } else {
             ui.label("본을 클릭하면 T/R/S를 편집할 수 있습니다.");
         }
+        if let Some(bi) = inspect_bone {
+            self.draw_joint_limit_editor(ui, bi);
+        }
         bone_edit
+    }
+
+    /// Lets the user replace the name-based joint limit of one bone (used by IK and ragdoll).
+    fn draw_joint_limit_editor(&mut self, ui: &mut egui::Ui, bi: usize) {
+        let Some(name) = self
+            .model
+            .as_ref()
+            .and_then(|m| m.skeleton.bones.get(bi))
+            .map(|b| b.name.clone())
+        else {
+            return;
+        };
+        let custom = anim_core::joint_limit_overrides().get(&name).copied();
+        let guess = anim_core::infer_joint_limit(&name);
+        let free = anim_core::JointLimit {
+            min_deg: glam::Vec3::splat(-180.0),
+            max_deg: glam::Vec3::splat(180.0),
+        };
+        egui::CollapsingHeader::new("Joint Limit (관절 각도 제한)")
+            .id_salt("joint_limit_editor")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.small(match (custom, guess) {
+                    (Some(_), _) => "직접 설정한 값 사용 중 (IK·래그돌·자가충돌에 적용)",
+                    (None, Some(_)) => "본 이름으로 추정한 기본값 사용 중",
+                    (None, None) => "제한 없음 (본 이름으로 추정되지 않는 본)",
+                });
+                let mut lim = custom.or(guess).unwrap_or(free);
+                let mut changed = false;
+                egui::Grid::new(("joint_limit_grid", bi)).num_columns(3).show(ui, |ui| {
+                    ui.label("");
+                    ui.label("최소°");
+                    ui.label("최대°");
+                    ui.end_row();
+                    for (axis, label) in [(0usize, "X"), (1, "Y"), (2, "Z")] {
+                        ui.label(label);
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut lim.min_deg[axis])
+                                    .speed(1.0)
+                                    .range(-180.0..=180.0),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut lim.max_deg[axis])
+                                    .speed(1.0)
+                                    .range(-180.0..=180.0),
+                            )
+                            .changed();
+                        ui.end_row();
+                    }
+                });
+                if changed {
+                    for a in 0..3 {
+                        if lim.min_deg[a] > lim.max_deg[a] {
+                            lim.max_deg[a] = lim.min_deg[a];
+                        }
+                    }
+                    anim_core::set_joint_limit_override(&name, Some(lim));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if custom.is_some()
+                        && ui
+                            .small_button("기본값으로")
+                            .on_hover_text("직접 설정한 값을 지우고 본 이름으로 추정한 값으로 되돌립니다.")
+                            .clicked()
+                    {
+                        anim_core::set_joint_limit_override(&name, None);
+                    }
+                    if ui
+                        .small_button("제한 없음")
+                        .on_hover_text("이 본은 각도 제한 없이 움직이게 합니다.")
+                        .clicked()
+                    {
+                        anim_core::set_joint_limit_override(&name, Some(free));
+                    }
+                });
+                ui.small("각도는 기본(Rest) 포즈 기준 오일러 XYZ입니다. 프로젝트 파일에 함께 저장됩니다.");
+            });
     }
 
     fn draw_layers_panel(&mut self, ui: &mut egui::Ui) {
@@ -5425,6 +5613,65 @@ impl AnimApp {
                                                 let before = self.stacks[idx].clone();
                                                 self.history.record("Clear Layer Bone Mask", before);
                                                 self.stacks[idx].layers[li].bone_mask.clear();
+                                                layer_changed = true;
+                                            }
+                                        });
+
+                                        // Time range the layer acts in, and weight keys over time.
+                                        ui.horizontal_wrapped(|ui| {
+                                            let range = self.stacks[idx].layers[li].active_range;
+                                            let range_txt = match range {
+                                                Some((a, b)) => format!("구간: {a:.2}~{b:.2}s"),
+                                                None => "구간: 전체".to_string(),
+                                            };
+                                            ui.small(range_txt).on_hover_text(
+                                                "이 구간 밖에서는 레이어가 꺼져 아래 레이어 애니메이션이 그대로 보입니다.",
+                                            );
+                                            if ui
+                                                .small_button("In/Out")
+                                                .on_hover_text("레이어 적용 구간을 현재 In/Out 범위로 정합니다.")
+                                                .clicked()
+                                            {
+                                                let before = self.stacks[idx].clone();
+                                                self.history.record("Set Layer Range", before);
+                                                let (a, b) = (self.work_start.min(self.work_end), self.work_start.max(self.work_end));
+                                                self.stacks[idx].layers[li].active_range = Some((a, b));
+                                                layer_changed = true;
+                                            }
+                                            if range.is_some()
+                                                && ui
+                                                    .small_button("전체")
+                                                    .on_hover_text("구간 제한을 풀어 타임라인 전체에 적용합니다.")
+                                                    .clicked()
+                                            {
+                                                let before = self.stacks[idx].clone();
+                                                self.history.record("Clear Layer Range", before);
+                                                self.stacks[idx].layers[li].active_range = None;
+                                                layer_changed = true;
+                                            }
+                                            let key_count = self.stacks[idx].layers[li].weight_keys.len();
+                                            ui.small(format!("W키 {key_count}"));
+                                            for (label, factor, tip) in [
+                                                ("0", 0.0_f32, "현재 시간에 가중치 0 키를 넣습니다 (페이드 시작·끝점)."),
+                                                ("1", 1.0_f32, "현재 시간에 가중치 1 키를 넣습니다 (W 슬라이더 값 그대로)."),
+                                            ] {
+                                                if ui.small_button(format!("W{label}")).on_hover_text(tip).clicked() {
+                                                    let before = self.stacks[idx].clone();
+                                                    self.history.record("Set Layer Weight Key", before);
+                                                    let t = self.play_time;
+                                                    self.stacks[idx].layers[li].set_weight_key(t, factor);
+                                                    layer_changed = true;
+                                                }
+                                            }
+                                            if key_count > 0
+                                                && ui
+                                                    .small_button("W키 삭제")
+                                                    .on_hover_text("가중치 키를 모두 지워 고정 가중치로 되돌립니다.")
+                                                    .clicked()
+                                            {
+                                                let before = self.stacks[idx].clone();
+                                                self.history.record("Clear Layer Weight Keys", before);
+                                                self.stacks[idx].layers[li].weight_keys.clear();
                                                 layer_changed = true;
                                             }
                                         });

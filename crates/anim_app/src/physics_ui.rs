@@ -65,7 +65,7 @@ pub fn draw_physics_panel(
         if ui
             .checkbox(&mut state.live_preview, "Live Preview")
             .on_hover_text(
-                "재생/스크럽 중 원본 클립을 수정하지 않고 실시간 물리 프리뷰를 포즈에 반영합니다.",
+                "재생/스크럽 중 원본 클립을 수정하지 않고 실시간 물리 프리뷰를 포즈에 반영합니다. 래그돌·착지·무기 관성은 설정이 바뀔 때마다 클립 복사본에 미리 베이크해 보여줍니다.",
             )
             .changed()
         {
@@ -194,6 +194,16 @@ pub fn draw_physics_panel(
             )
             .on_hover_text("수직 중력 가속도 (기본 -9.81 m/s²)");
             ui.add(
+                egui::Slider::new(&mut state.spring_cfg.gravity_scale, 0.0..=3.0)
+                    .text("Gravity Scale"),
+            )
+            .on_hover_text("중력 배율. 본 길이와 상관없이 같은 각도로 처지도록 계산합니다 (1.0 = 기본).");
+            ui.add(
+                egui::Slider::new(&mut state.spring_cfg.tip_stiffness_scale, 0.1..=2.0)
+                    .text("Tip Stiffness"),
+            )
+            .on_hover_text("체인 끝 본의 강성 배율 (뿌리 대비). 1보다 작으면 끝이 더 낭창하게 흔들립니다.");
+            ui.add(
                 egui::Slider::new(&mut state.spring_cfg.wind_strength, 0.0..=25.0).text("Wind"),
             )
             .on_hover_text("바람 세기");
@@ -228,6 +238,8 @@ pub fn draw_physics_panel(
                         .suffix("회"),
                 )
                 .on_hover_text("루프 클립에서 첫 프레임 튐을 없애기 위한 사전 시뮬레이션 횟수");
+                ui.checkbox(&mut state.spring_cfg.seamless_loop, "Seamless Loop")
+                    .on_hover_text("클립 전체를 베이크할 때, 원본이 루프 동작이면 마지막 프레임을 첫 프레임에 맞춰 이음매를 없앱니다.");
             });
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut state.spring_cfg.use_colliders, "Use Colliders")
@@ -344,6 +356,36 @@ pub fn draw_physics_panel(
                 egui::Slider::new(&mut state.self_col_cfg.iterations, 1..=12).text("Iterations"),
             )
             .on_hover_text("프레임당 충돌 해소 반복 횟수");
+            ui.checkbox(&mut state.self_col_cfg.apply_joint_limits, "Joint Limits")
+                .on_hover_text("밀어낼 때 관절 각도 제한을 지킵니다 (무릎·팔꿈치가 반대로 꺾이지 않게).");
+            ui.horizontal_wrapped(|ui| {
+                let pair = (selected_bones.len() == 2).then(|| (selected_bones[0], selected_bones[1]));
+                if ui
+                    .add_enabled(pair.is_some(), egui::Button::new("선택한 두 본 충돌 제외"))
+                    .on_hover_text("선택한 두 본(본과 콜라이더 본)이 서로 밀어내지 않게 합니다.")
+                    .on_disabled_hover_text("본을 정확히 두 개 선택하세요.")
+                    .clicked()
+                {
+                    if let Some((a, b)) = pair {
+                        if !state.self_col_cfg.ignores(a, b) {
+                            state.self_col_cfg.ignore_pairs.push((a, b));
+                        }
+                    }
+                }
+            });
+            let name_of = |i: usize| bone_names.get(i).cloned().unwrap_or_else(|| format!("#{i}"));
+            let mut remove: Option<usize> = None;
+            for (pi, &(a, b)) in state.self_col_cfg.ignore_pairs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.small(format!("제외: {} ↔ {}", name_of(a), name_of(b)));
+                    if ui.small_button("×").on_hover_text("제외 해제").clicked() {
+                        remove = Some(pi);
+                    }
+                });
+            }
+            if let Some(pi) = remove {
+                state.self_col_cfg.ignore_pairs.remove(pi);
+            }
         }
         PhysicsToolMode::WeaponInertia => {
             ui.small(format!(
