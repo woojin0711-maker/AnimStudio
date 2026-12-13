@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::clip::slerp_shortest;
 use crate::ik::{
-    auto_detect_two_bone_chain, clamp_local_rotation, infer_joint_limit, solve_two_bone_ik,
+    apply_world_rotation_delta, auto_detect_two_bone_chain, clamp_local_rotation,
+    detect_humanoid_chains, joint_limit_for, solve_two_bone_ik,
 };
 use crate::layer::{LayerMode, LayerStack};
 use crate::pose_tools::{
@@ -61,6 +62,25 @@ pub struct SpringChainConfig {
     pub loop_warmup_passes: u32,
     pub use_colliders: bool,
     pub floor_y: Option<f32>,
+    /// Multiplies gravity. Gravity is applied per metre of bone, so at 1.0 a chain droops by
+    /// about the same angle whether its bones are 5 cm or 50 cm long.
+    #[serde(default = "default_one")]
+    pub gravity_scale: f32,
+    /// Stiffness at the chain's last bone relative to its first (1.0 = even). Below 1.0 the
+    /// tip swings more freely than the root, as hair and tails do.
+    #[serde(default = "default_one")]
+    pub tip_stiffness_scale: f32,
+    /// When baking the whole clip of a looping animation, make the last frame match the first.
+    #[serde(default = "default_true")]
+    pub seamless_loop: bool,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for SpringChainConfig {
@@ -75,8 +95,99 @@ impl Default for SpringChainConfig {
             loop_warmup_passes: 1,
             use_colliders: true,
             floor_y: Some(0.0),
+            gravity_scale: 1.0,
+            tip_stiffness_scale: 1.0,
+            seamless_loop: true,
         }
     }
+}
+
+/// Bone length at which gravity and wind act at full strength in the spring solver.
+const SPRING_REFERENCE_LENGTH_M: f32 = 1.0;
+
+/// Default radius of a bone with no collider of its own in self-collision, for a 1.7 m body.
+const SELF_COLLISION_DEFAULT_OWN_RADIUS_M: f32 = 0.025;
+/// How far particles are kept outside colliders, for a 1.7 m body.
+const COLLIDER_PUSH_MARGIN_M: f32 = 0.015;
+/// Ankle-to-head joint span of the 1.7 m body the fixed distances in this file were tuned for.
+const REFERENCE_JOINT_SPAN_M: f32 = 1.55;
+
+/// Size of the character relative to a 1.7 m adult, from the rest pose (ankle joint to the
+/// highest joint). The fixed distances used by the solvers (margins, default radii, virtual tip
+/// lengths) are multiplied by it, so a 30 cm doll or a 5 m giant behaves like a person of
+/// normal size. Rigs without two legs (props, tails, partial rigs) keep 1.0.
+pub fn char_scale(skeleton: &Skeleton) -> f32 {
+    let world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    body_scale_from_rest(skeleton, &world)
+}
+
+fn body_scale_from_rest(skeleton: &Skeleton, world: &[Mat4]) -> f32 {
+    let chains = detect_humanoid_chains(skeleton);
+    let (Some(l), Some(r)) = (chains.left_leg, chains.right_leg) else {
+        return 1.0;
+    };
+    let y_of = |b: usize| world.get(b).map(|m| m.transform_point3(Vec3::ZERO).y);
+    let (Some(fl), Some(fr)) = (y_of(l.end), y_of(r.end)) else {
+        return 1.0;
+    };
+    let foot = fl.min(fr);
+    let top = world
+        .iter()
+        .map(|m| m.transform_point3(Vec3::ZERO).y)
+        .filter(|y| y.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    let span = top - foot;
+    if !span.is_finite() || span < 1e-3 {
+        return 1.0;
+    }
+    (span / REFERENCE_JOINT_SPAN_M).clamp(0.05, 20.0)
+}
+
+/// Character size, and per bone the factor that turns a distance tuned in metres for a
+/// 1.7 m body into that bone's own local units (which differ when an armature is scaled).
+struct ScaleInfo {
+    body: f32,
+    units: Vec<f32>,
+}
+
+impl ScaleInfo {
+    fn of(skeleton: &Skeleton) -> Self {
+        let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+        let body = body_scale_from_rest(skeleton, &rest_world);
+        let units = rest_world
+            .iter()
+            .map(|m| {
+                let s = m.x_axis.truncate().length();
+                if s.is_finite() && s > 1e-6 {
+                    body / s
+                } else {
+                    body
+                }
+            })
+            .collect();
+        Self { body, units }
+    }
+
+    fn local(&self, bone: usize) -> f32 {
+        self.units.get(bone).copied().unwrap_or(self.body)
+    }
+}
+
+fn active_ancestor_count(skeleton: &Skeleton, bone: usize, active: &BTreeSet<usize>) -> usize {
+    let mut count = 0;
+    let mut cur = skeleton.bones.get(bone).and_then(|b| b.parent);
+    let mut guard = 0;
+    while let Some(p) = cur {
+        if active.contains(&p) {
+            count += 1;
+        }
+        cur = skeleton.bones.get(p).and_then(|b| b.parent);
+        guard += 1;
+        if guard > skeleton.bones.len() {
+            break;
+        }
+    }
+    count
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,9 +246,17 @@ impl SpringLiveState {
             0.0
         };
 
-        let stiffness = cfg.stiffness.max(0.0);
-        let damp_rate = 2.0 * cfg.damping.max(0.0) * stiffness.max(0.25).sqrt();
+        let scale = ScaleInfo::of(skeleton);
+        let base_stiffness = cfg.stiffness.max(0.0);
+        let tip_scale = cfg.tip_stiffness_scale.max(0.0);
+        let gravity_y = cfg.gravity_y * cfg.gravity_scale;
         let wind_dir = cfg.wind_dir.normalize_or(Vec3::X);
+        // Depth of each bone inside the selected chain(s), for the root-to-tip stiffness ramp.
+        let depths: BTreeMap<usize, usize> = active_bones
+            .iter()
+            .map(|&b| (b, active_ancestor_count(skeleton, b, &active_set)))
+            .collect();
+        let max_depth = depths.values().copied().max().unwrap_or(0);
 
         // Process in topological order (parent < child) so parent spring rotations propagate cleanly.
         for &b in &active_bones {
@@ -153,7 +272,7 @@ impl SpringLiveState {
                 let len = vec.length();
                 (vec, cur_c, len)
             } else {
-                let tip_local = virtual_leaf_tip_local(skeleton, b);
+                let tip_local = virtual_leaf_tip_local(skeleton, b, scale.local(b));
                 let anim_p = anim_world[b].transform_point3(Vec3::ZERO);
                 let anim_c = anim_world[b].transform_point3(tip_local);
                 let cur_c = cur_world[b].transform_point3(tip_local);
@@ -165,6 +284,17 @@ impl SpringLiveState {
             if bone_len < 1e-5 {
                 continue;
             }
+
+            let ramp = if max_depth > 0 {
+                depths.get(&b).copied().unwrap_or(0) as f32 / max_depth as f32
+            } else {
+                0.0
+            };
+            let stiffness = base_stiffness * (1.0 + (tip_scale - 1.0) * ramp);
+            let damp_rate = 2.0 * cfg.damping.max(0.0) * stiffness.max(0.25).sqrt();
+            // Spring pull grows with how far the tip is off (metres), so gravity and wind are
+            // scaled by the bone length too: the droop angle then no longer depends on length.
+            let len_scale = bone_len / SPRING_REFERENCE_LENGTH_M;
 
             let goal_pos = pivot + anim_tip_vec;
             let particle = self.particles.entry(b).or_insert(SpringParticle {
@@ -182,7 +312,7 @@ impl SpringLiveState {
                 for s in 0..substeps {
                     let t_sub = time_sec + (s as f64) * (sub_dt as f64);
                     let a_spring = (goal_pos - pos) * stiffness;
-                    let a_grav = Vec3::new(0.0, cfg.gravity_y, 0.0);
+                    let a_grav = Vec3::new(0.0, gravity_y * len_scale, 0.0);
                     let a_wind = if cfg.wind_strength.abs() > 1e-5 {
                         let phase = (t_sub as f32) * 3.7
                             + (b as f32) * 1.31
@@ -193,7 +323,8 @@ impl SpringLiveState {
                             (phase * 0.79 + 1.1).cos() * 0.4,
                             (phase * 1.47 + 2.3).sin(),
                         );
-                        (wind_dir + turb * cfg.wind_turbulence.max(0.0)) * cfg.wind_strength
+                        (wind_dir + turb * cfg.wind_turbulence.max(0.0))
+                            * (cfg.wind_strength * len_scale)
                     } else {
                         Vec3::ZERO
                     };
@@ -216,7 +347,7 @@ impl SpringLiveState {
                         push_point_out_of_colliders(
                             &mut pos,
                             Some(&mut vel),
-                            0.015,
+                            COLLIDER_PUSH_MARGIN_M * scale.body,
                             check_bone,
                             skeleton,
                             &cur_world,
@@ -300,6 +431,21 @@ pub struct SelfCollisionConfig {
     pub margin: f32,
     pub strength: f32,
     pub iterations: usize,
+    /// Keep the push-out inside the joint limits (knees and elbows don't bend backward).
+    #[serde(default = "default_true")]
+    pub apply_joint_limits: bool,
+    /// `(bone, collider bone)` pairs that never push each other, set by the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_pairs: Vec<(usize, usize)>,
+}
+
+impl SelfCollisionConfig {
+    /// True when the user told the solver to let `bone` and the collider on `col_bone` overlap.
+    pub fn ignores(&self, bone: usize, col_bone: usize) -> bool {
+        self.ignore_pairs
+            .iter()
+            .any(|&(a, b)| (a == bone && b == col_bone) || (a == col_bone && b == bone))
+    }
 }
 
 impl Default for SelfCollisionConfig {
@@ -308,6 +454,8 @@ impl Default for SelfCollisionConfig {
             margin: 0.02,
             strength: 0.85,
             iterations: 4,
+            apply_joint_limits: true,
+            ignore_pairs: Vec::new(),
         }
     }
 }
@@ -340,8 +488,11 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
     if n == 0 {
         return colliders;
     }
+    let scale = ScaleInfo::of(skeleton);
 
     for (i, bone) in skeleton.bones.iter().enumerate() {
+        // Size limits below are in metres for a 1.7 m body; `k` converts them to this bone's units.
+        let k = scale.local(i);
         let name_l = bone.name.to_ascii_lowercase();
         if name_l.contains("twist")
             || name_l.contains("ik")
@@ -390,7 +541,7 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
             // Choose primary axis along child bone or longest AABB axis.
             let (offset, end_offset) = if let Some(&c) = direct_children.first() {
                 let c_off = skeleton.bones[c].rest_local.translation;
-                if c_off.length() > 0.03 {
+                if c_off.length() > 0.03 * k {
                     (c_off * 0.15, c_off * 0.85)
                 } else {
                     capsule_endpoints_from_aabb(center, extent)
@@ -406,7 +557,7 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
                     max_dist_sq = max_dist_sq.max((p - q).length_squared());
                 }
             }
-            let radius = (max_dist_sq.sqrt() * 0.85).clamp(0.025, 0.35);
+            let radius = (max_dist_sq.sqrt() * 0.85).clamp(0.025 * k, 0.35 * k);
             colliders.push(BodyCollider {
                 bone_index: i,
                 offset,
@@ -418,12 +569,13 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
         }
 
         // Fallback without mesh hull: infer from bone name and child offset.
-        let named_radius = infer_collider_radius(&name_l);
+        let named_radius = infer_collider_radius(&name_l).map(|r| r * k);
         if let Some(&c) = direct_children.first() {
             let c_off = skeleton.bones[c].rest_local.translation;
             let seg_len = c_off.length();
-            if seg_len > 0.03 {
-                let radius = named_radius.unwrap_or_else(|| (seg_len * 0.22).clamp(0.03, 0.15));
+            if seg_len > 0.03 * k {
+                let radius =
+                    named_radius.unwrap_or_else(|| (seg_len * 0.22).clamp(0.03 * k, 0.15 * k));
                 colliders.push(BodyCollider {
                     bone_index: i,
                     offset: c_off * 0.15,
@@ -503,20 +655,46 @@ pub fn resolve_self_collision_pose(
     let margin = cfg.margin.max(0.0);
     let iters = cfg.iterations.max(1);
 
+    let default_own_radius = SELF_COLLISION_DEFAULT_OWN_RADIUS_M * char_scale(skeleton);
+    let own_radius_of = |b: usize| {
+        enabled_colliders
+            .iter()
+            .find(|c| c.bone_index == b)
+            .map(|c| c.radius * 0.5)
+            .unwrap_or(default_own_radius)
+    };
+    // Pairs that already overlap in the rest pose are part of how the body is built
+    // (upper arm against the chest collider, thigh against the hips), not collisions.
+    // Pushing them apart twisted limbs on every frame.
+    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let mut rest_overlap: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &b in &targets {
+        let p_b = rest_world[b].transform_point3(Vec3::ZERO);
+        let own = own_radius_of(b);
+        for (ci, col) in enabled_colliders.iter().enumerate() {
+            let wm = rest_world[col.bone_index];
+            let a = wm.transform_point3(col.offset);
+            let c = wm.transform_point3(col.end_offset);
+            let dist = (p_b - closest_point_on_segment(p_b, a, c)).length();
+            if dist < col.radius + own + margin {
+                rest_overlap.insert((b, ci));
+            }
+        }
+    }
+
     for _ in 0..iters {
         let mut any_moved = false;
         for &b in &targets {
             let world = skeleton.compute_world_matrices(&out);
             let p_b = world[b].transform_point3(Vec3::ZERO);
-            let own_radius = enabled_colliders
-                .iter()
-                .find(|c| c.bone_index == b)
-                .map(|c| c.radius * 0.5)
-                .unwrap_or(0.025);
+            let own_radius = own_radius_of(b);
 
             let mut push_accum = Vec3::ZERO;
-            for col in &enabled_colliders {
-                if is_collider_self_or_adjacent(skeleton, b, col.bone_index) {
+            for (ci, col) in enabled_colliders.iter().enumerate() {
+                if is_collider_self_or_adjacent(skeleton, b, col.bone_index)
+                    || rest_overlap.contains(&(b, ci))
+                    || cfg.ignores(b, col.bone_index)
+                {
                     continue;
                 }
                 let wm = world[col.bone_index];
@@ -552,7 +730,7 @@ pub fn resolve_self_collision_pose(
                     end_b,
                     target_world,
                     None,
-                    true,
+                    cfg.apply_joint_limits,
                 );
             } else if let Some(parent_idx) = skeleton.bones[b].parent {
                 let p_parent = world[parent_idx].transform_point3(Vec3::ZERO);
@@ -640,6 +818,10 @@ pub fn bake_spring_chains_to_layer(
         sim_results.push(stepped);
     }
 
+    if cfg.seamless_loop && !range.use_subrange && source_loops(&sim_base_poses) {
+        close_spring_loop(&mut sim_results, &sim_times, &active_bones, SEAMLESS_LOOP_BLEND_SEC);
+    }
+
     write_override_physics_layer(
         skeleton,
         stack,
@@ -654,6 +836,54 @@ pub fn bake_spring_chains_to_layer(
         range.blend_sec,
         range.use_subrange,
     )
+}
+
+/// Seconds at the end of a looping clip over which the spring result is eased into its first frame.
+const SEAMLESS_LOOP_BLEND_SEC: f64 = 0.25;
+
+/// True when the source animation ends in the pose it starts in (a loop).
+fn source_loops(base_poses: &[Vec<Transform>]) -> bool {
+    let (Some(first), Some(last)) = (base_poses.first(), base_poses.last()) else {
+        return false;
+    };
+    if base_poses.len() < 3 || first.len() != last.len() {
+        return false;
+    }
+    first.iter().zip(last.iter()).all(|(a, b)| {
+        a.rotation.dot(b.rotation).abs() > 0.9995 && (a.translation - b.translation).length() < 2e-3
+    })
+}
+
+/// Eases the last `blend_sec` of a baked spring result toward its first frame, so the clip
+/// plays back as a loop with no jump where it wraps.
+fn close_spring_loop(results: &mut [Vec<Transform>], times: &[f64], bones: &[usize], blend_sec: f64) {
+    let n = results.len().min(times.len());
+    if n < 3 {
+        return;
+    }
+    let t_end = times[n - 1];
+    let span = (t_end - times[0]).max(1e-6);
+    let window = blend_sec.min(span * 0.5).max(1e-6);
+    let first = results[0].clone();
+    let last = results[n - 1].clone();
+    for i in 0..n {
+        let u = ((times[i] - (t_end - window)) / window) as f32;
+        if u <= 0.0 {
+            continue;
+        }
+        let s = smoothstep(u);
+        for &b in bones {
+            let (Some(f), Some(l)) = (first.get(b), last.get(b)) else {
+                continue;
+            };
+            let Some(cur) = results[i].get_mut(b) else {
+                continue;
+            };
+            let fix = (f.rotation * l.rotation.inverse()).normalize();
+            let fix = if fix.w < 0.0 { -fix } else { fix };
+            cur.rotation = (slerp_shortest(Quat::IDENTITY, fix, s) * cur.rotation).normalize();
+        }
+    }
 }
 
 pub fn bake_ballistic_impact_to_layer(
@@ -728,6 +958,15 @@ pub fn bake_ballistic_impact_to_layer(
         }
     }
 
+    // Hips, to find which way the character faces on each frame (the lean axis is its left).
+    let hips = {
+        let chains = detect_humanoid_chains(skeleton);
+        match (chains.left_leg, chains.right_leg) {
+            (Some(l), Some(r)) => Some((l.upper, r.upper)),
+            _ => None,
+        }
+    };
+
     let mut affected_set = BTreeSet::new();
     affected_set.insert(pelvis);
     for &sb in &spine_bones {
@@ -765,9 +1004,28 @@ pub fn bake_ballistic_impact_to_layer(
             if !spine_bones.is_empty() && cfg.spine_pitch_deg.abs() > 1e-4 {
                 let per_bone_rad =
                     (cfg.spine_pitch_deg * env).to_radians() / spine_bones.len() as f32;
-                let pitch_q = Quat::from_rotation_x(per_bone_rad);
-                for &sb in &spine_bones {
-                    pose[sb].rotation = (pose[sb].rotation * pitch_q).normalize();
+                let world_now = skeleton.compute_world_matrices(&pose);
+                let left_axis = hips.and_then(|(l, r)| {
+                    let mut side = world_now[l].transform_point3(Vec3::ZERO)
+                        - world_now[r].transform_point3(Vec3::ZERO);
+                    side.y = 0.0;
+                    (side.length_squared() > 1e-6).then(|| side.normalize())
+                });
+                match left_axis {
+                    // Turning about the character's left axis tips the chest toward its front,
+                    // whatever the bones' local axes are.
+                    Some(axis) => {
+                        let dq = Quat::from_axis_angle(axis, per_bone_rad);
+                        for &sb in &spine_bones {
+                            apply_world_rotation_delta(skeleton, &mut pose, sb, dq, false);
+                        }
+                    }
+                    None => {
+                        let pitch_q = Quat::from_rotation_x(per_bone_rad);
+                        for &sb in &spine_bones {
+                            pose[sb].rotation = (pose[sb].rotation * pitch_q).normalize();
+                        }
+                    }
                 }
             }
 
@@ -857,6 +1115,7 @@ pub fn bake_partial_ragdoll_to_layer(
         .map(|&t| stack.evaluate(skeleton, t))
         .collect();
 
+    let scale = ScaleInfo::of(skeleton);
     let world0 = skeleton.compute_world_matrices(&sim_base_poses[0]);
     let world1 = if sim_base_poses.len() > 1 {
         skeleton.compute_world_matrices(&sim_base_poses[1])
@@ -896,7 +1155,7 @@ pub fn bake_partial_ragdoll_to_layer(
         }
 
         if find_primary_child(skeleton, b, &affected_set).is_none() {
-            let tip_local = virtual_leaf_tip_local(skeleton, b);
+            let tip_local = virtual_leaf_tip_local(skeleton, b, scale.local(b));
             let tp0 = world0[b].transform_point3(tip_local);
             let tp1 = world1[b].transform_point3(tip_local);
             let tv0 = if dt > 1e-5 {
@@ -904,7 +1163,7 @@ pub fn bake_partial_ragdoll_to_layer(
             } else {
                 Vec3::ZERO
             };
-            let tlen = (tp0 - p0).length().max(0.05);
+            let tlen = (tp0 - p0).length().max(0.05 * scale.body);
             leaf_tips.insert(b, (tp0, tv0, tlen));
         }
     }
@@ -988,7 +1247,7 @@ pub fn bake_partial_ragdoll_to_layer(
                         push_point_out_of_colliders(
                             p,
                             Some(v),
-                            0.015,
+                            COLLIDER_PUSH_MARGIN_M * scale.body,
                             b,
                             skeleton,
                             &anim_world,
@@ -999,7 +1258,7 @@ pub fn bake_partial_ragdoll_to_layer(
 
                 // Integrate leaf tip particles.
                 for (&b, (tp, tv, _)) in &mut leaf_tips {
-                    let tip_local = virtual_leaf_tip_local(skeleton, b);
+                    let tip_local = virtual_leaf_tip_local(skeleton, b, scale.local(b));
                     let anim_tp = anim_world[b].transform_point3(tip_local);
                     let a_grav = Vec3::new(0.0, cfg.gravity_y, 0.0);
                     let a_follow = (anim_tp - *tp) * follow_k;
@@ -1015,6 +1274,12 @@ pub fn bake_partial_ragdoll_to_layer(
                         tv.z *= 0.85;
                     }
                 }
+
+                // Where integration put the particles, so the constraint corrections below can
+                // also change their velocity (otherwise the solver fights itself every substep).
+                let pre_pos = pos.clone();
+                let pre_tips: BTreeMap<usize, Vec3> =
+                    leaf_tips.iter().map(|(&b, &(tp, _, _))| (b, tp)).collect();
 
                 // Distance constraints (XPBD-style iterative projection).
                 for _ in 0..4 {
@@ -1051,6 +1316,31 @@ pub fn bake_partial_ragdoll_to_layer(
                         }
                     }
                 }
+
+                // Position-based dynamics: the correction is part of the motion.
+                if sub_dt > 1e-6 {
+                    for &b in &affected_bones {
+                        if pinned.contains(&b) {
+                            continue;
+                        }
+                        if let (Some(&p), Some(&p0), Some(v)) =
+                            (pos.get(&b), pre_pos.get(&b), vel.get_mut(&b))
+                        {
+                            let dv = (p - p0) / sub_dt;
+                            if dv.is_finite() {
+                                *v += dv;
+                            }
+                        }
+                    }
+                    for (b, (tp, tv, _)) in leaf_tips.iter_mut() {
+                        if let Some(&p0) = pre_tips.get(b) {
+                            let dv = (*tp - p0) / sub_dt;
+                            if dv.is_finite() {
+                                *tv += dv;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1082,7 +1372,7 @@ pub fn bake_partial_ragdoll_to_layer(
                 if let Some(c) = find_primary_child(skeleton, b, &affected_set) {
                     (cur_w[c].transform_point3(Vec3::ZERO), pos[&c])
                 } else if let Some(&(tp, _, _)) = leaf_tips.get(&b) {
-                    let tip_local = virtual_leaf_tip_local(skeleton, b);
+                    let tip_local = virtual_leaf_tip_local(skeleton, b, scale.local(b));
                     (cur_w[b].transform_point3(tip_local), tp)
                 } else {
                     continue;
@@ -1095,7 +1385,7 @@ pub fn bake_partial_ragdoll_to_layer(
             let mut new_rot =
                 (p_rot.inverse() * dq_world * p_rot * out_pose[b].rotation).normalize();
             if cfg.apply_joint_limits {
-                if let Some(lim) = infer_joint_limit(&skeleton.bones[b].name) {
+                if let Some(lim) = joint_limit_for(&skeleton.bones[b].name) {
                     new_rot = clamp_local_rotation(
                         new_rot,
                         skeleton.bones[b].rest_local.rotation,
@@ -1277,15 +1567,23 @@ pub fn bake_weapon_inertia_to_layer(
     }
 
     let world0 = skeleton.compute_world_matrices(&sim_base_poses[0]);
+    let world1 = sim_base_poses
+        .get(1)
+        .map(|p| skeleton.compute_world_matrices(p))
+        .unwrap_or_else(|| world0.clone());
     let mut states: BTreeMap<usize, WeaponState> = BTreeMap::new();
     for &b in &targets {
+        let p0 = world0[b].transform_point3(Vec3::ZERO);
+        // Start with the hand's velocity on the first frame. Starting from rest read a hand
+        // that is already moving as a sudden jerk and kicked the weapon on frame one.
+        let v0 = (world1[b].transform_point3(Vec3::ZERO) - p0) / dt.max(1e-5);
         states.insert(
             b,
             WeaponState {
                 sim_rot: world_rot_of(world0[b]),
                 ang_vel: Vec3::ZERO,
-                prev_pos: world0[b].transform_point3(Vec3::ZERO),
-                prev_vel: Vec3::ZERO,
+                prev_pos: p0,
+                prev_vel: if v0.is_finite() { v0 } else { Vec3::ZERO },
             },
         );
     }
@@ -1384,30 +1682,16 @@ fn write_override_physics_layer(
     blend_sec: f64,
     use_subrange: bool,
 ) -> Result<(usize, usize), String> {
-    let fps = stack.fps().max(1.0) as f64;
-
-    // Pre-sample outside-range frames before mutating stack so Override layer never freezes outside [t0, t1].
-    let mut outside_frames: Vec<(f64, Vec<Transform>)> = Vec::new();
-    if use_subrange {
-        let all_times = sample_frame_times(0.0, dur, fps);
-        for t in all_times {
-            if t < t0 - 1e-4 || t > t1 + 1e-4 {
-                outside_frames.push((t, stack.evaluate(skeleton, t)));
-            }
-        }
-    }
-
+    let _ = (skeleton, dur);
     let layer_idx = stack.add_layer(layer_name, LayerMode::Override);
     stack.layers[layer_idx].bone_mask = affected_bones.to_vec();
+    // A partial bake only acts inside its range. Outside it the layer is off, so later edits
+    // to the animation below show through (it used to copy those frames in and freeze them).
+    if use_subrange {
+        stack.layers[layer_idx].active_range = Some((t0, t1));
+    }
 
     let clip = &mut stack.layers[layer_idx].clip;
-    for (t, base_pose) in &outside_frames {
-        for &bi in affected_bones {
-            if let Some(&tf) = base_pose.get(bi) {
-                clip.set_bone_key(bi, *t, tf, 1e-5);
-            }
-        }
-    }
 
     let mut keyed_frames = 0usize;
     for ((&t, base_pose), sim_pose) in sim_times
@@ -1415,7 +1699,13 @@ fn write_override_physics_layer(
         .zip(sim_base_poses.iter())
         .zip(sim_results.iter())
     {
-        let w = boundary_weight(t, t0, t1, blend_sec);
+        // Over the whole clip there is no edge to blend into: fading there would pull the
+        // result back to the source pose at the start and end of every loop.
+        let w = if use_subrange {
+            boundary_weight(t, t0, t1, blend_sec)
+        } else {
+            1.0
+        };
         for &bi in affected_bones {
             if let (Some(&b_tf), Some(&s_tf)) = (base_pose.get(bi), sim_pose.get(bi)) {
                 let blended = blend_transform(b_tf, s_tf, w);
@@ -1518,7 +1808,8 @@ fn find_primary_child(
     fallback
 }
 
-fn virtual_leaf_tip_local(skeleton: &Skeleton, bone_idx: usize) -> Vec3 {
+/// `units` turns the metre-based limits into the bone's local units (see [`ScaleInfo`]).
+fn virtual_leaf_tip_local(skeleton: &Skeleton, bone_idx: usize, units: f32) -> Vec3 {
     let rest_t = skeleton
         .bones
         .get(bone_idx)
@@ -1526,9 +1817,9 @@ fn virtual_leaf_tip_local(skeleton: &Skeleton, bone_idx: usize) -> Vec3 {
         .unwrap_or(Vec3::ZERO);
     let len = rest_t.length();
     if len > 1e-4 {
-        rest_t.normalize() * len.clamp(0.06, 0.25)
+        rest_t.normalize() * len.clamp(0.06 * units, 0.25 * units)
     } else {
-        Vec3::new(0.0, -0.15, 0.0)
+        Vec3::new(0.0, -0.15 * units, 0.0)
     }
 }
 
@@ -1914,9 +2205,95 @@ mod tests {
         assert_eq!(stack.layers[layer_idx].bone_mask, vec![1, 2, 3]);
         assert!(frames >= 30);
 
-        // Boundary at t=0 should match base pose smoothly.
+        // Whole-clip bake of a looping source: no fade back to the source pose at the ends
+        // (the hair stays drooped), and the last frame matches the first so the loop is seamless.
         let eval_start = stack.evaluate(&skel, 0.0);
-        assert!(eval_start[1].rotation.dot(base_start[1].rotation).abs() > 0.999);
+        let eval_end = stack.evaluate(&skel, 1.0);
+        let w0 = skel.compute_world_matrices(&eval_start);
+        let wb = skel.compute_world_matrices(&base_start);
+        assert!(
+            w0[3].transform_point3(Vec3::ZERO).y < wb[3].transform_point3(Vec3::ZERO).y - 0.01,
+            "first frame was faded back to the undrooped source pose"
+        );
+        for b in 1..=3 {
+            assert!(
+                eval_start[b].rotation.dot(eval_end[b].rotation).abs() > 0.9999,
+                "bone {b} jumps where the loop wraps"
+            );
+        }
+    }
+
+    #[test]
+    fn spring_droop_angle_does_not_depend_on_bone_length() {
+        // One horizontal bone pointing +X, its child marks the tip. Same settings, two lengths.
+        let droop_deg = |len: f32| {
+            let skel = Skeleton {
+                bones: vec![
+                    Bone {
+                        name: "root".into(),
+                        parent: None,
+                        rest_local: Transform::new(Vec3::new(0.0, 1.5, 0.0), Quat::IDENTITY, Vec3::ONE),
+                        inverse_bind: Mat4::IDENTITY,
+                    },
+                    Bone {
+                        name: "tail_01".into(),
+                        parent: Some(0),
+                        rest_local: Transform::IDENTITY,
+                        inverse_bind: Mat4::IDENTITY,
+                    },
+                    Bone {
+                        name: "tail_02".into(),
+                        parent: Some(1),
+                        rest_local: Transform::new(Vec3::new(len, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+                        inverse_bind: Mat4::IDENTITY,
+                    },
+                ],
+            };
+            let cfg = SpringChainConfig {
+                stiffness: 40.0,
+                damping: 0.6,
+                floor_y: None,
+                use_colliders: false,
+                ..SpringChainConfig::default()
+            };
+            let rest = skel.rest_pose();
+            let mut live = SpringLiveState::default();
+            let mut pose = rest.clone();
+            for f in 0..240 {
+                pose = live.step(&skel, &rest, &[1], &cfg, &[], f as f64 / 60.0, 1.0 / 60.0);
+            }
+            let w = skel.compute_world_matrices(&pose);
+            let v = w[2].transform_point3(Vec3::ZERO) - w[1].transform_point3(Vec3::ZERO);
+            (-v.y).atan2(v.x).to_degrees()
+        };
+        let short = droop_deg(0.05);
+        let long = droop_deg(0.5);
+        assert!(short > 3.0 && long > 3.0, "no droop: {short} / {long}");
+        assert!((short - long).abs() < 3.0, "droop differs by length: {short} vs {long}");
+    }
+
+    #[test]
+    fn spring_tip_stiffness_scale_lets_the_tip_swing_more() {
+        let skel = make_chain_skeleton();
+        let rest = skel.rest_pose();
+        let run = |tip_scale: f32| {
+            let cfg = SpringChainConfig {
+                stiffness: 30.0,
+                tip_stiffness_scale: tip_scale,
+                floor_y: None,
+                ..SpringChainConfig::default()
+            };
+            let mut live = SpringLiveState::default();
+            let mut pose = rest.clone();
+            for f in 0..120 {
+                pose = live.step(&skel, &rest, &[1, 2, 3], &cfg, &[], f as f64 / 60.0, 1.0 / 60.0);
+            }
+            let w = skel.compute_world_matrices(&pose);
+            w[3].transform_point3(Vec3::ZERO).y
+        };
+        let even = run(1.0);
+        let soft_tip = run(0.3);
+        assert!(soft_tip < even - 1e-3, "softer tip should hang lower: {soft_tip} vs {even}");
     }
 
     #[test]
@@ -2001,11 +2378,17 @@ mod tests {
         assert!(stack.layers[layer_idx].bone_mask.contains(&5));
         assert!(frames >= 20);
 
-        let mid_pose = stack.evaluate(&skel, 0.5);
-        let mid_w = skel.compute_world_matrices(&mid_pose);
-        let hand_p = mid_w[5].transform_point3(Vec3::ZERO);
-        assert!(hand_p.y >= cfg.floor_y - 1e-3);
-        assert!(hand_p.z < -0.05, "arm did not react to -Z impulse: {hand_p:?}");
+        // Right after the hit the arm is thrown along the impulse (-Z). Later it swings on
+        // around the shoulder, as a real pendulum does, so only the first frames are checked.
+        let early_pose = stack.evaluate(&skel, 0.17);
+        let early_hand = skel.compute_world_matrices(&early_pose)[5].transform_point3(Vec3::ZERO);
+        assert!(early_hand.z < -0.05, "arm did not react to -Z impulse: {early_hand:?}");
+        for f in 0..=27 {
+            let t = 0.1 + f as f64 / 30.0;
+            let w = skel.compute_world_matrices(&stack.evaluate(&skel, t));
+            let hand_p = w[5].transform_point3(Vec3::ZERO);
+            assert!(hand_p.y >= cfg.floor_y - 1e-3, "hand below floor at {t}: {hand_p:?}");
+        }
     }
 
     #[test]
@@ -2027,6 +2410,7 @@ mod tests {
             margin: 0.02,
             strength: 1.0,
             iterations: 6,
+            ..SelfCollisionConfig::default()
         };
 
         let before_w = skel.compute_world_matrices(&pose);
@@ -2143,5 +2527,129 @@ mod tests {
         let c2: BodyCollider = serde_json::from_str(&cjson).expect("deserialize collider");
         assert_eq!(c2.bone_index, 2);
         assert!((c2.radius - 0.12).abs() < 1e-6);
+    }
+
+    fn world_p(skel: &Skeleton, pose: &[Transform], b: usize) -> Vec3 {
+        skel.compute_world_matrices(pose)[b].transform_point3(Vec3::ZERO)
+    }
+
+    #[test]
+    fn self_collision_ignores_pairs_that_overlap_in_rest_pose() {
+        let skel = make_humanoid_skeleton();
+        let rest = skel.rest_pose();
+        // A big chest collider that the upper arm root already sits inside at rest.
+        let chest_col = BodyCollider {
+            bone_index: 2,
+            offset: Vec3::ZERO,
+            end_offset: Vec3::new(0.0, 0.2, 0.0),
+            radius: 0.5,
+            enabled: true,
+        };
+        let cfg = SelfCollisionConfig { strength: 1.0, iterations: 4, ..SelfCollisionConfig::default() };
+        let fixed = resolve_self_collision_pose(&skel, &rest, &[4], &[chest_col], &cfg);
+        for b in 0..rest.len() {
+            assert!(
+                fixed[b].rotation.dot(rest[b].rotation).abs() > 0.99999,
+                "bone {b} was pushed although it rests inside that collider"
+            );
+        }
+    }
+
+    #[test]
+    fn self_collision_skips_pairs_the_user_ignored() {
+        let skel = make_humanoid_skeleton();
+        let mut pose = skel.rest_pose();
+        pose[3].rotation = Quat::from_rotation_z(std::f32::consts::PI * 0.85);
+        pose[4].rotation = Quat::from_rotation_z(std::f32::consts::PI * 0.55);
+        let chest_col = BodyCollider {
+            bone_index: 2,
+            offset: Vec3::new(0.0, -0.1, 0.0),
+            end_offset: Vec3::new(0.0, 0.15, 0.0),
+            radius: 0.22,
+            enabled: true,
+        };
+        let mut cfg = SelfCollisionConfig { strength: 1.0, iterations: 6, ..SelfCollisionConfig::default() };
+        cfg.ignore_pairs.push((2, 5)); // stored either way round
+        assert!(cfg.ignores(5, 2));
+        let fixed = resolve_self_collision_pose(&skel, &pose, &[5], &[chest_col], &cfg);
+        assert!((world_p(&skel, &fixed, 5) - world_p(&skel, &pose, 5)).length() < 1e-5);
+    }
+
+    #[test]
+    fn weapon_inertia_does_not_kick_on_the_first_frame_of_a_moving_hand() {
+        let skel = make_humanoid_skeleton();
+        // The whole body slides sideways at a constant speed: no acceleration, so no lag.
+        let mut base = Clip::new_empty("slide", 0.5, 30.0);
+        base.set_bone_key(0, 0.0, Transform::new(Vec3::new(0.0, 0.9, 0.0), Quat::IDENTITY, Vec3::ONE), 1e-4);
+        base.set_bone_key(0, 0.5, Transform::new(Vec3::new(1.5, 0.9, 0.0), Quat::IDENTITY, Vec3::ONE), 1e-4);
+        let mut stack = LayerStack::from_base(base.clone());
+        let range = PhysicsRangeConfig { use_subrange: false, blend_sec: 0.0, ..PhysicsRangeConfig::default() };
+        bake_weapon_inertia_to_layer(&skel, &mut stack, &[5], &WeaponInertiaConfig::default(), &range)
+            .expect("weapon bake");
+        for f in 0..15 {
+            let t = f as f64 / 30.0;
+            let a = sample_pose(&skel, &base, t)[5].rotation.normalize();
+            let b = stack.evaluate(&skel, t)[5].rotation.normalize();
+            let lag_deg = (2.0 * a.dot(b).abs().min(1.0).acos()).to_degrees();
+            assert!(lag_deg < 0.5, "weapon lagged {lag_deg} deg at frame {f} with no acceleration");
+        }
+    }
+
+    #[test]
+    fn ballistic_landing_leans_the_chest_forward_whatever_the_spine_axes() {
+        let mut skel = crate::ik::tests::humanoid_skeleton();
+        // Spine bones whose local X is not the character's side axis (common in exported rigs).
+        let quarter = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let spine = skel.find_bone_by_name("spine_01").unwrap();
+        skel.bones[spine].rest_local.rotation = quarter;
+        let head = skel.find_bone_by_name("head").unwrap();
+        let pelvis = skel.find_bone_by_name("pelvis").unwrap();
+
+        let mut base = Clip::new_empty("jump", 1.2, 30.0);
+        base.set_bone_key(pelvis, 0.0, skel.bones[pelvis].rest_local, 1e-4);
+        let mut stack = LayerStack::from_base(base.clone());
+        let cfg = BallisticConfig { spine_pitch_deg: 30.0, lock_feet_on_land: false, ..BallisticConfig::default() };
+        bake_ballistic_impact_to_layer(&skel, &mut stack, &cfg, 0.2, 0.7, 0.05, false)
+            .expect("ballistic bake");
+        let t_peak = 0.7 + cfg.impact_duration / 3.0;
+        let before = world_p(&skel, &sample_pose(&skel, &base, t_peak), head)
+            - world_p(&skel, &sample_pose(&skel, &base, t_peak), pelvis);
+        let after_pose = stack.evaluate(&skel, t_peak);
+        let after = world_p(&skel, &after_pose, head) - world_p(&skel, &after_pose, pelvis);
+        let moved = after - before;
+        assert!(moved.z > 0.05, "head should move toward the front (+Z): {moved:?}");
+        assert!(moved.x.abs() < 0.02, "head should not lean sideways: {moved:?}");
+    }
+
+    #[test]
+    fn partial_bake_leaves_later_edits_outside_its_range_visible() {
+        let skel = make_chain_skeleton();
+        let mut base = Clip::new_empty("move", 1.0, 30.0);
+        base.set_bone_key(0, 0.0, Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE), 1e-4);
+        let mut stack = LayerStack::from_base(base);
+        let range = PhysicsRangeConfig { use_subrange: true, start_time: 0.3, end_time: 0.6, blend_sec: 0.05 };
+        let (li, _) =
+            bake_spring_chains_to_layer(&skel, &mut stack, &[1, 2, 3], &SpringChainConfig::default(), &[], &range)
+                .expect("spring bake");
+        assert_eq!(stack.layers[li].active_range, Some((0.3, 0.6)));
+        // Edit the animation below after the bake: outside the range the edit must show.
+        let bent = Quat::from_rotation_z(0.7);
+        stack.base.set_bone_key(1, 0.1, Transform::new(Vec3::new(0.0, 0.3, 0.0), bent, Vec3::ONE), 1e-4);
+        stack.base.set_bone_key(1, 0.9, Transform::new(Vec3::new(0.0, 0.3, 0.0), bent, Vec3::ONE), 1e-4);
+        assert!(stack.evaluate(&skel, 0.1)[1].rotation.dot(bent).abs() > 0.9999);
+        assert!(stack.evaluate(&skel, 0.9)[1].rotation.dot(bent).abs() > 0.9999);
+    }
+
+    #[test]
+    fn char_scale_follows_body_size_and_leaves_other_rigs_alone() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let s1 = char_scale(&skel);
+        assert!((0.9..1.2).contains(&s1), "adult test rig scale {s1}");
+        let mut doll = skel.clone();
+        for b in &mut doll.bones {
+            b.rest_local.translation *= 0.1;
+        }
+        assert!((char_scale(&doll) - s1 * 0.1).abs() < 1e-3);
+        assert_eq!(char_scale(&make_chain_skeleton()), 1.0);
     }
 }

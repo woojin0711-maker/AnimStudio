@@ -34,7 +34,8 @@ pub use curve::{
 pub use history::EditHistory;
 pub use ik::{
     apply_pinned_limbs_ik, auto_detect_chain, auto_detect_two_bone_chain, clamp_local_rotation,
-    classify_bone_part, detect_humanoid_chains, infer_joint_limit, solve_fabrik,
+    classify_bone_part, detect_humanoid_chains, infer_joint_limit, joint_limit_for,
+    joint_limit_overrides, set_joint_limit_override, set_joint_limit_overrides, solve_fabrik,
     solve_fk_drag_swing, solve_full_body_limb_pull, solve_two_bone_ik,
     solve_viewport_translate_drag, BodyPartGroup, HumanoidRigChains, JointLimit, KinematicMode,
     LimbChain, PartKinematicConfig,
@@ -53,7 +54,7 @@ pub use motion_ops::{
 pub use physics::{
     auto_generate_colliders, bake_ballistic_impact_to_layer, bake_partial_ragdoll_to_layer,
     bake_self_collision_to_layer, bake_spring_chains_to_layer, bake_weapon_inertia_to_layer,
-    resolve_self_collision_pose, BallisticConfig, BodyCollider, PhysicsRangeConfig,
+    char_scale, resolve_self_collision_pose, BallisticConfig, BodyCollider, PhysicsRangeConfig,
     PhysicsToolMode, RagdollConfig, SelfCollisionConfig, SpringChainConfig, SpringLiveState,
     WeaponInertiaConfig,
 };

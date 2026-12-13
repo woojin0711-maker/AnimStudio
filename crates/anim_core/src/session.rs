@@ -170,6 +170,7 @@ impl AnimSession {
 
     pub fn load_model_path(&mut self, path: &Path) -> Result<(), String> {
         let model = load_model(path).map_err(|e| e.to_string())?;
+        crate::ik::set_joint_limit_overrides(Default::default());
         self.stacks = model
             .clips
             .iter()
@@ -246,6 +247,7 @@ impl AnimSession {
         self.pose_library = proj.pose_library;
         self.colliders = proj.colliders;
         self.prop = proj.prop;
+        crate::ik::set_joint_limit_overrides(proj.joint_limits);
         self.model = Some(model);
         self.sync_working_pose();
         Ok(())
@@ -266,6 +268,7 @@ impl AnimSession {
             prop: self.prop.clone(),
             source_project: None,
             bone_edits: self.bone_edits.clone(),
+            joint_limits: crate::ik::joint_limit_overrides(),
         })
     }
 
