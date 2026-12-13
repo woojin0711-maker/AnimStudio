@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clip::slerp_shortest;
 use crate::ik::{
-    auto_detect_two_bone_chain, clamp_local_rotation, infer_joint_limit, solve_two_bone_ik,
+    auto_detect_two_bone_chain, clamp_local_rotation, joint_limit_for, solve_two_bone_ik,
 };
 use crate::layer::{LayerMode, LayerStack};
 use crate::pose_tools::{
@@ -1095,7 +1095,7 @@ pub fn bake_partial_ragdoll_to_layer(
             let mut new_rot =
                 (p_rot.inverse() * dq_world * p_rot * out_pose[b].rotation).normalize();
             if cfg.apply_joint_limits {
-                if let Some(lim) = infer_joint_limit(&skeleton.bones[b].name) {
+                if let Some(lim) = joint_limit_for(&skeleton.bones[b].name) {
                     new_rot = clamp_local_rotation(
                         new_rot,
                         skeleton.bones[b].rest_local.rotation,

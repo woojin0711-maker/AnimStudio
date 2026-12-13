@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::RwLock;
 
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -204,7 +205,7 @@ pub struct HumanoidRigChains {
     pub right_leg: Option<LimbChain>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JointLimit {
     pub min_deg: Vec3,
     pub max_deg: Vec3,
@@ -244,12 +245,53 @@ pub fn infer_joint_limit(bone_name: &str) -> Option<JointLimit> {
         })
     } else if n.contains("thigh") || n.contains("upperleg") || n.contains("upperarm") {
         Some(JointLimit {
-            min_deg: Vec3::new(-135.0, -90.0, -135.0),
-            max_deg: Vec3::new(135.0, 90.0, 135.0),
+            min_deg: Vec3::new(-135.0, -85.0, -135.0),
+            max_deg: Vec3::new(135.0, 85.0, 135.0),
         })
     } else {
         None
     }
+}
+
+/// Per-bone joint limits the user set by hand, keyed by bone name. They replace the
+/// name-based guess from [`infer_joint_limit`] everywhere a limit is applied (IK, ragdoll).
+static JOINT_LIMIT_OVERRIDES: RwLock<BTreeMap<String, JointLimit>> = RwLock::new(BTreeMap::new());
+
+/// Replaces every user override at once (used when a project is loaded).
+pub fn set_joint_limit_overrides(overrides: BTreeMap<String, JointLimit>) {
+    if let Ok(mut map) = JOINT_LIMIT_OVERRIDES.write() {
+        *map = overrides;
+    }
+}
+
+/// A copy of the current user overrides (used when a project is saved).
+pub fn joint_limit_overrides() -> BTreeMap<String, JointLimit> {
+    JOINT_LIMIT_OVERRIDES.read().map(|m| m.clone()).unwrap_or_default()
+}
+
+/// Sets (`Some`) or removes (`None`) the override for one bone.
+pub fn set_joint_limit_override(bone_name: &str, limit: Option<JointLimit>) {
+    if let Ok(mut map) = JOINT_LIMIT_OVERRIDES.write() {
+        match limit {
+            Some(lim) => {
+                map.insert(bone_name.to_string(), lim);
+            }
+            None => {
+                map.remove(bone_name);
+            }
+        }
+    }
+}
+
+/// The limit to apply to a bone: the user's override when there is one, otherwise the guess
+/// from its name.
+pub fn joint_limit_for(bone_name: &str) -> Option<JointLimit> {
+    if let Ok(map) = JOINT_LIMIT_OVERRIDES.read() {
+        if let Some(lim) = map.get(bone_name) {
+            return Some(*lim);
+        }
+    }
+    infer_joint_limit(bone_name)
 }
 
 pub fn clamp_local_rotation(rot: Quat, rest_rot: Quat, limit: &JointLimit) -> Quat {
@@ -334,6 +376,14 @@ pub fn solve_two_bone_ik(
     };
     let d = raw_d.clamp(min_d, max_d);
 
+    // Knees only fold forward. With limits on and no explicit pole, keep the knee in front of
+    // the hip-ankle line (the old fallback picked a sideways or backward bend for straight legs).
+    let knee_forward = if apply_limits && pole_world.is_none() {
+        knee_forward_hint(skeleton, &world0, root_b, mid_b, end_b)
+    } else {
+        None
+    };
+
     let pole_hint = match pole_world {
         Some(pw) => pw - p0,
         None => {
@@ -341,6 +391,8 @@ pub fn solve_two_bone_ik(
             let ortho = cur_mid - dir_t * cur_mid.dot(dir_t);
             if ortho.length_squared() > 1e-6 {
                 ortho
+            } else if let Some(fwd) = knee_forward {
+                fwd
             } else {
                 // Fallback bend direction perpendicular to dir_t
                 let helper = if dir_t.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
@@ -355,6 +407,17 @@ pub fn solve_two_bone_ik(
         perp = dir_t.cross(helper);
     }
     perp = perp.normalize_or(Vec3::Z);
+    if let Some(fwd) = knee_forward {
+        let f = fwd - dir_t * fwd.dot(dir_t);
+        if f.length_squared() > 0.06 {
+            let f = f.normalize();
+            let along = perp.dot(f);
+            if along < 0.0 {
+                // Mirror the bend plane through the forward axis: same sideways splay, knee in front.
+                perp = (perp - f * (2.0 * along)).normalize_or(f);
+            }
+        }
+    }
 
     let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
     let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
@@ -369,7 +432,7 @@ pub fn solve_two_bone_ik(
     let mut new_root_rot =
         (root_parent_rot.inverse() * dq_root * root_parent_rot * pose[root_b].rotation).normalize();
     if apply_limits {
-        if let Some(lim) = infer_joint_limit(&skeleton.bones[root_b].name) {
+        if let Some(lim) = joint_limit_for(&skeleton.bones[root_b].name) {
             new_root_rot = clamp_local_rotation(new_root_rot, skeleton.bones[root_b].rest_local.rotation, &lim);
         }
     }
@@ -386,7 +449,7 @@ pub fn solve_two_bone_ik(
     let mut new_mid_rot =
         (mid_parent_rot.inverse() * dq_mid * mid_parent_rot * pose[mid_b].rotation).normalize();
     if apply_limits {
-        if let Some(lim) = infer_joint_limit(&skeleton.bones[mid_b].name) {
+        if let Some(lim) = joint_limit_for(&skeleton.bones[mid_b].name) {
             new_mid_rot = clamp_local_rotation(new_mid_rot, skeleton.bones[mid_b].rest_local.rotation, &lim);
         }
     }
@@ -429,14 +492,15 @@ pub fn solve_fabrik(
             pts[i + 1] = pts[i] + dir * lens[i];
         }
     } else {
-        // Nudge slightly if collinear with target on opposite side
-        let end_dir = (pts[pts.len() - 1] - origin).normalize_or(Vec3::Y);
+        // A perfectly straight chain whose target lies on its own line (in front of or behind
+        // the root) never bends: every FABRIK pass projects the joints back onto that line.
+        // Bend the inner joints a little first so the solver has a direction to fold in.
         let tgt_dir = (target_world - origin).normalize_or(Vec3::Y);
-        if end_dir.dot(tgt_dir) < -0.999 {
-            let helper = if tgt_dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
-            let perp = tgt_dir.cross(helper).normalize();
-            for i in 1..(pts.len() - 1) {
-                pts[i] += perp * 1e-3;
+        if chain_is_collinear_with(&pts, tgt_dir, total_len) {
+            let perp = fabrik_bend_hint(tgt_dir);
+            let nudge = (total_len * 0.02).max(1e-3);
+            for p in pts.iter_mut().take(chain.len() - 1).skip(1) {
+                *p += perp * nudge;
             }
         }
 
@@ -466,13 +530,20 @@ pub fn solve_fabrik(
         let world_now = skeleton.compute_world_matrices(&pose);
         let cur_p = world_now[cur_b].transform_point3(Vec3::ZERO);
         let next_p = world_now[next_b].transform_point3(Vec3::ZERO);
-        let cur_dir = (next_p - cur_p).normalize_or(Vec3::Y);
-        let goal_dir = (pts[i + 1] - cur_p).normalize_or(Vec3::Y);
+        // A zero-length bone (helper sitting on its child) has no direction to aim:
+        // leave its rotation alone instead of swinging it toward +Y.
+        let cur_vec = next_p - cur_p;
+        let goal_vec = pts[i + 1] - cur_p;
+        if cur_vec.length_squared() < 1e-10 || goal_vec.length_squared() < 1e-10 {
+            continue;
+        }
+        let cur_dir = cur_vec.normalize();
+        let goal_dir = goal_vec.normalize();
         let dq = Quat::from_rotation_arc(cur_dir, goal_dir);
         let p_rot = parent_world_rot(skeleton, &world_now, cur_b);
         let mut new_rot = (p_rot.inverse() * dq * p_rot * pose[cur_b].rotation).normalize();
         if apply_limits {
-            if let Some(lim) = infer_joint_limit(&skeleton.bones[cur_b].name) {
+            if let Some(lim) = joint_limit_for(&skeleton.bones[cur_b].name) {
                 new_rot = clamp_local_rotation(new_rot, skeleton.bones[cur_b].rest_local.rotation, &lim);
             }
         }
@@ -480,6 +551,58 @@ pub fn solve_fabrik(
     }
 
     pose
+}
+
+/// Which way a leg's knee should point, for a two-bone leg chain: the rest-pose foot-to-toe
+/// direction (flattened), turned with the hip's parent (usually the pelvis) since rest.
+fn knee_forward_hint(
+    skeleton: &Skeleton,
+    world_now: &[Mat4],
+    root_b: usize,
+    mid_b: usize,
+    end_b: usize,
+) -> Option<Vec3> {
+    let part = classify_bone_part(skeleton, mid_b);
+    if !matches!(part, BodyPartGroup::LeftLeg | BodyPartGroup::RightLeg) {
+        return None;
+    }
+    let toe = skeleton.bones.iter().position(|b| b.parent == Some(end_b))?;
+    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let mut rest_fwd = world_pos(&rest_world, toe) - world_pos(&rest_world, end_b);
+    rest_fwd.y = 0.0;
+    if rest_fwd.length_squared() < 1e-6 {
+        return None;
+    }
+    let rest_fwd = rest_fwd.normalize();
+    let parent_rest = parent_world_rot(skeleton, &rest_world, root_b);
+    let parent_now = parent_world_rot(skeleton, world_now, root_b);
+    let fwd = (parent_now * parent_rest.inverse()) * rest_fwd;
+    fwd.is_finite().then(|| fwd.normalize_or(rest_fwd))
+}
+
+/// True when every joint of `pts` lies on the line through `pts[0]` along `dir`.
+fn chain_is_collinear_with(pts: &[Vec3], dir: Vec3, total_len: f32) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let tol = (total_len * 1e-3).max(1e-5);
+    let origin = pts[0];
+    pts.iter().skip(1).all(|&p| {
+        let v = p - origin;
+        (v - dir * v.dot(dir)).length() <= tol
+    })
+}
+
+/// Direction to fold a straight chain toward: the character's front (+Z) where it is not along
+/// the chain, otherwise +X.
+fn fabrik_bend_hint(dir: Vec3) -> Vec3 {
+    for hint in [Vec3::Z, Vec3::X, Vec3::Y] {
+        let perp = hint - dir * hint.dot(dir);
+        if perp.length_squared() > 1e-4 {
+            return perp.normalize();
+        }
+    }
+    Vec3::X
 }
 
 fn mat4_rot(m: Mat4) -> Quat {
@@ -555,7 +678,7 @@ pub(crate) fn apply_world_rotation_delta(
     let p_rot = parent_world_rot(skeleton, &world, bone_idx);
     let mut new_rot = (p_rot.inverse() * dq_world.normalize() * p_rot * pose[bone_idx].rotation).normalize();
     if apply_limits {
-        if let Some(lim) = infer_joint_limit(&skeleton.bones[bone_idx].name) {
+        if let Some(lim) = joint_limit_for(&skeleton.bones[bone_idx].name) {
             new_rot = clamp_local_rotation(new_rot, skeleton.bones[bone_idx].rest_local.rotation, &lim);
         }
     }
@@ -1998,5 +2121,111 @@ pub(crate) mod tests {
         assert!((world_pos(&back_w, hand_r) - p_hand0).length() < 1e-4);
         assert!(back_pose[clavicle_r].rotation.angle_between(rest[clavicle_r].rotation) < 1e-4);
         assert!(back_pose[spine_02].rotation.angle_between(rest[spine_02].rotation) < 1e-4);
+    }
+
+    fn chain_points(skel: &Skeleton, pose: &[Transform], chain: &[usize]) -> Vec<Vec3> {
+        let w = skel.compute_world_matrices(pose);
+        chain.iter().map(|&b| world_pos(&w, b)).collect()
+    }
+
+    #[test]
+    fn fabrik_bends_a_straight_chain_toward_a_target_on_its_own_line() {
+        // Straight vertical spine/neck-like chain; target pulled toward the root along the same line.
+        let skel = Skeleton {
+            bones: vec![
+                make_bone("chain_a", None, Vec3::new(0.0, 1.0, 0.0)),
+                make_bone("chain_b", Some(0), Vec3::new(0.0, 0.15, 0.0)),
+                make_bone("chain_c", Some(1), Vec3::new(0.0, 0.15, 0.0)),
+                make_bone("chain_d", Some(2), Vec3::new(0.0, 0.15, 0.0)),
+            ],
+        };
+        let rest = skel.rest_pose();
+        let target = Vec3::new(0.0, 1.30, 0.0); // 0.15 short of the straight tip at 1.45
+        let solved = solve_fabrik(&skel, &rest, &[0, 1, 2, 3], target, 30, 1e-4, false);
+        let pts = chain_points(&skel, &solved, &[0, 1, 2, 3]);
+        for w in pts.windows(2) {
+            assert!(((w[1] - w[0]).length() - 0.15).abs() < 1e-3, "bone length changed: {pts:?}");
+        }
+        assert!((pts[3] - target).length() < 2e-3, "tip {:?} did not reach {target:?}", pts[3]);
+    }
+
+    #[test]
+    fn fabrik_leaves_zero_length_bones_unrotated() {
+        // A helper bone sitting exactly on its child has no direction; it must not swing to +Y.
+        let skel = Skeleton {
+            bones: vec![
+                make_bone("upperarm_l", None, Vec3::new(0.0, 1.5, 0.0)),
+                make_bone("helper_l", Some(0), Vec3::new(0.3, 0.0, 0.0)),
+                make_bone("lowerarm_l", Some(1), Vec3::ZERO),
+                make_bone("hand_l", Some(2), Vec3::new(0.3, 0.0, 0.0)),
+            ],
+        };
+        let rest = skel.rest_pose();
+        let target = Vec3::new(0.3, 1.8, 0.2);
+        let solved = solve_fabrik(&skel, &rest, &[0, 1, 2, 3], target, 30, 1e-4, false);
+        assert!(solved.iter().all(|t| t.rotation.is_finite()));
+        let pts = chain_points(&skel, &solved, &[0, 1, 2, 3]);
+        assert!((pts[3] - target).length() < 5e-3, "tip {:?} vs {target:?}", pts[3]);
+    }
+
+    fn straight_leg_skeleton() -> Skeleton {
+        Skeleton {
+            bones: vec![
+                make_bone("pelvis", None, Vec3::new(0.0, 0.95, 0.0)),        // 0
+                make_bone("thigh_l", Some(0), Vec3::new(0.1, -0.05, 0.0)),   // 1
+                make_bone("calf_l", Some(1), Vec3::new(0.0, -0.45, 0.0)),    // 2
+                make_bone("foot_l", Some(2), Vec3::new(0.0, -0.45, 0.0)),    // 3
+                make_bone("ball_l", Some(3), Vec3::new(0.0, 0.0, 0.14)),     // 4 (toes point +Z)
+            ],
+        }
+    }
+
+    fn knee_offset_forward(skel: &Skeleton, pose: &[Transform]) -> f32 {
+        let w = skel.compute_world_matrices(pose);
+        let hip = world_pos(&w, 1);
+        let knee = world_pos(&w, 2);
+        let ankle = world_pos(&w, 3);
+        let line = (ankle - hip).normalize();
+        let off = (knee - hip) - line * (knee - hip).dot(line);
+        off.dot(Vec3::Z)
+    }
+
+    #[test]
+    fn two_bone_ik_bends_a_straight_knee_forward() {
+        let skel = straight_leg_skeleton();
+        let rest = skel.rest_pose();
+        // Lift the foot 0.25 up and a bit forward: the leg must fold, and the knee must go to the front.
+        let target = Vec3::new(0.1, 0.25, 0.05);
+        let solved = solve_two_bone_ik(&skel, &rest, 1, 2, 3, target, None, true);
+        let fwd = knee_offset_forward(&skel, &solved);
+        assert!(fwd > 0.05, "knee should bend forward, offset along +Z = {fwd}");
+    }
+
+    #[test]
+    fn two_bone_ik_flips_a_backward_knee_to_the_front() {
+        let skel = straight_leg_skeleton();
+        let mut pose = skel.rest_pose();
+        // Start from a pose where the knee already points backward.
+        pose[1].rotation = Quat::from_rotation_x(0.5);
+        pose[2].rotation = Quat::from_rotation_x(-1.0);
+        assert!(knee_offset_forward(&skel, &pose) < -0.05);
+        let target = Vec3::new(0.1, 0.2, 0.0);
+        let solved = solve_two_bone_ik(&skel, &pose, 1, 2, 3, target, None, true);
+        assert!(knee_offset_forward(&skel, &solved) > 0.05);
+        // Without limits the solver keeps the current bend (an explicit request for the raw solve).
+        let raw = solve_two_bone_ik(&skel, &pose, 1, 2, 3, target, None, false);
+        assert!(knee_offset_forward(&skel, &raw) < 0.0);
+    }
+
+    #[test]
+    fn joint_limit_override_replaces_the_name_guess() {
+        let name = "test_override_only_bone_calf";
+        assert!(joint_limit_for(name).is_some());
+        let lim = JointLimit { min_deg: Vec3::splat(-5.0), max_deg: Vec3::splat(5.0) };
+        set_joint_limit_override(name, Some(lim));
+        assert_eq!(joint_limit_for(name), Some(lim));
+        assert_eq!(joint_limit_overrides().get(name), Some(&lim));
+        set_joint_limit_override(name, None);
+        assert_eq!(joint_limit_for(name), infer_joint_limit(name));
     }
 }
