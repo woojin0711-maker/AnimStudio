@@ -1,10 +1,21 @@
-# Push a tag like v0.2.0 to publish a release. The tag must match `version` in Cargo.toml,
-# otherwise installed apps would keep offering the same update forever.
+# Publishes a release for a tag like v0.2.0. auto-release.yml calls this after every
+# merge into main; pushing a tag by hand still works too. The tag must match `version`
+# in Cargo.toml, otherwise installed apps would keep offering the same update forever.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to release, like v0.2.0
+        type: string
+        required: true
+
+env:
+  # Called from auto-release.yml: the tag comes in as an input. Pushed tag: the ref itself.
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: write
@@ -14,13 +25,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Check tag matches Cargo.toml version
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            Write-Error "Tag ${{ github.ref_name }} does not match Cargo.toml version $version"
+          if ("v$version" -ne $env:TAG) {
+            Write-Error "Tag $env:TAG does not match Cargo.toml version $version"
             exit 1
           }
 
@@ -40,4 +53,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           Copy-Item target/release/anim_app.exe AnimStudio.exe
-          gh release create "${{ github.ref_name }}" AnimStudio.exe target/release/anim_mcp.exe --title "${{ github.ref_name }}" --generate-notes
+          gh release create "$env:TAG" AnimStudio.exe target/release/anim_mcp.exe --title "$env:TAG" --generate-notes --verify-tag

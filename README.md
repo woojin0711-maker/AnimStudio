@@ -419,12 +419,32 @@ cargo run --release -p anim_app
 
 **새 버전 배포**
 
-1. `Cargo.toml`의 `[workspace.package] version`을 올립니다 (예: `0.2.0`).
-2. 커밋하고 같은 이름의 태그를 푸시합니다.
+PR을 `main`에 합치면 나머지는 GitHub Actions(`auto-release.yml`)가 알아서 합니다.
+
+1. `Cargo.toml`과 `Cargo.lock`의 버전을 올리고 `chore: release vX.Y.Z` 커밋을 `main`에 올립니다.
+2. 같은 이름의 태그(`vX.Y.Z`)를 만듭니다.
+3. `release.yml`이 테스트와 빌드를 거쳐 릴리스를 만들고 `AnimStudio.exe`, `anim_mcp.exe`를 올립니다.
+
+릴리스가 올라가면 기존 사용자 앱에 업데이트 버튼이 나타나니까, PR은 확인하고 합쳐 주세요.
+
+합칠 때 커밋 메시지(스쿼시로 합치면 PR 설명도 포함)에 아래 표시를 넣으면 동작이 바뀝니다.
+
+| 표시 | 동작 |
+| --- | --- |
+| (없음) | 패치 버전 올림 (0.1.8 → 0.1.9) |
+| `[minor]` | 마이너 버전 올림 (0.1.8 → 0.2.0) |
+| `[major]` | 메이저 버전 올림 (0.1.8 → 1.0.0) |
+| `[skip release]` | 이번에는 릴리스 안 함 |
+
+`main`에 직접 푸시해도 똑같이 릴리스가 나가니, 문서만 고친 경우처럼 배포가 필요 없으면 `[skip release]`를 붙여 주세요.
+
+빌드나 테스트가 실패하면 태그만 남고 릴리스는 나가지 않습니다. 고친 PR을 다시 합치면 다음 버전으로 릴리스됩니다.
+
+예전처럼 손으로 배포하려면 `Cargo.toml` 버전을 올려 커밋에 `[skip release]`를 붙이고, 같은 이름의 태그를 푸시하면 됩니다.
 
 ```powershell
 git tag v0.2.0
 git push origin main v0.2.0
 ```
 
-GitHub Actions가 테스트와 빌드를 거쳐 릴리스를 만들고 `AnimStudio.exe`, `anim_mcp.exe`를 올립니다. 태그와 `Cargo.toml` 버전이 다르면 릴리스가 실패합니다. 릴리스가 올라가면 기존 사용자 앱에 업데이트 버튼이 나타납니다.
+태그와 `Cargo.toml` 버전이 다르면 릴리스가 실패합니다.
