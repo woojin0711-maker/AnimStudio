@@ -1,0 +1,109 @@
+# Every merge into main publishes a new release on its own:
+# bump the version, commit it, tag it, then run release.yml for that tag.
+#
+# - Patch bump by default (0.1.8 -> 0.1.9).
+# - "[minor]" in the merge commit message bumps minor (0.1.8 -> 0.2.0),
+#   "[major]" bumps major (0.1.8 -> 1.0.0).
+# - "[skip release]" in the merge commit message skips the release.
+name: auto-release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+# Merges that land close together are released one after another, never at once.
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    # Pushes made with GITHUB_TOKEN don't start workflows, so the bot's own
+    # version commit can't loop back here; the checks below are a second guard.
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      !startsWith(github.event.head_commit.message, 'chore: release v') &&
+      !contains(github.event.head_commit.message, '[skip release]')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      # Latest main, so a queued run also includes the version commit of the run before it.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Bump version in Cargo.toml and Cargo.lock
+        id: bump
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, pathlib
+
+          message = os.environ.get("COMMIT_MESSAGE", "")
+          if "[major]" in message:
+              part = "major"
+          elif "[minor]" in message:
+              part = "minor"
+          else:
+              part = "patch"
+
+          toml_path = pathlib.Path("Cargo.toml")
+          toml = toml_path.read_text(encoding="utf-8")
+          match = re.search(r'^version = "(\d+)\.(\d+)\.(\d+)"', toml, re.M)
+          if not match:
+              raise SystemExit("Could not find version in Cargo.toml")
+          major, minor, patch = map(int, match.groups())
+          old = f"{major}.{minor}.{patch}"
+          if part == "major":
+              major, minor, patch = major + 1, 0, 0
+          elif part == "minor":
+              minor, patch = minor + 1, 0
+          else:
+              patch += 1
+          new = f"{major}.{minor}.{patch}"
+
+          toml = toml[: match.start()] + f'version = "{new}"' + toml[match.end():]
+          toml_path.write_text(toml, encoding="utf-8")
+
+          lock_path = pathlib.Path("Cargo.lock")
+          lock = lock_path.read_text(encoding="utf-8")
+          for crate in ("anim_app", "anim_core", "anim_mcp"):
+              pattern = rf'(name = "{crate}"\nversion = ")' + re.escape(old) + '"'
+              lock, count = re.subn(pattern, rf'\g<1>{new}"', lock)
+              if count != 1:
+                  raise SystemExit(f"Could not update {crate} in Cargo.lock")
+          lock_path.write_text(lock, encoding="utf-8")
+
+          print(f"{old} -> {new} ({part})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag=v{new}\n")
+          EOF
+
+      - name: Commit, tag and push
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "::error::Tag $TAG already exists on GitHub"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore: release $TAG"
+          git tag "$TAG"
+          git push --atomic origin HEAD:main "refs/tags/$TAG"
+
+  # A tag pushed with GITHUB_TOKEN doesn't start release.yml by itself, so call it here.
+  release:
+    needs: bump
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.bump.outputs.tag }}
+    permissions:
+      contents: write
