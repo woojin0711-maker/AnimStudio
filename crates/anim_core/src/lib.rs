@@ -32,7 +32,8 @@ pub use clip::{
     sample_vec3_interp, slerp_shortest, Clip, Interpolation, Track,
 };
 pub use curve::{
-    apply_euler_curves_to_track, eval_curve, extract_euler_curves, CurveKey, TangentMode,
+    apply_euler_curves_to_track, eval_curve, extract_euler_curves, sample_euler_curves_deg,
+    CurveKey, TangentMode,
 };
 pub use history::EditHistory;
 pub use ik::{

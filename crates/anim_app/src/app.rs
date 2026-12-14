@@ -22,7 +22,7 @@ use anim_core::{
     CameraNavMode, Clip, CurveKey, EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack,
     Model, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
     RetargetConfig, RetimeSegment, RpcResponse, SavedProp, TangentMode, Transform,
-    Interpolation, PROJECT_VERSION, sample_scalar_smooth,
+    Interpolation, PROJECT_VERSION, sample_euler_curves_deg, sample_scalar_smooth,
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
@@ -8640,12 +8640,28 @@ impl AnimApp {
         // Sampled curve
         if !curve_keys.is_empty() {
             let samples = 96;
+            let sample_times: Vec<f64> = (0..=samples)
+                .map(|s| dur * (s as f64 / samples as f64))
+                .collect();
+            let rot_axis = match self.curve_channel {
+                CurveChannel::Rx => Some(0),
+                CurveChannel::Ry => Some(1),
+                CurveChannel::Rz => Some(2),
+                _ => None,
+            };
+            // Rotation plays back on quaternions, so sample those and show their Euler angles;
+            // this is the motion you get, not a curve through the keys' Euler values.
+            let rot_samples = match (rot_axis, track) {
+                (Some(_), Some(tr)) => sample_euler_curves_deg(&tr.rotations, &sample_times, interp),
+                _ => Vec::new(),
+            };
+            let pairs: Vec<(f64, f32)> = curve_keys.iter().map(|k| (k.time, k.value)).collect();
             let mut pts = Vec::with_capacity(samples + 1);
-            for s in 0..=samples {
-                let t = dur * (s as f64 / samples as f64);
-                let v = if interp == Interpolation::Smooth {
+            for (s, &t) in sample_times.iter().enumerate() {
+                let v = if let Some(a) = rot_axis {
+                    rot_samples.get(s).map(|deg| deg[a])
+                } else if interp == Interpolation::Smooth {
                     // Same rule as playback, so the curve shown is the motion you get.
-                    let pairs: Vec<(f64, f32)> = curve_keys.iter().map(|k| (k.time, k.value)).collect();
                     sample_scalar_smooth(&pairs, t)
                 } else {
                     eval_curve(&curve_keys, t, self.curve_clamp_overshoot)

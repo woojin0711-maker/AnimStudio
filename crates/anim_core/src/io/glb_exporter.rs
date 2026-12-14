@@ -336,6 +336,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
 
         let mut samplers = Vec::new();
         let mut channels = Vec::new();
+        let sampler_interp = if stack.holds_between_keys() { "STEP" } else { "LINEAR" };
 
         for &bi in &animated_bones {
             let mut t_vals = Vec::with_capacity(num_frames * 3);
@@ -379,7 +380,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
                 let sampler_idx = samplers.len();
                 samplers.push(json!({
                     "input": acc_time,
-                    "interpolation": "LINEAR",
+                    "interpolation": sampler_interp,
                     "output": acc_v,
                 }));
                 channels.push(json!({

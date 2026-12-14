@@ -436,6 +436,7 @@ impl Clip {
             });
         let orig_duration = self.duration;
 
+        let mode = self.interpolation;
         let mut updated_selected = Vec::new();
         for tr in &mut self.tracks {
             if !affected_bones.contains(&tr.bone_index) {
@@ -464,6 +465,7 @@ impl Clip {
                     ripple_dt,
                     snap_fps,
                     eps,
+                    mode,
                 );
                 tr.rotations = stretch_quat_channel(
                     &tr.rotations,
@@ -475,6 +477,7 @@ impl Clip {
                     ripple_dt,
                     snap_fps,
                     eps,
+                    mode,
                 );
                 tr.scales = stretch_vec3_channel(
                     &tr.scales,
@@ -486,6 +489,7 @@ impl Clip {
                     ripple_dt,
                     snap_fps,
                     eps,
+                    mode,
                 );
                 for kt in tr.key_times() {
                     if kt >= new_start - eps && kt <= new_end + eps {
@@ -717,23 +721,30 @@ fn key_segment<T>(keys: &[(f64, T)], t: f64) -> Option<(usize, usize, f64)> {
 
 /// Auto-clamped slope at a key (Blender's "Auto Clamped" handles): flat at the first and last
 /// key and at turning points, otherwise the slope of the line through its two neighbours.
+/// That slope is limited once, against both segments that meet at the key, to at most three
+/// times the shallower one (Fritsch-Butland), so the curve never overshoots either segment and
+/// leaves the key at the same speed it arrived.
 fn auto_clamped_slope(prev: Option<(f64, f32)>, cur: (f64, f32), next: Option<(f64, f32)>) -> f32 {
     let (Some(p), Some(n)) = (prev, next) else {
         return 0.0;
     };
-    if (cur.1 - p.1) * (n.1 - cur.1) <= 0.0 {
+    let dt_left = (cur.0 - p.0) as f32;
+    let dt_right = (n.0 - cur.0) as f32;
+    if dt_left <= 1e-9 || dt_right <= 1e-9 {
         return 0.0;
     }
-    let dt = (n.0 - p.0) as f32;
-    if dt <= 1e-9 {
-        0.0
-    } else {
-        (n.1 - p.1) / dt
+    let d_left = (cur.1 - p.1) / dt_left;
+    let d_right = (n.1 - cur.1) / dt_right;
+    if d_left * d_right <= 0.0 {
+        return 0.0;
     }
+    let m = (n.1 - p.1) / (dt_left + dt_right);
+    let limit = 3.0 * d_left.abs().min(d_right.abs());
+    m.clamp(-limit, limit)
 }
 
-/// Cubic Hermite between `k0` and `k1` with auto-clamped slopes, limited (Fritsch-Carlson) so
-/// the curve never leaves the range of the two key values.
+/// Cubic Hermite between `k0` and `k1` with auto-clamped slopes. Each key's slope is the same on
+/// both sides of it, and small enough that the curve stays within the two key values.
 fn smooth_scalar(
     prev: Option<(f64, f32)>,
     k0: (f64, f32),
@@ -745,28 +756,8 @@ fn smooth_scalar(
     if dt <= 1e-9 {
         return k0.1;
     }
-    let mut m0 = auto_clamped_slope(prev, k0, Some(k1));
-    let mut m1 = auto_clamped_slope(Some(k0), k1, next);
-    let delta = (k1.1 - k0.1) / dt;
-    if delta.abs() < 1e-9 {
-        m0 = 0.0;
-        m1 = 0.0;
-    } else {
-        if m0 * delta < 0.0 {
-            m0 = 0.0;
-        }
-        if m1 * delta < 0.0 {
-            m1 = 0.0;
-        }
-        let a = m0 / delta;
-        let b = m1 / delta;
-        let sq = a * a + b * b;
-        if sq > 9.0 {
-            let s = 3.0 / sq.sqrt();
-            m0 = s * a * delta;
-            m1 = s * b * delta;
-        }
-    }
+    let m0 = auto_clamped_slope(prev, k0, Some(k1));
+    let m1 = auto_clamped_slope(Some(k0), k1, next);
     let u2 = u * u;
     let u3 = u2 * u;
     let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
@@ -937,6 +928,7 @@ fn stretch_vec3_channel(
     ripple_dt: f64,
     snap_fps: Option<f32>,
     eps: f64,
+    mode: Interpolation,
 ) -> Vec<(f64, Vec3)> {
     if orig_keys.is_empty() {
         return Vec::new();
@@ -975,7 +967,7 @@ fn stretch_vec3_channel(
                     for fi in f0..=f1 {
                         let u = (fi - f0) as f64 / (f1 - f0) as f64;
                         let sample_t = mid_t0 + u * (mid_t1 - mid_t0);
-                        if let Some(val) = sample_vec3(orig_keys, sample_t) {
+                        if let Some(val) = sample_vec3_interp(orig_keys, sample_t, mode) {
                             new_mid.push(((fi.max(0) as f64) / f, val));
                         }
                     }
@@ -1022,6 +1014,7 @@ fn stretch_quat_channel(
     ripple_dt: f64,
     snap_fps: Option<f32>,
     eps: f64,
+    mode: Interpolation,
 ) -> Vec<(f64, Quat)> {
     if orig_keys.is_empty() {
         return Vec::new();
@@ -1060,7 +1053,7 @@ fn stretch_quat_channel(
                     for fi in f0..=f1 {
                         let u = (fi - f0) as f64 / (f1 - f0) as f64;
                         let sample_t = mid_t0 + u * (mid_t1 - mid_t0);
-                        if let Some(q) = sample_quat(orig_keys, sample_t) {
+                        if let Some(q) = sample_quat_interp(orig_keys, sample_t, mode) {
                             new_mid.push(((fi.max(0) as f64) / f, q));
                         }
                     }
@@ -1174,6 +1167,50 @@ mod tests {
         let ramp = x_keys(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)]);
         let at = |t: f64| sample_vec3_interp(&ramp, t, Interpolation::Smooth).unwrap().x;
         assert!(at(1.05) - at(0.95) > 0.08, "stalled at the middle key");
+    }
+
+    #[test]
+    fn interpolation_smooth_keeps_one_speed_through_a_middle_key() {
+        // A steep segment into a shallow one: the key between them must be left at the speed it
+        // was reached, and neither segment may overshoot.
+        let keys = x_keys(&[(0.0, 0.0), (1.0, 1.0), (2.0, 1.1)]);
+        let at = |t: f64| sample_vec3_interp(&keys, t, Interpolation::Smooth).unwrap().x;
+        let h = 1e-3;
+        let left = (at(1.0) - at(1.0 - h)) / h as f32;
+        let right = (at(1.0 + h) - at(1.0)) / h as f32;
+        assert!((left - right).abs() < 0.02, "speed jumps at the key: {left} vs {right}");
+        let mut prev = at(0.0);
+        for i in 1..=400 {
+            let v = at(i as f64 / 200.0);
+            assert!(v >= prev - 1e-5, "went backwards at step {i}");
+            assert!(v <= 1.1 + 1e-5, "overshot: {v}");
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn stretch_keeps_step_values_when_resampling_dense_keys() {
+        // Dense frame keys with a held jump: resampling at new frame times must only ever give
+        // values that a Step clip actually plays, never a blend of two keys.
+        let keys: Vec<(f64, Vec3)> = (0..=10)
+            .map(|i| (i as f64 / 10.0, Vec3::splat(if i < 5 { 0.0 } else { 1.0 })))
+            .collect();
+        let out = stretch_vec3_channel(
+            &keys,
+            0.0,
+            1.0,
+            0.0,
+            1.37,
+            false,
+            0.0,
+            Some(10.0),
+            1e-6,
+            Interpolation::Step,
+        );
+        assert!(out.len() > keys.len());
+        for (t, v) in out {
+            assert!(v.x == 0.0 || v.x == 1.0, "blended value {} at t={t}", v.x);
+        }
     }
 
     #[test]
