@@ -1,8 +1,7 @@
 use glam::{Mat4, Quat, Vec3};
 
 use crate::clip::{
-    sample_pose, sample_quat, sample_quat_interp, sample_vec3, sample_vec3_interp, slerp_shortest,
-    Clip, Interpolation, Track,
+    sample_pose, sample_quat_interp, sample_vec3_interp, slerp_shortest, Clip, Interpolation, Track,
 };
 use crate::skeleton::Skeleton;
 
@@ -635,6 +634,7 @@ fn set_translation_keys(clip: &mut Clip, bone: usize, keys: Vec<(f64, Vec3)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clip::{sample_quat, sample_vec3};
     use crate::skeleton::{Bone, Transform};
     use glam::Mat4;
 
