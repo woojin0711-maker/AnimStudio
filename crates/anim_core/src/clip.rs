@@ -130,12 +130,57 @@ pub fn dedup_sorted_times(times: &mut Vec<f64>, eps: f64) {
     *times = out;
 }
 
+/// How playback and export fill the time between two keys. Saved per clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Interpolation {
+    /// Straight line at constant speed (what every clip did before this setting existed).
+    #[default]
+    Linear,
+    /// Hold the key's value until the next key (blocking).
+    Step,
+    /// Auto-clamped curve: eases out of and into the first, last and turning-point keys,
+    /// flows through keys in the middle of a motion, and never overshoots a key's value.
+    Smooth,
+}
+
+impl Interpolation {
+    pub const ALL: [Interpolation; 3] = [Interpolation::Smooth, Interpolation::Linear, Interpolation::Step];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Interpolation::Linear => "Linear",
+            Interpolation::Step => "Step",
+            Interpolation::Smooth => "Smooth",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Interpolation::Linear => "linear",
+            Interpolation::Step => "step",
+            Interpolation::Smooth => "smooth",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" => Some(Interpolation::Linear),
+            "step" | "constant" | "hold" => Some(Interpolation::Step),
+            "smooth" | "auto" | "bezier" | "cubic" => Some(Interpolation::Smooth),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Clip {
     pub name: String,
     pub duration: f64,
     pub fps: f32,
     pub tracks: Vec<Track>,
+    /// Older project files have no such field and keep playing as `Linear`.
+    #[serde(default)]
+    pub interpolation: Interpolation,
 }
 
 impl Clip {
@@ -145,6 +190,7 @@ impl Clip {
             duration: duration.max(0.1),
             fps: fps.max(1.0),
             tracks: Vec::new(),
+            interpolation: Interpolation::Linear,
         }
     }
 
@@ -554,9 +600,10 @@ impl Clip {
         } else {
             0.0
         };
-        let tr = sample_vec3(&track.translations, t);
-        let rot = sample_quat(&track.rotations, t);
-        let sc = sample_vec3(&track.scales, t);
+        let mode = self.interpolation;
+        let tr = sample_vec3_interp(&track.translations, t, mode);
+        let rot = sample_quat_interp(&track.rotations, t, mode);
+        let sc = sample_vec3_interp(&track.scales, t, mode);
         if tr.is_none() && rot.is_none() && sc.is_none() {
             None
         } else {
@@ -573,17 +620,18 @@ pub fn sample_pose(skeleton: &Skeleton, clip: &Clip, time_sec: f64) -> Vec<Trans
         0.0
     };
 
+    let mode = clip.interpolation;
     for track in &clip.tracks {
         let Some(bone_tf) = pose.get_mut(track.bone_index) else {
             continue;
         };
-        if let Some(tr) = sample_vec3(&track.translations, t) {
+        if let Some(tr) = sample_vec3_interp(&track.translations, t, mode) {
             bone_tf.translation = tr;
         }
-        if let Some(rot) = sample_quat(&track.rotations, t) {
+        if let Some(rot) = sample_quat_interp(&track.rotations, t, mode) {
             bone_tf.rotation = rot;
         }
-        if let Some(sc) = sample_vec3(&track.scales, t) {
+        if let Some(sc) = sample_vec3_interp(&track.scales, t, mode) {
             bone_tf.scale = sc;
         }
     }
@@ -645,6 +693,180 @@ pub fn sample_quat(keys: &[(f64, Quat)], t: f64) -> Option<Quat> {
     }
     let alpha = ((t - t0) / dt) as f32;
     Some(slerp_shortest(q0, q1, alpha))
+}
+
+/// The key segment `[i0, i1]` that holds `t`, and how far along it `t` is (0..1).
+/// `None` when `t` is on or outside the first/last key (callers hold that key's value).
+fn key_segment<T>(keys: &[(f64, T)], t: f64) -> Option<(usize, usize, f64)> {
+    if keys.len() < 2 || t <= keys[0].0 {
+        return None;
+    }
+    let last = keys.len() - 1;
+    if t >= keys[last].0 {
+        return None;
+    }
+    let idx = keys.partition_point(|k| k.0 <= t);
+    let i0 = idx.saturating_sub(1);
+    let i1 = idx.min(last);
+    let dt = keys[i1].0 - keys[i0].0;
+    if dt <= 1e-9 {
+        return None;
+    }
+    Some((i0, i1, ((t - keys[i0].0) / dt).clamp(0.0, 1.0)))
+}
+
+/// Auto-clamped slope at a key (Blender's "Auto Clamped" handles): flat at the first and last
+/// key and at turning points, otherwise the slope of the line through its two neighbours.
+fn auto_clamped_slope(prev: Option<(f64, f32)>, cur: (f64, f32), next: Option<(f64, f32)>) -> f32 {
+    let (Some(p), Some(n)) = (prev, next) else {
+        return 0.0;
+    };
+    if (cur.1 - p.1) * (n.1 - cur.1) <= 0.0 {
+        return 0.0;
+    }
+    let dt = (n.0 - p.0) as f32;
+    if dt <= 1e-9 {
+        0.0
+    } else {
+        (n.1 - p.1) / dt
+    }
+}
+
+/// Cubic Hermite between `k0` and `k1` with auto-clamped slopes, limited (Fritsch-Carlson) so
+/// the curve never leaves the range of the two key values.
+fn smooth_scalar(
+    prev: Option<(f64, f32)>,
+    k0: (f64, f32),
+    k1: (f64, f32),
+    next: Option<(f64, f32)>,
+    u: f32,
+) -> f32 {
+    let dt = (k1.0 - k0.0) as f32;
+    if dt <= 1e-9 {
+        return k0.1;
+    }
+    let mut m0 = auto_clamped_slope(prev, k0, Some(k1));
+    let mut m1 = auto_clamped_slope(Some(k0), k1, next);
+    let delta = (k1.1 - k0.1) / dt;
+    if delta.abs() < 1e-9 {
+        m0 = 0.0;
+        m1 = 0.0;
+    } else {
+        if m0 * delta < 0.0 {
+            m0 = 0.0;
+        }
+        if m1 * delta < 0.0 {
+            m1 = 0.0;
+        }
+        let a = m0 / delta;
+        let b = m1 / delta;
+        let sq = a * a + b * b;
+        if sq > 9.0 {
+            let s = 3.0 / sq.sqrt();
+            m0 = s * a * delta;
+            m1 = s * b * delta;
+        }
+    }
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    h00 * k0.1 + h10 * dt * m0 + h01 * k1.1 + h11 * dt * m1
+}
+
+/// Samples one scalar curve given as `(time, value)` keys with the clip's `Smooth` rule.
+/// Used by playback and by the Graph Editor so both draw the same curve.
+pub fn sample_scalar_smooth(keys: &[(f64, f32)], t: f64) -> Option<f32> {
+    let first = keys.first()?;
+    if keys.len() == 1 || t <= first.0 {
+        return Some(first.1);
+    }
+    let Some((i0, i1, u)) = key_segment(keys, t) else {
+        return Some(keys[keys.len() - 1].1);
+    };
+    let prev = i0.checked_sub(1).map(|i| keys[i]);
+    let next = keys.get(i1 + 1).copied();
+    Some(smooth_scalar(prev, keys[i0], keys[i1], next, u as f32))
+}
+
+/// Like `sample_vec3`, honouring the clip's interpolation mode.
+pub fn sample_vec3_interp(keys: &[(f64, Vec3)], t: f64, mode: Interpolation) -> Option<Vec3> {
+    match mode {
+        Interpolation::Linear => return sample_vec3(keys, t),
+        Interpolation::Step | Interpolation::Smooth => {}
+    }
+    let first = keys.first()?;
+    if keys.len() == 1 || t <= first.0 {
+        return Some(first.1);
+    }
+    let Some((i0, i1, u)) = key_segment(keys, t) else {
+        // Past the last key, or two keys at the same time: hold the key at/before `t`.
+        let idx = keys.partition_point(|k| k.0 <= t).saturating_sub(1);
+        return Some(keys[idx].1);
+    };
+    if mode == Interpolation::Step {
+        return Some(keys[i0].1);
+    }
+    let prev = i0.checked_sub(1).map(|i| keys[i]);
+    let next = keys.get(i1 + 1).copied();
+    let (t0, v0) = keys[i0];
+    let (t1, v1) = keys[i1];
+    let axis = |f: fn(Vec3) -> f32| {
+        smooth_scalar(
+            prev.map(|(pt, pv)| (pt, f(pv))),
+            (t0, f(v0)),
+            (t1, f(v1)),
+            next.map(|(nt, nv)| (nt, f(nv))),
+            u as f32,
+        )
+    };
+    Some(Vec3::new(axis(|v| v.x), axis(|v| v.y), axis(|v| v.z)))
+}
+
+/// Like `sample_quat`, honouring the clip's interpolation mode. `Smooth` runs the curve on each
+/// quaternion component (on keys flipped into one hemisphere) and normalizes, as glTF's
+/// CUBICSPLINE does, so rotations ease in and out the same way positions do.
+pub fn sample_quat_interp(keys: &[(f64, Quat)], t: f64, mode: Interpolation) -> Option<Quat> {
+    match mode {
+        Interpolation::Linear => return sample_quat(keys, t),
+        Interpolation::Step | Interpolation::Smooth => {}
+    }
+    let first = keys.first()?;
+    if keys.len() == 1 || t <= first.0 {
+        return Some(first.1.normalize());
+    }
+    let Some((i0, i1, u)) = key_segment(keys, t) else {
+        let idx = keys.partition_point(|k| k.0 <= t).saturating_sub(1);
+        return Some(keys[idx].1.normalize());
+    };
+    if mode == Interpolation::Step {
+        return Some(keys[i0].1.normalize());
+    }
+    let same_side = |q: Quat, reference: Quat| if q.dot(reference) < 0.0 { -q } else { q };
+    let (t0, q0) = (keys[i0].0, keys[i0].1.normalize());
+    let (t1, q1) = (keys[i1].0, same_side(keys[i1].1.normalize(), q0));
+    let prev = i0
+        .checked_sub(1)
+        .map(|i| (keys[i].0, same_side(keys[i].1.normalize(), q0)));
+    let next = keys
+        .get(i1 + 1)
+        .map(|&(nt, nq)| (nt, same_side(nq.normalize(), q1)));
+    let comp = |f: fn(Quat) -> f32| {
+        smooth_scalar(
+            prev.map(|(pt, pq)| (pt, f(pq))),
+            (t0, f(q0)),
+            (t1, f(q1)),
+            next.map(|(nt, nq)| (nt, f(nq))),
+            u as f32,
+        )
+    };
+    let q = Quat::from_xyzw(comp(|q| q.x), comp(|q| q.y), comp(|q| q.z), comp(|q| q.w));
+    if q.length_squared() < 1e-12 {
+        return Some(slerp_shortest(q0, q1, u as f32));
+    }
+    Some(q.normalize())
 }
 
 fn clean_rippled_time(t: f64, ripple_dt: f64, snap_fps: Option<f32>) -> f64 {
@@ -888,6 +1110,123 @@ mod tests {
     use super::*;
     use crate::skeleton::Bone;
 
+    fn one_bone() -> Skeleton {
+        Skeleton {
+            bones: vec![Bone {
+                name: "root".into(),
+                parent: None,
+                rest_local: Transform::IDENTITY,
+                inverse_bind: glam::Mat4::IDENTITY,
+            }],
+        }
+    }
+
+    fn x_keys(points: &[(f64, f32)]) -> Vec<(f64, Vec3)> {
+        points.iter().map(|&(t, x)| (t, Vec3::new(x, 0.0, 0.0))).collect()
+    }
+
+    #[test]
+    fn interpolation_linear_is_unchanged_default() {
+        let keys = x_keys(&[(0.0, 0.0), (1.0, 1.0)]);
+        assert_eq!(Clip::new_empty("c", 1.0, 30.0).interpolation, Interpolation::Linear);
+        let a = sample_vec3_interp(&keys, 0.25, Interpolation::Linear).unwrap();
+        let b = sample_vec3(&keys, 0.25).unwrap();
+        assert!((a - b).length() < 1e-6);
+        assert!((a.x - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interpolation_step_holds_until_next_key() {
+        let keys = x_keys(&[(0.0, 0.0), (0.5, 2.0), (1.0, 5.0)]);
+        let at = |t: f64| sample_vec3_interp(&keys, t, Interpolation::Step).unwrap().x;
+        assert_eq!(at(0.0), 0.0);
+        assert_eq!(at(0.49), 0.0);
+        assert_eq!(at(0.5), 2.0);
+        assert_eq!(at(0.99), 2.0);
+        assert_eq!(at(1.0), 5.0);
+        assert_eq!(at(3.0), 5.0);
+    }
+
+    #[test]
+    fn interpolation_smooth_eases_in_and_out_between_two_keys() {
+        let keys = x_keys(&[(0.0, 0.0), (1.0, 1.0)]);
+        let at = |t: f64| sample_vec3_interp(&keys, t, Interpolation::Smooth).unwrap().x;
+        assert!((at(0.0) - 0.0).abs() < 1e-6);
+        assert!((at(1.0) - 1.0).abs() < 1e-6);
+        assert!((at(0.5) - 0.5).abs() < 1e-5);
+        assert!(at(0.1) < 0.05, "should start slowly, got {}", at(0.1));
+        assert!(at(0.9) > 0.95, "should stop slowly, got {}", at(0.9));
+    }
+
+    #[test]
+    fn interpolation_smooth_never_overshoots_and_flows_through_middle_keys() {
+        // Rise, hold, fall: no sample may leave the range of its two keys.
+        let keys = x_keys(&[(0.0, 0.0), (0.3, 10.0), (0.6, 10.0), (1.0, 0.0)]);
+        for i in 0..=200 {
+            let t = i as f64 / 200.0;
+            let v = sample_vec3_interp(&keys, t, Interpolation::Smooth).unwrap().x;
+            assert!((-1e-4..=10.0 + 1e-4).contains(&v), "overshoot at t={t}: {v}");
+            if (0.3..=0.6).contains(&t) {
+                assert!((v - 10.0).abs() < 1e-4, "hold drifted at t={t}: {v}");
+            }
+        }
+        // A key in the middle of a steady motion keeps moving instead of stopping.
+        let ramp = x_keys(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)]);
+        let at = |t: f64| sample_vec3_interp(&ramp, t, Interpolation::Smooth).unwrap().x;
+        assert!(at(1.05) - at(0.95) > 0.08, "stalled at the middle key");
+    }
+
+    #[test]
+    fn interpolation_smooth_rotation_eases_and_stays_normalized() {
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let keys = vec![(0.0, q0), (1.0, -q1)]; // opposite hemisphere on purpose
+        let at = |t: f64| sample_quat_interp(&keys, t, Interpolation::Smooth).unwrap();
+        for i in 0..=20 {
+            let q = at(i as f64 / 20.0);
+            assert!((q.length() - 1.0).abs() < 1e-4);
+        }
+        assert!(at(0.0).angle_between(q0) < 1e-4);
+        assert!(at(1.0).angle_between(q1) < 1e-4);
+        let early = at(0.1).angle_between(q0).to_degrees();
+        assert!(early < 9.0 * 0.6, "should ease out of the first key, moved {early} deg");
+        let mid = at(0.5).angle_between(q0).to_degrees();
+        assert!((mid - 45.0).abs() < 2.0, "took the long way or drifted: {mid} deg");
+        let step = sample_quat_interp(&keys, 0.7, Interpolation::Step).unwrap();
+        assert!(step.angle_between(q0) < 1e-4);
+    }
+
+    #[test]
+    fn sample_pose_and_track_sampling_follow_clip_interpolation() {
+        let skel = one_bone();
+        let mut clip = Clip::new_empty("c", 1.0, 30.0);
+        clip.set_bone_key_channels(0, 0.0, Some(Vec3::ZERO), None, None, 1e-6);
+        clip.set_bone_key_channels(0, 1.0, Some(Vec3::X), None, None, 1e-6);
+        let x = |c: &Clip| sample_pose(&skel, c, 0.25)[0].translation.x;
+        assert!((x(&clip) - 0.25).abs() < 1e-5);
+        clip.interpolation = Interpolation::Step;
+        assert!(x(&clip).abs() < 1e-6);
+        clip.interpolation = Interpolation::Smooth;
+        let smooth = x(&clip);
+        assert!(smooth > 0.0 && smooth < 0.25, "smooth start expected, got {smooth}");
+        let (t, _, _) = clip.sample_track_transform(0, 0.25).unwrap();
+        assert!((t.unwrap().x - smooth).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interpolation_saved_with_clip_and_old_files_load_as_linear() {
+        let old = r#"{"name":"old","duration":1.0,"fps":30.0,"tracks":[]}"#;
+        let clip: Clip = serde_json::from_str(old).unwrap();
+        assert_eq!(clip.interpolation, Interpolation::Linear);
+
+        let mut clip = Clip::new_empty("new", 1.0, 30.0);
+        clip.interpolation = Interpolation::Smooth;
+        let back: Clip = serde_json::from_str(&serde_json::to_string(&clip).unwrap()).unwrap();
+        assert_eq!(back.interpolation, Interpolation::Smooth);
+        assert_eq!(Interpolation::parse("STEP"), Some(Interpolation::Step));
+        assert_eq!(Interpolation::parse("wobbly"), None);
+    }
+
     #[test]
     fn clip_slerp_shortest_arc() {
         let q0 = Quat::from_rotation_y(0.2);
@@ -916,6 +1255,7 @@ mod tests {
                 rotations: vec![(0.0, q0), (1.0, q1)],
                 scales: vec![],
             }],
+            interpolation: Interpolation::Linear,
         };
         let pose = sample_pose(&skel, &clip, 0.5);
         assert!(pose[0].rotation.dot(expected).abs() > 0.9999);

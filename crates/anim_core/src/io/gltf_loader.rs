@@ -359,6 +359,7 @@ fn extract_gltf_clips(
                 duration: max_time,
                 fps: 30.0,
                 tracks,
+                interpolation: Default::default(),
             });
         }
     }

@@ -22,7 +22,7 @@ use anim_core::{
     CameraNavMode, Clip, CurveKey, EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack,
     Model, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
     RetargetConfig, RetimeSegment, RpcResponse, SavedProp, TangentMode, Transform,
-    PROJECT_VERSION,
+    Interpolation, PROJECT_VERSION, sample_scalar_smooth,
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
@@ -399,7 +399,6 @@ pub struct AnimApp {
 
     bottom_tab: BottomTab,
     curve_channel: CurveChannel,
-    curve_tangent_mode: TangentMode,
     curve_clamp_overshoot: bool,
     curve_drag_key: Option<usize>,
     curve_drag_snapshot: Option<LayerStack>,
@@ -557,7 +556,6 @@ impl AnimApp {
             fps_smooth: 60.0,
             bottom_tab: BottomTab::Timeline,
             curve_channel: CurveChannel::Rz,
-            curve_tangent_mode: TangentMode::Auto,
             curve_clamp_overshoot: true,
             curve_drag_key: None,
             curve_drag_snapshot: None,
@@ -8465,6 +8463,34 @@ impl AnimApp {
         }
     }
 
+    /// Clip-wide interpolation: what playback, export and the curve above all use between keys.
+    fn draw_interpolation_picker(&mut self, ui: &mut egui::Ui) {
+        let current = self.current_stack().map(|s| s.active_clip().interpolation);
+        ui.label("보간:")
+            .on_hover_text("키 사이를 어떻게 채울지 정합니다. 재생과 내보내기(glTF/FBX)에 그대로 반영되고, 클립마다 프로젝트에 저장됩니다.");
+        for mode in Interpolation::ALL {
+            let hover = match mode {
+                Interpolation::Smooth => "부드러운 곡선(Auto Clamped). 처음·끝 키와 방향이 바뀌는 키에서 천천히 멈췄다 출발하고, 키 값을 넘어서 튀지 않습니다.",
+                Interpolation::Linear => "키 사이를 일정한 속도의 직선으로 잇습니다. 예전 프로젝트의 기본값입니다.",
+                Interpolation::Step => "다음 키까지 값을 유지합니다. 포즈와 타이밍만 보는 블로킹 단계에 씁니다.",
+            };
+            let selected = current == Some(mode);
+            let resp = ui
+                .add_enabled_ui(current.is_some(), |ui| ui.selectable_label(selected, mode.label()))
+                .inner
+                .on_hover_text(hover);
+            if resp.clicked() && !selected {
+                self.abandon_clip_edits(self.active_stack);
+                self.record_history("Set Interpolation");
+                if let Some(st) = self.current_stack_mut() {
+                    st.active_clip_mut().interpolation = mode;
+                }
+                self.sync_working_pose();
+                self.status_msg = format!("보간을 {}(으)로 바꿨습니다. 재생과 내보내기에 반영됩니다.", mode.label());
+            }
+        }
+    }
+
     fn draw_graph_editor_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for ch in [
@@ -8482,14 +8508,7 @@ impl AnimApp {
                     .on_hover_text("편집할 채널 선택 (T=위치, R=회전, S=크기)");
             }
             ui.separator();
-            ui.selectable_value(&mut self.curve_tangent_mode, TangentMode::Auto, "Auto")
-                .on_hover_text("부드러운 자동 곡선 보간(Catmull-Rom)");
-            ui.selectable_value(&mut self.curve_tangent_mode, TangentMode::Linear, "Linear")
-                .on_hover_text("키프레임 사이를 직선으로 보간합니다.");
-            ui.selectable_value(&mut self.curve_tangent_mode, TangentMode::Step, "Step")
-                .on_hover_text("다음 키까지 값을 유지하는 계단식(블로킹) 보간입니다.");
-            ui.checkbox(&mut self.curve_clamp_overshoot, "Clamp Overshoot")
-                .on_hover_text("곡선 보간 시 인접 키 범위를 과도하게 넘어서는 오버슈트를 방지합니다.");
+            self.draw_interpolation_picker(ui);
         });
 
         let (Some(bi), Some(st)) = (self.render_opts.selected_bone, self.current_stack()) else {
@@ -8499,49 +8518,55 @@ impl AnimApp {
         let dur = st.duration().max(0.1);
         let clip = st.active_clip();
         let track = clip.tracks.iter().find(|tr| tr.bone_index == bi);
+        let interp = clip.interpolation;
+        let key_mode = match interp {
+            Interpolation::Linear => TangentMode::Linear,
+            Interpolation::Step => TangentMode::Step,
+            Interpolation::Smooth => TangentMode::Auto,
+        };
 
         let mut curve_keys: Vec<CurveKey> = match (track, self.curve_channel) {
             (Some(tr), CurveChannel::Tx) => tr
                 .translations
                 .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.x, self.curve_tangent_mode))
+                .map(|&(t, v)| CurveKey::new(t, v.x, key_mode))
                 .collect(),
             (Some(tr), CurveChannel::Ty) => tr
                 .translations
                 .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.y, self.curve_tangent_mode))
+                .map(|&(t, v)| CurveKey::new(t, v.y, key_mode))
                 .collect(),
             (Some(tr), CurveChannel::Tz) => tr
                 .translations
                 .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.z, self.curve_tangent_mode))
+                .map(|&(t, v)| CurveKey::new(t, v.z, key_mode))
                 .collect(),
             (Some(tr), CurveChannel::Rx) => extract_euler_curves(tr)[0]
                 .iter()
-                .map(|k| CurveKey::new(k.time, k.value, self.curve_tangent_mode))
+                .map(|k| CurveKey::new(k.time, k.value, key_mode))
                 .collect(),
             (Some(tr), CurveChannel::Ry) => extract_euler_curves(tr)[1]
                 .iter()
-                .map(|k| CurveKey::new(k.time, k.value, self.curve_tangent_mode))
+                .map(|k| CurveKey::new(k.time, k.value, key_mode))
                 .collect(),
             (Some(tr), CurveChannel::Rz) => extract_euler_curves(tr)[2]
                 .iter()
-                .map(|k| CurveKey::new(k.time, k.value, self.curve_tangent_mode))
+                .map(|k| CurveKey::new(k.time, k.value, key_mode))
                 .collect(),
             (Some(tr), CurveChannel::Sx) => tr
                 .scales
                 .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.x, self.curve_tangent_mode))
+                .map(|&(t, v)| CurveKey::new(t, v.x, key_mode))
                 .collect(),
             (Some(tr), CurveChannel::Sy) => tr
                 .scales
                 .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.y, self.curve_tangent_mode))
+                .map(|&(t, v)| CurveKey::new(t, v.y, key_mode))
                 .collect(),
             (Some(tr), CurveChannel::Sz) => tr
                 .scales
                 .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.z, self.curve_tangent_mode))
+                .map(|&(t, v)| CurveKey::new(t, v.z, key_mode))
                 .collect(),
             (None, _) => Vec::new(),
         };
@@ -8618,7 +8643,14 @@ impl AnimApp {
             let mut pts = Vec::with_capacity(samples + 1);
             for s in 0..=samples {
                 let t = dur * (s as f64 / samples as f64);
-                if let Some(v) = eval_curve(&curve_keys, t, self.curve_clamp_overshoot) {
+                let v = if interp == Interpolation::Smooth {
+                    // Same rule as playback, so the curve shown is the motion you get.
+                    let pairs: Vec<(f64, f32)> = curve_keys.iter().map(|k| (k.time, k.value)).collect();
+                    sample_scalar_smooth(&pairs, t)
+                } else {
+                    eval_curve(&curve_keys, t, self.curve_clamp_overshoot)
+                };
+                if let Some(v) = v {
                     pts.push(egui::pos2(x_for_t(t), y_for_v(v)));
                 }
             }

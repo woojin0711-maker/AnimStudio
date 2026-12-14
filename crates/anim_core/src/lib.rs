@@ -27,7 +27,10 @@ pub use cleanup::{
     make_seamless_loop, reduce_keys, retime_clip_segments, smooth_bone_range, trim_clip,
     LoopReport, RetimeSegment,
 };
-pub use clip::{sample_pose, sample_quat, sample_vec3, slerp_shortest, Clip, Track};
+pub use clip::{
+    sample_pose, sample_quat, sample_quat_interp, sample_scalar_smooth, sample_vec3,
+    sample_vec3_interp, slerp_shortest, Clip, Interpolation, Track,
+};
 pub use curve::{
     apply_euler_curves_to_track, eval_curve, extract_euler_curves, CurveKey, TangentMode,
 };
