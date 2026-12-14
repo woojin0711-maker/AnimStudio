@@ -323,6 +323,17 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "set_interpolation",
+            "description": "활성 클립(활성 레이어가 있으면 그 레이어)의 키 사이 보간을 정합니다. 재생과 glTF/FBX 내보내기에 반영되고 프로젝트에 저장됩니다. smooth: 처음·끝·방향이 바뀌는 키에서 감속하는 부드러운 곡선(넘침 없음), linear: 일정 속도 직선, step: 다음 키까지 값 유지(블로킹). 현재 값은 get_scene_info의 clips[].interpolation에 있습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["smooth", "linear", "step"] }
+                },
+                "required": ["mode"]
+            }
+        },
+        {
             "name": "retime_segments",
             "description": "구간별 배속(start, end, speed)을 적용합니다.",
             "inputSchema": {

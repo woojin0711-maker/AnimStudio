@@ -301,6 +301,9 @@ fn extract_gltf_clips(
     for (ai, anim) in doc.animations().enumerate() {
         let mut tracks_map: HashMap<usize, Track> = HashMap::new();
         let mut max_time = 0.0_f64;
+        // A clip whose every channel is STEP was blocked (or exported) as Step: keep it that way.
+        let mut any_channel = false;
+        let mut all_step = true;
 
         for channel in anim.channels() {
             let target_node = channel.target().node().index();
@@ -309,6 +312,8 @@ fn extract_gltf_clips(
             };
             let sampler = channel.sampler();
             let interp = sampler.interpolation();
+            any_channel = true;
+            all_step &= matches!(interp, Interpolation::Step);
             let reader = channel.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
 
             let times: Vec<f64> = match reader.read_inputs() {
@@ -359,6 +364,11 @@ fn extract_gltf_clips(
                 duration: max_time,
                 fps: 30.0,
                 tracks,
+                interpolation: if any_channel && all_step {
+                    crate::clip::Interpolation::Step
+                } else {
+                    crate::clip::Interpolation::Linear
+                },
             });
         }
     }

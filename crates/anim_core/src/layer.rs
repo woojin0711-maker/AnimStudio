@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::clip::{sample_pose, slerp_shortest, Clip};
+use crate::clip::{sample_pose, slerp_shortest, Clip, Interpolation};
 use crate::skeleton::{Skeleton, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +235,16 @@ impl LayerStack {
         pose
     }
 
+    /// True when every clip that plays holds its keys (Step) and no layer weight fades over time,
+    /// so the evaluated pose only ever jumps between held values. Export then writes STEP
+    /// samplers instead of LINEAR ones, which would blend across the frame before each change.
+    pub fn holds_between_keys(&self) -> bool {
+        self.base.interpolation == Interpolation::Step
+            && self.layers.iter().filter(|l| l.enabled).all(|l| {
+                l.clip.interpolation == Interpolation::Step && l.weight_keys.len() <= 1
+            })
+    }
+
     pub fn evaluate(&self, skeleton: &Skeleton, time_sec: f64) -> Vec<Transform> {
         self.evaluate_up_to(skeleton, time_sec, self.layers.len())
     }
@@ -450,6 +460,24 @@ mod tests {
     use super::*;
     use crate::skeleton::Bone;
     use glam::Mat4;
+
+    #[test]
+    fn holds_between_keys_only_when_everything_playing_is_step() {
+        let mut base = Clip::new_empty("c", 1.0, 30.0);
+        base.interpolation = Interpolation::Step;
+        let mut stack = LayerStack::from_base(base);
+        assert!(stack.holds_between_keys());
+        stack.add_layer("l", LayerMode::Additive);
+        assert!(!stack.holds_between_keys(), "a Linear layer blends");
+        stack.layers[0].clip.interpolation = Interpolation::Step;
+        assert!(stack.holds_between_keys());
+        stack.layers[0].weight_keys = vec![(0.0, 0.0), (1.0, 1.0)];
+        assert!(!stack.holds_between_keys(), "a weight fade blends");
+        stack.layers[0].enabled = false;
+        assert!(stack.holds_between_keys(), "a muted layer does not play");
+        stack.base.interpolation = Interpolation::Smooth;
+        assert!(!stack.holds_between_keys());
+    }
 
     fn test_skeleton() -> Skeleton {
         Skeleton {

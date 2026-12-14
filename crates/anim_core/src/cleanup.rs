@@ -1,6 +1,8 @@
 use glam::{Mat4, Quat, Vec3};
 
-use crate::clip::{sample_pose, sample_quat, sample_vec3, slerp_shortest, Clip, Track};
+use crate::clip::{
+    sample_pose, sample_quat_interp, sample_vec3_interp, slerp_shortest, Clip, Interpolation, Track,
+};
 use crate::skeleton::Skeleton;
 
 #[derive(Debug, Clone, Copy)]
@@ -122,49 +124,82 @@ pub fn trim_clip(clip: &mut Clip, t_start: f64, t_end: f64) {
     let te = t_end.clamp(ts + 0.05, clip.duration.max(ts + 0.05));
     let new_dur = (te - ts).max(0.05);
 
+    let mode = clip.interpolation;
+    let fps = clip.fps;
     for track in &mut clip.tracks {
-        track.translations = trim_vec3_channel(&track.translations, ts, te);
-        track.rotations = trim_quat_channel(&track.rotations, ts, te);
-        track.scales = trim_vec3_channel(&track.scales, ts, te);
+        track.translations = trim_vec3_channel(&track.translations, ts, te, mode, fps);
+        track.rotations = trim_quat_channel(&track.rotations, ts, te, mode, fps);
+        track.scales = trim_vec3_channel(&track.scales, ts, te, mode, fps);
     }
     clip.tracks.retain(|tr| !Track::is_empty(tr));
     clip.duration = new_dur;
 }
 
-fn trim_vec3_channel(keys: &[(f64, Vec3)], ts: f64, te: f64) -> Vec<(f64, Vec3)> {
-    if keys.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    if let Some(v0) = sample_vec3(keys, ts) {
-        out.push((0.0, v0));
-    }
-    for &(t, v) in keys {
-        if t > ts + 1e-4 && t < te - 1e-4 {
-            out.push((t - ts, v));
-        }
-    }
-    if let Some(v1) = sample_vec3(keys, te) {
-        out.push((te - ts, v1));
-    }
-    out
+fn trim_vec3_channel(
+    keys: &[(f64, Vec3)],
+    ts: f64,
+    te: f64,
+    mode: Interpolation,
+    fps: f32,
+) -> Vec<(f64, Vec3)> {
+    trim_channel(keys, ts, te, mode, fps, |k, t| sample_vec3_interp(k, t, mode))
 }
 
-fn trim_quat_channel(keys: &[(f64, Quat)], ts: f64, te: f64) -> Vec<(f64, Quat)> {
-    if keys.is_empty() {
+fn trim_quat_channel(
+    keys: &[(f64, Quat)],
+    ts: f64,
+    te: f64,
+    mode: Interpolation,
+    fps: f32,
+) -> Vec<(f64, Quat)> {
+    trim_channel(keys, ts, te, mode, fps, |k, t| sample_quat_interp(k, t, mode))
+}
+
+/// Keeps the keys inside `[ts, te]`, shifted to start at 0, plus a key at each cut with the value
+/// that played there. A `Smooth` curve eases to a stop at its first and last key, so when a cut
+/// falls inside the motion it also gets a key one frame further in, taken from the original
+/// curve: playback then leaves (and reaches) the cut at the speed it had, instead of easing,
+/// and stays close to the original shape.
+fn trim_channel<T: Copy>(
+    keys: &[(f64, T)],
+    ts: f64,
+    te: f64,
+    mode: Interpolation,
+    fps: f32,
+    sample: impl Fn(&[(f64, T)], f64) -> Option<T>,
+) -> Vec<(f64, T)> {
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
         return Vec::new();
+    };
+    let inner: Vec<(f64, T)> = keys
+        .iter()
+        .filter(|&&(t, _)| t > ts + 1e-4 && t < te - 1e-4)
+        .map(|&(t, v)| (t - ts, v))
+        .collect();
+    let span = te - ts;
+    let frame = 1.0 / fps.max(1.0) as f64;
+    let cut_inside = |t: f64| mode == Interpolation::Smooth && t > first.0 + 1e-4 && t < last.0 - 1e-4;
+
+    let mut out = Vec::with_capacity(inner.len() + 4);
+    if let Some(v0) = sample(keys, ts) {
+        out.push((0.0, v0));
     }
-    let mut out = Vec::new();
-    if let Some(q0) = sample_quat(keys, ts) {
-        out.push((0.0, q0));
-    }
-    for &(t, q) in keys {
-        if t > ts + 1e-4 && t < te - 1e-4 {
-            out.push((t - ts, q));
+    let first_inner = inner.first().map_or(span, |k| k.0);
+    let lead = cut_inside(ts) && first_inner > 1.5 * frame && frame < span - 1e-4;
+    if lead {
+        if let Some(v) = sample(keys, ts + frame) {
+            out.push((frame, v));
         }
     }
-    if let Some(q1) = sample_quat(keys, te) {
-        out.push((te - ts, q1));
+    out.extend(inner.iter().copied());
+    let last_inner = inner.last().map_or(0.0, |k| k.0).max(if lead { frame } else { 0.0 });
+    if cut_inside(te) && span - last_inner > 1.5 * frame && span - frame > 1e-4 {
+        if let Some(v) = sample(keys, te - frame) {
+            out.push((span - frame, v));
+        }
+    }
+    if let Some(v1) = sample(keys, te) {
+        out.push((span, v1));
     }
     out
 }
@@ -425,23 +460,115 @@ pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool) -> Opti
     Some(hip_idx)
 }
 
-/// Deletes keys that straight-line interpolation between the remaining keys already reproduces.
+/// Deletes keys that the remaining keys already reproduce under the clip's interpolation.
 /// `pos_tol` is in scene units (used for translation and scale), `rot_tol_deg` in degrees.
 /// Empty `bones` means every track. Returns `(keys_before, keys_after)`.
 pub fn reduce_keys(clip: &mut Clip, bones: &[usize], pos_tol: f32, rot_tol_deg: f32) -> (usize, usize) {
     let rot_tol = rot_tol_deg.to_radians();
+    let mode = clip.interpolation;
     let (mut before, mut after) = (0, 0);
     for track in &mut clip.tracks {
         if !bones.is_empty() && !bones.contains(&track.bone_index) {
             continue;
         }
         before += track.translations.len() + track.rotations.len() + track.scales.len();
-        reduce_channel(&mut track.translations, |a, b, t| a.lerp(b, t), |a, b| a.distance(b), pos_tol);
-        reduce_channel(&mut track.rotations, slerp_shortest, |a, b| a.angle_between(b), rot_tol);
-        reduce_channel(&mut track.scales, |a, b, t| a.lerp(b, t), |a, b| a.distance(b), pos_tol);
+        let vec_dist = |a: Vec3, b: Vec3| a.distance(b);
+        let quat_dist = |a: Quat, b: Quat| a.angle_between(b);
+        let vec_sample = |k: &[(f64, Vec3)], t: f64| sample_vec3_interp(k, t, mode);
+        let quat_sample = |k: &[(f64, Quat)], t: f64| sample_quat_interp(k, t, mode);
+        let lerp = |a: Vec3, b: Vec3, t: f32| a.lerp(b, t);
+        reduce_channel_for(&mut track.translations, mode, lerp, vec_sample, vec_dist, pos_tol);
+        reduce_channel_for(&mut track.rotations, mode, slerp_shortest, quat_sample, quat_dist, rot_tol);
+        reduce_channel_for(&mut track.scales, mode, lerp, vec_sample, vec_dist, pos_tol);
         after += track.translations.len() + track.rotations.len() + track.scales.len();
     }
     (before, after)
+}
+
+/// Douglas-Peucker against straight lines, then, for `Step` and `Smooth` clips (where the
+/// straight line is not what plays back), checks the reduced curve against the original at every
+/// original key and at points between keys, and puts back the dropped key nearest the worst miss,
+/// one at a time, until the whole curve is within `tol` again.
+fn reduce_channel_for<T: Copy>(
+    keys: &mut Vec<(f64, T)>,
+    mode: Interpolation,
+    interp: impl Fn(T, T, f32) -> T,
+    sample: impl Fn(&[(f64, T)], f64) -> Option<T>,
+    err: impl Fn(T, T) -> f32,
+    tol: f32,
+) {
+    if mode == Interpolation::Linear || keys.len() <= 2 {
+        reduce_channel(keys, interp, err, tol);
+        return;
+    }
+    let original = keys.clone();
+    reduce_channel(keys, interp, &err, tol);
+    let mut keep: Vec<bool> = {
+        let mut kept = keys.iter().map(|k| k.0).peekable();
+        original
+            .iter()
+            .map(|k| {
+                if kept.peek().is_some_and(|&t| t == k.0) {
+                    kept.next();
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect()
+    };
+    // Where to compare: every original key, plus quarter points inside each key gap, since a
+    // smooth curve can bulge away from the original between keys while still matching at them.
+    let mut checks: Vec<(f64, T)> = Vec::with_capacity(original.len() * 4);
+    for (i, &(t, v)) in original.iter().enumerate() {
+        checks.push((t, v));
+        if let Some(&(t1, _)) = original.get(i + 1) {
+            if t1 - t > 1e-6 {
+                for frac in [0.25, 0.5, 0.75] {
+                    let tc = t + (t1 - t) * frac;
+                    if let Some(vc) = sample(&original, tc) {
+                        checks.push((tc, vc));
+                    }
+                }
+            }
+        }
+    }
+    loop {
+        let kept: Vec<(f64, T)> = original
+            .iter()
+            .zip(keep.iter())
+            .filter(|(_, kept_flag)| **kept_flag)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut worst: Option<(f64, f32)> = None;
+        for &(t, v) in &checks {
+            let Some(got) = sample(&kept, t) else {
+                continue;
+            };
+            let e = err(got, v);
+            if e > tol && worst.is_none_or(|(_, w)| e > w) {
+                worst = Some((t, e));
+            }
+        }
+        let Some((t_bad, _)) = worst else {
+            *keys = kept;
+            return;
+        };
+        // Put back the dropped key closest to the miss (the key itself when the miss is on one).
+        let restore = original
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !keep[*i])
+            .min_by(|(_, a), (_, b)| (a.0 - t_bad).abs().total_cmp(&(b.0 - t_bad).abs()))
+            .map(|(i, _)| i);
+        match restore {
+            Some(i) => keep[i] = true,
+            None => {
+                *keys = kept;
+                return;
+            }
+        }
+    }
 }
 
 /// Douglas-Peucker on one channel: keeps the endpoints, then splits at the worst key until every
@@ -564,6 +691,7 @@ fn set_translation_keys(clip: &mut Clip, bone: usize, keys: Vec<(f64, Vec3)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clip::{sample_quat, sample_vec3};
     use crate::skeleton::{Bone, Transform};
     use glam::Mat4;
 
@@ -769,6 +897,91 @@ mod tests {
             let pb = sample_vec3(&clip.tracks[0].translations, t).unwrap();
             assert!(pa.distance(pb) < 0.001 + 1e-5);
         }
+    }
+
+    #[test]
+    fn reduce_keys_respects_smooth_and_step_playback() {
+        for mode in [Interpolation::Smooth, Interpolation::Step] {
+            let mut clip = Clip::new_empty("dense", 1.0, 30.0);
+            clip.interpolation = mode;
+            let mut tr = Track::new(0);
+            for i in 0..=30 {
+                let t = i as f64 / 30.0;
+                tr.translations.push((t, Vec3::new((t as f32 * 5.0).sin(), 0.0, 0.0)));
+                tr.rotations.push((t, Quat::from_rotation_z((t as f32 * 6.0).sin())));
+            }
+            clip.tracks.push(tr);
+            let original = clip.clone();
+            reduce_keys(&mut clip, &[], 0.01, 1.0);
+            for &(t, v) in &original.tracks[0].translations {
+                let got = sample_vec3_interp(&clip.tracks[0].translations, t, mode).unwrap();
+                assert!(got.distance(v) <= 0.01 + 1e-5, "{mode:?} position drifted at t={t}");
+            }
+            for &(t, q) in &original.tracks[0].rotations {
+                let got = sample_quat_interp(&clip.tracks[0].rotations, t, mode).unwrap();
+                assert!(got.angle_between(q).to_degrees() <= 1.0 + 1e-3, "{mode:?} rotation drifted at t={t}");
+            }
+            // Between keys too: a smooth curve can bulge away there while matching at the keys.
+            for w in original.tracks[0].translations.windows(2) {
+                let t = (w[0].0 + w[1].0) * 0.5;
+                let want = sample_vec3_interp(&original.tracks[0].translations, t, mode).unwrap();
+                let got = sample_vec3_interp(&clip.tracks[0].translations, t, mode).unwrap();
+                assert!(got.distance(want) <= 0.01 + 1e-5, "{mode:?} position bulged at t={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn trim_inside_a_smooth_motion_keeps_its_speed_at_the_cut() {
+        let skel = Skeleton {
+            bones: vec![Bone {
+                name: "root".into(),
+                parent: None,
+                rest_local: Transform::IDENTITY,
+                inverse_bind: Mat4::IDENTITY,
+            }],
+        };
+        // A steady move at one unit per second; cut in the middle of it.
+        let mut clip = Clip::new_empty("c", 3.0, 30.0);
+        clip.interpolation = Interpolation::Smooth;
+        for i in 0..=3 {
+            let x = i as f32;
+            clip.set_bone_key_channels(0, i as f64, Some(Vec3::new(x, 0.0, 0.0)), None, None, 1e-6);
+        }
+        let original = clip.clone();
+        trim_clip(&mut clip, 1.5, 2.5);
+        let frame = 1.0 / 30.0;
+        let x = |c: &Clip, t: f64| sample_pose(&skel, c, t)[0].translation.x;
+        // Frames stay close to what they showed before the cut (the keys next to the cut get new
+        // neighbours, so their slopes shift a little), and the first frame keeps moving.
+        for f in 0..=30 {
+            let t = f as f64 * frame;
+            let want = x(&original, 1.5 + t);
+            let got = x(&clip, t);
+            assert!((want - got).abs() < 0.02, "frame {f}: {got} vs {want}");
+        }
+        let first_frame_speed = (x(&clip, frame) - x(&clip, 0.0)) / frame as f32;
+        assert!((first_frame_speed - 1.0).abs() < 0.01, "eased at the cut: {first_frame_speed}");
+    }
+
+    #[test]
+    fn trim_keeps_smooth_value_at_the_cut() {
+        let skel = Skeleton {
+            bones: vec![Bone {
+                name: "root".into(),
+                parent: None,
+                rest_local: Transform::IDENTITY,
+                inverse_bind: Mat4::IDENTITY,
+            }],
+        };
+        let mut clip = Clip::new_empty("c", 1.0, 30.0);
+        clip.interpolation = Interpolation::Smooth;
+        clip.set_bone_key_channels(0, 0.0, Some(Vec3::ZERO), None, None, 1e-6);
+        clip.set_bone_key_channels(0, 1.0, Some(Vec3::X), None, None, 1e-6);
+        let before = sample_pose(&skel, &clip, 0.25)[0].translation.x;
+        trim_clip(&mut clip, 0.25, 1.0);
+        let after = sample_pose(&skel, &clip, 0.0)[0].translation.x;
+        assert!((before - after).abs() < 1e-5, "cut moved: {before} vs {after}");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::cleanup::{
     check_loop_continuity, fix_rotation_flips, make_in_place, make_seamless_loop,
     retime_clip_segments, smooth_bone_range, trim_clip, RetimeSegment,
 };
-use crate::clip::Clip;
+use crate::clip::{Clip, Interpolation};
 use crate::history::EditHistory;
 use crate::ik::{
     auto_detect_chain, auto_detect_two_bone_chain, classify_bone_part, solve_fabrik,
@@ -354,12 +354,14 @@ impl AnimSession {
                             "name": s.base.name,
                             "duration": s.duration(),
                             "fps": s.fps(),
+                            "interpolation": s.base.interpolation.as_str(),
                             "layers": s.layers.iter().enumerate().map(|(li, l)| json!({
                                 "index": li,
                                 "name": l.name,
                                 "mode": format!("{:?}", l.mode),
                                 "enabled": l.enabled,
                                 "weight": l.weight,
+                                "interpolation": l.clip.interpolation.as_str(),
                             })).collect::<Vec<_>>(),
                             "active_layer": s.active_layer,
                         })
@@ -744,6 +746,27 @@ impl AnimSession {
                 self.play_time = 0.0;
                 self.sync_working_pose();
                 Ok(json!({ "duration": self.current_stack().unwrap().duration() }))
+            }
+            "set_interpolation" => {
+                let raw = params["mode"]
+                    .as_str()
+                    .ok_or_else(|| "mode가 필요합니다 (smooth, linear, step).".to_string())?;
+                let mode = Interpolation::parse(raw)
+                    .ok_or_else(|| format!("알 수 없는 보간 '{raw}'. smooth, linear, step 중 하나를 쓰세요."))?;
+                if self.current_stack().is_none() {
+                    return Err("활성 클립이 없습니다.".to_string());
+                }
+                self.record_history("MCP Set Interpolation");
+                let st = self
+                    .current_stack_mut()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let target = match st.active_layer {
+                    Some(i) if i < st.layers.len() => format!("layer {i}"),
+                    _ => "base".to_string(),
+                };
+                st.active_clip_mut().interpolation = mode;
+                self.sync_working_pose();
+                Ok(json!({ "interpolation": mode.as_str(), "clip": target }))
             }
             "retime_segments" => {
                 let arr = params["segments"]

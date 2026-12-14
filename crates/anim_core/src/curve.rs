@@ -1,7 +1,7 @@
 use glam::{EulerRot, Quat};
 use serde::{Deserialize, Serialize};
 
-use crate::clip::{dedup_sorted_times, Track};
+use crate::clip::{dedup_sorted_times, sample_quat_interp, Interpolation, Track};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TangentMode {
@@ -157,6 +157,31 @@ pub fn extract_euler_curves(track: &Track) -> [Vec<CurveKey>; 3] {
         for a in 0..3 {
             out[a].push(CurveKey::new(t, deg[a], TangentMode::Auto));
         }
+    }
+    out
+}
+
+/// The rotation a track plays at each of `times` (in order), as XYZ Euler degrees for the curve
+/// editor. Sampled from the quaternion keys with the clip's interpolation, the same way playback
+/// does, then unwrapped along the samples so the drawn line has no 360 degree jumps.
+pub fn sample_euler_curves_deg(
+    rotations: &[(f64, Quat)],
+    times: &[f64],
+    mode: Interpolation,
+) -> Vec<[f32; 3]> {
+    let mut out: Vec<[f32; 3]> = Vec::with_capacity(times.len());
+    for &t in times {
+        let Some(q) = sample_quat_interp(rotations, t, mode) else {
+            break;
+        };
+        let (rx, ry, rz) = q.normalize().to_euler(EulerRot::XYZ);
+        let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+        if let Some(prev) = out.last() {
+            for a in 0..3 {
+                deg[a] = unwrap_angle_deg(prev[a], deg[a]);
+            }
+        }
+        out.push(deg);
     }
     out
 }
