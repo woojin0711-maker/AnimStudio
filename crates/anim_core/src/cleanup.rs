@@ -1,7 +1,7 @@
 use glam::{Mat4, Quat, Vec3};
 
 use crate::clip::{
-    sample_pose, sample_quat_interp, sample_vec3_interp, slerp_shortest, Clip, Interpolation, Track,
+    sample_pose, sample_quat_looped, sample_vec3_looped, slerp_shortest, Clip, Interpolation, Track,
 };
 use crate::skeleton::Skeleton;
 
@@ -126,10 +126,13 @@ pub fn trim_clip(clip: &mut Clip, t_start: f64, t_end: f64) {
 
     let mode = clip.interpolation;
     let fps = clip.fps;
+    // Values at the cuts come from the curve as it played; the shorter clip is no longer a cycle.
+    let span = clip.loop_span();
+    clip.looping = false;
     for track in &mut clip.tracks {
-        track.translations = trim_vec3_channel(&track.translations, ts, te, mode, fps);
-        track.rotations = trim_quat_channel(&track.rotations, ts, te, mode, fps);
-        track.scales = trim_vec3_channel(&track.scales, ts, te, mode, fps);
+        track.translations = trim_vec3_channel(&track.translations, ts, te, mode, fps, span);
+        track.rotations = trim_quat_channel(&track.rotations, ts, te, mode, fps, span);
+        track.scales = trim_vec3_channel(&track.scales, ts, te, mode, fps, span);
     }
     clip.tracks.retain(|tr| !Track::is_empty(tr));
     clip.duration = new_dur;
@@ -141,8 +144,9 @@ fn trim_vec3_channel(
     te: f64,
     mode: Interpolation,
     fps: f32,
+    span: Option<f64>,
 ) -> Vec<(f64, Vec3)> {
-    trim_channel(keys, ts, te, mode, fps, |k, t| sample_vec3_interp(k, t, mode))
+    trim_channel(keys, ts, te, mode, fps, |k, t| sample_vec3_looped(k, t, mode, span))
 }
 
 fn trim_quat_channel(
@@ -151,8 +155,9 @@ fn trim_quat_channel(
     te: f64,
     mode: Interpolation,
     fps: f32,
+    span: Option<f64>,
 ) -> Vec<(f64, Quat)> {
-    trim_channel(keys, ts, te, mode, fps, |k, t| sample_quat_interp(k, t, mode))
+    trim_channel(keys, ts, te, mode, fps, |k, t| sample_quat_looped(k, t, mode, span))
 }
 
 /// Keeps the keys inside `[ts, te]`, shifted to start at 0, plus a key at each cut with the value
@@ -371,6 +376,8 @@ pub fn make_seamless_loop(skeleton: &Skeleton, clip: &mut Clip, blend_time: f64)
     }
 
     fix_rotation_flips(clip);
+    // The end now leads back into the start: mark it a cycle so Smooth keeps speed at the seam.
+    clip.looping = true;
     adjusted_bones
 }
 
@@ -466,6 +473,7 @@ pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool) -> Opti
 pub fn reduce_keys(clip: &mut Clip, bones: &[usize], pos_tol: f32, rot_tol_deg: f32) -> (usize, usize) {
     let rot_tol = rot_tol_deg.to_radians();
     let mode = clip.interpolation;
+    let span = clip.loop_span();
     let (mut before, mut after) = (0, 0);
     for track in &mut clip.tracks {
         if !bones.is_empty() && !bones.contains(&track.bone_index) {
@@ -474,8 +482,8 @@ pub fn reduce_keys(clip: &mut Clip, bones: &[usize], pos_tol: f32, rot_tol_deg: 
         before += track.translations.len() + track.rotations.len() + track.scales.len();
         let vec_dist = |a: Vec3, b: Vec3| a.distance(b);
         let quat_dist = |a: Quat, b: Quat| a.angle_between(b);
-        let vec_sample = |k: &[(f64, Vec3)], t: f64| sample_vec3_interp(k, t, mode);
-        let quat_sample = |k: &[(f64, Quat)], t: f64| sample_quat_interp(k, t, mode);
+        let vec_sample = |k: &[(f64, Vec3)], t: f64| sample_vec3_looped(k, t, mode, span);
+        let quat_sample = |k: &[(f64, Quat)], t: f64| sample_quat_looped(k, t, mode, span);
         let lerp = |a: Vec3, b: Vec3, t: f32| a.lerp(b, t);
         reduce_channel_for(&mut track.translations, mode, lerp, vec_sample, vec_dist, pos_tol);
         reduce_channel_for(&mut track.rotations, mode, slerp_shortest, quat_sample, quat_dist, rot_tol);
@@ -691,7 +699,7 @@ fn set_translation_keys(clip: &mut Clip, bone: usize, keys: Vec<(f64, Vec3)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clip::{sample_quat, sample_vec3};
+    use crate::clip::{sample_quat, sample_quat_interp, sample_vec3, sample_vec3_interp};
     use crate::skeleton::{Bone, Transform};
     use glam::Mat4;
 
@@ -822,8 +830,10 @@ mod tests {
             Transform::new(Vec3::new(0.1, 0.92, 0.4), Quat::from_rotation_y(0.6), Vec3::ONE),
             1e-4,
         );
+        assert!(!clip.looping);
         let n = make_seamless_loop(&skel, &mut clip, 0.2);
         assert_eq!(n, 1);
+        assert!(clip.looping, "Make Loop marks the clip as a cycle");
         let rep = check_loop_continuity(&skel, &clip);
         assert!(rep.max_pos_diff_m < 1e-4, "pos diff {}", rep.max_pos_diff_m);
         assert!(rep.max_rot_diff_deg < 0.02, "rot diff {}", rep.max_rot_diff_deg);
@@ -948,8 +958,10 @@ mod tests {
             let x = i as f32;
             clip.set_bone_key_channels(0, i as f64, Some(Vec3::new(x, 0.0, 0.0)), None, None, 1e-6);
         }
+        clip.looping = true;
         let original = clip.clone();
         trim_clip(&mut clip, 1.5, 2.5);
+        assert!(!clip.looping, "a trimmed piece is no longer a cycle");
         let frame = 1.0 / 30.0;
         let x = |c: &Clip, t: f64| sample_pose(&skel, c, t)[0].translation.x;
         // Frames stay close to what they showed before the cut (the keys next to the cut get new

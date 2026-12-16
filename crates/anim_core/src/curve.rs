@@ -1,7 +1,7 @@
 use glam::{EulerRot, Quat};
 use serde::{Deserialize, Serialize};
 
-use crate::clip::{dedup_sorted_times, sample_quat_interp, Interpolation, Track};
+use crate::clip::{dedup_sorted_times, sample_quat_looped, Interpolation, Track};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TangentMode {
@@ -168,10 +168,11 @@ pub fn sample_euler_curves_deg(
     rotations: &[(f64, Quat)],
     times: &[f64],
     mode: Interpolation,
+    loop_span: Option<f64>,
 ) -> Vec<[f32; 3]> {
     let mut out: Vec<[f32; 3]> = Vec::with_capacity(times.len());
     for &t in times {
-        let Some(q) = sample_quat_interp(rotations, t, mode) else {
+        let Some(q) = sample_quat_looped(rotations, t, mode, loop_span) else {
             break;
         };
         let (rx, ry, rz) = q.normalize().to_euler(EulerRot::XYZ);

@@ -28,8 +28,9 @@ pub use cleanup::{
     LoopReport, RetimeSegment,
 };
 pub use clip::{
-    sample_pose, sample_quat, sample_quat_interp, sample_scalar_smooth, sample_vec3,
-    sample_vec3_interp, slerp_shortest, Clip, Interpolation, Track,
+    sample_pose, sample_quat, sample_quat_interp, sample_quat_looped, sample_scalar_smooth,
+    sample_scalar_smooth_looped, sample_vec3, sample_vec3_interp, sample_vec3_looped,
+    slerp_shortest, Clip, Interpolation, Track,
 };
 pub use curve::{
     apply_euler_curves_to_track, eval_curve, extract_euler_curves, sample_euler_curves_deg,

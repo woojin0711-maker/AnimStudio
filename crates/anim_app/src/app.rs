@@ -22,7 +22,7 @@ use anim_core::{
     CameraNavMode, Clip, CurveKey, EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack,
     Model, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
     RetargetConfig, RetimeSegment, RpcResponse, SavedProp, TangentMode, Transform,
-    Interpolation, PROJECT_VERSION, sample_euler_curves_deg, sample_scalar_smooth,
+    Interpolation, PROJECT_VERSION, sample_euler_curves_deg, sample_scalar_smooth_looped,
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
@@ -5975,7 +5975,7 @@ impl AnimApp {
                             );
                         }
                         self.sync_working_pose();
-                        self.status_msg = format!("자동 루프 보정 완료 ({n}개 본)");
+                        self.status_msg = format!("자동 루프 보정 완료 ({n}개 본). 반복 클립으로 표시했습니다.");
                     }
                 }
             });
@@ -8489,6 +8489,25 @@ impl AnimApp {
                 self.status_msg = format!("보간을 {}(으)로 바꿨습니다. 재생과 내보내기에 반영됩니다.", mode.label());
             }
         }
+        let looping = self.current_stack().map(|s| s.active_clip().looping);
+        let mut checked = looping.unwrap_or(false);
+        let resp = ui
+            .add_enabled_ui(looping.is_some(), |ui| ui.checkbox(&mut checked, "반복 클립"))
+            .inner
+            .on_hover_text("걷기·달리기처럼 끝이 처음으로 이어지는 클립이면 켜세요. Smooth일 때 끝에서 처음으로 넘어가는 곳에서 멈칫하지 않고 같은 속도로 이어집니다. Make Loop을 누르면 자동으로 켜집니다.");
+        if resp.changed() {
+            self.abandon_clip_edits(self.active_stack);
+            self.record_history("Set Looping");
+            if let Some(st) = self.current_stack_mut() {
+                st.active_clip_mut().looping = checked;
+            }
+            self.sync_working_pose();
+            self.status_msg = if checked {
+                "반복 클립으로 표시했습니다. Smooth 곡선이 끝에서 처음으로 끊김 없이 이어집니다.".to_string()
+            } else {
+                "반복 클립 표시를 껐습니다.".to_string()
+            };
+        }
     }
 
     fn draw_graph_editor_panel(&mut self, ui: &mut egui::Ui) {
@@ -8519,6 +8538,7 @@ impl AnimApp {
         let clip = st.active_clip();
         let track = clip.tracks.iter().find(|tr| tr.bone_index == bi);
         let interp = clip.interpolation;
+        let loop_span = clip.loop_span();
         let key_mode = match interp {
             Interpolation::Linear => TangentMode::Linear,
             Interpolation::Step => TangentMode::Step,
@@ -8652,7 +8672,9 @@ impl AnimApp {
             // Rotation plays back on quaternions, so sample those and show their Euler angles;
             // this is the motion you get, not a curve through the keys' Euler values.
             let rot_samples = match (rot_axis, track) {
-                (Some(_), Some(tr)) => sample_euler_curves_deg(&tr.rotations, &sample_times, interp),
+                (Some(_), Some(tr)) => {
+                    sample_euler_curves_deg(&tr.rotations, &sample_times, interp, loop_span)
+                }
                 _ => Vec::new(),
             };
             let pairs: Vec<(f64, f32)> = curve_keys.iter().map(|k| (k.time, k.value)).collect();
@@ -8662,7 +8684,7 @@ impl AnimApp {
                     rot_samples.get(s).map(|deg| deg[a])
                 } else if interp == Interpolation::Smooth {
                     // Same rule as playback, so the curve shown is the motion you get.
-                    sample_scalar_smooth(&pairs, t)
+                    sample_scalar_smooth_looped(&pairs, t, loop_span)
                 } else {
                     eval_curve(&curve_keys, t, self.curve_clamp_overshoot)
                 };
