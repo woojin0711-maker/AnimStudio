@@ -236,6 +236,7 @@ Rust + egui + wgpu로 만들었습니다.
 - **Reduce Keys**와 **Trim**도 클립의 보간에 맞춰 동작합니다. Smooth 동작 중간을 Trim하면 잘린 곳에서 멈추지 않고 원래 속도로 이어집니다.
 - 기본 클립과 켜진 레이어가 모두 **Step**이면 glTF에 STEP 보간으로 내보내서, 엔진에서도 키가 섞이지 않고 바로 바뀝니다. 그런 glTF를 다시 불러오면 Step 클립이 됩니다.
 - 회전(R) 곡선은 재생과 같은 방식으로 계산한 실제 회전을 보여 줍니다.
+- 걷기·달리기처럼 끝이 처음으로 이어지는 클립은 보간 옆 **반복 클립**을 켜세요. Smooth일 때 끝에서 처음으로 넘어가는 곳에서 멈칫하지 않고 같은 속도로 이어집니다. 내보낸 glTF/FBX에도 그대로 들어가고, **Make Loop**을 누르면 자동으로 켜집니다. Trim하면 꺼집니다.
 
 ## 레이어
 
@@ -258,7 +259,7 @@ Rust + egui + wgpu로 만들었습니다.
 | Retime | 구간 속도 변경 (2.0 = 두 배 빠르게) |
 | Fix Flips | 회전이 갑자기 360° 튀는 현상 자동 정리 |
 | Smooth Range | 선택 본의 떨림을 구간 안에서 완화 |
-| Check Loop / Make Loop | 시작·끝 포즈 차이를 재고, 끝을 시작 포즈로 부드럽게 이어 루프로 만듦 |
+| Check Loop / Make Loop | 시작·끝 포즈 차이를 재고, 끝을 시작 포즈로 부드럽게 이어 루프로 만듦. Make Loop은 클립을 **반복 클립**으로 표시함 |
 | In-Place (Root Lock) | 걷기·달리기의 전진 이동을 없애 제자리 동작으로 만듦. Lock Y를 켜면 높이도 고정 |
 | Extract Root Motion | 골반의 수평 이동을 최상위 루트 본으로 옮김. 겉보기 동작은 그대로이고, 언리얼의 Enable Root Motion으로 캐릭터를 움직일 수 있게 됨. 골반 위에 루트 본이 있어야 함 |
 | Reduce Keys | 동작 모양을 유지하면서 불필요한 키를 지움 |
@@ -383,7 +384,7 @@ setx ANIMSTUDIO_BLENDER "C:\경로\blender.exe"
 
 ## AI 에이전트 연동 (MCP)
 
-`anim_mcp.exe`는 Claude 같은 AI 에이전트가 AnimStudio를 조작하게 해 주는 MCP 서버입니다. 모델 열기, 본 선택, 키 찍기, IK, 레이어, 정리, 물리 베이크, 리타겟, 내보내기, 스크린샷, 보간 설정(`set_interpolation`) 등 39개 명령을 제공합니다.
+`anim_mcp.exe`는 Claude 같은 AI 에이전트가 AnimStudio를 조작하게 해 주는 MCP 서버입니다. 모델 열기, 본 선택, 키 찍기, IK, 레이어, 정리, 물리 베이크, 리타겟, 내보내기, 스크린샷, 보간·반복 클립 설정(`set_interpolation`) 등 39개 명령을 제공합니다.
 
 **Claude Code에 등록:**
 
