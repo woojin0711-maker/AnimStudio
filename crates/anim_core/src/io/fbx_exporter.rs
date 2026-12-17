@@ -37,6 +37,41 @@ fn find_blender_exe() -> Result<PathBuf, LoadError> {
     ))
 }
 
+/// Bones above one named `root`. Files exported from Unreal wrap the skeleton in a node that the
+/// loader turns into a bone, but the Unreal skeleton starts at `root` and rejects an extra parent.
+/// Empty when such a bone is skinned or animated: then it is a real part of the rig.
+fn unreal_wrapper_bones(model: &Model, stacks: &[LayerStack]) -> Vec<usize> {
+    let bones = &model.skeleton.bones;
+    let mut cur = bones
+        .iter()
+        .position(|b| b.name.eq_ignore_ascii_case("root"))
+        .and_then(|i| bones[i].parent);
+    let mut out = Vec::new();
+    while let Some(i) = cur {
+        out.push(i);
+        cur = bones[i].parent;
+    }
+    let skinned = model.primitives.iter().flat_map(|p| &p.vertices).any(|v| {
+        v.joints.iter().zip(&v.weights).any(|(&j, &w)| w > 0.0 && out.contains(&(j as usize)))
+    });
+    // Keys that only hold the rest pose do not count.
+    let moves = |t: &crate::clip::Track| {
+        let rest = bones[t.bone_index].rest_local;
+        t.translations.iter().any(|(_, v)| v.distance(rest.translation) > 1e-4)
+            || t.rotations.iter().any(|(_, q)| q.angle_between(rest.rotation) > 1e-3)
+            || t.scales.iter().any(|(_, v)| v.distance(rest.scale) > 1e-4)
+    };
+    let animated = stacks.iter().any(|s| {
+        std::iter::once(&s.base)
+            .chain(s.layers.iter().map(|l| &l.clip))
+            .any(|c| c.tracks.iter().any(|t| out.contains(&t.bone_index) && moves(t)))
+    });
+    if skinned || animated {
+        out.clear();
+    }
+    out
+}
+
 pub fn export_fbx(
     path: &Path,
     model: &Model,
@@ -50,16 +85,37 @@ pub fn export_fbx(
         }
     }
 
-    let pid = std::process::id();
-    let tmp_glb = std::env::temp_dir().join(format!("animstudio_fbx_bridge_{pid}.glb"));
-    let tmp_tex_dir = std::env::temp_dir().join(format!("animstudio_fbx_tex_{pid}"));
+    // Two exports at once must not write over each other's bridge file.
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let id = format!("{}_{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let tmp_glb = std::env::temp_dir().join(format!("animstudio_fbx_bridge_{id}.glb"));
+    let tmp_tex_dir = std::env::temp_dir().join(format!("animstudio_fbx_tex_{id}"));
     std::fs::create_dir_all(&tmp_tex_dir)?;
     export_glb(&tmp_glb, model, stacks)?;
+    // Unreal only converts a file's units when an import option is on, so a file in metres can come
+    // in 100 times too small. Blender's glTF importer scales to this unit; no data is touched here.
+    let unit_metres = match preset {
+        FbxPreset::Unreal => 0.01,
+        FbxPreset::Unity => 1.0,
+    };
 
     let (axis_fwd, axis_up, scale_opt) = match preset {
         FbxPreset::Unreal => ("-Y", "Z", "FBX_SCALE_ALL"),
         FbxPreset::Unity => ("-Z", "Y", "FBX_SCALE_UNITS"),
     };
+
+    // Blender samples on its scene rate (24 by default), which would thin out a 30 or 60 fps clip.
+    let fps = stacks.iter().map(|s| s.fps()).fold(0.0_f32, f32::max);
+    let fps = if fps >= 1.0 { fps.round() as u32 } else { 30 };
+    let wrappers = match preset {
+        FbxPreset::Unreal => unreal_wrapper_bones(model, stacks),
+        FbxPreset::Unity => Vec::new(),
+    };
+    let wrapper_names = wrappers
+        .iter()
+        .map(|&i| serde_json::to_string(&model.skeleton.bones[i].name).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(", ");
 
     let glb_escaped = tmp_glb.to_string_lossy().replace('\\', "/");
     let tex_dir_escaped = tmp_tex_dir.to_string_lossy().replace('\\', "/");
@@ -68,6 +124,8 @@ pub fn export_fbx(
     let py = format!(
         r#"import bpy
 bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.context.scene.render.fps = {fps}
+bpy.context.scene.unit_settings.scale_length = {unit_metres}
 bpy.ops.import_scene.gltf(filepath=r'{glb_escaped}')
 for col in list(bpy.data.collections):
     if col.name == 'glTF_not_exported':
@@ -78,6 +136,16 @@ for obj in bpy.data.objects:
     if obj.type == 'ARMATURE' and obj.pose:
         for pb in obj.pose.bones:
             pb.custom_shape = None
+wrappers = [{wrapper_names}]
+if wrappers:
+    arm = next(o for o in bpy.data.objects if o.type == 'ARMATURE')
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode='EDIT')
+    for name in wrappers:
+        eb = arm.data.edit_bones.get(name)
+        if eb:
+            arm.data.edit_bones.remove(eb)
+    bpy.ops.object.mode_set(mode='OBJECT')
 for i, img in enumerate(bpy.data.images):
     if img.size[0] > 0:
         img.filepath_raw = rf'{tex_dir_escaped}/tex_{{i}}.png'
@@ -105,6 +173,7 @@ bpy.ops.export_scene.fbx(
     bake_anim=True,
     bake_anim_use_all_actions=True,
     bake_anim_force_startend_keying=True,
+    bake_anim_simplify_factor=0.0,
     add_leaf_bones=False,
     path_mode='COPY',
     embed_textures=True
@@ -178,5 +247,39 @@ mod tests {
         );
         let h = reloaded.bounds_max.y - reloaded.bounds_min.y;
         assert!(h > 0.5 && h < 2.5, "unexpected fbx roundtrip height {h}");
+    }
+
+    /// What comes out must match what Unreal itself exports: centimetres, the clip's own frame rate,
+    /// and `root` as the top bone.
+    #[test]
+    fn unreal_fbx_has_unreal_units_rate_and_root() {
+        use crate::clip::Clip;
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        let src = &Path::new(&home)
+            .join(r"Documents\DoM_SourceArt\Monster\_all_monsters_export\09_KnightSpearShield\SK_DOM_KnightV3.fbx");
+        if !src.exists() || find_blender_exe().is_err() {
+            return;
+        }
+        let model = load_model(src).expect("load body");
+        let pelvis = model.skeleton.find_bone_by_name("pelvis").unwrap();
+        let mut clip = Clip::new_empty("c", 1.0, 30.0);
+        let mut tf = model.skeleton.bones[pelvis].rest_local;
+        clip.set_bone_key(pelvis, 0.0, tf, 1e-4);
+        tf.translation.z -= 0.2;
+        clip.set_bone_key(pelvis, 1.0, tf, 1e-4);
+        // A key that just holds the wrapper at rest must not keep it in the file.
+        clip.set_bone_key(0, 0.0, model.skeleton.bones[0].rest_local, 1e-4);
+        let out = std::env::temp_dir().join("animstudio_unreal_layout.fbx");
+        export_fbx(&out, &model, &[LayerStack::from_base(clip)], FbxPreset::Unreal).expect("export");
+        let scene = ufbx::load_file(out.to_str().unwrap(), ufbx::LoadOpts::default()).expect("read back");
+        let _ = std::fs::remove_file(&out);
+
+        assert!((scene.settings.frames_per_second - 30.0).abs() < 1e-6);
+        assert!((scene.settings.unit_meters - 0.01).abs() < 1e-9);
+        let root = scene.nodes.iter().find(|n| n.element.name.as_ref() == "root").unwrap();
+        assert!(root.parent.as_ref().unwrap().bone.is_none(), "root must be the top bone");
+        let p = scene.nodes.iter().find(|n| n.element.name.as_ref() == "pelvis").unwrap();
+        let z = |t: f64| p.evaluate_transform(&scene.anim_stacks[0].anim, t).translation.z;
+        assert!((z(0.0) - z(1.0) - 20.0).abs() < 0.01, "{} {}", z(0.0), z(1.0));
     }
 }
