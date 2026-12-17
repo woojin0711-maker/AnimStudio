@@ -284,9 +284,11 @@ pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
         }
     }
 
-    let clips = extract_fbx_clips(&scene, &|node| {
-        id_to_bone.get(&node.element.element_id).copied()
-    });
+    let clips = extract_fbx_clips(
+        &scene,
+        &|node| id_to_bone.get(&node.element.element_id).copied(),
+        &|bidx| skeleton.bones[bidx].parent.is_none(),
+    );
 
     let mut model = Model {
         name: path
@@ -317,14 +319,17 @@ pub fn load_fbx_clips(path: &Path, skeleton: &Skeleton) -> Result<Vec<Clip>, Loa
     let scene = ufbx::load_file(&path_str, opts)
         .map_err(|e| LoadError::Fbx(format!("{e:?}")))?;
 
-    Ok(extract_fbx_clips(&scene, &|node| {
-        skeleton.find_bone_by_name(&node.element.name)
-    }))
+    Ok(extract_fbx_clips(
+        &scene,
+        &|node| skeleton.find_bone_by_name(&node.element.name),
+        &|bidx| skeleton.bones[bidx].parent.is_none(),
+    ))
 }
 
 fn extract_fbx_clips(
     scene: &ufbx::Scene,
     map_node_to_bone: &dyn Fn(&ufbx::Node) -> Option<usize>,
+    is_skeleton_root: &dyn Fn(usize) -> bool,
 ) -> Vec<Clip> {
     let fps = if scene.settings.frames_per_second > 1.0 {
         scene.settings.frames_per_second.clamp(24.0, 120.0)
@@ -370,8 +375,17 @@ fn extract_fbx_clips(
             };
             let eval_t = (t_begin + local_t).min(t_end);
 
-            for (ti, &(node, _)) in mapped_nodes.iter().enumerate() {
+            for (ti, &(node, bidx)) in mapped_nodes.iter().enumerate() {
                 let mut tf = ufbx_tf_to_transform(node.evaluate_transform(&stack.anim, eval_t));
+                // ufbx bakes the axis conversion into the file's top node. A clip file without the
+                // model's armature node puts it on a bone whose skeleton parent already carries it,
+                // so take it back out or the body is rotated twice and lies down.
+                if node.parent.as_ref().is_some_and(|p| p.is_root) && !is_skeleton_root(bidx) {
+                    let q = node.adjust_pre_rotation;
+                    let inv = Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32).inverse();
+                    tf.rotation = (inv * tf.rotation).normalize();
+                    tf.translation = inv * tf.translation;
+                }
                 // If direct child of scene root_node and root_node has non-identity transform, compose it
                 if let Some(parent) = node.parent.as_ref() {
                     if parent.is_root {
@@ -722,5 +736,23 @@ mod tests {
             .zip(posed.iter())
             .any(|(a, b)| a.rotation.dot(b.rotation).abs() < 0.999);
         assert!(any_changed, "expected animated pose to differ from rest pose");
+    }
+
+    #[test]
+    fn anim_fbx_without_armature_node_stays_upright() {
+        // UE-exported clips lack the mesh FBX's armature node, so their top bone sits under the file root.
+        let dir = Path::new(r"C:\Users\jin\Documents\DoM_SourceArt\Monster\_all_monsters_export\09_KnightSpearShield");
+        let sk_path = dir.join("SK_DOM_KnightV3.fbx");
+        let anim_path = dir.join("anims").join("A_DOM_KnightV3S_Idle.fbx");
+        if !sk_path.exists() || !anim_path.exists() {
+            return;
+        }
+        let model = load_model(&sk_path).expect("load knight");
+        let clips = load_clips_for_skeleton(&anim_path, &model.skeleton).expect("load idle");
+        let posed = crate::clip::sample_pose(&model.skeleton, &clips[0], 0.0);
+        let world = model.skeleton.compute_world_matrices(&posed);
+        let pelvis = model.skeleton.find_bone_by_name("pelvis").unwrap();
+        let y = world[pelvis].w_axis.y;
+        assert!(y > 0.8, "pelvis should stay ~1.3 m up (Y-up), got {y}");
     }
 }
