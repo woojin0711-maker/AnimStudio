@@ -34,6 +34,22 @@ impl Default for OrbitCamera {
     }
 }
 
+/// Orbit yaw that looks at a character facing `forward` from `view`
+/// (front, back, left, right, three_quarter). The character's right is `forward x up`.
+pub fn view_yaw(view: &str, forward: Vec3) -> Option<f32> {
+    let f = Vec3::new(forward.x, 0.0, forward.z).normalize_or(Vec3::Z);
+    let right = f.cross(Vec3::Y);
+    let dir = match view {
+        "front" => f,
+        "back" => -f,
+        "right" => right,
+        "left" => -right,
+        "three_quarter" => (f + right).normalize(),
+        _ => return None,
+    };
+    Some(dir.x.atan2(dir.z))
+}
+
 impl OrbitCamera {
     pub fn eye(&self) -> Vec3 {
         let cos_p = self.pitch.cos();

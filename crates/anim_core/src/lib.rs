@@ -20,10 +20,10 @@ pub mod skeleton;
 
 pub use bone_edit::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
 pub use camera::{
-    pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, CameraNavMode, OrbitCamera,
+    pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, view_yaw, CameraNavMode, OrbitCamera,
 };
 pub use cleanup::{
-    check_loop_continuity, extract_root_motion, fix_rotation_flips, make_in_place,
+    check_loop_continuity, extract_root_motion, fix_rotation_flips, insert_clip_range, make_in_place,
     make_seamless_loop, reduce_keys, retime_clip_segments, smooth_bone_range, trim_clip,
     LoopReport, RetimeSegment,
 };
@@ -63,7 +63,7 @@ pub use physics::{
     WeaponInertiaConfig,
 };
 pub use pose_tools::{
-    align_bone_with_parent, apply_world_pin_to_range, bake_floor_collision_to_stack,
+    align_bone_with_parent, apply_world_pin_to_range, bake_floor_collision_to_stack, character_forward,
     collect_subtree_bones, compute_com_and_support, drop_body_to_floor, enforce_floor_collision,
     filter_leaf_selected_bones, filter_top_selected_bones, find_mirror_bone,
     find_pelvis_or_root_bone, mirror_pose, paste_copied_pose, plant_feet_to_floor,

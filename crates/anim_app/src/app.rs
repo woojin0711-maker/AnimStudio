@@ -30,7 +30,9 @@ use anim_core::rig::{
     apply_rig, fit_humanoid_template, interior_point, paint_weights, ray_hits, skinned_positions,
     RigDraft,
 };
-use anim_core::{add_bone, apply_bone_edits, cut_clip_for_stitch, remove_bone, BoneEdit};
+use anim_core::{
+    add_bone, apply_bone_edits, character_forward, cut_clip_for_stitch, remove_bone, view_yaw, BoneEdit,
+};
 use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
@@ -48,7 +50,7 @@ use crate::physics_ui::{
 };
 use crate::preset_drawer::{PresetDrawerAction, PresetDrawerState};
 use crate::production_ui::{draw_production_panel, draw_retarget_settings, ProductionUiAction, ProductionUiState};
-use crate::renderer::{RenderOptions, ViewportRenderer};
+use crate::renderer::{contact_sheet, sheet_cols, RenderOptions, ViewportRenderer};
 use crate::rig_ui::{draw_rig_panel, RigUiAction, RigUiState, WeightSnapshot};
 use crate::rpc::RpcBridge;
 use crate::shortcuts::{pressed_chords, Action, Shortcuts};
@@ -3851,7 +3853,12 @@ impl AnimApp {
                 // Read-only calls leave a drag in progress alone.
                 if !matches!(
                     req.method.as_str(),
-                    "get_scene_info" | "get_bone_pose" | "list_presets" | "check_loop"
+                    "get_scene_info"
+                        | "get_bone_pose"
+                        | "list_presets"
+                        | "check_loop"
+                        | "sample_bone_curve"
+                        | "rename_clip"
                 ) {
                     self.abandon_clip_edits(self.active_stack);
                 }
@@ -3876,6 +3883,7 @@ impl AnimApp {
                 };
 
                 let rpc_res = sess.execute_rpc(&req.method, &req.params);
+                let new_prop = sess.prop.clone();
                 let reload_gpu = rpc_res.is_ok()
                     && matches!(req.method.as_str(), "load_model" | "open_project");
                 let sel_changed = sess.selected_bone != self.render_opts.selected_bone
@@ -3917,6 +3925,13 @@ impl AnimApp {
                             if let Some(w) = self.restore_prop_and_colliders(sess.colliders, sess.prop, rs) {
                                 self.status_msg = w;
                             }
+                        }
+                    }
+                }
+                if rpc_res.is_ok() && matches!(req.method.as_str(), "attach_prop" | "detach_prop") {
+                    if let Some(rs) = render_state {
+                        if let Some(w) = self.restore_prop_and_colliders(None, new_prop, rs) {
+                            self.status_msg = w;
                         }
                     }
                 }
@@ -3990,15 +4005,12 @@ impl AnimApp {
         if let Some(prop) = self.attached_prop.as_ref().filter(|p| p.visible) {
             temp_renderer.upload_prop(&rs.device, &rs.queue, Some(&prop.model));
         }
-        let mut cam = self.camera.clone();
-        if let Some(y) = params["yaw"].as_f64() {
-            cam.yaw = y as f32;
-        }
-        if let Some(p) = params["pitch"].as_f64() {
-            cam.pitch = p as f32;
-        }
-        let (world_mats, skin_mats) = self.current_pose_matrices();
-        let opts = RenderOptions {
+        let times: Vec<f64> = params["times"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+            .filter(|v: &Vec<f64>| !v.is_empty())
+            .unwrap_or_else(|| vec![self.play_time]);
+        let mut opts = RenderOptions {
             show_mesh: self.render_opts.show_mesh,
             show_bones: params["bones"].as_bool().unwrap_or(self.render_opts.show_bones),
             show_grid: self.render_opts.show_grid,
@@ -4015,17 +4027,59 @@ impl AnimApp {
             weight_bone: self.render_opts.weight_bone,
         };
         let aspect = (w as f32) / (h as f32).max(1.0);
-        temp_renderer.render(
-            &rs.device,
-            &rs.queue,
-            cam.view_proj(aspect),
-            cam.eye(),
-            self.model.as_ref(),
-            &world_mats,
-            &skin_mats,
-            &opts,
-        );
-        let rgba = temp_renderer.readback_rgba(&rs.device, &rs.queue);
+        let mut frames = Vec::with_capacity(times.len());
+        for &t in &times {
+            // Only a sheet re-poses; a single shot keeps exactly what the viewport shows.
+            let (world_mats, skin_mats, pose) = match (&self.model, self.current_stack()) {
+                (Some(m), Some(st)) if params["times"].is_array() => {
+                    let pose = st.evaluate(&m.skeleton, t);
+                    (
+                        m.skeleton.compute_world_matrices(&pose),
+                        m.skeleton.compute_skin_matrices(&pose),
+                        pose,
+                    )
+                }
+                _ => {
+                    let (wm, sm) = self.current_pose_matrices();
+                    (wm, sm, self.working_pose.clone())
+                }
+            };
+            let mut cam = self.camera.clone();
+            let view_y = params["view"].as_str().and_then(|v| {
+                let m = self.model.as_ref()?;
+                (pose.len() == m.skeleton.bones.len())
+                    .then(|| view_yaw(v, character_forward(&m.skeleton, &pose)))
+                    .flatten()
+            });
+            if let Some(y) = view_y.or(params["yaw"].as_f64().map(|y| y as f32)) {
+                cam.yaw = y;
+            }
+            if let Some(p) = params["pitch"].as_f64() {
+                cam.pitch = p as f32;
+            }
+            if params["times"].is_array() {
+                opts.prop_world_matrix = self
+                    .attached_prop
+                    .as_ref()
+                    .filter(|p| p.visible)
+                    .map(|p| compute_prop_world_matrix(&world_mats, p));
+            }
+            temp_renderer.render(
+                &rs.device,
+                &rs.queue,
+                cam.view_proj(aspect),
+                cam.eye(),
+                self.model.as_ref(),
+                &world_mats,
+                &skin_mats,
+                &opts,
+            );
+            frames.push(temp_renderer.readback_rgba(&rs.device, &rs.queue));
+        }
+        let cols = sheet_cols(frames.len());
+        let rows = (frames.len() as u32).div_ceil(cols);
+        let rgba = contact_sheet(&frames, w, h, cols);
+        let (w, h) = (w * cols, h * rows);
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -4038,7 +4092,7 @@ impl AnimApp {
             Ok(()) => RpcResponse {
                 id,
                 ok: true,
-                result: serde_json::json!({ "path": out_path.display().to_string() }),
+                result: serde_json::json!({ "path": out_path.display().to_string(), "times": times, "columns": cols }),
                 error: None,
             },
             Err(e) => RpcResponse {

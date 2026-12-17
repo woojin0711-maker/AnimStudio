@@ -117,6 +117,68 @@ pub fn smooth_bone_range(
     true
 }
 
+/// Copies `[start, end]` of the clip and inserts it at `at`, pushing later keys back by its length.
+/// Original keys within `blend` of `at` are dropped so the cut-in eases over that gap.
+/// Returns the new duration.
+pub fn insert_clip_range(clip: &mut Clip, start: f64, end: f64, at: f64, blend: f64) -> f64 {
+    let dur = clip.duration;
+    let s = start.min(end).clamp(0.0, dur);
+    let e = start.max(end).clamp(0.0, dur);
+    let len = e - s;
+    if len < 1e-3 {
+        return dur;
+    }
+    let at = at.clamp(0.0, dur);
+    let blend = blend.max(0.0);
+    for track in &mut clip.tracks {
+        track.translations = splice_channel(&track.translations, sample_vec3, s, e, at, blend, dur);
+        track.rotations = splice_channel(&track.rotations, sample_quat, s, e, at, blend, dur);
+        track.scales = splice_channel(&track.scales, sample_vec3, s, e, at, blend, dur);
+    }
+    clip.duration = dur + len;
+    clip.duration
+}
+
+fn splice_channel<T: Copy>(
+    keys: &[(f64, T)],
+    sample: fn(&[(f64, T)], f64) -> Option<T>,
+    s: f64,
+    e: f64,
+    at: f64,
+    blend: f64,
+    dur: f64,
+) -> Vec<(f64, T)> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let len = e - s;
+    let mut out: Vec<(f64, T)> = keys.iter().copied().filter(|&(t, _)| t < at - blend - 1e-4).collect();
+    if at - blend > 1e-4 {
+        if let Some(v) = sample(keys, at - blend) {
+            out.push((at - blend, v));
+        }
+    }
+    let mut seg: Vec<(f64, T)> = sample(keys, s).map(|v| (0.0, v)).into_iter().collect();
+    seg.extend(keys.iter().copied().filter(|&(t, _)| t > s + 1e-4 && t < e - 1e-4).map(|(t, v)| (t - s, v)));
+    seg.extend(sample(keys, e).map(|v| (len, v)));
+    // Keep the segment's own ends; the blend gaps sit outside it.
+    let shift_after = len;
+    out.extend(seg.into_iter().map(|(t, v)| (at + t, v)));
+    if let Some(v) = sample(keys, at + blend).filter(|_| at + blend <= dur) {
+        let t = at + blend + shift_after;
+        if out.last().is_none_or(|&(lt, _)| t > lt + 1e-4) {
+            out.push((t, v));
+        }
+    }
+    out.extend(
+        keys.iter()
+            .copied()
+            .filter(|&(t, _)| t > at + blend + 1e-4)
+            .map(|(t, v)| (t + shift_after, v)),
+    );
+    out
+}
+
 pub fn trim_clip(clip: &mut Clip, t_start: f64, t_end: f64) {
     // S and E typed the wrong way round would otherwise cut the clip down to 0.05 s.
     let (t_start, t_end) = (t_start.min(t_end), t_start.max(t_end));
@@ -1022,5 +1084,27 @@ mod tests {
             bones: vec![bone("Hips", None, Vec3::ZERO)],
         };
         assert!(extract_root_motion(&no_root, &mut Clip::new_empty("x", 1.0, 30.0)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod insert_range_tests {
+    use super::*;
+
+    #[test]
+    fn inserting_mid_clip_shifts_later_keys_and_blends_the_joins() {
+        let mut clip = Clip::new_empty("c", 3.0, 30.0);
+        let mut tr = Track::new(0);
+        tr.translations = vec![(0.0, Vec3::ZERO), (1.0, Vec3::X), (2.0, Vec3::Y), (3.0, Vec3::Z)];
+        clip.tracks.push(tr);
+        let d = insert_clip_range(&mut clip, 0.0, 1.0, 2.0, 0.1);
+        assert!((d - 4.0).abs() < 1e-9);
+        let k = &clip.tracks[0].translations;
+        assert!(k.windows(2).all(|w| w[0].0 < w[1].0), "{k:?}");
+        let at = |t: f64| sample_vec3(k, t).unwrap();
+        assert!((at(2.0) - Vec3::ZERO).length() < 1e-4);
+        assert!((at(3.0) - Vec3::X).length() < 1e-4);
+        assert!((at(4.0) - Vec3::Z).length() < 1e-4);
+        assert!((at(1.0) - Vec3::X).length() < 1e-4);
     }
 }

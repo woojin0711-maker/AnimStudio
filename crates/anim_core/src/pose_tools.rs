@@ -2115,3 +2115,26 @@ mod tests {
         );
     }
 }
+
+/// Horizontal forward of the character in `pose`: the rest-pose facing (from the hands, or +Z),
+/// turned by how far the pelvis/root has rotated from rest.
+pub fn character_forward(skeleton: &Skeleton, pose: &[Transform]) -> Vec3 {
+    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let rest_fwd = crate::motion_ops::find_hand_pair(skeleton)
+        .map(|(r, l)| {
+            let right = rest_world[r].w_axis.truncate() - rest_world[l].w_axis.truncate();
+            Vec3::Y.cross(right)
+        })
+        .map(|f| Vec3::new(f.x, 0.0, f.z))
+        .filter(|f| f.length_squared() > 1e-8)
+        .unwrap_or(Vec3::Z)
+        .normalize();
+    let Some(root) = find_pelvis_or_root_bone(skeleton) else {
+        return rest_fwd;
+    };
+    let world = skeleton.compute_world_matrices(pose);
+    let (_, r_now, _) = world[root].to_scale_rotation_translation();
+    let (_, r_rest, _) = rest_world[root].to_scale_rotation_translation();
+    let f = (r_now * r_rest.inverse()) * rest_fwd;
+    Vec3::new(f.x, 0.0, f.z).normalize_or(rest_fwd)
+}

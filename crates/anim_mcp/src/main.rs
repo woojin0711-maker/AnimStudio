@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -93,6 +94,17 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
         .arg(format!("{:.6}", session.play_time))
         .arg("--snapshot")
         .arg(&out_path);
+    let times: Vec<f64> = params["times"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+        .unwrap_or_default();
+    if !times.is_empty() {
+        let list: Vec<String> = times.iter().map(|t| format!("{t:.6}")).collect();
+        cmd.arg("--times").arg(list.join(","));
+    }
+    if let Some(v) = params["view"].as_str() {
+        cmd.arg("--view").arg(v);
+    }
     if params["bones"].as_bool().unwrap_or(true) {
         cmd.arg("--bones");
     }
@@ -118,7 +130,8 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("스냅샷 캡처 실패: {stderr}"));
     }
-    Ok(json!({ "path": out_path.display().to_string() }))
+    let times = if times.is_empty() { vec![session.play_time] } else { times };
+    Ok(json!({ "path": out_path.display().to_string(), "times": times }))
 }
 
 fn tool_definitions() -> Value {
@@ -139,7 +152,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "load_anim",
-            "description": "현재 모델 스켈레톤에 외부 FBX/GLB 애니메이션 클립을 추가합니다.",
+            "description": "현재 모델 스켈레톤에 외부 FBX/GLB 애니메이션 클립을 추가합니다. 본은 이름으로만 맞추므로 결과의 matched_bones와 warning을 확인하고, 적게 맞았으면 retarget_anim을 쓰세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -192,7 +205,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_bone_pose",
-            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다.",
+            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다. rotate_by_deg는 지금 회전에 더하는 상대 회전이며, space가 character면 캐릭터가 보는 방향 기준으로 x+ 앞으로 숙임, y+ 왼쪽으로 돎, z+ 오른쪽으로 기욺입니다(world, local도 가능).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -201,6 +214,8 @@ fn tool_definitions() -> Value {
                     "translation": { "type": "array", "items": { "type": "number" } },
                     "rotation_deg": { "type": "array", "items": { "type": "number" } },
                     "rotation_quat": { "type": "array", "items": { "type": "number" } },
+                    "rotate_by_deg": { "type": "array", "items": { "type": "number" } },
+                    "space": { "type": "string", "enum": ["local", "world", "character"] },
                     "scale": { "type": "array", "items": { "type": "number" } }
                 },
                 "required": ["bone"]
@@ -381,11 +396,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture_viewport",
-            "description": "현재 포즈와 뷰포트를 PNG 스크린샷으로 저장합니다.",
+            "description": "현재 포즈와 뷰포트를 PNG 스크린샷으로 저장합니다. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍습니다. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "times": { "type": "array", "items": { "type": "number" } },
+                    "view": { "type": "string", "enum": ["front", "back", "left", "right", "three_quarter"] },
                     "yaw": { "type": "number" },
                     "pitch": { "type": "number" },
                     "bones": { "type": "boolean" },
@@ -480,6 +497,81 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "select_clip",
+            "description": "활성 클립을 인덱스로 바꿉니다. 편집·내보내기 대상이 바뀝니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "index": { "type": "integer" } },
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "duplicate_clip",
+            "description": "클립(기본: 활성 클립)을 복제해 새 활성 클립으로 만듭니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "index": { "type": "integer" }, "name": { "type": "string" } }
+            }
+        },
+        {
+            "name": "rename_clip",
+            "description": "클립(기본: 활성 클립) 이름을 바꿉니다. 내보낸 파일의 애니메이션 이름이 됩니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "index": { "type": "integer" }, "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "sample_bone_curve",
+            "description": "활성 클립에서 본(들)의 월드 위치와 로컬 회전을 구간 동안 한 번에 뽑습니다. step 기본값은 1프레임입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone": {},
+                    "bones": { "type": "array" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "step": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "copy_range",
+            "description": "활성 클립의 start_time~end_time 구간을 복사해 insert_at 시간에 끼워 넣고, 뒤쪽을 그만큼 밉니다. blend_sec 동안 이어 붙입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "insert_at": { "type": "number" },
+                    "blend_sec": { "type": "number" }
+                },
+                "required": ["start_time", "end_time", "insert_at"]
+            }
+        },
+        {
+            "name": "attach_prop",
+            "description": "무기·소품을 본에 붙입니다. path(GLB/FBX) 또는 builtin(sword, greatsword, staff). 캡처에 보이고 프로젝트에 저장됩니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone": {},
+                    "path": { "type": "string" },
+                    "builtin": { "type": "string", "enum": ["sword", "greatsword", "staff"] },
+                    "offset_translation": { "type": "array", "items": { "type": "number" } },
+                    "offset_rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "offset_scale": { "type": "array", "items": { "type": "number" } }
+                },
+                "required": ["bone"]
+            }
+        },
+        {
+            "name": "detach_prop",
+            "description": "붙어 있는 소품을 뗍니다.",
+            "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "stitch_clips",
