@@ -449,6 +449,7 @@ impl Clip {
         let orig_duration = self.duration;
 
         let mode = self.interpolation;
+        let loop_span = self.loop_span();
         let mut updated_selected = Vec::new();
         for tr in &mut self.tracks {
             if !affected_bones.contains(&tr.bone_index) {
@@ -478,6 +479,7 @@ impl Clip {
                     snap_fps,
                     eps,
                     mode,
+                    loop_span,
                 );
                 tr.rotations = stretch_quat_channel(
                     &tr.rotations,
@@ -490,6 +492,7 @@ impl Clip {
                     snap_fps,
                     eps,
                     mode,
+                    loop_span,
                 );
                 tr.scales = stretch_vec3_channel(
                     &tr.scales,
@@ -502,6 +505,7 @@ impl Clip {
                     snap_fps,
                     eps,
                     mode,
+                    loop_span,
                 );
                 for kt in tr.key_times() {
                     if kt >= new_start - eps && kt <= new_end + eps {
@@ -988,6 +992,7 @@ fn stretch_vec3_channel(
     snap_fps: Option<f32>,
     eps: f64,
     mode: Interpolation,
+    loop_span: Option<f64>,
 ) -> Vec<(f64, Vec3)> {
     if orig_keys.is_empty() {
         return Vec::new();
@@ -1026,7 +1031,7 @@ fn stretch_vec3_channel(
                     for fi in f0..=f1 {
                         let u = (fi - f0) as f64 / (f1 - f0) as f64;
                         let sample_t = mid_t0 + u * (mid_t1 - mid_t0);
-                        if let Some(val) = sample_vec3_interp(orig_keys, sample_t, mode) {
+                        if let Some(val) = sample_vec3_looped(orig_keys, sample_t, mode, loop_span) {
                             new_mid.push(((fi.max(0) as f64) / f, val));
                         }
                     }
@@ -1074,6 +1079,7 @@ fn stretch_quat_channel(
     snap_fps: Option<f32>,
     eps: f64,
     mode: Interpolation,
+    loop_span: Option<f64>,
 ) -> Vec<(f64, Quat)> {
     if orig_keys.is_empty() {
         return Vec::new();
@@ -1112,7 +1118,7 @@ fn stretch_quat_channel(
                     for fi in f0..=f1 {
                         let u = (fi - f0) as f64 / (f1 - f0) as f64;
                         let sample_t = mid_t0 + u * (mid_t1 - mid_t0);
-                        if let Some(q) = sample_quat_interp(orig_keys, sample_t, mode) {
+                        if let Some(q) = sample_quat_looped(orig_keys, sample_t, mode, loop_span) {
                             new_mid.push(((fi.max(0) as f64) / f, q));
                         }
                     }
@@ -1248,6 +1254,46 @@ mod tests {
     }
 
     #[test]
+    fn stretch_resamples_a_looping_clip_with_its_seam_slope() {
+        // Dense keys over one full sine cycle. Resampling between keys must follow the looped
+        // curve, so the seam keeps its speed instead of easing out and in again.
+        let keys: Vec<(f64, Vec3)> = (0..=10)
+            .map(|i| {
+                let t = i as f64 / 10.0;
+                (t, Vec3::new((t * std::f64::consts::TAU).sin() as f32, 0.0, 0.0))
+            })
+            .collect();
+        let stretch = |span: Option<f64>| {
+            stretch_vec3_channel(
+                &keys,
+                0.0,
+                1.0,
+                0.0,
+                1.0,
+                false,
+                0.0,
+                Some(20.0),
+                1e-6,
+                Interpolation::Smooth,
+                span,
+            )
+        };
+        let at = |out: &[(f64, Vec3)], t: f64| {
+            out.iter()
+                .find(|(kt, _)| (kt - t).abs() < 1e-6)
+                .map(|(_, v)| v.x)
+                .unwrap()
+        };
+        let looped = stretch(Some(1.0));
+        let flat = stretch(None);
+        let want = sample_vec3_looped(&keys, 0.05, Interpolation::Smooth, Some(1.0))
+            .unwrap()
+            .x;
+        assert!((at(&looped, 0.05) - want).abs() < 1e-5);
+        assert!(at(&looped, 0.05) > at(&flat, 0.05) + 1e-3);
+    }
+
+    #[test]
     fn stretch_keeps_step_values_when_resampling_dense_keys() {
         // Dense frame keys with a held jump: resampling at new frame times must only ever give
         // values that a Step clip actually plays, never a blend of two keys.
@@ -1265,6 +1311,7 @@ mod tests {
             Some(10.0),
             1e-6,
             Interpolation::Step,
+            None,
         );
         assert!(out.len() > keys.len());
         for (t, v) in out {

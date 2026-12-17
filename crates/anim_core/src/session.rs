@@ -363,6 +363,7 @@ impl AnimSession {
                                 "enabled": l.enabled,
                                 "weight": l.weight,
                                 "interpolation": l.clip.interpolation.as_str(),
+                                "looping": l.clip.looping,
                             })).collect::<Vec<_>>(),
                             "active_layer": s.active_layer,
                         })
