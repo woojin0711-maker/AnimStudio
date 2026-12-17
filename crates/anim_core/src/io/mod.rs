@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::clip::Clip;
 use crate::mesh::Model;
+use crate::pose_tools::find_pelvis_or_root_bone;
 use crate::skeleton::Skeleton;
 
 #[derive(Debug, Error)]
@@ -66,19 +67,45 @@ pub fn load_clips_for_skeleton(path: &Path, skeleton: &Skeleton) -> Result<Vec<C
 /// Preserves target skeleton bone lengths when applying clips loaded from another file:
 /// keeps translations only for root/pelvis bones, and drops child translations/scales.
 fn prune_external_track_offsets(clips: &mut [Clip], skeleton: &Skeleton) {
+    // The pelvis and everything above it move the whole body, however deep the pelvis sits
+    // (Unreal files have armature > root > pelvis).
+    let mut body_movers = Vec::new();
+    let mut cur = find_pelvis_or_root_bone(skeleton);
+    while let Some(b) = cur {
+        body_movers.push(b);
+        cur = skeleton.bones[b].parent;
+    }
     for clip in clips {
         for track in &mut clip.tracks {
             let Some(bone) = skeleton.bones.get(track.bone_index) else {
                 continue;
             };
-            let name_l = bone.name.to_ascii_lowercase();
-            let is_root_or_pelvis = bone.parent.is_none()
-                || (bone.parent.and_then(|p| skeleton.bones.get(p)).is_some_and(|pb| pb.parent.is_none())
-                    && (name_l.contains("pelvis") || name_l.contains("hips") || name_l == "root"));
-            if !is_root_or_pelvis {
+            if bone.parent.is_some() && !body_movers.contains(&track.bone_index) {
                 track.translations.clear();
             }
             track.scales.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::Track;
+    use glam::Vec3;
+
+    #[test]
+    fn pelvis_below_armature_and_root_keeps_its_translation() {
+        let skel = crate::ik::tests::humanoid_skeleton(); // Armature > root > pelvis > spine_01
+        let mut clip = Clip::new_empty("c", 1.0, 30.0);
+        for b in 0..4 {
+            let mut t = Track::new(b);
+            t.translations = vec![(0.0, Vec3::Y)];
+            clip.tracks.push(t);
+        }
+        let mut clips = vec![clip];
+        prune_external_track_offsets(&mut clips, &skel);
+        let kept: Vec<bool> = clips[0].tracks.iter().map(|t| !t.translations.is_empty()).collect();
+        assert_eq!(kept, [true, true, true, false]);
     }
 }

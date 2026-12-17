@@ -1240,3 +1240,25 @@ fn build_bone_lines_colored(
     }
     verts
 }
+
+/// Lays equal-size RGBA frames out in a grid, row by row, `cols` wide.
+pub fn contact_sheet(frames: &[Vec<u8>], w: u32, h: u32, cols: u32) -> Vec<u8> {
+    let cols = cols.max(1);
+    let rows = (frames.len() as u32).div_ceil(cols).max(1);
+    let (sw, sh) = (w * cols, h * rows);
+    let mut out = vec![0u8; (sw * sh * 4) as usize];
+    for (i, f) in frames.iter().enumerate() {
+        let (cx, cy) = (i as u32 % cols * w, i as u32 / cols * h);
+        for y in 0..h {
+            let src = (y * w * 4) as usize;
+            let dst = (((cy + y) * sw + cx) * 4) as usize;
+            out[dst..dst + (w * 4) as usize].copy_from_slice(&f[src..src + (w * 4) as usize]);
+        }
+    }
+    out
+}
+
+/// Sheet size for `n` frames: about square, never wider than 4.
+pub fn sheet_cols(n: usize) -> u32 {
+    ((n as f32).sqrt().ceil() as u32).clamp(1, 4)
+}

@@ -18,19 +18,23 @@ mod updater;
 use std::path::PathBuf;
 
 use anim_core::{
-    apply_bone_edits, load_clips_for_skeleton, load_model, load_project, sample_pose, OrbitCamera,
+    apply_bone_edits, character_forward, compute_prop_world_matrix, load_clips_for_skeleton,
+    load_model, load_project, sample_pose, view_yaw, OrbitCamera, PresetStore, Transform,
 };
 use eframe::egui;
 use eframe::egui_wgpu::wgpu;
 
 use crate::app::AnimApp;
-use crate::renderer::{RenderOptions, ViewportRenderer};
+use crate::renderer::{contact_sheet, sheet_cols, RenderOptions, ViewportRenderer};
 
 struct CliArgs {
     load: Option<PathBuf>,
     anim: Option<PathBuf>,
     project: Option<PathBuf>,
     time: f64,
+    /// More than one time renders a contact sheet.
+    times: Vec<f64>,
+    view: Option<String>,
     yaw: Option<f32>,
     pitch: Option<f32>,
     bones: bool,
@@ -47,6 +51,8 @@ fn parse_args() -> CliArgs {
         anim: None,
         project: None,
         time: 0.0,
+        times: Vec::new(),
+        view: None,
         yaw: None,
         pitch: None,
         bones: false,
@@ -66,6 +72,13 @@ fn parse_args() -> CliArgs {
                     out.time = v;
                 }
             }
+            "--times" => {
+                out.times = args
+                    .next()
+                    .map(|s| s.split(',').filter_map(|v| v.trim().parse::<f64>().ok()).collect())
+                    .unwrap_or_default();
+            }
+            "--view" => out.view = args.next(),
             "--yaw" => out.yaw = args.next().and_then(|s| s.parse::<f32>().ok()),
             "--pitch" => out.pitch = args.next().and_then(|s| s.parse::<f32>().ok()),
             "--bones" => out.bones = true,
@@ -89,7 +102,9 @@ fn parse_args() -> CliArgs {
 }
 
 fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String> {
-    let (mut model, pose) = if let Some(proj_path) = &cli.project {
+    let times = if cli.times.is_empty() { vec![cli.time] } else { cli.times.clone() };
+    let mut prop = None;
+    let (model, poses) = if let Some(proj_path) = &cli.project {
         let proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
         let mut mpath = PathBuf::from(&proj.model_path);
         if mpath.is_relative() {
@@ -101,13 +116,22 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         // The saved clips use the edited bone indices, as the app and MCP session do.
         apply_bone_edits(&mut model, &proj.bone_edits)
             .map_err(|e| format!("본 편집 적용 실패: {e}"))?;
-        let pose = proj
+        if let Some(sp) = proj.prop.as_ref().filter(|p| p.visible) {
+            prop = Some(sp.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?);
+        }
+        let stack = proj
             .active_stack
             .and_then(|i| proj.stacks.get(i))
-            .or(proj.stacks.first())
-            .map(|st| st.evaluate(&model.skeleton, cli.time))
-            .unwrap_or_else(|| model.skeleton.rest_pose());
-        (model, pose)
+            .or(proj.stacks.first());
+        let poses: Vec<Vec<Transform>> = times
+            .iter()
+            .map(|&t| {
+                stack
+                    .map(|st| st.evaluate(&model.skeleton, t))
+                    .unwrap_or_else(|| model.skeleton.rest_pose())
+            })
+            .collect();
+        (model, poses)
     } else {
         let model_path = cli
             .load
@@ -121,33 +145,43 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             model.clips.extend(clips);
         }
 
-        let pose = if let Some(clip) = model
+        let clip = model
             .clips
             .last()
             .filter(|_| cli.anim.is_some())
-            .or(model.clips.first())
-        {
-            sample_pose(&model.skeleton, clip, cli.time)
-        } else {
-            model.skeleton.rest_pose()
-        };
-        (model, pose)
+            .or(model.clips.first());
+        let poses: Vec<Vec<Transform>> = times
+            .iter()
+            .map(|&t| match clip {
+                Some(c) => sample_pose(&model.skeleton, c, t),
+                None => model.skeleton.rest_pose(),
+            })
+            .collect();
+        (model, poses)
     };
 
-    let _ = &mut model;
-    let world_mats = model.skeleton.compute_world_matrices(&pose);
-    let skin_mats: Vec<_> = world_mats
+    let mats: Vec<_> = poses
         .iter()
-        .zip(model.skeleton.bones.iter())
-        .map(|(&w, b)| w * b.inverse_bind)
+        .map(|pose| {
+            let world_mats = model.skeleton.compute_world_matrices(pose);
+            let skin_mats: Vec<_> = world_mats
+                .iter()
+                .zip(model.skeleton.bones.iter())
+                .map(|(&w, b)| w * b.inverse_bind)
+                .collect();
+            (world_mats, skin_mats)
+        })
         .collect();
-    let (posed_min, posed_max) = model.compute_posed_bounds(&skin_mats);
+    // One frame for the whole sheet, so the character moves across it instead of the camera.
+    let (mut posed_min, mut posed_max) = model.compute_posed_bounds(&mats[0].1);
+    for (_, skin) in &mats[1..] {
+        let (a, b) = model.compute_posed_bounds(skin);
+        posed_min = posed_min.min(a);
+        posed_max = posed_max.max(b);
+    }
 
     let mut camera = OrbitCamera::default();
     camera.frame_bounds(posed_min, posed_max);
-    if let Some(y) = cli.yaw {
-        camera.yaw = y;
-    }
     if let Some(p) = cli.pitch {
         camera.pitch = p;
     }
@@ -173,35 +207,55 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
 
     let mut renderer = ViewportRenderer::new(&device, &queue, cli.width, cli.height);
     renderer.upload_model(&device, &queue, &model);
-    let opts = RenderOptions {
-        show_mesh: true,
-        show_bones: cli.bones,
-        show_grid: true,
-        silhouette: cli.silhouette,
-        selected_bone: None,
-        ..Default::default()
-    };
+    renderer.upload_prop(&device, &queue, prop.as_ref().map(|p| &p.model));
 
     let aspect = (cli.width as f32) / (cli.height as f32).max(1.0);
-    renderer.render(
-        &device,
-        &queue,
-        camera.view_proj(aspect),
-        camera.eye(),
-        Some(&model),
-        &world_mats,
-        &skin_mats,
-        &opts,
-    );
+    let mut frames = Vec::with_capacity(poses.len());
+    for (pose, (world_mats, skin_mats)) in poses.iter().zip(&mats) {
+        let mut cam = camera.clone();
+        // A named view follows the character's facing in each frame.
+        let view_y = cli
+            .view
+            .as_deref()
+            .and_then(|v| view_yaw(v, character_forward(&model.skeleton, pose)));
+        if let Some(y) = view_y.or(cli.yaw) {
+            cam.yaw = y;
+        }
+        let opts = RenderOptions {
+            show_mesh: true,
+            show_bones: cli.bones,
+            show_grid: true,
+            silhouette: cli.silhouette,
+            selected_bone: None,
+            prop_world_matrix: prop.as_ref().map(|p| compute_prop_world_matrix(world_mats, p)),
+            ..Default::default()
+        };
+        renderer.render(
+            &device,
+            &queue,
+            cam.view_proj(aspect),
+            cam.eye(),
+            Some(&model),
+            world_mats,
+            skin_mats,
+            &opts,
+        );
+        frames.push(renderer.readback_rgba(&device, &queue));
+    }
 
-    let rgba = renderer.readback_rgba(&device, &queue);
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let img = image::RgbaImage::from_raw(cli.width, cli.height, rgba)
-        .ok_or_else(|| "스냅샷 이미지 버퍼 크기 불일치".to_string())?;
+    let cols = sheet_cols(frames.len());
+    let rows = (frames.len() as u32).div_ceil(cols);
+    let img = image::RgbaImage::from_raw(
+        cli.width * cols,
+        cli.height * rows,
+        contact_sheet(&frames, cli.width, cli.height, cols),
+    )
+    .ok_or_else(|| "스냅샷 이미지 버퍼 크기 불일치".to_string())?;
     img.save(out_path).map_err(|e| format!("PNG 저장 실패: {e}"))?;
 
     let height = posed_max.y - posed_min.y;

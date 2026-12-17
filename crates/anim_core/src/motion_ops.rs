@@ -111,6 +111,11 @@ fn is_helper_or_twist_tokens(tokens: &[String]) -> bool {
     })
 }
 
+/// First bone with the given canonical role ("Hips", "Hand_R", "Foot_L", ...).
+pub fn bone_for_role(skeleton: &Skeleton, role: &str) -> Option<usize> {
+    skeleton.bones.iter().position(|b| classify_canonical_role(&b.name) == Some(role))
+}
+
 fn classify_canonical_role(name: &str) -> Option<&'static str> {
     let raw_tokens = tokenize_bone_name(name);
     if raw_tokens.is_empty() || is_helper_or_twist_tokens(&raw_tokens) {
@@ -954,6 +959,26 @@ pub fn compute_prop_world_matrix(bone_world_mats: &[Mat4], prop: &AttachedProp) 
     socket_w * prop.local_offset.to_mat4()
 }
 
+/// The two ends of a prop along its longest axis, in the socket bone's space. The end farther
+/// from the grip comes first: the tip of a sword or spear, then its butt.
+pub fn prop_ends(prop: &AttachedProp) -> (Vec3, Vec3) {
+    let (lo, hi) = prop.model.compute_bounds();
+    let size = hi - lo;
+    let axis = if size.x >= size.y && size.x >= size.z {
+        Vec3::X
+    } else if size.y >= size.z {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let mid = (lo + hi) * 0.5;
+    let flat = mid - axis * mid.dot(axis);
+    let (a, b) = (hi.dot(axis), lo.dot(axis));
+    let (tip, butt) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+    let m = prop.local_offset.to_mat4();
+    (m.transform_point3(flat + axis * tip), m.transform_point3(flat + axis * butt))
+}
+
 /// Finds `(hand_r, hand_l)` in `skeleton` using canonical role classification with name fallback.
 pub fn find_hand_pair(skeleton: &Skeleton) -> Option<(usize, usize)> {
     let mut hand_r: Option<usize> = None;
@@ -1265,6 +1290,7 @@ pub fn bake_detected_foot_plants(
             plant.end_time,
             blend_time,
             apply_limits,
+            false,
         )?;
         total_keyed += keyed;
     }

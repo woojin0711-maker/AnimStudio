@@ -1,8 +1,10 @@
+#![recursion_limit = "256"]
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anim_core::{save_project, AnimSession, RpcRequest, RpcResponse};
 use serde_json::{json, Value};
@@ -28,9 +30,19 @@ fn try_forward_to_gui(req: &RpcRequest) -> GuiForward {
     let Ok(addr) = format!("127.0.0.1:{}", rpc_port()).parse::<SocketAddr>() else {
         return GuiForward::NotRunning;
     };
+    // Windows takes the whole timeout to report a closed port, which dominated headless work.
+    // A "not running" answer is trusted for a second, so a freshly opened window is still found.
+    static LAST_MISS: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last_miss = LAST_MISS.lock().unwrap_or_else(|e| e.into_inner());
+    if last_miss.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        return GuiForward::NotRunning;
+    }
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) else {
+        *last_miss = Some(Instant::now());
         return GuiForward::NotRunning;
     };
+    *last_miss = None;
+    drop(last_miss);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let failed = |why: &str| {
@@ -93,6 +105,17 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
         .arg(format!("{:.6}", session.play_time))
         .arg("--snapshot")
         .arg(&out_path);
+    let times: Vec<f64> = params["times"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+        .unwrap_or_default();
+    if !times.is_empty() {
+        let list: Vec<String> = times.iter().map(|t| format!("{t:.6}")).collect();
+        cmd.arg("--times").arg(list.join(","));
+    }
+    if let Some(v) = params["view"].as_str() {
+        cmd.arg("--view").arg(v);
+    }
     if params["bones"].as_bool().unwrap_or(true) {
         cmd.arg("--bones");
     }
@@ -118,7 +141,8 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("스냅샷 캡처 실패: {stderr}"));
     }
-    Ok(json!({ "path": out_path.display().to_string() }))
+    let times = if times.is_empty() { vec![session.play_time] } else { times };
+    Ok(json!({ "path": out_path.display().to_string(), "times": times }))
 }
 
 fn tool_definitions() -> Value {
@@ -139,7 +163,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "load_anim",
-            "description": "현재 모델 스켈레톤에 외부 FBX/GLB 애니메이션 클립을 추가합니다.",
+            "description": "현재 모델 스켈레톤에 외부 FBX/GLB 애니메이션 클립을 추가합니다. 본은 이름으로만 맞추므로 결과의 matched_bones와 warning을 확인하고, 적게 맞았으면 retarget_anim을 쓰세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -192,7 +216,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_bone_pose",
-            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다.",
+            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다. rotate_by_deg는 지금 회전에 더하는 상대 회전이며, space가 character면 캐릭터가 보는 방향 기준으로 x+ 앞으로 숙임, y+ 왼쪽으로 돎, z+ 오른쪽으로 기욺입니다(world, local도 가능). move_by_world는 지금 위치에서 월드 기준으로 옮길 거리(m)입니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -201,6 +225,9 @@ fn tool_definitions() -> Value {
                     "translation": { "type": "array", "items": { "type": "number" } },
                     "rotation_deg": { "type": "array", "items": { "type": "number" } },
                     "rotation_quat": { "type": "array", "items": { "type": "number" } },
+                    "rotate_by_deg": { "type": "array", "items": { "type": "number" } },
+                    "space": { "type": "string", "enum": ["local", "world", "character"] },
+                    "move_by_world": { "type": "array", "items": { "type": "number" } },
                     "scale": { "type": "array", "items": { "type": "number" } }
                 },
                 "required": ["bone"]
@@ -208,13 +235,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "solve_ik",
-            "description": "2-Bone 또는 FABRIK IK로 끝점 본을 목표 월드 좌표로 맞추고 키를 찍습니다.",
+            "description": "2-Bone 또는 FABRIK IK로 끝점 본을 목표 월드 좌표로 맞추고 키를 찍습니다. aim_prop_dir를 주면 그 본에 붙은 무기의 끝(자루→끝)이 그 월드 방향을 향하게 손목을 돌리고, keep_rotation은 손·발의 월드 방향을 풀기 전 그대로 두며, world_rotation_quat은 그 월드 방향을 직접 정합니다. 결과의 miss_distance(못 닿은 거리)와 end_bend_deg(손목·발목 꺾임)를 확인하세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "end_bone": {},
                     "target_world": { "type": "array", "items": { "type": "number" } },
                     "pole_world": { "type": "array", "items": { "type": "number" } },
+                    "aim_prop_dir": { "type": "array", "items": { "type": "number" } },
+                    "keep_rotation": { "type": "boolean" },
+                    "world_rotation_quat": { "type": "array", "items": { "type": "number" } },
                     "apply_limits": { "type": "boolean" },
                     "time": { "type": "number" }
                 },
@@ -252,14 +282,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pin_bone_range",
-            "description": "지정 시간 구간 동안 손·발 본의 월드 좌표를 IK로 고정(Pin)해 미끄러짐을 없앱니다.",
+            "description": "지정 시간 구간 동안 손·발 본의 월드 좌표를 IK로 고정(Pin)해 미끄러짐을 없앱니다. lock_rotation은 방향까지 고정합니다(몸을 돌려도 발바닥이 따라 돌지 않게).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bone": {},
                     "start_time": { "type": "number" },
                     "end_time": { "type": "number" },
-                    "blend_time": { "type": "number" }
+                    "blend_time": { "type": "number" },
+                    "lock_rotation": { "type": "boolean" }
                 },
                 "required": ["bone", "start_time", "end_time"]
             }
@@ -381,11 +412,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture_viewport",
-            "description": "현재 포즈와 뷰포트를 PNG 스크린샷으로 저장합니다.",
+            "description": "현재 포즈와 뷰포트를 PNG 스크린샷으로 저장합니다. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍습니다. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "times": { "type": "array", "items": { "type": "number" } },
+                    "view": { "type": "string", "enum": ["front", "back", "left", "right", "three_quarter"] },
                     "yaw": { "type": "number" },
                     "pitch": { "type": "number" },
                     "bones": { "type": "boolean" },
@@ -480,6 +513,123 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "select_clip",
+            "description": "활성 클립을 인덱스로 바꿉니다. 편집·내보내기 대상이 바뀝니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "index": { "type": "integer" } },
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "duplicate_clip",
+            "description": "클립(기본: 활성 클립)을 복제해 새 활성 클립으로 만듭니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "index": { "type": "integer" }, "name": { "type": "string" } }
+            }
+        },
+        {
+            "name": "rename_clip",
+            "description": "클립(기본: 활성 클립) 이름을 바꿉니다. 내보낸 파일의 애니메이션 이름이 됩니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "index": { "type": "integer" }, "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "sample_bone_curve",
+            "description": "활성 클립에서 본(들)의 월드 위치와 로컬 회전을 구간 동안 한 번에 뽑습니다. step 기본값은 1프레임입니다. 소품이 붙어 있으면 무기 끝(tip)과 자루 끝(butt)의 월드 궤적도 prop에 담습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone": {},
+                    "bones": { "type": "array" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "step": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "copy_range",
+            "description": "활성 클립의 start_time~end_time 구간을 복사해 insert_at 시간에 끼워 넣고, 뒤쪽을 그만큼 밉니다. blend_sec 동안 이어 붙입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "insert_at": { "type": "number" },
+                    "blend_sec": { "type": "number" }
+                },
+                "required": ["start_time", "end_time", "insert_at"]
+            }
+        },
+        {
+            "name": "compose_motion",
+            "description": "계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. 활성 클립의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] 추가 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통). 결과의 report.warnings와 quality.metrics의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_clip": { "type": "integer" },
+                    "plan": { "type": "object" },
+                    "keep_clear": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["plan"]
+            }
+        },
+        {
+            "name": "refine_motion",
+            "description": "compose_motion의 계획 수치를 조금씩 바꿔 보며 자동으로 다듬습니다(키 개수와 순서는 그대로, 원래 값에서 멀어지면 감점). 품질 점수와 경고에 더해 목표를 줄 수 있습니다. hits: 판정마다 {from, until(초), distances(시작 위치에서 m), angles(오른쪽 +도, 기본 0), part(때리는 끝에서부터 무기의 몇 할이 판정인지), radius, thrust(찌르기면 true), height:[최저,최고]}. keep_clear: 무기가 닿으면 안 되는 물건 {bone, path, offset_translation, offset_rotation_deg, offset_scale}(예: 방패). seconds(기본 12, 최대 20), keep(의도 유지 강도, 기본 1), seed. hits의 시간과 거리는 먼저 compose_motion 결과의 무기 궤적(sample_bone_curve의 prop)에서 읽어 맞추세요. 틀린 목표를 주면 점수는 올라도 동작이 망가집니다. 다듬은 plan과 hit_coverage, guard_gap을 돌려주니, 포즈를 capture_viewport로 확인하고 이상하면 계획을 고쳐 다시 부르세요.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_clip": { "type": "integer" },
+                    "plan": { "type": "object" },
+                    "hits": { "type": "array", "items": { "type": "object" } },
+                    "keep_clear": { "type": "array", "items": { "type": "object" } },
+                    "seconds": { "type": "number" },
+                    "keep": { "type": "number" },
+                    "seed": { "type": "integer" }
+                },
+                "required": ["plan"]
+            }
+        },
+        {
+            "name": "score_motion",
+            "description": "활성 클립을 근접 공격 동작으로 보고 0~100점으로 채점합니다. 기준은 상용 액션 게임의 사람형 공격 905개 분포(중앙값 93점, 하위 10%가 76점)입니다. size(크기), weight(체중 이동), flow(흐름), tempo(박자), contact(접지) 묶음 점수와, 기준을 벗어난 지표마다 고칠 방법을 돌려줍니다. weapon_end는 때리는 쪽, hit_start/hit_end(초)는 판정 구간(없으면 무기가 가장 빠른 순간)입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "weapon_end": { "type": "string", "enum": ["tip", "butt"] },
+                    "hit_start": { "type": "number" },
+                    "hit_end": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "attach_prop",
+            "description": "무기·소품을 본에 붙입니다. path(GLB/FBX) 또는 builtin(sword, greatsword, staff). 캡처에 보이고 프로젝트에 저장됩니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone": {},
+                    "path": { "type": "string" },
+                    "builtin": { "type": "string", "enum": ["sword", "greatsword", "staff"] },
+                    "offset_translation": { "type": "array", "items": { "type": "number" } },
+                    "offset_rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "offset_scale": { "type": "array", "items": { "type": "number" } }
+                },
+                "required": ["bone"]
+            }
+        },
+        {
+            "name": "detach_prop",
+            "description": "붙어 있는 소품을 뗍니다.",
+            "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "stitch_clips",

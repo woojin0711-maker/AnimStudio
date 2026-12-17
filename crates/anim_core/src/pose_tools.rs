@@ -89,6 +89,7 @@ pub fn apply_world_pin_to_range(
     end_time: f64,
     blend_time: f64,
     apply_limits: bool,
+    lock_rotation: bool,
 ) -> Result<usize, String> {
     let (t0, t1) = if start_time <= end_time {
         (start_time.max(0.0), end_time.max(0.0))
@@ -104,6 +105,7 @@ pub fn apply_world_pin_to_range(
         .get(end_bone)
         .map(|m| m.transform_point3(Vec3::ZERO))
         .ok_or_else(|| "유효하지 않은 본 인덱스입니다.".to_string())?;
+    let lock_rot = start_world[end_bone].to_scale_rotation_translation().1;
 
     let fps = stack.fps().max(1.0) as f64;
     let span = (t1 - t0).max(0.0);
@@ -123,7 +125,7 @@ pub fn apply_world_pin_to_range(
             1.0
         };
 
-        let solved = solve_two_bone_ik(
+        let mut solved = solve_two_bone_ik(
             skeleton,
             cur_pose,
             root_b,
@@ -133,8 +135,12 @@ pub fn apply_world_pin_to_range(
             None,
             apply_limits,
         );
+        if lock_rotation {
+            set_world_rotation(skeleton, &mut solved, end_bone, lock_rot);
+        }
 
-        for b in [root_b, mid_b] {
+        let keyed_bones: &[usize] = if lock_rotation { &[root_b, mid_b, end_bone] } else { &[root_b, mid_b] };
+        for &b in keyed_bones {
             let desired = blend_transform(cur_pose[b], solved[b], w);
             stack.set_bone_pose_at(skeleton, t, b, desired, 1e-3);
         }
@@ -142,6 +148,15 @@ pub fn apply_world_pin_to_range(
     }
 
     Ok(keyed)
+}
+
+/// Turns `bone` in `pose` so its world rotation becomes `world_rot`.
+pub fn set_world_rotation(skeleton: &Skeleton, pose: &mut [Transform], bone: usize, world_rot: Quat) {
+    let parent_rot = skeleton.bones[bone]
+        .parent
+        .map(|p| skeleton.compute_world_matrices(pose)[p].to_scale_rotation_translation().1)
+        .unwrap_or(Quat::IDENTITY);
+    pose[bone].rotation = (parent_rot.inverse() * world_rot).normalize();
 }
 
 fn is_toe_or_ball_name(name: &str) -> bool {
@@ -1599,7 +1614,7 @@ mod tests {
 
         let mut stack = LayerStack::from_base(base);
         stack.add_layer("pin", crate::layer::LayerMode::Override);
-        let keyed = apply_world_pin_to_range(&skel, &mut stack, 3, 0.0, 0.5, 0.0, false).unwrap();
+        let keyed = apply_world_pin_to_range(&skel, &mut stack, 3, 0.0, 0.5, 0.0, false, false).unwrap();
         assert!(keyed >= 10);
 
         let w0 = skel.compute_world_matrices(&stack.evaluate(&skel, 0.0));
@@ -2114,4 +2129,27 @@ mod tests {
             "lifted body min_y expected ~0.0, got {lifted_min_y}"
         );
     }
+}
+
+/// Horizontal forward of the character in `pose`: the rest-pose facing (from the hands, or +Z),
+/// turned by how far the pelvis/root has rotated from rest.
+pub fn character_forward(skeleton: &Skeleton, pose: &[Transform]) -> Vec3 {
+    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let rest_fwd = crate::motion_ops::find_hand_pair(skeleton)
+        .map(|(r, l)| {
+            let right = rest_world[r].w_axis.truncate() - rest_world[l].w_axis.truncate();
+            Vec3::Y.cross(right)
+        })
+        .map(|f| Vec3::new(f.x, 0.0, f.z))
+        .filter(|f| f.length_squared() > 1e-8)
+        .unwrap_or(Vec3::Z)
+        .normalize();
+    let Some(root) = find_pelvis_or_root_bone(skeleton) else {
+        return rest_fwd;
+    };
+    let world = skeleton.compute_world_matrices(pose);
+    let (_, r_now, _) = world[root].to_scale_rotation_translation();
+    let (_, r_rest, _) = rest_world[root].to_scale_rotation_translation();
+    let f = (r_now * r_rest.inverse()) * rest_fwd;
+    Vec3::new(f.x, 0.0, f.z).normalize_or(rest_fwd)
 }

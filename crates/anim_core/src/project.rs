@@ -26,6 +26,29 @@ pub struct SavedProp {
     pub visible: bool,
 }
 
+impl SavedProp {
+    /// Loads the prop's mesh again from where it came from.
+    pub fn rebuild(&self, store: &crate::presets::PresetStore) -> Result<crate::motion_ops::AttachedProp, String> {
+        use crate::motion_ops::{attach_model_as_prop, create_builtin_weapon_prop};
+        let mut prop = match &self.source {
+            PropSource::Builtin(kind) => create_builtin_weapon_prop(*kind, self.socket_bone),
+            PropSource::File(path) => attach_model_as_prop(
+                crate::io::load_model(Path::new(path)).map_err(|e| e.to_string())?,
+                self.source.clone(),
+                self.socket_bone,
+            ),
+            PropSource::MeshPreset(id) => {
+                attach_model_as_prop(store.load_mesh_preset(id)?, self.source.clone(), self.socket_bone)
+            }
+        };
+        prop.socket_bone = self.socket_bone;
+        prop.local_offset = self.local_offset;
+        prop.grip_local_pos = self.grip_local_pos;
+        prop.visible = self.visible;
+        Ok(prop)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnimProject {
     pub version: u32,
