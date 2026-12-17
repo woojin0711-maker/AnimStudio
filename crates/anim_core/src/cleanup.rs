@@ -131,8 +131,9 @@ pub fn insert_clip_range(clip: &mut Clip, start: f64, end: f64, at: f64, blend: 
     let at = at.clamp(0.0, dur);
     let blend = blend.max(0.0);
     let mode = clip.interpolation;
-    let v3 = |k: &[(f64, Vec3)], t: f64| sample_vec3_interp(k, t, mode);
-    let q = |k: &[(f64, Quat)], t: f64| sample_quat_interp(k, t, mode);
+    let span = clip.loop_span();
+    let v3 = |k: &[(f64, Vec3)], t: f64| sample_vec3_looped(k, t, mode, span);
+    let q = |k: &[(f64, Quat)], t: f64| sample_quat_looped(k, t, mode, span);
     for track in &mut clip.tracks {
         track.translations = splice_channel(&track.translations, v3, s, e, at, blend, dur);
         track.rotations = splice_channel(&track.rotations, q, s, e, at, blend, dur);
@@ -1105,6 +1106,7 @@ mod tests {
 #[cfg(test)]
 mod insert_range_tests {
     use super::*;
+    use crate::clip::sample_vec3_interp;
 
     #[test]
     fn inserting_mid_clip_shifts_later_keys_and_blends_the_joins() {
