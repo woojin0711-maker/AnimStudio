@@ -130,10 +130,13 @@ pub fn insert_clip_range(clip: &mut Clip, start: f64, end: f64, at: f64, blend: 
     }
     let at = at.clamp(0.0, dur);
     let blend = blend.max(0.0);
+    let mode = clip.interpolation;
+    let v3 = |k: &[(f64, Vec3)], t: f64| sample_vec3_interp(k, t, mode);
+    let q = |k: &[(f64, Quat)], t: f64| sample_quat_interp(k, t, mode);
     for track in &mut clip.tracks {
-        track.translations = splice_channel(&track.translations, sample_vec3, s, e, at, blend, dur);
-        track.rotations = splice_channel(&track.rotations, sample_quat, s, e, at, blend, dur);
-        track.scales = splice_channel(&track.scales, sample_vec3, s, e, at, blend, dur);
+        track.translations = splice_channel(&track.translations, v3, s, e, at, blend, dur);
+        track.rotations = splice_channel(&track.rotations, q, s, e, at, blend, dur);
+        track.scales = splice_channel(&track.scales, v3, s, e, at, blend, dur);
     }
     clip.duration = dur + len;
     clip.duration
@@ -141,7 +144,7 @@ pub fn insert_clip_range(clip: &mut Clip, start: f64, end: f64, at: f64, blend: 
 
 fn splice_channel<T: Copy>(
     keys: &[(f64, T)],
-    sample: fn(&[(f64, T)], f64) -> Option<T>,
+    sample: impl Fn(&[(f64, T)], f64) -> Option<T>,
     s: f64,
     e: f64,
     at: f64,
@@ -1101,7 +1104,7 @@ mod insert_range_tests {
         assert!((d - 4.0).abs() < 1e-9);
         let k = &clip.tracks[0].translations;
         assert!(k.windows(2).all(|w| w[0].0 < w[1].0), "{k:?}");
-        let at = |t: f64| sample_vec3(k, t).unwrap();
+        let at = |t: f64| sample_vec3_interp(k, t, Interpolation::Linear).unwrap();
         assert!((at(2.0) - Vec3::ZERO).length() < 1e-4);
         assert!((at(3.0) - Vec3::X).length() < 1e-4);
         assert!((at(4.0) - Vec3::Z).length() < 1e-4);
