@@ -1269,10 +1269,10 @@ mod tests {
                 0.0,
                 1.0,
                 0.0,
-                1.0,
+                2.0,
                 false,
                 0.0,
-                Some(20.0),
+                Some(10.0),
                 1e-6,
                 Interpolation::Smooth,
                 span,
@@ -1289,8 +1289,9 @@ mod tests {
         let want = sample_vec3_looped(&keys, 0.05, Interpolation::Smooth, Some(1.0))
             .unwrap()
             .x;
-        assert!((at(&looped, 0.05) - want).abs() < 1e-5);
-        assert!(at(&looped, 0.05) > at(&flat, 0.05) + 1e-3);
+        // Stretched to twice its length at 10 fps: the frame at 0.1 s plays source time 0.05 s.
+        assert!((at(&looped, 0.1) - want).abs() < 1e-5);
+        assert!(at(&looped, 0.1) > at(&flat, 0.1) + 1e-3);
     }
 
     #[test]
