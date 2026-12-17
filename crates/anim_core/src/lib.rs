@@ -2,6 +2,7 @@ pub mod bone_edit;
 pub mod camera;
 pub mod cleanup;
 pub mod clip;
+pub mod compose;
 pub mod curve;
 pub mod history;
 pub mod humanize;
@@ -14,6 +15,8 @@ pub mod physics;
 pub mod pose_tools;
 pub mod presets;
 pub mod project;
+pub mod quality;
+pub mod refine;
 pub mod rig;
 pub mod session;
 pub mod skeleton;
@@ -50,7 +53,7 @@ pub use mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
 pub use motion_ops::{
     attach_model_as_prop, auto_map_skeletons, bake_detected_foot_plants, bake_two_hand_grip_lock,
     compute_prop_world_matrix, create_builtin_weapon_prop, cut_clip_for_stitch, detect_foot_plants,
-    find_hand_pair,
+    find_hand_pair, prop_ends,
     load_and_retarget_clips, retarget_clip, stitch_clips_crossfade, AttachedProp,
     AutoFootLockConfig, BoneMapEntry, BuiltinPropKind, CrossfadeConfig, DetectedFootPlant,
     PropSource, RetargetConfig,

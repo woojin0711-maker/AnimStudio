@@ -383,7 +383,7 @@ setx ANIMSTUDIO_BLENDER "C:\경로\blender.exe"
 
 ## AI 에이전트 연동 (MCP)
 
-`anim_mcp.exe`는 Claude 같은 AI 에이전트가 AnimStudio를 조작하게 해 주는 MCP 서버입니다. 모델 열기, 본 선택, 키 찍기, IK, 레이어, 정리, 물리 베이크, 리타겟, 내보내기, 스크린샷, 보간 설정(`set_interpolation`) 등 39개 명령을 제공합니다.
+`anim_mcp.exe`는 Claude 같은 AI 에이전트가 AnimStudio를 조작하게 해 주는 MCP 서버입니다. 모델 열기, 본 선택, 키 찍기, IK, 레이어, 정리, 물리 베이크, 리타겟, 내보내기, 스크린샷, 보간 설정(`set_interpolation`), 공격 동작 제작(`compose_motion`, `refine_motion`, `score_motion`) 등 48개 명령을 제공합니다. 공격 동작을 만드는 순서는 [공격동작 제작 가이드](docs/공격동작_제작_가이드.md)에 있습니다.
 
 **Claude Code에 등록:**
 

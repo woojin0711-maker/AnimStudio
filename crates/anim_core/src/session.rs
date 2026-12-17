@@ -10,6 +10,7 @@ use crate::cleanup::{
     retime_clip_segments, smooth_bone_range, trim_clip, RetimeSegment,
 };
 use crate::clip::{Clip, Interpolation};
+use crate::compose::{compose, Guard, Solids, Weapon};
 use crate::history::EditHistory;
 use crate::ik::{
     auto_detect_chain, auto_detect_two_bone_chain, classify_bone_part, solve_fabrik,
@@ -31,9 +32,11 @@ use crate::physics::{
 };
 use crate::pose_tools::{
     align_bone_with_parent, apply_world_pin_to_range, character_forward, mirror_pose,
-    plant_feet_to_floor, PoseLibrary,
+    plant_feet_to_floor, set_world_rotation, PoseLibrary,
 };
 use crate::presets::PresetStore;
+use crate::quality::{motion_from_stack, reference, score_motion};
+use crate::refine::{refine, Goals, Hit};
 use crate::project::{load_project, save_project, AnimProject, SavedProp, PROJECT_VERSION};
 use crate::skeleton::Transform;
 
@@ -320,6 +323,106 @@ impl AnimSession {
             .ok_or_else(|| "본 이름/인덱스가 없고 선택된 본도 없습니다.".to_string())
     }
 
+    /// `(socket bone, tip, butt)` of the attached prop, the points in the socket bone's space.
+    fn attached_prop_ends(&self) -> Result<Option<(usize, Vec3, Vec3)>, String> {
+        let Some(saved) = &self.prop else {
+            return Ok(None);
+        };
+        // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
+        static LAST: std::sync::Mutex<Option<(String, (Vec3, Vec3))>> = std::sync::Mutex::new(None);
+        let changed = match &saved.source {
+            PropSource::File(p) => std::fs::metadata(p).and_then(|m| m.modified()).ok(),
+            _ => None,
+        };
+        let key = format!("{:?} {:?} {changed:?}", saved.source, saved.local_offset);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, (tip, butt))) = &*last {
+            if *k == key {
+                return Ok(Some((saved.socket_bone, *tip, *butt)));
+            }
+        }
+        let prop = saved.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?;
+        let (tip, butt) = crate::motion_ops::prop_ends(&prop);
+        *last = Some((key, (tip, butt)));
+        Ok(Some((saved.socket_bone, tip, butt)))
+    }
+
+    /// Makes a composed clip the active one. The same name again replaces the last attempt.
+    fn place_composed(&mut self, base: usize, clip: Clip) -> (usize, f64) {
+        let duration = clip.duration;
+        let same = (0..self.stacks.len()).find(|&i| i != base && self.stacks[i].base.name == clip.name);
+        let new = LayerStack::from_base(clip);
+        let idx = match same {
+            Some(i) => {
+                self.stacks[i] = new;
+                i
+            }
+            None => {
+                self.stacks.push(new);
+                self.stacks.len() - 1
+            }
+        };
+        self.active_stack = Some(idx);
+        self.play_time = 0.0;
+        self.history.clear();
+        self.sync_working_pose();
+        (idx, duration)
+    }
+
+    fn read_goals(&self, params: &Value) -> Result<Goals, String> {
+        let list = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_f64().map(|x| x as f32)).collect::<Vec<_>>());
+        let mut goals = Goals::default();
+        for h in params["hits"].as_array().into_iter().flatten() {
+            let time = |k: &str| h[k].as_f64().ok_or_else(|| format!("hits: {k}(초)가 필요합니다."));
+            let (from, until) = (time("from")?, time("until")?);
+            if until <= from {
+                return Err("hits: until은 from보다 커야 합니다.".to_string());
+            }
+            goals.hits.push(Hit {
+                from,
+                until,
+                angles: list(&h["angles"]).unwrap_or_else(|| vec![0.0]),
+                distances: list(&h["distances"]).ok_or("hits: distances(m) 배열이 필요합니다.")?,
+                part: h["part"].as_f64().unwrap_or(0.35).clamp(0.02, 1.0) as f32,
+                radius: h["radius"].as_f64().unwrap_or(0.1) as f32,
+                thrust: h["thrust"].as_bool().unwrap_or(false),
+                height: list(&h["height"]).filter(|v| v.len() == 2).map(|v| [v[0], v[1]]),
+            });
+        }
+        Ok(goals)
+    }
+
+    /// The character's own thickness and whatever `keep_clear` lists, for the overlap check.
+    fn read_solids(&self, params: &Value) -> Result<Solids, String> {
+        let mut solids = self.model.as_ref().map(Solids::from_model).unwrap_or_default();
+        for g in params["keep_clear"].as_array().into_iter().flatten() {
+            let path = g["path"].as_str().ok_or("keep_clear: path(방패 등 모델 파일)가 필요합니다.")?;
+            let (min, max) = load_model(Path::new(path)).map_err(|e| e.to_string())?.compute_bounds();
+            solids.held.push(Guard { bone: self.resolve_bone(&g["bone"])?, local: prop_offset(g).to_mat4(), min, max });
+        }
+        Ok(solids)
+    }
+
+    /// Scores the active clip as a melee attack against the professional reference.
+    fn score_active(&self, params: &Value) -> Result<Value, String> {
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+        let stack = self
+            .current_stack()
+            .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+        let butt = params["weapon_end"].as_str() == Some("butt");
+        let weapon = self.attached_prop_ends()?.map(|(b, tip, end)| (b, if butt { end } else { tip }));
+        let motion = motion_from_stack(&model.skeleton, stack, weapon)?;
+        let frame = |k: &str| params[k].as_f64().map(|t| (t * crate::quality::FPS).round() as usize);
+        let hit = frame("hit_start").zip(frame("hit_end"));
+        let report = score_motion(&motion, hit, &reference()).ok_or_else(|| {
+            "공격 동작으로 읽을 수 없습니다. 타격 앞에 0.2초, 뒤에 0.15초 이상이 필요합니다.".to_string()
+        })?;
+        serde_json::to_value(report).map_err(|e| e.to_string())
+    }
+
     pub fn execute_rpc(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "get_scene_info" => {
@@ -494,6 +597,7 @@ impl AnimSession {
                     .unwrap_or_else(|| model.skeleton.bones[bi].rest_local);
                 let world = model.skeleton.compute_world_matrices(&self.working_pose);
                 let wpos = world.get(bi).map(|m| m.transform_point3(Vec3::ZERO)).unwrap_or(Vec3::ZERO);
+                let wrot = world.get(bi).map(|m| m.to_scale_rotation_translation().1).unwrap_or(Quat::IDENTITY);
                 let (rx, ry, rz) = tf.rotation.to_euler(EulerRot::XYZ);
                 Ok(json!({
                     "bone_index": bi,
@@ -503,6 +607,7 @@ impl AnimSession {
                     "rotation_deg": [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
                     "scale": tf.scale.to_array(),
                     "world_position": wpos.to_array(),
+                    "world_rotation_quat": wrot.to_array(),
                 }))
             }
             "set_bone_pose" => {
@@ -526,6 +631,15 @@ impl AnimSession {
                             arr[2].as_f64().unwrap_or(0.0) as f32,
                         );
                     }
+                }
+                if let Some(a) = params["move_by_world"].as_array().filter(|a| a.len() == 3) {
+                    let d = |i: usize| a[i].as_f64().unwrap_or(0.0) as f32;
+                    let skel = &self.model.as_ref().unwrap().skeleton;
+                    let parent = skel.bones[bi]
+                        .parent
+                        .map(|p| skel.compute_world_matrices(&self.working_pose)[p])
+                        .unwrap_or(glam::Mat4::IDENTITY);
+                    tf.translation += parent.inverse().transform_vector3(Vec3::new(d(0), d(1), d(2)));
                 }
                 if let Some(arr) = params["rotate_by_deg"].as_array().filter(|a| a.len() == 3) {
                     let d = |i: usize| (arr[i].as_f64().unwrap_or(0.0) as f32).to_radians();
@@ -621,6 +735,27 @@ impl AnimSession {
                     .as_f64()
                     .map(|v| (v as f32).clamp(0.0, 1.0))
                     .unwrap_or(1.0);
+                let aim_dir = match params["aim_prop_dir"].as_array() {
+                    Some(a) if a.len() == 3 => {
+                        let d = |i: usize| a[i].as_f64().unwrap_or(0.0) as f32;
+                        let dir = Vec3::new(d(0), d(1), d(2))
+                            .try_normalize()
+                            .ok_or_else(|| "aim_prop_dir의 길이가 0입니다.".to_string())?;
+                        let (prop, tip, butt) = self
+                            .attached_prop_ends()?
+                            .ok_or_else(|| "aim_prop_dir에는 붙은 소품이 필요합니다. attach_prop을 먼저 쓰세요.".to_string())?;
+                        if prop != bi {
+                            return Err("소품이 end_bone에 붙어 있지 않습니다.".to_string());
+                        }
+                        Some((dir, (tip - butt).normalize_or(Vec3::Y)))
+                    }
+                    _ => None,
+                };
+                let keep_rotation = params["keep_rotation"].as_bool().unwrap_or(false);
+                let world_rot = params["world_rotation_quat"].as_array().filter(|a| a.len() == 4).map(|a| {
+                    let d = |i: usize| a[i].as_f64().unwrap_or(0.0) as f32;
+                    Quat::from_xyzw(d(0), d(1), d(2), d(3)).normalize()
+                });
                 self.ensure_active_stack();
                 self.record_history("MCP Solve IK");
                 let skel = self
@@ -635,7 +770,10 @@ impl AnimSession {
                 cfg.full_body_pull = full_body_pull;
                 cfg.body_pull_strength = body_pull_strength;
                 let part = classify_bone_part(&skel, bi);
-                let solved = if part == BodyPartGroup::Torso {
+                let rot_before = skel.compute_world_matrices(&self.working_pose)[bi]
+                    .to_scale_rotation_translation()
+                    .1;
+                let mut solved = if part == BodyPartGroup::Torso {
                     let base_world = skel.compute_world_matrices(&self.working_pose);
                     let cur_pos = base_world
                         .get(bi)
@@ -660,10 +798,29 @@ impl AnimSession {
                     let chain = auto_detect_chain(&skel, bi, 4);
                     solve_fabrik(&skel, &self.working_pose, &chain, target, 16, 1e-4, limits)
                 };
+                if let Some((dir, local_axis)) = aim_dir {
+                    // The smallest turn that points the prop the right way keeps the grip's roll.
+                    let now = skel.compute_world_matrices(&solved)[bi].to_scale_rotation_translation().1;
+                    let swing = Quat::from_rotation_arc(now * local_axis, dir);
+                    set_world_rotation(&skel, &mut solved, bi, swing * now);
+                } else if let Some(rot) = world_rot.or(keep_rotation.then_some(rot_before)) {
+                    set_world_rotation(&skel, &mut solved, bi, rot);
+                }
                 self.apply_pose_diff_and_key(&solved, true);
                 let world = skel.compute_world_matrices(&self.working_pose);
                 let end_pos = world[bi].transform_point3(Vec3::ZERO);
-                Ok(json!({ "end_bone": bi, "end_world": end_pos.to_array() }))
+                let bend = skel.bones[bi]
+                    .rest_local
+                    .rotation
+                    .angle_between(self.working_pose[bi].rotation)
+                    .to_degrees();
+                Ok(json!({
+                    "end_bone": bi,
+                    "end_world": end_pos.to_array(),
+                    "miss_distance": (end_pos - target).length(),
+                    // How far the wrist/ankle is turned from its rest pose: large values look broken.
+                    "end_bend_deg": bend,
+                }))
             }
             "add_layer" => {
                 self.ensure_active_stack()
@@ -721,12 +878,13 @@ impl AnimSession {
                 let s = params["start_time"].as_f64().unwrap_or(0.0);
                 let e = params["end_time"].as_f64().unwrap_or(0.5);
                 let b = params["blend_time"].as_f64().unwrap_or(0.05);
+                let lock_rotation = params["lock_rotation"].as_bool().unwrap_or(false);
                 self.ensure_active_stack();
                 self.record_history("MCP Pin Range");
                 let skel = self.model.as_ref().unwrap().skeleton.clone();
                 let lim = self.ik_limits;
                 let st = self.current_stack_mut().unwrap();
-                let n = apply_world_pin_to_range(&skel, st, bi, s, e, b, lim)?;
+                let n = apply_world_pin_to_range(&skel, st, bi, s, e, b, lim, lock_rotation)?;
                 self.sync_working_pose();
                 Ok(json!({ "keyed_frames": n }))
             }
@@ -1314,15 +1472,24 @@ impl AnimSession {
                 let mut times = Vec::with_capacity(count);
                 let mut pos: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(count); bones.len()];
                 let mut rot: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(count); bones.len()];
+                let mut wrot: Vec<Vec<[f32; 4]>> = vec![Vec::with_capacity(count); bones.len()];
                 let mut fwd = Vec::with_capacity(count);
+                let prop = self.attached_prop_ends()?;
+                let mut tips: Vec<[f32; 3]> = Vec::new();
+                let mut butts: Vec<[f32; 3]> = Vec::new();
                 for k in 0..count {
                     let t = (start + k as f64 * step).min(end);
                     let pose = st.evaluate(skel, t);
                     let world = skel.compute_world_matrices(&pose);
                     for (j, &bi) in bones.iter().enumerate() {
                         pos[j].push(world[bi].w_axis.truncate().to_array());
+                        wrot[j].push(world[bi].to_scale_rotation_translation().1.to_array());
                         let (rx, ry, rz) = pose[bi].rotation.to_euler(EulerRot::XYZ);
                         rot[j].push([rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]);
+                    }
+                    if let Some((socket, tip, butt)) = prop {
+                        tips.push(world[socket].transform_point3(tip).to_array());
+                        butts.push(world[socket].transform_point3(butt).to_array());
                     }
                     fwd.push(character_forward(skel, &pose).to_array());
                     times.push(t);
@@ -1333,11 +1500,19 @@ impl AnimSession {
                     .map(|(j, &bi)| {
                         (
                             skel.bones[bi].name.clone(),
-                            json!({ "world_position": pos[j], "local_rotation_deg": rot[j] }),
+                            json!({
+                                "world_position": pos[j],
+                                "world_rotation_quat": wrot[j],
+                                "local_rotation_deg": rot[j],
+                            }),
                         )
                     })
                     .collect();
-                Ok(json!({ "times": times, "character_forward": fwd, "bones": per_bone }))
+                let mut out = json!({ "times": times, "character_forward": fwd, "bones": per_bone });
+                if prop.is_some() {
+                    out["prop"] = json!({ "tip": tips, "butt": butts });
+                }
+                Ok(out)
             }
             "copy_range" => {
                 let s = params["start_time"]
@@ -1358,6 +1533,70 @@ impl AnimSession {
                 self.sync_working_pose();
                 Ok(json!({ "duration": dur }))
             }
+            "compose_motion" => {
+                let base = match params["base_clip"].as_u64() {
+                    Some(i) => i as usize,
+                    None => self.active_stack.ok_or_else(|| "활성 클립이 없습니다.".to_string())?,
+                };
+                let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let solids = self.read_solids(params)?;
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let stack = self
+                    .stacks
+                    .get(base)
+                    .ok_or_else(|| format!("클립 인덱스 범위 초과: {base}"))?;
+                let plan = &params["plan"];
+                let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
+                let (clip, report) = compose(&model.skeleton, &start, weapon, &solids, plan)?;
+                let (idx, duration) = self.place_composed(base, clip);
+                let quality = self.score_active(&json!({ "weapon_end": plan["weapon_end"] })).ok();
+                Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report, "quality": quality }))
+            }
+            "refine_motion" => {
+                let base = match params["base_clip"].as_u64() {
+                    Some(i) => i as usize,
+                    None => self.active_stack.ok_or_else(|| "활성 클립이 없습니다.".to_string())?,
+                };
+                let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let solids = self.read_solids(params)?;
+                let goals = self.read_goals(params)?;
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let stack = self
+                    .stacks
+                    .get(base)
+                    .ok_or_else(|| format!("클립 인덱스 범위 초과: {base}"))?;
+                let plan = &params["plan"];
+                let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
+                // The app waits 30 s for an answer, so a search has to stay well under that.
+                let seconds = params["seconds"].as_f64().unwrap_or(12.0).clamp(0.5, 20.0);
+                let r = refine(
+                    &model.skeleton,
+                    &start,
+                    weapon,
+                    &solids,
+                    plan,
+                    &goals,
+                    &reference(),
+                    std::time::Duration::from_secs_f64(seconds),
+                    params["keep"].as_f64().unwrap_or(1.0).clamp(0.0, 10.0),
+                    params["seed"].as_u64().unwrap_or(1),
+                )?;
+                let (idx, duration) = self.place_composed(base, r.clip);
+                let round = |x: f64| (x * 10.0).round() / 10.0;
+                Ok(json!({
+                    "clip_index": idx, "base_clip": base, "duration": duration, "tries": r.tries,
+                    "cost_before": round(r.cost_before), "cost": round(r.cost),
+                    "hit_coverage": r.coverage, "guard_gap": r.guard_gap,
+                    "report": r.report, "quality": r.quality, "plan": r.plan,
+                }))
+            }
+            "score_motion" => self.score_active(params),
             "attach_prop" => {
                 let bone = self.resolve_bone(&params["bone"])?;
                 let source = if let Some(p) = params["path"].as_str() {
@@ -1371,25 +1610,10 @@ impl AnimSession {
                         other => return Err(format!("builtin은 sword, greatsword, staff 중 하나입니다: {other}")),
                     }
                 };
-                let v3 = |v: &Value, d: f32| -> Vec3 {
-                    v.as_array()
-                        .filter(|a| a.len() == 3)
-                        .map(|a| Vec3::new(
-                            a[0].as_f64().unwrap_or(d as f64) as f32,
-                            a[1].as_f64().unwrap_or(d as f64) as f32,
-                            a[2].as_f64().unwrap_or(d as f64) as f32,
-                        ))
-                        .unwrap_or(Vec3::splat(d))
-                };
-                let r = v3(&params["offset_rotation_deg"], 0.0);
                 let saved = crate::project::SavedProp {
                     source,
                     socket_bone: bone,
-                    local_offset: Transform::new(
-                        v3(&params["offset_translation"], 0.0),
-                        Quat::from_euler(EulerRot::XYZ, r.x.to_radians(), r.y.to_radians(), r.z.to_radians()),
-                        v3(&params["offset_scale"], 1.0),
-                    ),
+                    local_offset: prop_offset(params),
                     grip_local_pos: Vec3::new(0.0, -0.15, 0.0),
                     visible: params["visible"].as_bool().unwrap_or(true),
                 };
@@ -1405,6 +1629,23 @@ impl AnimSession {
             _ => Err(format!("알 수 없는 RPC 메서드입니다: {method}")),
         }
     }
+}
+
+/// Where a prop sits on its bone: `offset_translation`, `offset_rotation_deg` and `offset_scale`.
+fn prop_offset(params: &Value) -> Transform {
+    let v3 = |k: &str, d: f32| -> Vec3 {
+        let at = |a: &Vec<Value>, i: usize| a[i].as_f64().unwrap_or(d as f64) as f32;
+        params[k]
+            .as_array()
+            .filter(|a| a.len() == 3)
+            .map_or(Vec3::splat(d), |a| Vec3::new(at(a, 0), at(a, 1), at(a, 2)))
+    };
+    let r = v3("offset_rotation_deg", 0.0);
+    Transform::new(
+        v3("offset_translation", 0.0),
+        Quat::from_euler(EulerRot::XYZ, r.x.to_radians(), r.y.to_radians(), r.z.to_radians()),
+        v3("offset_scale", 1.0),
+    )
 }
 
 #[cfg(test)]
@@ -1502,6 +1743,272 @@ mod tests {
         assert!((z(1.0) - 0.5).abs() < 1e-3);
         assert!((z(2.0 + 1e-3) - 0.0).abs() < 1e-2);
         assert!((z(3.0) - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ik_can_aim_the_prop_and_the_curve_reports_its_ends() {
+        let mut s = session();
+        s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "staff" })).unwrap();
+        let r = s
+            .execute_rpc(
+                "solve_ik",
+                &json!({ "end_bone": "hand_r", "target_world": [-0.35, 1.2, 0.3], "aim_prop_dir": [0.0, 0.0, 2.0], "time": 0.0 }),
+            )
+            .unwrap();
+        assert!(r["miss_distance"].as_f64().unwrap() < 0.01, "{r}");
+        let c = s.execute_rpc("sample_bone_curve", &json!({ "bone": "hand_r", "end_time": 0.0 })).unwrap();
+        let p = |k: &str| {
+            let a = &c["prop"][k][0];
+            Vec3::new(a[0].as_f64().unwrap() as f32, a[1].as_f64().unwrap() as f32, a[2].as_f64().unwrap() as f32)
+        };
+        let dir = (p("tip") - p("butt")).normalize();
+        assert!(dir.dot(Vec3::Z) > 0.999, "{dir}");
+        // Not attached to this bone, so there is nothing to aim.
+        assert!(s
+            .execute_rpc("solve_ik", &json!({ "end_bone": "hand_l", "target_world": [0.3, 1.2, 0.3], "aim_prop_dir": [0, 0, 1] }))
+            .is_err());
+    }
+
+    #[test]
+    fn a_limb_can_be_put_at_a_world_position_and_rotation() {
+        let mut s = session();
+        s.execute_rpc("set_bone_pose", &json!({ "bone": "pelvis", "time": 0.0, "rotate_by_deg": [0.0, -50.0, 0.0], "space": "world", "move_by_world": [0.0, -0.1, 0.0] }))
+            .unwrap();
+        let y = s.execute_rpc("get_bone_pose", &json!({ "bone": "pelvis" })).unwrap()["world_position"][1].as_f64().unwrap();
+        assert!((y - 0.85).abs() < 1e-4, "{y}");
+        let want = Quat::from_rotation_y(0.3);
+        s.execute_rpc(
+            "solve_ik",
+            &json!({ "end_bone": "foot_l", "target_world": [0.12, 0.1, 0.05], "world_rotation_quat": want.to_array(), "time": 0.0 }),
+        )
+        .unwrap();
+        let p = s.execute_rpc("get_bone_pose", &json!({ "bone": "foot_l" })).unwrap();
+        let q = &p["world_rotation_quat"];
+        let got = Quat::from_xyzw(
+            q[0].as_f64().unwrap() as f32,
+            q[1].as_f64().unwrap() as f32,
+            q[2].as_f64().unwrap() as f32,
+            q[3].as_f64().unwrap() as f32,
+        );
+        assert!(got.angle_between(want).to_degrees() < 0.2, "{got}");
+        assert!((p["world_position"][0].as_f64().unwrap() - 0.12).abs() < 0.01);
+    }
+
+    fn steady(s: &mut AnimSession) {
+        s.stacks[0].base.tracks.clear();
+        s.sync_working_pose();
+        s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "staff" })).unwrap();
+    }
+
+    #[test]
+    fn an_empty_plan_stands_in_the_start_pose() {
+        let mut s = session();
+        steady(&mut s);
+        let want = s.working_pose.clone();
+        let skel = s.model.as_ref().unwrap().skeleton.clone();
+        s.execute_rpc("compose_motion", &json!({ "plan": { "name": "still", "duration": 1.0, "life": 0.0 } }))
+            .unwrap();
+        let a = skel.compute_world_matrices(&want);
+        for t in [0.0, 0.5, 1.0] {
+            let b = skel.compute_world_matrices(&s.current_stack().unwrap().evaluate(&skel, t));
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert!((x.w_axis - y.w_axis).length() < 0.004, "{} at {t}", skel.bones[i].name);
+            }
+        }
+    }
+
+    #[test]
+    fn composed_steps_land_where_planned_and_do_not_slide() {
+        let mut s = session();
+        steady(&mut s);
+        let plan = json!({
+            "name": "step", "duration": 2.0,
+            "steps": [
+                { "foot": "left", "lift": 0.3, "plant": 0.6, "to": [0.0, 0.4] },
+                { "foot": "left", "lift": 1.2, "plant": 1.5, "to": [0.0, 0.0] }
+            ],
+            "weight": [[0.0, "start"], [0.2, 0.9], [0.7, 0.4], [1.1, 0.9], [2.0, "start"]],
+            "chest": [[0.0, 0, 0, 0], [0.5, -40, 5, 0], [0.8, 60, 25, 0], [2.0, 0, 0, 0]]
+        });
+        s.execute_rpc("compose_motion", &json!({ "plan": plan })).unwrap();
+        let skel = s.model.as_ref().unwrap().skeleton.clone();
+        let at = |t: f64, b: &str| {
+            let w = skel.compute_world_matrices(&s.current_stack().unwrap().evaluate(&skel, t));
+            w[skel.find_bone_by_name(b).unwrap()].w_axis.truncate()
+        };
+        let (a, b, c) = (at(0.0, "ball_l"), at(0.8, "ball_l"), at(1.1, "ball_l"));
+        assert!((b.z - a.z - 0.4).abs() < 0.02, "{a} {b}");
+        assert!((b - c).length() < 0.01, "slides: {b} {c}");
+        assert!(at(0.45, "ball_l").y > a.y + 0.06, "foot is lifted");
+        assert!((at(0.0, "ball_r") - at(0.8, "ball_r")).length() < 0.02, "the other foot stays");
+        // Turning right carries the left shoulder (world +X) forward.
+        assert!(at(0.8, "upperarm_l").z > at(0.8, "upperarm_r").z + 0.1);
+        assert!((at(2.0, "head") - at(0.0, "head")).length() < 0.01, "ends where it began");
+    }
+
+    /// Where the staff points at `t`, in the world.
+    fn shaft(s: &mut AnimSession, t: f64) -> Vec3 {
+        let c = s.execute_rpc("sample_bone_curve", &json!({ "bone": "hand_r", "start_time": t, "end_time": t })).unwrap();
+        let p = |k: &str| Vec3::from_array(std::array::from_fn(|i| c["prop"][k][0][i].as_f64().unwrap() as f32));
+        (p("tip") - p("butt")).normalize()
+    }
+
+    #[test]
+    fn a_rear_attack_ends_facing_the_rear_and_a_heavy_weapon_drags() {
+        let mut s = session();
+        steady(&mut s);
+        let swing = |heft: f32| {
+            json!({
+                "name": "rear", "duration": 2.0, "life": 0.0, "overlap": 0.0, "heft": heft, "root_motion": true,
+                "end": { "turn": 180, "move": [0.0, 0.0] },
+                "steps": [
+                    { "foot": "left", "lift": 0.3, "plant": 0.7, "to": "end" },
+                    { "foot": "right", "lift": 0.8, "plant": 1.2, "to": "end" }
+                ],
+                "hips": [[0.0, "start"], [0.4, 0, 0, 0], [1.0, 180, 0, 0], [2.0, "end"]],
+                "chest": [[0.0, "start"], [0.4, 0, 0, 0], [0.9, 180, 0, 0], [2.0, "end"]],
+                "hand": [[0.0, "start"], [0.4, 0.4, -0.1, 0.2], [0.9, 0.4, -0.1, 0.2], [2.0, "end"]],
+                "weapon": [[0.0, "start"], [0.4, 60, 0], [0.9, 60, 0], [2.0, "end"]]
+            })
+        };
+        s.execute_rpc("compose_motion", &json!({ "plan": swing(0.0) })).unwrap();
+        let light = shaft(&mut s, 0.6);
+        s.execute_rpc("compose_motion", &json!({ "plan": swing(1.5) })).unwrap();
+        let heavy = shaft(&mut s, 0.6);
+        // Turning right goes from +Z to -X; seen from above the heavy one is still behind.
+        assert!(light.cross(heavy).y > 0.1, "{light} {heavy}");
+
+        let skel = s.model.as_ref().unwrap().skeleton.clone();
+        let at = |t: f64, b: &str| {
+            let w = skel.compute_world_matrices(&s.current_stack().unwrap().evaluate(&skel, t));
+            w[skel.find_bone_by_name(b).unwrap()].w_axis.truncate()
+        };
+        let side = |t: f64| (at(t, "upperarm_l") - at(t, "upperarm_r")).normalize();
+        assert!(side(0.0).dot(side(2.0)) < -0.99, "{} {}", side(0.0), side(2.0));
+        // The same stance, turned round: the way to each foot is mirrored through the pelvis.
+        for f in ["ball_l", "ball_r"] {
+            let (a, b) = (at(0.0, f) - at(0.0, "pelvis"), at(2.0, f) - at(2.0, "pelvis"));
+            assert!((a * Vec3::new(-1.0, 1.0, -1.0) - b).length() < 0.02, "{f}: {a} {b}");
+        }
+    }
+
+    #[test]
+    fn aiming_from_the_front_ignores_the_chest() {
+        let mut s = session();
+        steady(&mut s);
+        let plan = |aim: &str, az: f32| {
+            json!({
+                "name": "aim", "duration": 1.6, "life": 0.0, "heft": 0.0, "aim": aim,
+                "chest": [[0.0, "start"], [0.5, 60, 0, 0], [1.1, 60, 0, 0], [1.6, "start"]],
+                "hand": [[0.0, "start"], [0.5, 0.3, -0.3, 0.3], [1.1, 0.3, -0.3, 0.3], [1.6, "start"]],
+                "weapon": [[0.0, "start"], [0.5, az, 0], [1.1, az, 0], [1.6, "start"]]
+            })
+        };
+        s.execute_rpc("compose_motion", &json!({ "plan": plan("front", 0.0) })).unwrap();
+        assert!(shaft(&mut s, 0.9).dot(Vec3::Z) > 0.99, "{}", shaft(&mut s, 0.9));
+        s.execute_rpc("compose_motion", &json!({ "plan": plan("chest", 0.0) })).unwrap();
+        assert!(shaft(&mut s, 0.9).dot(Vec3::Z) < 0.7, "{}", shaft(&mut s, 0.9));
+        assert!(s.execute_rpc("compose_motion", &json!({ "plan": plan("nose", 0.0) })).is_err());
+    }
+
+    #[test]
+    fn a_weapon_passing_through_a_leg_is_reported() {
+        let mut s = session();
+        steady(&mut s);
+        let skel = s.model.as_ref().unwrap().skeleton.clone();
+        let world = skel.compute_world_matrices(&s.working_pose);
+        let (thigh, calf) = (skel.find_bone_by_name("thigh_l").unwrap(), skel.find_bone_by_name("calf_l").unwrap());
+        let (a, b) = (world[thigh].w_axis.truncate(), world[calf].w_axis.truncate());
+        let vertices = (0..60)
+            .map(|i| {
+                let turn = i as f32 * 0.9;
+                let at = a.lerp(b, i as f32 / 59.0) + Vec3::new(turn.cos(), 0.0, turn.sin()) * 0.09;
+                let bind = (skel.bones[thigh].inverse_bind.inverse() * world[thigh].inverse()).transform_point3(at);
+                crate::mesh::SkinnedVertex {
+                    position: bind.to_array(),
+                    normal: [0.0; 3],
+                    uv: [0.0; 2],
+                    joints: [thigh as u32, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                }
+            })
+            .collect();
+        s.model.as_mut().unwrap().primitives.push(crate::mesh::MeshPrimitive { name: "leg".into(), vertices, indices: vec![], material_index: None });
+        let mut warnings = |up: f32, az: f32, el: f32| {
+            let plan = json!({
+                "name": "cut", "duration": 1.6, "life": 0.0, "heft": 0.0, "aim": "front",
+                "hand": [[0.0, "start"], [0.5, 0.25, up, 0.05], [1.1, 0.25, up, 0.05], [1.6, "start"]],
+                "weapon": [[0.0, "start"], [0.5, az, el], [1.1, az, el], [1.6, "start"]]
+            });
+            s.execute_rpc("compose_motion", &json!({ "plan": plan })).unwrap()["report"]["warnings"].to_string()
+        };
+        assert!(warnings(-0.48, -95.0, -30.0).contains("왼다리"), "{}", warnings(-0.48, -95.0, -30.0));
+        assert!(!warnings(-0.48, 0.0, 20.0).contains("왼다리"), "{}", warnings(-0.48, 0.0, 20.0));
+    }
+
+    #[test]
+    fn refining_lowers_the_cost_and_keeps_the_plan_shape() {
+        let mut s = session();
+        steady(&mut s);
+        let plan = json!({
+            "name": "jab", "duration": 1.8,
+            "steps": [
+                { "foot": "left", "lift": 0.2, "plant": 0.45, "to": [0.0, 0.2] },
+                { "foot": "right", "lift": 0.6, "plant": 0.85, "to": [0.0, 0.3] }
+            ],
+            "chest": [[0.0, 0, 0, 0], [0.55, 45, -4, 0], [0.8, -40, 25, 0], [1.8, 0, 0, 0]],
+            "hand": [[0.0, "start"], [0.55, 0.3, -0.2, 0.1], [0.8, 0.0, -0.1, 0.4], [1.8, "start"]],
+            "weapon": [[0.0, "start"], [0.55, -45, 0], [0.8, 40, 0], [1.8, "start"]]
+        });
+        let r = s
+            .execute_rpc(
+                "refine_motion",
+                &json!({ "plan": plan, "seconds": 1.0, "hits": [{ "from": 0.65, "until": 0.85, "distances": [1.2, 1.6] }] }),
+            )
+            .unwrap();
+        assert!(r["cost"].as_f64().unwrap() < r["cost_before"].as_f64().unwrap(), "{r}");
+        assert_eq!(r["plan"]["steps"][1]["to"], plan["steps"][1]["to"], "the end stance is fixed");
+        assert_eq!(r["plan"]["chest"].as_array().unwrap().len(), 4);
+        assert_eq!(r["hit_coverage"].as_array().unwrap().len(), 1);
+        // The plan it returns is the clip it made.
+        let again = s.execute_rpc("compose_motion", &json!({ "base_clip": 0, "plan": r["plan"] })).unwrap();
+        assert_eq!(again["report"]["warnings"], r["report"]["warnings"]);
+    }
+
+    #[test]
+    fn a_plan_with_a_typo_is_refused() {
+        let mut s = session();
+        let e = s.execute_rpc("compose_motion", &json!({ "plan": { "duration": 1.0, "hip": [] } })).unwrap_err();
+        assert!(e.contains("hip"), "{e}");
+        assert!(s
+            .execute_rpc("compose_motion", &json!({ "plan": { "duration": 1.0, "hips": [[0.5, 1.0]] } }))
+            .is_err());
+    }
+
+    #[test]
+    fn pin_with_lock_rotation_keeps_the_foot_facing_while_the_body_turns() {
+        let mut s = session();
+        // Undo the walk so only the turn moves the foot.
+        s.stacks[0].base.tracks.clear();
+        s.sync_working_pose();
+        for (t, yaw) in [(0.0, 0.0), (1.0, 40.0)] {
+            s.execute_rpc("set_bone_pose", &json!({ "bone": "pelvis", "time": t, "rotate_by_deg": [0.0, yaw, 0.0], "space": "world" }))
+                .unwrap();
+        }
+        s.execute_rpc(
+            "pin_bone_range",
+            &json!({ "bone": "foot_l", "start_time": 0.0, "end_time": 1.0, "blend_time": 0.0, "lock_rotation": true }),
+        )
+        .unwrap();
+        let skel = &s.model.as_ref().unwrap().skeleton;
+        let at = |t: f64| {
+            let w = skel.compute_world_matrices(&s.stacks[0].evaluate(skel, t))[18];
+            (w.w_axis.truncate(), w.to_scale_rotation_translation().1)
+        };
+        let (p0, r0) = at(0.0);
+        let (p1, r1) = at(1.0);
+        assert!((p0 - p1).length() < 0.01, "{p0} {p1}");
+        assert!(r0.angle_between(r1).to_degrees() < 0.5);
     }
 
     #[test]

@@ -3858,6 +3858,7 @@ impl AnimApp {
                         | "list_presets"
                         | "check_loop"
                         | "sample_bone_curve"
+                        | "score_motion"
                         | "rename_clip"
                 ) {
                     self.abandon_clip_edits(self.active_stack);
@@ -6463,7 +6464,7 @@ impl AnimApp {
                         let mut last_err: Option<String> = None;
                         if let Some(st) = self.current_stack_mut() {
                             for bi in &targets {
-                                match apply_world_pin_to_range(&skel, st, *bi, ps, pe, pb, lim) {
+                                match apply_world_pin_to_range(&skel, st, *bi, ps, pe, pb, lim, false) {
                                     Ok(n) => total_frames = total_frames.max(n),
                                     Err(e) => last_err = Some(e),
                                 }
