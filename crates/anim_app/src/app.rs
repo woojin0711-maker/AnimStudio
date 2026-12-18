@@ -605,6 +605,9 @@ pub struct AnimApp {
     new_bone_name: String,
     /// Name of the bone waiting for a delete confirmation.
     bone_remove_confirm: Option<String>,
+    /// The question asked when closing over unsaved work is on screen.
+    close_prompt: bool,
+    close_confirmed: bool,
     rig_ui: RigUiState,
 
     update_check: Option<Receiver<Result<Option<updater::Release>, String>>>,
@@ -759,6 +762,8 @@ impl AnimApp {
             bone_edits: Vec::new(),
             new_bone_name: String::new(),
             bone_remove_confirm: None,
+            close_prompt: false,
+            close_confirmed: false,
             rig_ui: RigUiState::default(),
             update_check: prefs
                 .check_updates_on_start
@@ -1231,6 +1236,36 @@ impl AnimApp {
         } else if discard {
             self.recovery_prompt = false;
             remove_autosave_files();
+        }
+    }
+
+    /// Asked when the window is closed over unsaved work.
+    fn draw_close_prompt(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::unique("close_prompt")).show(ctx, |ui| {
+            ui.strong(t("저장하지 않은 작업이 있습니다. 저장하고 닫을까요?", "There is unsaved work. Save before closing?"));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let save = ui.button(t("저장", "Save")).clicked();
+                let discard = ui
+                    .button(t("저장 안 함", "Don't Save"))
+                    .on_hover_text("프로젝트 파일은 그대로 두고 닫습니다. 지금 작업은 자동 저장본으로 남아 다음에 켤 때 복구할 수 있습니다.")
+                    .clicked();
+                let cancel = ui.button(t("취소", "Cancel")).clicked();
+                (save, discard, cancel)
+            })
+            .inner
+        });
+        let (save, discard, cancel) = modal.inner;
+        if save {
+            self.quick_save_project();
+        }
+        // A save that failed or was cancelled in the file dialog leaves the app open.
+        self.close_confirmed = discard || (save && !self.has_unsaved_work());
+        if self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if save || discard || cancel || modal.should_close() {
+            self.close_prompt = false;
         }
     }
 
@@ -1936,7 +1971,7 @@ impl AnimApp {
                 ui.separator();
                 if ui
                     .button(t("끝내기", "Quit"))
-                    .on_hover_text("앱을 닫습니다. 저장하지 않은 작업은 자동 저장본으로 남습니다.")
+                    .on_hover_text("앱을 닫습니다. 저장하지 않은 작업이 있으면 저장할지 묻습니다.")
                     .clicked()
                 {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -4812,7 +4847,7 @@ impl eframe::App for AnimApp {
     fn on_exit(&mut self) {
         // Unsaved work stays in the autosave and is offered back on the next start.
         if !self.recovery_prompt {
-            // Kept even with Auto Save off: closing never asks to save, so this is the only copy.
+            // Kept even with Auto Save off and after "don't save": this is the only copy.
             if self.has_unsaved_work() {
                 self.write_autosave(None);
             } else {
@@ -4825,8 +4860,21 @@ impl eframe::App for AnimApp {
     }
 
     /// Also runs while the window is minimized, when `ui` does not: an agent's call must not wait.
-    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_rpc_requests(frame.wgpu_render_state());
+        // A restart after an update does not ask: it offers the autosave back by itself.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.close_confirmed
+            && !self.restart_after_exit
+            && !self.recovery_prompt
+            && self.has_unsaved_work()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            self.close_prompt = true;
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -4971,6 +5019,9 @@ impl eframe::App for AnimApp {
         }
         if self.show_update_window {
             self.draw_update_window(&ctx);
+        }
+        if self.close_prompt {
+            self.draw_close_prompt(&ctx);
         }
 
         self.help_ui.show(&ctx, &self.prefs.shortcuts);
