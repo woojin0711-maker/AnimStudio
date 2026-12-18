@@ -1569,7 +1569,10 @@ pub fn bake_weapon_inertia_to_layer(
     let zeta = cfg.damping_ratio.clamp(0.02, 2.5);
     let max_lag_rad = cfg.max_lag_deg.clamp(1.0, 90.0).to_radians();
 
-    let substeps = ((dt / (1.0 / 120.0)).ceil() as usize).clamp(1, 8);
+    // A light, stiff, heavily damped weapon needs shorter steps, or the damping itself overshoots
+    // and the weapon shakes between its lag limits.
+    let damp_steps = (dt * 2.0 * zeta * omega).ceil() as usize;
+    let substeps = ((dt / (1.0 / 120.0)).ceil() as usize).clamp(1, 8).max(damp_steps);
     let sub_dt = dt / substeps as f32;
 
     #[derive(Clone, Copy)]
@@ -2757,6 +2760,26 @@ mod tests {
             let rot = |p: &[Transform]| world_rot_of(skel.compute_world_matrices(p)[weapon]);
             let lag = turned_deg(rot(&sample_pose(&skel, &base, t)), rot(&stack.evaluate(&skel, t)));
             assert!(lag < cfg.max_lag_deg + 1.0, "frame {f}: weapon lags {lag} deg, limit {}", cfg.max_lag_deg);
+        }
+    }
+
+    #[test]
+    fn weapon_inertia_stays_calm_at_the_stiffest_settings() {
+        let skel = make_humanoid_skeleton();
+        let mut base = Clip::new_empty("flick", 1.0, 30.0);
+        let hand = |a: f32| Transform::new(Vec3::new(0.25, 0.0, 0.0), Quat::from_rotation_x(a), Vec3::ONE);
+        base.set_bone_key(5, 0.0, hand(0.0), 1e-4);
+        base.set_bone_key(5, 0.1, hand(0.5), 1e-4);
+        let cfg = WeaponInertiaConfig {
+            mass_kg: 0.2, stiffness: 300.0, damping_ratio: 2.0, max_lag_deg: 28.0, weapon_length_m: 0.15,
+        };
+        let mut stack = LayerStack::from_base(base.clone());
+        bake_weapon_inertia_to_layer(&skel, &mut stack, &[5], &cfg, &PhysicsRangeConfig::default())
+            .expect("weapon bake");
+        for f in 20..=30 {
+            let t = f as f64 / 30.0;
+            let lag = turned_deg(sample_pose(&skel, &base, t)[5].rotation, stack.evaluate(&skel, t)[5].rotation);
+            assert!(lag < 1.0, "weapon still shakes by {lag} deg at frame {f}, hand at rest");
         }
     }
 }
