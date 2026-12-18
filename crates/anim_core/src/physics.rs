@@ -648,14 +648,7 @@ pub fn resolve_self_collision_pose(
         return out;
     }
 
-    let targets: Vec<usize> = if !selected_bones.is_empty() {
-        collect_unique_sorted_bones(selected_bones, n)
-    } else {
-        let pelvis = find_pelvis_or_root_bone(skeleton);
-        (0..n)
-            .filter(|&i| Some(i) != pelvis && skeleton.bones[i].parent.is_some())
-            .collect()
-    };
+    let targets = self_collision_targets(skeleton, selected_bones, n);
 
     let strength = cfg.strength.clamp(0.0, 1.0);
     if strength <= 1e-5 {
@@ -730,13 +723,13 @@ pub fn resolve_self_collision_pose(
             any_moved = true;
             let target_world = p_b + push_accum * strength;
 
-            if let Some((root_b, mid_b, end_b)) = auto_detect_two_bone_chain(skeleton, b) {
+            if let Some((root_b, mid_b)) = two_bone_movers(skeleton, b) {
                 out = solve_two_bone_ik(
                     skeleton,
                     &out,
                     root_b,
                     mid_b,
-                    end_b,
+                    b,
                     target_world,
                     None,
                     cfg.apply_joint_limits,
@@ -757,6 +750,31 @@ pub fn resolve_self_collision_pose(
     }
 
     out
+}
+
+/// True for the hips and every bone above them: turning one turns the whole character.
+fn carries_the_body(skeleton: &Skeleton, bone: usize) -> bool {
+    find_pelvis_or_root_bone(skeleton).is_some_and(|p| ancestor_path(skeleton, p).contains(&bone))
+}
+
+/// The bones self-collision may push: the selected ones, or the whole body. A push turns a bone's
+/// parent, so the hips, the bones above them and the bones hanging right on the hips stay out.
+fn self_collision_targets(skeleton: &Skeleton, selected_bones: &[usize], n: usize) -> Vec<usize> {
+    let mut targets = if !selected_bones.is_empty() {
+        collect_unique_sorted_bones(selected_bones, n)
+    } else {
+        find_pelvis_or_root_bone(skeleton).map_or_else(Vec::new, |p| collect_subtree_bones(skeleton, p))
+    };
+    targets.retain(|&b| skeleton.bones[b].parent.is_some_and(|p| !carries_the_body(skeleton, p)));
+    targets
+}
+
+/// The limb `(root, mid)` whose bend moves `b`, or `None` when only its parent should turn: a knee
+/// is pushed by the thigh alone, not by the hips.
+fn two_bone_movers(skeleton: &Skeleton, b: usize) -> Option<(usize, usize)> {
+    auto_detect_two_bone_chain(skeleton, b)
+        .filter(|&(root, _, _)| !carries_the_body(skeleton, root))
+        .map(|(root, mid, _)| (root, mid))
 }
 
 pub fn bake_spring_chains_to_layer(
@@ -1474,17 +1492,9 @@ pub fn bake_self_collision_to_layer(
         .collect();
 
     let mut affected_set = BTreeSet::new();
-    let targets = if !selected_bones.is_empty() {
-        collect_unique_sorted_bones(selected_bones, n)
-    } else {
-        let pelvis = find_pelvis_or_root_bone(skeleton);
-        (0..n)
-            .filter(|&i| Some(i) != pelvis && skeleton.bones[i].parent.is_some())
-            .collect()
-    };
-    for &b in &targets {
+    for b in self_collision_targets(skeleton, selected_bones, n) {
         affected_set.insert(b);
-        if let Some((rb, mb, _)) = auto_detect_two_bone_chain(skeleton, b) {
+        if let Some((rb, mb)) = two_bone_movers(skeleton, b) {
             affected_set.insert(rb);
             affected_set.insert(mb);
         } else if let Some(p) = skeleton.bones[b].parent {
@@ -2871,5 +2881,36 @@ mod tests {
         };
         let (free, with) = (hips_y(&[]), hips_y(&[col]));
         assert!(with < free + 0.05, "hips stopped in mid-air at {with} m, {free} m without the capsule");
+    }
+
+    #[test]
+    fn self_collision_never_turns_the_whole_character() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let (thigh, foot) = (16, 18);
+        // The left foot passes over the root joint on the floor between the feet.
+        let mut pose = skel.rest_pose();
+        pose[thigh].rotation = Quat::from_rotation_z(-0.11);
+        let foot_col = BodyCollider {
+            bone_index: foot,
+            offset: Vec3::ZERO,
+            end_offset: Vec3::ZERO,
+            radius: 0.05,
+            enabled: true,
+        };
+        let fixed = resolve_self_collision_pose(&skel, &pose, &[], &[foot_col], &SelfCollisionConfig::default());
+        for b in [0, 1] {
+            let turn = turned_deg(fixed[b].rotation, pose[b].rotation);
+            assert!(turn < 0.1, "{} turned {turn} deg", skel.bones[b].name);
+        }
+
+        // Knocking knees: the thigh swings out, the hips stay.
+        let (pelvis, calf_l, calf_r) = (2, 17, 21);
+        let knee_r = BodyCollider { bone_index: calf_r, radius: 0.08, offset: Vec3::ZERO, end_offset: Vec3::ZERO, enabled: true };
+        pose[thigh].rotation = Quat::from_rotation_z(-0.35);
+        let gap = |p: &[Transform]| (world_p(&skel, p, calf_l) - world_p(&skel, p, calf_r)).length();
+        let fixed = resolve_self_collision_pose(&skel, &pose, &[], &[knee_r], &SelfCollisionConfig::default());
+        assert!(gap(&fixed) > gap(&pose) + 0.02, "knee was not pushed: {} -> {}", gap(&pose), gap(&fixed));
+        let turn = turned_deg(fixed[pelvis].rotation, pose[pelvis].rotation);
+        assert!(turn < 0.1, "hips turned {turn} deg to move a knee");
     }
 }
