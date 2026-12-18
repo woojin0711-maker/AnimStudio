@@ -70,18 +70,24 @@ pub struct BodyLimits {
     pub ankle_front_knee_straight: f32,
     /// Degrees past a range that still pass. People differ by about this much.
     pub slack_deg: f32,
-    /// Scales every speed and torque: 1 is a strong adult, more for a hero or a whip-like throw.
+    /// Scales every speed and torque: 1 is a strong adult. The default is far past that on
+    /// purpose, see `Default`.
     pub strength: f32,
     pub body_kg: f32,
     pub weapon_kg: f32,
-    /// Sideways drive the ground gives per unit of weight on it.
+    /// Sideways drive the ground gives per unit of weight on it: 1 for shoes on a floor. The
+    /// default is far past that on purpose, see `Default`.
     pub friction: f32,
     /// Share of its length a bone may change.
     pub bone_stretch: f32,
 }
 
 impl Default for BodyLimits {
-    /// A healthy young adult moving under their own muscle.
+    /// The joint ranges of a healthy young adult. Speed, strength and floor grip are set several
+    /// times past a person: an attack made for a game is that much stronger on purpose (the
+    /// knight's composed attacks need 4 to 5 times a person's strength and push off at 3 to 5 g),
+    /// so these are there to catch a part that jumps, not to hold a monster to human muscle.
+    /// `strength` 1 and `friction` 1 give the human check the sources below describe.
     ///
     /// Ranges: CDC normal joint range study (Soucie 2011), Roaas 1982, Boone & Azen 1979,
     /// PMC419508 (neck), Troke 2005 with doi:10.1016/j.jbiomech.2018.07.041 (spine), AAOS
@@ -116,10 +122,10 @@ impl Default for BodyLimits {
             hip_front_knee_straight: 80.0,
             ankle_front_knee_straight: 25.0,
             slack_deg: 10.0,
-            strength: 1.0,
+            strength: 8.0,
             body_kg: 75.0,
             weapon_kg: 2.0,
-            friction: 1.0,
+            friction: 4.0,
             bone_stretch: 0.02,
         }
     }
@@ -737,7 +743,7 @@ impl Hits {
                         "{time:.2}초: {joint} {what} 초당 {value:.0}도. 관절 하나로는 초당 {limit:.0}도까지입니다. 이 움직임을 {:.1}배 길게 잡거나 몸통부터 차례로 넘기세요.",
                         value / limit.max(1e-6)
                     ),
-                    "strength" => format!("{time:.2}초: {joint}에 {what} 힘 {value:.0}N·m가 걸립니다. 낼 수 있는 힘은 {limit:.0}N·m입니다. 더 천천히 가속하거나 무게를 줄이세요."),
+                    "strength" => format!("{time:.2}초: {joint}에 {what} 힘 {value:.0}N·m가 걸립니다. 기준은 {limit:.0}N·m입니다. 갑자기 튀는 구간이니 더 천천히 가속하거나 무게를 줄이세요."),
                     "bone" => format!("{time:.2}초: {joint} 뼈 길이가 {value:.0}% 달라집니다. 뼈는 늘지 않습니다."),
                     _ => format!("{time:.2}초: 몸 전체가 {what} {value:.1}g. 한계는 {limit:.1}g입니다."),
                 };
@@ -847,7 +853,9 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
         push_peak = push_peak.max(push);
         drive_peak = drive_peak.max(drive);
         // The ground only pushes up, and sideways no harder than friction lets it. A quarter g is noise.
-        let grip = lim.friction * push.max(0.0);
+        // A light moment (dropping into a crouch, a foot swinging through) counts as full weight:
+        // captured running and jumping were faulted there for what the point masses made up.
+        let grip = lim.friction * push.max(1.0);
         if drive > grip + 0.25 {
             hits.add("body", "몸 전체", "발이 미끄러지지 않고는 낼 수 없는 수평 가속", f, drive, grip);
         }
@@ -1075,7 +1083,7 @@ mod tests {
     #[test]
     fn a_snap_is_too_fast_and_a_heavy_weapon_at_arms_length_too_strong() {
         let skel = humanoid_skeleton();
-        let lim = BodyLimits::default();
+        let lim = BodyLimits { strength: 1.0, friction: 1.0, ..BodyLimits::default() };
         // The elbow closes 120 degrees in one frame: 3600 degrees a second.
         let snap = check(&skel, &[skel.rest_pose(), turned(&skel, &[("lowerarm_l", Vec3::Y, -100.0)])], &lim, None);
         assert!(said(&snap, "왼 팔꿈치", "꺾는 속도"), "{:?}", snap.findings);
@@ -1088,7 +1096,9 @@ mod tests {
         // Holding an arm out with 2 kg in the hand takes roughly 25 N·m at the shoulder.
         let held = light.peaks["오른 어깨"].torque[0];
         assert!((15.0..40.0).contains(&held), "shoulder holds {held} N·m");
-        let heavy = BodyLimits::with_overrides(&json!({ "weapon_kg": 30.0 })).unwrap();
+        let heavy = BodyLimits::with_overrides(&json!({ "weapon_kg": 30.0, "strength": 1.0 })).unwrap();
+        // Out of the box only a jump is caught: the same arm passes, eight times a person's strength over.
+        assert!(!check(&skel, &still, &BodyLimits::with_overrides(&json!({ "weapon_kg": 30.0 })).unwrap(), weapon).counts.contains_key("strength"));
         assert!(said(&check(&skel, &still, &heavy, weapon), "오른 어깨", "굽히는"));
         // Standing still, the ground carries exactly the body.
         assert!((light.body_push_g - 1.0).abs() < 0.01 && light.body_drive_g < 0.01);

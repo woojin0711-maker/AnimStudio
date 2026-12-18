@@ -1926,12 +1926,12 @@ mod tests {
 
     #[test]
     fn a_plan_held_to_body_limits_turns_the_hips_with_the_chest() {
-        // The chest wound 130 degrees on hips that stay, and the body thrown half a metre in a blink.
+        // The chest wound 130 degrees on hips that stay, and the body thrown forward and back in a blink.
         let plan = |on: bool| {
             json!({
                 "name": "wind", "duration": 2.0, "life": 0.0, "body_limits": on,
                 "chest": [[0.0, 0, 0, 0], [0.8, 130, 0, 0], [1.2, 130, 0, 0], [2.0, 0, 0, 0]],
-                "pelvis": [[0.0, 0, 0, 0], [0.9, 0, 0, 0], [1.0, 0.3, 0, 0], [1.1, 0, 0, 0], [2.0, 0, 0, 0]]
+                "pelvis": [[0.0, 0, 0, 0], [0.85, 0, 0, 0], [1.0, 0, 0, 0.7], [1.15, 0, 0, 0], [2.0, 0, 0, 0]]
             })
         };
         let run = |on: bool| {
@@ -1949,7 +1949,9 @@ mod tests {
         let (held, held_check, held_chest, held_foot) = run(true);
         assert!(free["report"]["body"].is_null() && waist(&free_check), "{free_check}");
         assert!(!waist(&held_check), "{held_check}");
-        assert!(free_check["body_drive_g"].as_f64().unwrap() > 2.0 * held_check["body_drive_g"].as_f64().unwrap(), "{free_check} {held_check}");
+        // Only the jump is taken out: what is left is still several times what a person pushes off with.
+        let drive = |check: &Value| check["body_drive_g"].as_f64().unwrap();
+        assert!(drive(&free_check) > 1.3 * drive(&held_check) && drive(&held_check) > 2.0, "{} {}", drive(&free_check), drive(&held_check));
         assert_eq!(held["report"]["body"]["sideways_drive_g"], held_check["body_drive_g"]);
         // The chest still faces where the plan sent it, and the feet stay where they stood.
         assert!(free_chest.angle_between(held_chest).to_degrees() < 5.0, "{free_chest} {held_chest}");

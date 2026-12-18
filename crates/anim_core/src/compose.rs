@@ -709,6 +709,8 @@ pub fn compose(
     if let Some(lim) = &body {
         // Feet push the body sideways only as hard as friction lets them. A shift the plan wants
         // sooner than that is spread over more time, which is what gives a body its weight.
+        // shortcut: smooths the whole path, not only where it jumps; narrow it to the jump if one
+        // of them is seen to soften the rest of an attack.
         let most = lim.friction * G / metres_per_unit(skel);
         for _ in 0..40 {
             let (x, z) = (second_difference(&hip_pos[0], fps), second_difference(&hip_pos[2], fps));
@@ -1230,11 +1232,18 @@ pub fn compose(
         for f in ranges.iter().take(4) {
             report.warnings.push(format!("{} 사람 몸으로는 안 되는 자세입니다. 그 부위의 키를 줄이거나 골반과 발을 그쪽으로 옮기세요.", f.message));
         }
-        let needs = found.findings.iter().filter(|f| f.kind == "strength").map(|f| f.value / f.limit.max(1e-6)).fold(0.0, f32::max);
+        // Speed and strength are set far past a person, so what is over them is a part that jumps.
+        let sudden: Vec<_> = found.findings.iter().filter(|f| matches!(f.kind, "speed" | "strength")).collect();
+        for f in &sudden {
+            report.penalty += 10.0 * (f.value / f.limit.max(1e-6) - 1.0);
+        }
+        for f in sudden.iter().take(2) {
+            report.warnings.push(f.message.clone());
+        }
+        let count = |kind: &str| found.counts.get(kind).copied().unwrap_or(0);
         report.body = Some(serde_json::json!({
-            "out_of_range": found.counts.get("range").copied().unwrap_or(0),
-            // 1 is what a strong adult can do; a game attack may well ask for more.
-            "strength_needed": (needs * 10.0).round() / 10.0,
+            "out_of_range": count("range"),
+            "too_sudden": count("speed") + count("strength"),
             "sideways_drive_g": found.body_drive_g,
         }));
     }
