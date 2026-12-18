@@ -4980,7 +4980,7 @@ impl eframe::App for AnimApp {
                 // The key was an answer, not a command: nothing else may react to it.
                 ctx.input_mut(|i| i.events.clear());
             }
-        } else if !ctx.egui_wants_keyboard_input() {
+        } else if !ctx.egui_wants_keyboard_input() && !self.close_prompt {
             let in_tl = self.timeline_hovered && self.bottom_tab == BottomTab::Timeline;
             let chord = ctx
                 .input(pressed_chords)
