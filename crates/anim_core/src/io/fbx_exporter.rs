@@ -21,21 +21,29 @@ fn find_blender_exe() -> Result<PathBuf, LoadError> {
             return Ok(p);
         }
     }
-    let candidates = [
-        r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.3\blender.exe",
-    ];
-    for c in candidates {
-        let p = PathBuf::from(c);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-    Err(LoadError::Fbx(
-        "Blender 실행 파일을 찾을 수 없습니다(ANIMSTUDIO_BLENDER 환경변수로 지정 가능)."
-            .to_string(),
-    ))
+    newest_blender(Path::new(r"C:\Program Files\Blender Foundation")).ok_or_else(|| {
+        LoadError::Fbx(
+            "Blender 실행 파일을 찾을 수 없습니다(ANIMSTUDIO_BLENDER 환경변수로 지정 가능)."
+                .to_string(),
+        )
+    })
+}
+
+/// The newest `Blender X.Y` folder in `dir` that holds a blender.exe.
+fn newest_blender(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            // As numbers: 4.10 is newer than 4.9.
+            let version: Vec<u32> =
+                name.strip_prefix("Blender ")?.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+            let exe = e.path().join("blender.exe");
+            exe.is_file().then_some((version, exe))
+        })
+        .max()
+        .map(|(_, exe)| exe)
 }
 
 /// Bones above one named `root`. Files exported from Unreal wrap the skeleton in a node that the
@@ -284,6 +292,22 @@ mod tests {
         );
         let h = reloaded.bounds_max.y - reloaded.bounds_min.y;
         assert!(h > 0.5 && h < 2.5, "unexpected fbx roundtrip height {h}");
+    }
+
+    #[test]
+    fn finds_the_newest_installed_blender() {
+        let dir = std::env::temp_dir().join(format!("animstudio_blenders_{}", std::process::id()));
+        for v in ["Blender 4.9", "Blender 4.10", "Blender 3.6", "Blender Launcher"] {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+            std::fs::write(dir.join(v).join("blender.exe"), b"").unwrap();
+        }
+        // Uninstalling can leave an empty folder behind.
+        std::fs::create_dir_all(dir.join("Blender 6.0")).unwrap();
+        let found = newest_blender(&dir);
+        let none = newest_blender(&dir.join("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(dir.join("Blender 4.10").join("blender.exe")));
+        assert_eq!(none, None);
     }
 
     #[test]
