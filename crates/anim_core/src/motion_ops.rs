@@ -603,6 +603,8 @@ pub fn retarget_clip(
         src_clip.duration.max(0.1),
         src_clip.fps.max(1.0),
     );
+    out.interpolation = src_clip.interpolation;
+    out.looping = src_clip.looping;
     if mapping.is_empty() || src_skel.bones.is_empty() || dst_skel.bones.is_empty() {
         return out;
     }
@@ -2306,5 +2308,25 @@ mod tests {
             );
             prev_pos = cur_pos;
         }
+    }
+
+    #[test]
+    fn retarget_keeps_how_the_clip_plays_between_keys_and_its_loop_mark() {
+        let (src, dst) = (make_tpose_mixamo_skeleton(), make_apose_ue_skeleton());
+        let mapping = auto_map_skeletons(&src, &dst);
+        let mut clip = Clip::new_empty("wave", 1.0, 30.0);
+        clip.interpolation = crate::clip::Interpolation::Smooth;
+        clip.looping = true;
+        let mut up = src.bones[0].rest_local;
+        clip.set_bone_key(0, 0.0, up, 1e-5);
+        up.translation.y += 0.5;
+        clip.set_bone_key(0, 1.0, up, 1e-5);
+        let out = retarget_clip(&src, &clip, &dst, &mapping, &RetargetConfig::default());
+        assert_eq!(out.interpolation, clip.interpolation);
+        assert!(out.looping);
+        // The target is 1.2 times as tall, so it rises 1.2 times as far, with the same ease.
+        let rise = |s: &Skeleton, c: &Clip| sample_pose(s, c, 0.1)[0].translation.y - s.bones[0].rest_local.translation.y;
+        let (a, b) = (rise(&src, &clip) * 1.2, rise(&dst, &out));
+        assert!((a - b).abs() < 1e-3, "source rises {a}, target {b}");
     }
 }
