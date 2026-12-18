@@ -1149,6 +1149,7 @@ fn apply_pinned_limbs_ik_except(
         let target_pos = world_pos(&ref_world, limb.end);
         // Derive pole direction from ref_world[limb.lower] relative to the reference limb chord
         // so lateral pelvis translation does not tilt the knee/elbow bend plane sideways.
+        // A straight limb has no bend plane to keep: the solver bends its knee or elbow the natural way.
         let p0_ref = world_pos(&ref_world, limb.upper);
         let p1_ref = world_pos(&ref_world, limb.lower);
         let p2_ref = world_pos(&ref_world, limb.end);
@@ -1157,11 +1158,8 @@ fn apply_pinned_limbs_ik_except(
         let ref_chord = (p2_ref - p0_ref).normalize_or(Vec3::NEG_Y);
         let ref_mid = p1_ref - p0_ref;
         let ref_bend = ref_mid - ref_chord * ref_mid.dot(ref_chord);
-        let pole_pos = if ref_bend.length_squared() > 1e-6 {
-            0.5 * (p0_cur + target_pos) + ref_bend.normalize() * 0.5
-        } else {
-            p1_ref + (p0_cur - p0_ref)
-        };
+        let pole_pos = (ref_bend.length_squared() > 1e-6)
+            .then(|| 0.5 * (p0_cur + target_pos) + ref_bend.normalize() * 0.5);
         pose = solve_two_bone_ik(
             skeleton,
             &pose,
@@ -1169,7 +1167,7 @@ fn apply_pinned_limbs_ik_except(
             limb.lower,
             limb.end,
             target_pos,
-            Some(pole_pos),
+            pole_pos,
             cfg.apply_limits,
         );
         // Restore world rotation of limb.end so pinned feet stay flat and hands keep grip orientation.
@@ -1881,6 +1879,25 @@ pub(crate) mod tests {
         );
         assert!(solved[0].rotation.angle_between(rest[0].rotation) < 1e-5);
         assert!(solved[1].rotation.angle_between(rest[1].rotation) < 1e-5);
+    }
+
+    #[test]
+    fn pinned_straight_leg_bends_its_knee_forward_when_the_hips_move_back() {
+        let mut skel = humanoid_skeleton();
+        // Perfectly straight legs, as many rigs have in their bind pose.
+        for b in [17, 18, 21, 22] {
+            skel.bones[b].rest_local.translation.z = 0.0;
+        }
+        let rest = skel.rest_pose();
+        let world = skel.compute_world_matrices(&rest);
+        let cfg = PartKinematicConfig { pin_left_foot: true, ..PartKinematicConfig::default() };
+        let solved =
+            solve_viewport_translate_drag(&skel, &rest, &world, &[2], 2, Vec3::new(0.0, -0.15, -0.15), &cfg, None);
+        let w = skel.compute_world_matrices(&solved);
+        let (hip, knee, foot) = (world_pos(&w, 16), world_pos(&w, 17), world_pos(&w, 18));
+        assert!((foot - world_pos(&world, 18)).length() < 1e-2, "foot slipped");
+        let mid = (hip + foot) * 0.5;
+        assert!(knee.z > mid.z, "knee bends backward: knee {knee:?}, hip-ankle middle {mid:?}");
     }
 
     #[test]
