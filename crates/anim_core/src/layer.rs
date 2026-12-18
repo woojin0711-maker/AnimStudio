@@ -287,6 +287,26 @@ impl LayerStack {
         } else {
             target
         };
+        // A layer that is only partly on shows part of its key, so the key has to reach further.
+        // shortcut: below 5% weight the pose is not fully reached, to keep the keys sane.
+        let w = active
+            .filter(|&i| self.layers[i].enabled)
+            .map_or(1.0, |i| self.layers[i].weight_at(time_sec));
+        if w > 1e-3 && w < 1.0 {
+            let reach = 1.0 / w.max(0.05);
+            let from = if additive { Transform::IDENTITY } else { under };
+            let from_rot = from.rotation.normalize();
+            let mut d = (from_rot.inverse() * key.rotation.normalize()).normalize();
+            if d.w < 0.0 {
+                d = -d;
+            }
+            let (axis, angle) = d.to_axis_angle();
+            // The blend takes the short way, so nothing past half a turn is reachable.
+            let angle = (angle * reach).min(std::f32::consts::PI);
+            key.translation = from.translation + (key.translation - from.translation) * reach;
+            key.rotation = (from_rot * Quat::from_axis_angle(axis, angle)).normalize();
+            key.scale = from.scale + (key.scale - from.scale) * reach;
+        }
 
         let clip = self.active_clip_mut();
         // A channel fully covered by a layer above cannot show the edit: keep what the clip has.
@@ -427,6 +447,10 @@ impl LayerStack {
 
         let num_frames = ((dur * fps).round() as usize).max(1) + 1;
         let mut baked = Clip::new_empty(self.base.name.clone(), dur, self.fps());
+        baked.looping = self.base.looping;
+        if self.holds_between_keys() {
+            baked.interpolation = Interpolation::Step;
+        }
         for f in 0..num_frames {
             let t = if f + 1 == num_frames {
                 dur
@@ -719,5 +743,37 @@ mod tests {
         assert!(layer.active_range.is_none());
         assert!(layer.weight_keys.is_empty());
         assert!((layer.weight_at(0.3) - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bake_keeps_the_loop_mark_and_held_keys() {
+        let skel = test_skeleton();
+        let mut base = Clip::new_empty("base", 1.0, 30.0);
+        base.set_bone_key(1, 0.0, Transform::IDENTITY, 1e-4);
+        base.set_bone_key(1, 0.5, Transform::new(Vec3::X, Quat::IDENTITY, Vec3::ONE), 1e-4);
+        base.looping = true;
+        base.interpolation = Interpolation::Step;
+        let mut stack = LayerStack::from_base(base);
+        stack.bake_to_base(&skel);
+        assert!(stack.base.looping, "baking turned the loop mark off");
+        let x = stack.evaluate(&skel, 0.49)[1].translation.x;
+        assert!(x < 1e-4, "a held pose slides between keys after baking: {x}");
+    }
+
+    #[test]
+    fn keying_a_half_weight_layer_still_shows_the_pose_that_was_set() {
+        let skel = test_skeleton();
+        for mode in [LayerMode::Override, LayerMode::Additive] {
+            let mut stack = LayerStack::from_base(Clip::new_empty("base", 1.0, 30.0));
+            let li = stack.add_layer("half", mode);
+            stack.layers[li].weight = 0.5;
+            let want = Transform::new(Vec3::new(0.2, 1.0, 0.0), Quat::from_rotation_z(0.8), Vec3::splat(1.2));
+            stack.set_bone_pose_at(&skel, 0.0, 1, want, 1e-4);
+            let got = stack.evaluate(&skel, 0.0)[1];
+            let turn = got.rotation.angle_between(want.rotation).to_degrees();
+            assert!(turn < 0.1, "{mode:?}: the bone springs back by {turn} deg");
+            assert!(got.translation.distance(want.translation) < 1e-4, "{mode:?}: {got:?}");
+            assert!(got.scale.distance(want.scale) < 1e-4, "{mode:?}: {got:?}");
+        }
     }
 }

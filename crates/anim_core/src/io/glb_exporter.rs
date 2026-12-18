@@ -10,6 +10,17 @@ use crate::io::LoadError;
 use crate::layer::LayerStack;
 use crate::mesh::Model;
 
+/// The bones a clip moves. A clip that moves none is left out of the file.
+pub(super) fn animated_bones(stack: &LayerStack, bone_count: usize) -> BTreeSet<usize> {
+    let on = stack.layers.iter().filter(|l| l.enabled && l.weight > 0.0).map(|l| &l.clip);
+    std::iter::once(&stack.base)
+        .chain(on)
+        .flat_map(|c| &c.tracks)
+        .map(|tr| tr.bone_index)
+        .filter(|&b| b < bone_count)
+        .collect()
+}
+
 fn push_aligned(bin: &mut Vec<u8>, bytes: &[u8], align: usize) -> (usize, usize) {
     while bin.len() % align != 0 {
         bin.push(0);
@@ -282,21 +293,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
     // 5. Baked Animations
     let mut anims_json = Vec::new();
     for stack in stacks {
-        let mut animated_bones = BTreeSet::new();
-        for tr in &stack.base.tracks {
-            if tr.bone_index < bone_count {
-                animated_bones.insert(tr.bone_index);
-            }
-        }
-        for l in &stack.layers {
-            if l.enabled && l.weight > 0.0 {
-                for tr in &l.clip.tracks {
-                    if tr.bone_index < bone_count {
-                        animated_bones.insert(tr.bone_index);
-                    }
-                }
-            }
-        }
+        let animated_bones = animated_bones(stack, bone_count);
         if animated_bones.is_empty() {
             continue;
         }

@@ -11,6 +11,7 @@ use crate::ik::{
 use crate::layer::{LayerMode, LayerStack};
 use crate::pose_tools::{
     collect_subtree_bones, filter_leaf_selected_bones, find_pelvis_or_root_bone,
+    set_world_rotation,
 };
 use crate::skeleton::{Skeleton, Transform};
 
@@ -489,14 +490,18 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
         return colliders;
     }
     let scale = ScaleInfo::of(skeleton);
+    // A hull always starts with the joint itself, so a bone has skin only when there is more.
+    let skin_of = |i: usize| bone_hulls.get(i).filter(|pts| pts.iter().any(|&p| p != Vec3::ZERO));
+    let has_mesh = (0..n).any(|i| skin_of(i).is_some());
+    let above_hips: Vec<usize> = find_pelvis_or_root_bone(skeleton)
+        .map_or_else(Vec::new, |p| ancestor_path(skeleton, p)[1..].to_vec());
+    let is_helper = |name_l: &str| name_l.contains("twist") || name_l.contains("ik") || name_l.contains("ctrl");
 
     for (i, bone) in skeleton.bones.iter().enumerate() {
         // Size limits below are in metres for a 1.7 m body; `k` converts them to this bone's units.
         let k = scale.local(i);
         let name_l = bone.name.to_ascii_lowercase();
-        if name_l.contains("twist")
-            || name_l.contains("ik")
-            || name_l.contains("ctrl")
+        if is_helper(&name_l)
             || name_l.contains("finger")
             || name_l.contains("thumb")
             || name_l.contains("index")
@@ -509,15 +514,21 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
         {
             continue;
         }
+        let named_radius = infer_collider_radius(&name_l).map(|r| r * k);
+        let hull_pts = skin_of(i);
+        // Armature, root and other bones that carry no skin are not part of the body.
+        if hull_pts.is_none() && (above_hips.contains(&i) || (has_mesh && named_radius.is_none())) {
+            continue;
+        }
 
-        let direct_children: Vec<usize> = skeleton
+        let mut direct_children: Vec<usize> = skeleton
             .bones
             .iter()
             .enumerate()
             .filter_map(|(ci, cb)| (cb.parent == Some(i)).then_some(ci))
             .collect();
-
-        let hull_pts = bone_hulls.get(i).filter(|pts| !pts.is_empty());
+        // The capsule runs to the next joint, which a twist helper is not.
+        direct_children.sort_by_key(|&c| is_helper(&skeleton.bones[c].name.to_ascii_lowercase()));
 
         if let Some(pts) = hull_pts {
             let mut min_p = Vec3::splat(f32::INFINITY);
@@ -569,7 +580,6 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
         }
 
         // Fallback without mesh hull: infer from bone name and child offset.
-        let named_radius = infer_collider_radius(&name_l).map(|r| r * k);
         if let Some(&c) = direct_children.first() {
             let c_off = skeleton.bones[c].rest_local.translation;
             let seg_len = c_off.length();
@@ -645,14 +655,7 @@ pub fn resolve_self_collision_pose(
         return out;
     }
 
-    let targets: Vec<usize> = if !selected_bones.is_empty() {
-        collect_unique_sorted_bones(selected_bones, n)
-    } else {
-        let pelvis = find_pelvis_or_root_bone(skeleton);
-        (0..n)
-            .filter(|&i| Some(i) != pelvis && skeleton.bones[i].parent.is_some())
-            .collect()
-    };
+    let targets = self_collision_targets(skeleton, selected_bones, n);
 
     let strength = cfg.strength.clamp(0.0, 1.0);
     if strength <= 1e-5 {
@@ -727,13 +730,13 @@ pub fn resolve_self_collision_pose(
             any_moved = true;
             let target_world = p_b + push_accum * strength;
 
-            if let Some((root_b, mid_b, end_b)) = auto_detect_two_bone_chain(skeleton, b) {
+            if let Some((root_b, mid_b)) = two_bone_movers(skeleton, b) {
                 out = solve_two_bone_ik(
                     skeleton,
                     &out,
                     root_b,
                     mid_b,
-                    end_b,
+                    b,
                     target_world,
                     None,
                     cfg.apply_joint_limits,
@@ -754,6 +757,31 @@ pub fn resolve_self_collision_pose(
     }
 
     out
+}
+
+/// True for the hips and every bone above them: turning one turns the whole character.
+fn carries_the_body(skeleton: &Skeleton, bone: usize) -> bool {
+    find_pelvis_or_root_bone(skeleton).is_some_and(|p| ancestor_path(skeleton, p).contains(&bone))
+}
+
+/// The bones self-collision may push: the selected ones, or the whole body. A push turns a bone's
+/// parent, so the hips, the bones above them and the bones hanging right on the hips stay out.
+fn self_collision_targets(skeleton: &Skeleton, selected_bones: &[usize], n: usize) -> Vec<usize> {
+    let mut targets = if !selected_bones.is_empty() {
+        collect_unique_sorted_bones(selected_bones, n)
+    } else {
+        find_pelvis_or_root_bone(skeleton).map_or_else(Vec::new, |p| collect_subtree_bones(skeleton, p))
+    };
+    targets.retain(|&b| skeleton.bones[b].parent.is_some_and(|p| !carries_the_body(skeleton, p)));
+    targets
+}
+
+/// The limb `(root, mid)` whose bend moves `b`, or `None` when only its parent should turn: a knee
+/// is pushed by the thigh alone, not by the hips.
+fn two_bone_movers(skeleton: &Skeleton, b: usize) -> Option<(usize, usize)> {
+    auto_detect_two_bone_chain(skeleton, b)
+        .filter(|&(root, _, _)| !carries_the_body(skeleton, root))
+        .map(|(root, mid, _)| (root, mid))
 }
 
 pub fn bake_spring_chains_to_layer(
@@ -790,7 +818,10 @@ pub fn bake_spring_chains_to_layer(
 
     let mut state = SpringLiveState::default();
 
-    // Pre-roll warmup passes for seamless looping or settled initial velocity.
+    // Pre-roll warmup passes for seamless looping or settled initial velocity. Only a loop leads
+    // from its last frame into its first: any other clip settles in its first pose instead, or
+    // the jump back to the start would throw the chain toward where the clip ends.
+    let loops = source_loops(&sim_base_poses);
     let warmup_passes = cfg.loop_warmup_passes.min(8);
     let span = t1 - t0;
     for pass in 0..warmup_passes {
@@ -799,7 +830,7 @@ pub fn bake_spring_chains_to_layer(
             let step_dt = if pass == 0 && idx == 0 { 0.0 } else { dt };
             let _ = state.step(
                 skeleton,
-                &sim_base_poses[idx],
+                &sim_base_poses[if loops { idx } else { 0 }],
                 &active_bones,
                 cfg,
                 colliders,
@@ -824,7 +855,7 @@ pub fn bake_spring_chains_to_layer(
         sim_results.push(stepped);
     }
 
-    if cfg.seamless_loop && !range.use_subrange && source_loops(&sim_base_poses) {
+    if cfg.seamless_loop && !range.use_subrange && loops {
         close_spring_loop(&mut sim_results, &sim_times, &active_bones, SEAMLESS_LOOP_BLEND_SEC);
     }
 
@@ -1037,6 +1068,7 @@ pub fn bake_ballistic_impact_to_layer(
 
             if cfg.lock_feet_on_land && !foot_chains.is_empty() {
                 for &(root_b, mid_b, end_b, foot_target) in &foot_chains {
+                    let foot_rot = world_rot_of(world[end_b]);
                     pose = solve_two_bone_ik(
                         skeleton,
                         &pose,
@@ -1047,6 +1079,8 @@ pub fn bake_ballistic_impact_to_layer(
                         None,
                         ik_limits,
                     );
+                    // The bending knee must not tip the sole into the floor.
+                    set_world_rotation(skeleton, &mut pose, end_b, foot_rot);
                 }
             }
         }
@@ -1102,6 +1136,14 @@ pub fn bake_partial_ragdoll_to_layer(
             affected_set.insert(i);
         }
     }
+    // The bones above the hips (armature, root) only carry the body around. As ragdoll parts they
+    // were a rigid pole from the floor to the hips, and the body could not fall.
+    let pelvis = find_pelvis_or_root_bone(skeleton).filter(|p| affected_set.contains(p));
+    if let Some(p) = pelvis {
+        for a in &ancestor_path(skeleton, p)[1..] {
+            affected_set.remove(a);
+        }
+    }
     let affected_bones: Vec<usize> = affected_set.iter().copied().collect();
     if affected_bones.is_empty() {
         return Err("래그돌을 적용할 유효한 본이 없습니다.".to_string());
@@ -1147,15 +1189,13 @@ pub fn bake_partial_ragdoll_to_layer(
         match skeleton.bones[b].parent {
             Some(p) if affected_set.contains(&p) => {
                 let len = (p0 - world0[p].transform_point3(Vec3::ZERO)).length();
-                if len > 1e-5 {
-                    edges.push((p, b, len));
-                }
+                edges.push((p, b, len));
             }
-            Some(_) => {
+            Some(_) if Some(b) != pelvis => {
                 // Attached to an animated ancestor outside the ragdoll set.
                 pinned.insert(b);
             }
-            None => {
+            _ => {
                 free_roots.insert(b);
             }
         }
@@ -1218,6 +1258,14 @@ pub fn bake_partial_ragdoll_to_layer(
         let anim_world = skeleton.compute_world_matrices(anim_pose);
 
         if idx > 0 {
+            // Capsules go where the ragdoll's bones are now, not where the animation has them.
+            let mut col_pose = anim_pose.clone();
+            if let Some(prev) = sim_results.last() {
+                for &b in &affected_bones {
+                    col_pose[b] = prev[b];
+                }
+            }
+            let col_world = skeleton.compute_world_matrices(&col_pose);
             for _ in 0..substeps {
                 // Keep pinned partial-ragdoll roots anchored to animated world transforms.
                 for &pb in &pinned {
@@ -1256,7 +1304,7 @@ pub fn bake_partial_ragdoll_to_layer(
                             COLLIDER_PUSH_MARGIN_M * scale.body,
                             b,
                             skeleton,
-                            &anim_world,
+                            &col_world,
                             colliders,
                         );
                     }
@@ -1383,6 +1431,10 @@ pub fn bake_partial_ragdoll_to_layer(
                 } else {
                     continue;
                 };
+            // A child on the joint itself gives no direction to aim this bone.
+            if (cur_tip - pivot).length_squared() < 1e-10 {
+                continue;
+            }
 
             let cur_dir = (cur_tip - pivot).normalize_or(Vec3::Y);
             let new_dir = (goal_tip - pivot).normalize_or(cur_dir);
@@ -1450,17 +1502,9 @@ pub fn bake_self_collision_to_layer(
         .collect();
 
     let mut affected_set = BTreeSet::new();
-    let targets = if !selected_bones.is_empty() {
-        collect_unique_sorted_bones(selected_bones, n)
-    } else {
-        let pelvis = find_pelvis_or_root_bone(skeleton);
-        (0..n)
-            .filter(|&i| Some(i) != pelvis && skeleton.bones[i].parent.is_some())
-            .collect()
-    };
-    for &b in &targets {
+    for b in self_collision_targets(skeleton, selected_bones, n) {
         affected_set.insert(b);
-        if let Some((rb, mb, _)) = auto_detect_two_bone_chain(skeleton, b) {
+        if let Some((rb, mb)) = two_bone_movers(skeleton, b) {
             affected_set.insert(rb);
             affected_set.insert(mb);
         } else if let Some(p) = skeleton.bones[b].parent {
@@ -1523,7 +1567,7 @@ pub fn bake_weapon_inertia_to_layer(
             collect_unique_sorted_bones(hand_bones, n)
         }
     } else {
-        (0..n)
+        let named: Vec<usize> = (0..n)
             .filter(|&i| {
                 let nl = skeleton.bones[i].name.to_ascii_lowercase();
                 (nl.contains("weapon") || nl.contains("hand") || nl.contains("wrist"))
@@ -1534,7 +1578,9 @@ pub fn bake_weapon_inertia_to_layer(
                     && !nl.contains("ring")
                     && !nl.contains("pinky")
             })
-            .collect()
+            .collect();
+        // A weapon bone in a hand lags by itself: lagging the hand too would add up.
+        filter_leaf_selected_bones(skeleton, &named)
     };
     if targets.is_empty() {
         return Err("무기 관성을 적용할 손 또는 무기 본을 선택하세요.".to_string());
@@ -1561,7 +1607,10 @@ pub fn bake_weapon_inertia_to_layer(
     let zeta = cfg.damping_ratio.clamp(0.02, 2.5);
     let max_lag_rad = cfg.max_lag_deg.clamp(1.0, 90.0).to_radians();
 
-    let substeps = ((dt / (1.0 / 120.0)).ceil() as usize).clamp(1, 8);
+    // A light, stiff, heavily damped weapon needs shorter steps, or the damping itself overshoots
+    // and the weapon shakes between its lag limits.
+    let damp_steps = (dt * 2.0 * zeta * omega).ceil() as usize;
+    let substeps = ((dt / (1.0 / 120.0)).ceil() as usize).clamp(1, 8).max(damp_steps);
     let sub_dt = dt / substeps as f32;
 
     #[derive(Clone, Copy)]
@@ -2674,5 +2723,235 @@ mod tests {
         }
         assert!((char_scale(&doll) - s1 * 0.1).abs() < 1e-3);
         assert_eq!(char_scale(&make_chain_skeleton()), 1.0);
+    }
+
+    #[test]
+    fn auto_colliders_skip_helper_bones_without_skin() {
+        let mut skel = crate::ik::tests::humanoid_skeleton();
+        let twist = |name: &str, parent| Bone {
+            name: name.into(),
+            parent: Some(parent),
+            rest_local: Transform::new(Vec3::new(0.0, -0.1, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let aim = skel.bones.len();
+        skel.bones.push(twist("aim_offset", 5));
+        skel.bones.push(twist("aim_offset_end", aim));
+        // As `compute_bone_local_hulls` gives them: every bone starts with its own joint.
+        let skinned = |i: usize| i >= 2 && i < aim;
+        let hulls: Vec<Vec<Vec3>> = (0..skel.bones.len())
+            .map(|i| if skinned(i) { vec![Vec3::ZERO, Vec3::X * 0.08, Vec3::Z * -0.08] } else { vec![Vec3::ZERO] })
+            .collect();
+        let cols = auto_generate_colliders(&skel, &hulls);
+        let has = |b: usize| cols.iter().any(|c| c.bone_index == b);
+        assert!(!has(0) && !has(1) && !has(aim), "capsule on a bone with no skin");
+        assert!((2..=11).all(has), "a skinned body bone lost its capsule");
+
+        // Without a mesh the body is guessed from names, and the bones above the hips stay out.
+        let cols = auto_generate_colliders(&skel, &[]);
+        assert!(cols.iter().all(|c| c.bone_index >= 2));
+        assert!(cols.iter().any(|c| c.bone_index == 2));
+    }
+
+    #[test]
+    fn auto_collider_follows_the_limb_not_its_twist_bone() {
+        let mut skel = make_humanoid_skeleton();
+        // thigh_l (6), then a twist helper listed before the calf.
+        skel.bones.insert(7, Bone {
+            name: "thigh_twist_01_l".into(),
+            parent: Some(6),
+            rest_local: Transform::IDENTITY,
+            inverse_bind: Mat4::IDENTITY,
+        });
+        skel.bones[8].parent = Some(6);
+        skel.bones[9].parent = Some(8);
+        let cols = auto_generate_colliders(&skel, &[]);
+        let thigh = cols.iter().find(|c| c.bone_index == 6).expect("thigh capsule");
+        assert!((thigh.end_offset - thigh.offset).length() > 0.25, "thigh capsule is a ball: {thigh:?}");
+    }
+
+    #[test]
+    fn spring_bake_of_a_moving_one_shot_clip_starts_at_rest_not_at_its_end() {
+        let skel = make_chain_skeleton();
+        let mut base = Clip::new_empty("lunge", 1.0, 30.0);
+        let at = |x: f32| Transform::new(Vec3::new(x, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE);
+        base.set_bone_key(0, 0.0, at(0.0), 1e-4);
+        base.set_bone_key(0, 0.5, at(0.0), 1e-4);
+        base.set_bone_key(0, 1.0, at(-4.0), 1e-4);
+        let mut stack = LayerStack::from_base(base);
+        bake_spring_chains_to_layer(
+            &skel, &mut stack, &[1, 2, 3], &SpringChainConfig::default(), &[], &PhysicsRangeConfig::default(),
+        )
+        .expect("spring bake");
+        let pose = stack.evaluate(&skel, 0.0);
+        let hair = world_p(&skel, &pose, 2) - world_p(&skel, &pose, 1);
+        assert!(hair.x > 0.1, "hair starts thrown toward where the clip ends: {hair:?}");
+    }
+
+    fn turned_deg(a: Quat, b: Quat) -> f32 {
+        a.angle_between(b).to_degrees()
+    }
+
+    #[test]
+    fn weapon_inertia_lags_a_held_weapon_once() {
+        let mut skel = make_humanoid_skeleton();
+        skel.bones.push(Bone {
+            name: "weapon_r".into(),
+            parent: Some(5),
+            rest_local: Transform::new(Vec3::new(0.08, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        });
+        let weapon = skel.bones.len() - 1;
+        let mut base = Clip::new_empty("swing", 0.8, 30.0);
+        let hand = |a: f32| Transform::new(Vec3::new(0.25, 0.0, 0.0), Quat::from_rotation_x(a), Vec3::ONE);
+        base.set_bone_key(5, 0.0, hand(0.0), 1e-4);
+        base.set_bone_key(5, 0.2, hand(2.5), 1e-4);
+        let cfg = WeaponInertiaConfig { mass_kg: 6.0, max_lag_deg: 20.0, ..WeaponInertiaConfig::default() };
+        let mut stack = LayerStack::from_base(base.clone());
+        bake_weapon_inertia_to_layer(&skel, &mut stack, &[], &cfg, &PhysicsRangeConfig::default())
+            .expect("weapon bake");
+        for f in 0..=24 {
+            let t = f as f64 / 30.0;
+            let rot = |p: &[Transform]| world_rot_of(skel.compute_world_matrices(p)[weapon]);
+            let lag = turned_deg(rot(&sample_pose(&skel, &base, t)), rot(&stack.evaluate(&skel, t)));
+            assert!(lag < cfg.max_lag_deg + 1.0, "frame {f}: weapon lags {lag} deg, limit {}", cfg.max_lag_deg);
+        }
+    }
+
+    #[test]
+    fn weapon_inertia_stays_calm_at_the_stiffest_settings() {
+        let skel = make_humanoid_skeleton();
+        let mut base = Clip::new_empty("flick", 1.0, 30.0);
+        let hand = |a: f32| Transform::new(Vec3::new(0.25, 0.0, 0.0), Quat::from_rotation_x(a), Vec3::ONE);
+        base.set_bone_key(5, 0.0, hand(0.0), 1e-4);
+        base.set_bone_key(5, 0.1, hand(0.5), 1e-4);
+        let cfg = WeaponInertiaConfig {
+            mass_kg: 0.2, stiffness: 300.0, damping_ratio: 2.0, max_lag_deg: 28.0, weapon_length_m: 0.15,
+        };
+        let mut stack = LayerStack::from_base(base.clone());
+        bake_weapon_inertia_to_layer(&skel, &mut stack, &[5], &cfg, &PhysicsRangeConfig::default())
+            .expect("weapon bake");
+        for f in 20..=30 {
+            let t = f as f64 / 30.0;
+            let lag = turned_deg(sample_pose(&skel, &base, t)[5].rotation, stack.evaluate(&skel, t)[5].rotation);
+            assert!(lag < 1.0, "weapon still shakes by {lag} deg at frame {f}, hand at rest");
+        }
+    }
+
+    fn limp() -> RagdollConfig {
+        RagdollConfig { active_follow: 0.0, impulse_world: Vec3::ZERO, ..RagdollConfig::default() }
+    }
+
+    #[test]
+    fn whole_body_ragdoll_falls_instead_of_standing_on_its_root_bone() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let (pelvis, hand) = (2, 11);
+        for hit in [None, Some(hand)] {
+            let mut stack = LayerStack::from_base(Clip::new_empty("idle", 1.5, 30.0));
+            let cfg = RagdollConfig { impulse_world: Vec3::new(0.0, 0.0, -3.0), ..limp() };
+            let all: Vec<usize> = (0..skel.bones.len()).collect();
+            bake_partial_ragdoll_to_layer(&skel, &mut stack, &all, hit, &cfg, &[], &PhysicsRangeConfig::default())
+                .expect("ragdoll bake");
+            let pose = stack.evaluate(&skel, 1.5);
+            let y = world_p(&skel, &pose, pelvis).y;
+            assert!(y < 0.5, "hips still {y} m up after 1.5 s (hit {hit:?})");
+            for b in [0, 1] {
+                let turn = turned_deg(pose[b].rotation, skel.bones[b].rest_local.rotation);
+                assert!(turn < 0.1, "{} turned {turn} deg", skel.bones[b].name);
+            }
+        }
+    }
+
+    #[test]
+    fn ragdoll_leaves_a_bone_alone_when_its_child_sits_on_its_joint() {
+        let bone = |name: &str, parent, x: f32| Bone {
+            name: name.into(),
+            parent,
+            rest_local: Transform::new(Vec3::new(x, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let mut skel = Skeleton {
+            bones: vec![
+                bone("chest", None, 0.0),
+                bone("arm", Some(0), 0.2),
+                bone("arm_offset", Some(1), 0.0),
+                bone("fore", Some(2), 0.3),
+                bone("palm", Some(3), 0.3),
+            ],
+        };
+        skel.bones[0].rest_local.translation.y = 1.5;
+        let mut stack = LayerStack::from_base(Clip::new_empty("idle", 0.5, 30.0));
+        bake_partial_ragdoll_to_layer(&skel, &mut stack, &[1], None, &limp(), &[], &PhysicsRangeConfig::default())
+            .expect("ragdoll bake");
+        let pose = stack.evaluate(&skel, 0.1);
+        let turn = turned_deg(pose[1].rotation, Quat::IDENTITY);
+        assert!(turn < 0.1, "arm turned {turn} deg");
+        assert!(world_p(&skel, &pose, 3).y < 1.5 - 0.02, "the arm does not fall");
+    }
+
+    #[test]
+    fn ragdoll_body_does_not_land_on_where_its_own_limbs_used_to_be() {
+        let skel = make_chain_skeleton();
+        // A capsule carried by the chain's end, 40 cm under the hips: in free fall they never meet.
+        let col = BodyCollider {
+            bone_index: 3,
+            offset: Vec3::new(-0.5, -0.7, 0.0),
+            end_offset: Vec3::new(-0.5, -0.7, 0.0),
+            radius: 0.15,
+            enabled: true,
+        };
+        let hips_y = |cols: &[BodyCollider]| {
+            let mut stack = LayerStack::from_base(Clip::new_empty("idle", 1.0, 30.0));
+            let range = PhysicsRangeConfig::default();
+            bake_partial_ragdoll_to_layer(&skel, &mut stack, &[0], None, &limp(), cols, &range).expect("ragdoll bake");
+            world_p(&skel, &stack.evaluate(&skel, 0.35), 0).y
+        };
+        let (free, with) = (hips_y(&[]), hips_y(&[col]));
+        assert!(with < free + 0.05, "hips stopped in mid-air at {with} m, {free} m without the capsule");
+    }
+
+    #[test]
+    fn self_collision_never_turns_the_whole_character() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let (thigh, foot) = (16, 18);
+        // The left foot passes over the root joint on the floor between the feet.
+        let mut pose = skel.rest_pose();
+        pose[thigh].rotation = Quat::from_rotation_z(-0.11);
+        let foot_col = BodyCollider {
+            bone_index: foot,
+            offset: Vec3::ZERO,
+            end_offset: Vec3::ZERO,
+            radius: 0.05,
+            enabled: true,
+        };
+        let fixed = resolve_self_collision_pose(&skel, &pose, &[], &[foot_col], &SelfCollisionConfig::default());
+        for b in [0, 1] {
+            let turn = turned_deg(fixed[b].rotation, pose[b].rotation);
+            assert!(turn < 0.1, "{} turned {turn} deg", skel.bones[b].name);
+        }
+
+        // Knocking knees: the thigh swings out, the hips stay.
+        let (pelvis, calf_l, calf_r) = (2, 17, 21);
+        let knee_r = BodyCollider { bone_index: calf_r, radius: 0.08, offset: Vec3::ZERO, end_offset: Vec3::ZERO, enabled: true };
+        pose[thigh].rotation = Quat::from_rotation_z(-0.35);
+        let gap = |p: &[Transform]| (world_p(&skel, p, calf_l) - world_p(&skel, p, calf_r)).length();
+        let fixed = resolve_self_collision_pose(&skel, &pose, &[], &[knee_r], &SelfCollisionConfig::default());
+        assert!(gap(&fixed) > gap(&pose) + 0.02, "knee was not pushed: {} -> {}", gap(&pose), gap(&fixed));
+        let turn = turned_deg(fixed[pelvis].rotation, pose[pelvis].rotation);
+        assert!(turn < 0.1, "hips turned {turn} deg to move a knee");
+    }
+
+    #[test]
+    fn ballistic_foot_lock_keeps_the_soles_flat() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let (pelvis, foot) = (2, 18);
+        let mut base = Clip::new_empty("jump", 1.2, 30.0);
+        base.set_bone_key(pelvis, 0.0, skel.bones[pelvis].rest_local, 1e-4);
+        let mut stack = LayerStack::from_base(base);
+        let cfg = BallisticConfig { impact_depth_m: 0.2, ..BallisticConfig::default() };
+        bake_ballistic_impact_to_layer(&skel, &mut stack, &cfg, 0.2, 0.7, 0.0, true).expect("ballistic bake");
+        let pose = stack.evaluate(&skel, 0.7 + cfg.impact_duration / 3.0);
+        let tilt = turned_deg(world_rot_of(skel.compute_world_matrices(&pose)[foot]), Quat::IDENTITY);
+        assert!(tilt < 1.0, "the locked foot tips {tilt} deg with the shin");
     }
 }

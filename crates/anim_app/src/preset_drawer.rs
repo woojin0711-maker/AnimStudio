@@ -125,12 +125,8 @@ impl PresetDrawerState {
                         .on_disabled_hover_text("저장할 모델과 활성 클립이 필요합니다.")
                         .clicked()
                     {
-                        let trimmed = self.save_name.trim();
-                        let name = if trimmed.is_empty() {
-                            "Anim Preset".to_string()
-                        } else {
-                            trimmed.to_string()
-                        };
+                        // Left empty, the store names it after the clip.
+                        let name = self.save_name.trim().to_string();
                         action = Some(PresetDrawerAction::SaveCurrentAnim { name });
                         self.save_name.clear();
                     }
@@ -144,12 +140,7 @@ impl PresetDrawerState {
                         .on_disabled_hover_text("먼저 모델을 불러오세요.")
                         .clicked()
                     {
-                        let trimmed = self.save_name.trim();
-                        let name = if trimmed.is_empty() {
-                            "Mesh Preset".to_string()
-                        } else {
-                            trimmed.to_string()
-                        };
+                        let name = self.save_name.trim().to_string();
                         action = Some(PresetDrawerAction::SaveCurrentMesh { name });
                         self.save_name.clear();
                     }
@@ -207,7 +198,9 @@ impl PresetDrawerState {
                         .cloned()
                         .collect();
 
-                    if filtered.is_empty() {
+                    if filtered.is_empty() && !self.store.anims.is_empty() {
+                        ui.weak(crate::lang::t("검색에 맞는 프리셋이 없습니다.", "No preset matches the search."));
+                    } else if filtered.is_empty() {
                         ui.weak("저장된 애니메이션 프리셋이 없습니다. 위의 '동작 저장'으로 저장하세요.");
                     } else {
                         for row in filtered.chunks(cols) {
@@ -243,7 +236,9 @@ impl PresetDrawerState {
                         .cloned()
                         .collect();
 
-                    if filtered.is_empty() {
+                    if filtered.is_empty() && !self.store.meshes.is_empty() {
+                        ui.weak(crate::lang::t("검색에 맞는 프리셋이 없습니다.", "No preset matches the search."));
+                    } else if filtered.is_empty() {
                         ui.weak("저장된 메시 프리셋이 없습니다. 위의 '메시 저장'으로 저장하세요.");
                     } else {
                         for row in filtered.chunks(cols) {

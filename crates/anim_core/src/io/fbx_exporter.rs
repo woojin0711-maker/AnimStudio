@@ -3,6 +3,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::io::glb_exporter::animated_bones;
 use crate::io::{export_glb, LoadError};
 use crate::layer::LayerStack;
 use crate::mesh::Model;
@@ -20,21 +21,29 @@ fn find_blender_exe() -> Result<PathBuf, LoadError> {
             return Ok(p);
         }
     }
-    let candidates = [
-        r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.3\blender.exe",
-    ];
-    for c in candidates {
-        let p = PathBuf::from(c);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-    Err(LoadError::Fbx(
-        "Blender 실행 파일을 찾을 수 없습니다(ANIMSTUDIO_BLENDER 환경변수로 지정 가능)."
-            .to_string(),
-    ))
+    newest_blender(Path::new(r"C:\Program Files\Blender Foundation")).ok_or_else(|| {
+        LoadError::Fbx(
+            "Blender 실행 파일을 찾을 수 없습니다(ANIMSTUDIO_BLENDER 환경변수로 지정 가능)."
+                .to_string(),
+        )
+    })
+}
+
+/// The newest `Blender X.Y` folder in `dir` that holds a blender.exe.
+fn newest_blender(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            // As numbers: 4.10 is newer than 4.9.
+            let version: Vec<u32> =
+                name.strip_prefix("Blender ")?.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+            let exe = e.path().join("blender.exe");
+            exe.is_file().then_some((version, exe))
+        })
+        .max()
+        .map(|(_, exe)| exe)
 }
 
 /// Bones above one named `root`. Files exported from Unreal wrap the skeleton in a node that the
@@ -225,10 +234,12 @@ bpy.ops.export_scene.fbx(
         .map_err(|e| LoadError::Fbx(format!("내보낸 FBX를 다시 읽지 못했습니다: {}", e.description)))?
         .anim_stacks
         .len();
-    if written < stacks.len() {
+    // A clip without keys is not in the bridge file either.
+    let bones = model.skeleton.bones.len();
+    let expected = bridged.iter().filter(|s| !animated_bones(s, bones).is_empty()).count();
+    if written < expected {
         return Err(LoadError::Fbx(format!(
-            "FBX에 클립 {}개 중 {written}개만 들어갔습니다. 클립을 하나씩 내보내거나 GLB로 내보내세요.",
-            stacks.len()
+            "FBX에 클립 {expected}개 중 {written}개만 들어갔습니다. 클립을 하나씩 내보내거나 GLB로 내보내세요."
         )));
     }
     Ok(())
@@ -281,6 +292,63 @@ mod tests {
         );
         let h = reloaded.bounds_max.y - reloaded.bounds_min.y;
         assert!(h > 0.5 && h < 2.5, "unexpected fbx roundtrip height {h}");
+    }
+
+    #[test]
+    fn finds_the_newest_installed_blender() {
+        let dir = std::env::temp_dir().join(format!("animstudio_blenders_{}", std::process::id()));
+        for v in ["Blender 4.9", "Blender 4.10", "Blender 3.6", "Blender Launcher"] {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+            std::fs::write(dir.join(v).join("blender.exe"), b"").unwrap();
+        }
+        // Uninstalling can leave an empty folder behind.
+        std::fs::create_dir_all(dir.join("Blender 6.0")).unwrap();
+        let found = newest_blender(&dir);
+        let none = newest_blender(&dir.join("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(dir.join("Blender 4.10").join("blender.exe")));
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn an_empty_clip_does_not_fail_the_export() {
+        use crate::clip::Clip;
+        use crate::mesh::{MeshPrimitive, SkinnedVertex};
+        use glam::Vec3;
+        if find_blender_exe().is_err() {
+            return;
+        }
+        let v = |x: f32, y: f32| SkinnedVertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+            joints: [2, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let model = Model {
+            name: "t".into(),
+            skeleton: crate::ik::tests::humanoid_skeleton(),
+            primitives: vec![MeshPrimitive {
+                name: "p".into(),
+                vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
+                indices: vec![0, 1, 2],
+                material_index: None,
+            }],
+            materials: vec![],
+            clips: vec![],
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ONE,
+        };
+        let mut moving = Clip::new_empty("moving", 1.0, 30.0);
+        let mut tf = model.skeleton.bones[2].rest_local;
+        moving.set_bone_key(2, 0.0, tf, 1e-4);
+        tf.translation.y -= 0.2;
+        moving.set_bone_key(2, 1.0, tf, 1e-4);
+        let stacks = [LayerStack::from_base(moving), LayerStack::from_base(Clip::new_empty("new", 1.0, 30.0))];
+        let out = std::env::temp_dir().join(format!("animstudio_empty_clip_{}.fbx", std::process::id()));
+        let res = export_fbx(&out, &model, &stacks, FbxPreset::Unity);
+        let _ = std::fs::remove_file(&out);
+        res.expect("the clip with keys is in the file");
     }
 
     /// What comes out must match what Unreal itself exports: centimetres, the clip's own frame rate,
