@@ -95,7 +95,7 @@ fn section(ui: &mut egui::Ui, s: Option<&Section>) {
 
 fn shortcut_list(ui: &mut egui::Ui, shortcuts: &Shortcuts) {
     ui.heading("단축키");
-    ui.label("지금 설정된 키입니다. Settings > 단축키에서 바꿉니다.");
+    ui.label("지금 설정된 키입니다. 설정 > 단축키에서 바꿉니다.");
     for (group, items) in GROUPS {
         ui.add_space(6.0);
         ui.strong(*group);

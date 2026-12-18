@@ -117,7 +117,7 @@ impl PresetDrawerState {
                     if ui
                         .add_enabled(
                             has_model && has_active_clip,
-                            egui::Button::new("Save Anim"),
+                            egui::Button::new(crate::lang::t("동작 저장", "Save Anim")),
                         )
                         .on_hover_text(
                             "현재 활성 클립을 메시 없이 애니메이션 프리셋으로 내부 라이브러리에 저장합니다.",
@@ -137,7 +137,7 @@ impl PresetDrawerState {
                 }
                 PresetKind::Mesh => {
                     if ui
-                        .add_enabled(has_model, egui::Button::new("Save Mesh"))
+                        .add_enabled(has_model, egui::Button::new(crate::lang::t("메시 저장", "Save Mesh")))
                         .on_hover_text(
                             "현재 캐릭터 메시와 스켈레톤만 애니메이션 없이 프리셋으로 저장합니다.",
                         )
@@ -208,7 +208,7 @@ impl PresetDrawerState {
                         .collect();
 
                     if filtered.is_empty() {
-                        ui.weak("저장된 애니메이션 프리셋이 없습니다. 상단에서 'Save Anim'으로 저장하세요.");
+                        ui.weak("저장된 애니메이션 프리셋이 없습니다. 위의 '동작 저장'으로 저장하세요.");
                     } else {
                         for row in filtered.chunks(cols) {
                             ui.horizontal(|ui| {
@@ -244,7 +244,7 @@ impl PresetDrawerState {
                         .collect();
 
                     if filtered.is_empty() {
-                        ui.weak("저장된 메시 프리셋이 없습니다. 상단에서 'Save Mesh'로 저장하세요.");
+                        ui.weak("저장된 메시 프리셋이 없습니다. 위의 '메시 저장'으로 저장하세요.");
                     } else {
                         for row in filtered.chunks(cols) {
                             ui.horizontal(|ui| {

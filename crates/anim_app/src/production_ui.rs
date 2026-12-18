@@ -6,6 +6,7 @@ use eframe::egui;
 use glam::{EulerRot, Quat, Vec3};
 
 use crate::features::Feature;
+use crate::lang::t;
 
 pub struct ProductionUiState {
     pub retarget_cfg: RetargetConfig,
@@ -101,19 +102,19 @@ pub fn draw_retarget_settings(
     let mut action = None;
     ui.checkbox(
         &mut state.retarget_cfg.scale_root_translation,
-        "Scale Root Translation",
+        t("루트 이동 거리 맞추기", "Scale Root Translation"),
     )
     .on_hover_text("골반 높이 비율에 맞춰 루트 이동 거리를 자동 스케일합니다.");
     ui.checkbox(
         &mut state.retarget_cfg.preserve_target_bone_lengths,
-        "Preserve Target Bone Lengths",
+        t("대상 뼈 길이 지키기", "Preserve Target Bone Lengths"),
     )
     .on_hover_text("루트 외 본의 타겟 뼈 길이를 유지해 체형 왜곡을 방지합니다.");
 
     ui.horizontal(|ui| {
         let mut manual_scale = state.retarget_cfg.root_scale_override.is_some();
         if ui
-            .checkbox(&mut manual_scale, "Root Scale:")
+            .checkbox(&mut manual_scale, t("루트 이동 배율 직접 지정", "Root scale"))
             .on_hover_text("루트 이동 스케일 배율을 수동으로 지정합니다.")
             .changed()
         {
@@ -136,7 +137,7 @@ pub fn draw_retarget_settings(
     if ui
         .add_enabled(
             has_model,
-            egui::Button::new("Load & Retarget FBX / GLB..."),
+            egui::Button::new(t("FBX / GLB 불러와 맞추기...", "Load & Retarget FBX / GLB...")),
         )
         .on_hover_text(
             "외부 FBX/GLB 애니메이션을 불러와 현재 캐릭터 스켈레톤에 자동 매핑·리타게팅합니다.",
@@ -186,33 +187,31 @@ pub fn draw_production_panel(
     has_stack: bool,
     bone_names: &[String],
     clip_names: &[String],
-    play_time: f64,
+    range_note: &str,
 ) -> Option<ProductionUiAction> {
     let mut action: Option<ProductionUiAction> = None;
 
-    ui.heading("Studio Production Tools (제작 도구)");
-
     // 3D Prop Attachment & Two-Hand Grip Lock
     if !hidden.contains(&Feature::PropGrip) {
-        egui::CollapsingHeader::new("3D Prop & 2-Hand Grip (무기 · 양손)")
+        egui::CollapsingHeader::new(t("무기·소품과 양손 잡기", "3D Prop & 2-Hand Grip"))
             .id_salt("prod_prop_grip")
             .default_open(true)
             .show(ui, |ui| {
                 bone_selector_combo(
                     ui,
                     "prod_prop_socket_bone",
-                    "Attach To:",
+                    t("붙일 본", "Attach to"),
                     &mut state.prop_socket_bone,
                     bone_names,
                 );
 
                 ui.horizontal_wrapped(|ui| {
                     for (kind, name, hint) in [
-                        (BuiltinPropKind::Sword, "Sword", "기본 한손검을 Attach To 본에 추가합니다."),
-                        (BuiltinPropKind::GreatSword, "GreatSword", "기본 대검을 Attach To 본에 추가합니다."),
-                        (BuiltinPropKind::Staff, "Staff", "기본 지팡이/창을 Attach To 본에 추가합니다."),
-                        (BuiltinPropKind::Shield, "Shield", "기본 방패를 Attach To 본에 추가합니다."),
-                        (BuiltinPropKind::Gun, "Gun", "기본 소총을 Attach To 본에 추가합니다."),
+                        (BuiltinPropKind::Sword, t("+ 검", "+ Sword"), "기본 한손검을 위에서 고른 본에 추가합니다."),
+                        (BuiltinPropKind::GreatSword, t("+ 대검", "+ Greatsword"), "기본 대검을 위에서 고른 본에 추가합니다."),
+                        (BuiltinPropKind::Staff, t("+ 지팡이·창", "+ Staff"), "기본 지팡이/창을 위에서 고른 본에 추가합니다."),
+                        (BuiltinPropKind::Shield, t("+ 방패", "+ Shield"), "기본 방패를 위에서 고른 본에 추가합니다."),
+                        (BuiltinPropKind::Gun, t("+ 총", "+ Gun"), "기본 소총을 위에서 고른 본에 추가합니다."),
                     ] {
                         if ui
                             .add_enabled(has_model, egui::Button::new(name))
@@ -223,7 +222,7 @@ pub fn draw_production_panel(
                         }
                     }
                     if ui
-                        .add_enabled(has_model, egui::Button::new("Load Prop..."))
+                        .add_enabled(has_model, egui::Button::new(t("+ 파일에서...", "+ From File...")))
                         .on_hover_text("외부 GLB/FBX 파일을 무기·소품으로 추가합니다.")
                         .clicked()
                     {
@@ -236,16 +235,16 @@ pub fn draw_production_panel(
                     ui.push_id(("prod_prop", i), |ui| {
                         ui.horizontal(|ui| {
                             ui.strong(format!("{}. {}", i + 1, prop.name));
-                            ui.checkbox(&mut prop.visible, "Visible");
-                            if ui.small_button("Remove").on_hover_text("이 소품만 제거합니다.").clicked() {
+                            ui.checkbox(&mut prop.visible, t("보이기", "Visible"));
+                            if ui.small_button(t("빼기", "Remove")).on_hover_text("이 소품만 제거합니다.").clicked() {
                                 action = Some(ProductionUiAction::RemoveProp(i));
                             }
                         });
                         let mut socket = Some(prop.socket_bone);
-                        bone_selector_combo(ui, "prod_prop_bone", "Bone:", &mut socket, bone_names);
+                        bone_selector_combo(ui, "prod_prop_bone", t("붙은 본", "Bone"), &mut socket, bone_names);
                         prop.socket_bone = socket.unwrap_or(prop.socket_bone);
                         ui.horizontal(|ui| {
-                            ui.label("Pos:");
+                            ui.label(t("위치", "Pos"));
                             ui.add(
                                 egui::DragValue::new(&mut prop.local_offset.translation.x)
                                     .speed(0.005)
@@ -266,7 +265,7 @@ pub fn draw_production_panel(
                         let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
                         let mut rot_changed = false;
                         ui.horizontal(|ui| {
-                            ui.label("Rot:");
+                            ui.label(t("회전", "Rot"));
                             rot_changed |= ui
                                 .add(
                                     egui::DragValue::new(&mut deg[0])
@@ -303,7 +302,7 @@ pub fn draw_production_panel(
                         }
                         let mut uni_scale = prop.local_offset.scale.x;
                         ui.horizontal(|ui| {
-                            ui.label("Scale:");
+                            ui.label(t("크기", "Scale"));
                             if ui
                                 .add(
                                     egui::DragValue::new(&mut uni_scale)
@@ -316,7 +315,7 @@ pub fn draw_production_panel(
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Grip:");
+                            ui.label(t("잡는 자리", "Grip"));
                             ui.add(
                                 egui::DragValue::new(&mut prop.grip_local_pos.x)
                                     .speed(0.005)
@@ -339,67 +338,39 @@ pub fn draw_production_panel(
                 }
 
                 ui.add_space(6.0);
-                ui.label("Two-Hand Grip Lock (양손 그립 IK 고정):");
+                ui.strong(t("양손으로 잡기", "Two-Hand Grip"));
                 bone_selector_combo(
                     ui,
                     "prod_two_hand_primary",
-                    "Primary Hand:",
+                    t("주 손", "Primary hand"),
                     &mut state.two_hand_primary,
                     bone_names,
                 );
                 bone_selector_combo(
                     ui,
                     "prod_two_hand_secondary",
-                    "Secondary Hand:",
+                    t("보조 손", "Secondary hand"),
                     &mut state.two_hand_secondary,
                     bone_names,
                 );
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut state.two_hand_start)
-                            .speed(0.02)
-                            .range(0.0..=1000.0)
-                            .prefix("S:")
-                            .suffix("s"),
-                    );
-                    if ui
-                        .small_button("←")
-                        .on_hover_text("현재 재생 시간을 시작 시간(S)으로 입력합니다.")
-                        .clicked()
-                    {
-                        state.two_hand_start = play_time;
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut state.two_hand_end)
-                            .speed(0.02)
-                            .range(0.0..=1000.0)
-                            .prefix("E:")
-                            .suffix("s"),
-                    );
-                    if ui
-                        .small_button("←")
-                        .on_hover_text("현재 재생 시간을 끝 시간(E)으로 입력합니다.")
-                        .clicked()
-                    {
-                        state.two_hand_end = play_time;
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut state.two_hand_blend)
-                            .speed(0.01)
-                            .range(0.0..=1.0)
-                            .prefix("B:")
-                            .suffix("s"),
-                    )
-                    .on_hover_text("양손 고정 구간 양끝의 블렌드 시간(초)");
-                });
+                ui.small(range_note)
+                    .on_hover_text("타임라인의 작업 구간 동안만 잡습니다. 작업 구간을 끄면 클립 전체에 적용됩니다.");
+                ui.add(
+                    egui::DragValue::new(&mut state.two_hand_blend)
+                        .speed(0.01)
+                        .range(0.0..=1.0)
+                        .prefix(t("양끝 이음 ", "Blend "))
+                        .suffix("s"),
+                )
+                .on_hover_text("양손 고정 구간 양끝의 블렌드 시간(초)");
                 let can_bake_two_hand = has_model
                     && has_stack
                     && state.two_hand_primary.is_some()
                     && state.two_hand_secondary.is_some();
                 if ui
-                    .add_enabled(can_bake_two_hand, egui::Button::new("Bake 2-Hand Grip"))
+                    .add_enabled(can_bake_two_hand, egui::Button::new(t("양손 잡기 굳히기", "Bake 2-Hand Grip")))
                     .on_hover_text(
-                        "[S, E] 구간 동안 보조 손이 주 손(또는 무기 그립)을 따라가도록 2-Bone IK를 베이크합니다.",
+                        "적용 구간 동안 보조 손이 주 손(또는 무기 그립)을 따라가도록 2-Bone IK를 베이크합니다.",
                     )
                     .on_disabled_hover_text("모델, 활성 클립, 그리고 양손 본을 선택하세요.")
                     .clicked()
@@ -412,18 +383,18 @@ pub fn draw_production_panel(
 
     // Auto Foot-Lock
     if !hidden.contains(&Feature::FootLock) {
-        egui::CollapsingHeader::new("Auto Foot-Lock (자동 발 고정)")
+        egui::CollapsingHeader::new(t("자동 발 붙이기", "Auto Foot-Lock"))
             .id_salt("prod_foot_lock")
             .default_open(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Floor Y:");
+                    ui.label(t("바닥 높이", "Floor Y"));
                     ui.add(
                         egui::DragValue::new(&mut state.foot_cfg.floor_y)
                             .speed(0.01)
                             .suffix("m"),
                     );
-                    ui.label("Height:");
+                    ui.label(t("닿았다고 볼 높이", "Height"));
                     ui.add(
                         egui::DragValue::new(&mut state.foot_cfg.height_threshold)
                             .speed(0.005)
@@ -433,7 +404,7 @@ pub fn draw_production_panel(
                     .on_hover_text("지면 접촉으로 판정할 발 높이 임계값");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Speed:");
+                    ui.label(t("멈췄다고 볼 속도", "Speed"));
                     ui.add(
                         egui::DragValue::new(&mut state.foot_cfg.speed_threshold)
                             .speed(0.01)
@@ -441,7 +412,7 @@ pub fn draw_production_panel(
                             .suffix("m/s"),
                     )
                     .on_hover_text("발이 정지했다고 판정할 최대 수평 속도");
-                    ui.label("Min Dur:");
+                    ui.label(t("최소 길이", "Min dur"));
                     ui.add(
                         egui::DragValue::new(&mut state.foot_cfg.min_duration)
                             .speed(0.01)
@@ -450,7 +421,7 @@ pub fn draw_production_panel(
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Blend:");
+                    ui.label(t("양끝 이음", "Blend"));
                     ui.add(
                         egui::DragValue::new(&mut state.foot_cfg.blend_time)
                             .speed(0.005)
@@ -461,7 +432,7 @@ pub fn draw_production_panel(
 
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(has_model && has_stack, egui::Button::new("Detect Plants"))
+                        .add_enabled(has_model && has_stack, egui::Button::new(t("닿는 구간 찾기", "Detect Plants")))
                         .on_hover_text("활성 클립에서 발이 지면에 닿아 고정되어야 할 구간을 자동 탐지합니다.")
                         .on_disabled_hover_text("모델과 활성 클립이 필요합니다.")
                         .clicked()
@@ -472,7 +443,7 @@ pub fn draw_production_panel(
                     if ui
                         .add_enabled(
                             has_model && has_stack && any_enabled,
-                            egui::Button::new("Bake Foot-Lock"),
+                            egui::Button::new(t("발 붙이기 굳히기", "Bake Foot-Lock")),
                         )
                         .on_hover_text("체크된 접지 구간에 발 IK 고정을 일괄 베이크해 발 미끄러짐을 제거합니다.")
                         .on_disabled_hover_text("먼저 접지 구간을 탐지하고 하나 이상 체크하세요.")
@@ -508,7 +479,7 @@ pub fn draw_production_panel(
 
     // Clip Crossfade Stitch
     if !hidden.contains(&Feature::ClipStitch) {
-        egui::CollapsingHeader::new("Clip Crossfade Stitch (클립 연결)")
+        egui::CollapsingHeader::new(t("클립 잇기", "Clip Stitch"))
             .id_salt("prod_clip_stitch")
             .default_open(true)
             .show(ui, |ui| {
@@ -531,7 +502,7 @@ pub fn draw_production_panel(
                     .unwrap_or_else(|| "(클립 없음)".to_string());
 
                 ui.horizontal(|ui| {
-                    ui.label("Clip A:");
+                    ui.label(t("앞 클립", "Clip A"));
                     egui::ComboBox::from_id_salt("prod_stitch_clip_a")
                         .selected_text(label_a)
                         .width(160.0)
@@ -542,7 +513,7 @@ pub fn draw_production_panel(
                         });
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Clip B:");
+                    ui.label(t("뒤 클립", "Clip B"));
                     egui::ComboBox::from_id_salt("prod_stitch_clip_b")
                         .selected_text(label_b)
                         .width(160.0)
@@ -554,7 +525,7 @@ pub fn draw_production_panel(
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label("Crossfade:");
+                    ui.label(t("겹치는 길이", "Crossfade"));
                     ui.add(
                         egui::DragValue::new(&mut state.crossfade_cfg.crossfade_sec)
                             .speed(0.01)
@@ -564,9 +535,9 @@ pub fn draw_production_panel(
                     .on_hover_text("두 클립이 겹치며 부드럽게 전환되는 시간(초)");
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut state.crossfade_cfg.align_root_xz, "Align Root XZ")
+                    ui.checkbox(&mut state.crossfade_cfg.align_root_xz, t("위치 맞추기", "Align Root XZ"))
                         .on_hover_text("Clip B의 시작 수평 위치를 Clip A의 끝 위치에 맞춥니다.");
-                    ui.checkbox(&mut state.crossfade_cfg.align_root_yaw, "Align Root Yaw")
+                    ui.checkbox(&mut state.crossfade_cfg.align_root_yaw, t("방향 맞추기", "Align Root Yaw"))
                         .on_hover_text("Clip B의 시작 방향(Yaw)을 Clip A의 끝 방향에 맞춥니다.");
                 });
 
@@ -575,7 +546,7 @@ pub fn draw_production_panel(
                     && state.stitch_clip_a < clip_names.len()
                     && state.stitch_clip_b < clip_names.len();
                 if ui
-                    .add_enabled(can_stitch, egui::Button::new("Stitch Clips (A -> B)"))
+                    .add_enabled(can_stitch, egui::Button::new(t("이어서 새 클립 만들기", "Stitch Clips (A → B)")))
                     .on_hover_text("Clip A 끝에 Clip B를 크로스페이드로 이어 새 클립을 생성합니다.")
                     .on_disabled_hover_text("연결할 클립이 최소 1개 이상 필요합니다.")
                     .clicked()

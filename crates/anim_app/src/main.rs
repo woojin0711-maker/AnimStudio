@@ -6,6 +6,7 @@ mod app;
 mod features;
 mod gizmo;
 mod help;
+mod lang;
 mod physics_ui;
 mod preset_drawer;
 mod production_ui;

@@ -89,7 +89,7 @@ pub fn draw_rig_panel(
     paint_bone: Option<&str>,
 ) -> Option<RigUiAction> {
     let mut action = None;
-    ui.heading("Rig (본 넣기)");
+    ui.heading(crate::lang::t("리그 (본 넣기)", "Rig"));
     if !has_model {
         ui.label("먼저 메시(GLB/FBX)를 불러오세요. 본이 없는 메시도 열립니다.");
         return None;
