@@ -1529,7 +1529,7 @@ pub fn bake_weapon_inertia_to_layer(
             collect_unique_sorted_bones(hand_bones, n)
         }
     } else {
-        (0..n)
+        let named: Vec<usize> = (0..n)
             .filter(|&i| {
                 let nl = skeleton.bones[i].name.to_ascii_lowercase();
                 (nl.contains("weapon") || nl.contains("hand") || nl.contains("wrist"))
@@ -1540,7 +1540,9 @@ pub fn bake_weapon_inertia_to_layer(
                     && !nl.contains("ring")
                     && !nl.contains("pinky")
             })
-            .collect()
+            .collect();
+        // A weapon bone in a hand lags by itself: lagging the hand too would add up.
+        filter_leaf_selected_bones(skeleton, &named)
     };
     if targets.is_empty() {
         return Err("무기 관성을 적용할 손 또는 무기 본을 선택하세요.".to_string());
@@ -2726,5 +2728,35 @@ mod tests {
         let pose = stack.evaluate(&skel, 0.0);
         let hair = world_p(&skel, &pose, 2) - world_p(&skel, &pose, 1);
         assert!(hair.x > 0.1, "hair starts thrown toward where the clip ends: {hair:?}");
+    }
+
+    fn turned_deg(a: Quat, b: Quat) -> f32 {
+        a.angle_between(b).to_degrees()
+    }
+
+    #[test]
+    fn weapon_inertia_lags_a_held_weapon_once() {
+        let mut skel = make_humanoid_skeleton();
+        skel.bones.push(Bone {
+            name: "weapon_r".into(),
+            parent: Some(5),
+            rest_local: Transform::new(Vec3::new(0.08, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        });
+        let weapon = skel.bones.len() - 1;
+        let mut base = Clip::new_empty("swing", 0.8, 30.0);
+        let hand = |a: f32| Transform::new(Vec3::new(0.25, 0.0, 0.0), Quat::from_rotation_x(a), Vec3::ONE);
+        base.set_bone_key(5, 0.0, hand(0.0), 1e-4);
+        base.set_bone_key(5, 0.2, hand(2.5), 1e-4);
+        let cfg = WeaponInertiaConfig { mass_kg: 6.0, max_lag_deg: 20.0, ..WeaponInertiaConfig::default() };
+        let mut stack = LayerStack::from_base(base.clone());
+        bake_weapon_inertia_to_layer(&skel, &mut stack, &[], &cfg, &PhysicsRangeConfig::default())
+            .expect("weapon bake");
+        for f in 0..=24 {
+            let t = f as f64 / 30.0;
+            let rot = |p: &[Transform]| world_rot_of(skel.compute_world_matrices(p)[weapon]);
+            let lag = turned_deg(rot(&sample_pose(&skel, &base, t)), rot(&stack.evaluate(&skel, t)));
+            assert!(lag < cfg.max_lag_deg + 1.0, "frame {f}: weapon lags {lag} deg, limit {}", cfg.max_lag_deg);
+        }
     }
 }
