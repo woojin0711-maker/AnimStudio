@@ -579,6 +579,7 @@ impl AnimSession {
                             "duration": s.duration(),
                             "fps": s.fps(),
                             "interpolation": s.base.interpolation.as_str(),
+                            "looping": s.base.looping,
                             "layers": s.layers.iter().enumerate().map(|(li, l)| json!({
                                 "index": li,
                                 "name": l.name,
@@ -586,6 +587,7 @@ impl AnimSession {
                                 "enabled": l.enabled,
                                 "weight": l.weight,
                                 "interpolation": l.clip.interpolation.as_str(),
+                                "looping": l.clip.looping,
                             })).collect::<Vec<_>>(),
                             "active_layer": s.active_layer,
                         })
@@ -1149,11 +1151,16 @@ impl AnimSession {
                 Ok(json!({ "duration": self.current_stack().unwrap().duration() }))
             }
             "set_interpolation" => {
-                let raw = params["mode"]
-                    .as_str()
-                    .ok_or_else(|| "mode가 필요합니다 (smooth, linear, step).".to_string())?;
-                let mode = Interpolation::parse(raw)
-                    .ok_or_else(|| format!("알 수 없는 보간 '{raw}'. smooth, linear, step 중 하나를 쓰세요."))?;
+                let mode = match params["mode"].as_str() {
+                    Some(raw) => Some(Interpolation::parse(raw).ok_or_else(|| {
+                        format!("알 수 없는 보간 '{raw}'. smooth, linear, step 중 하나를 쓰세요.")
+                    })?),
+                    None => None,
+                };
+                let looping = params["looping"].as_bool();
+                if mode.is_none() && looping.is_none() {
+                    return Err("mode(smooth, linear, step)나 looping(true/false) 중 하나는 필요합니다.".to_string());
+                }
                 if self.current_stack().is_none() {
                     return Err("활성 클립이 없습니다.".to_string());
                 }
@@ -1165,9 +1172,16 @@ impl AnimSession {
                     Some(i) if i < st.layers.len() => format!("layer {i}"),
                     _ => "base".to_string(),
                 };
-                st.active_clip_mut().interpolation = mode;
+                let clip = st.active_clip_mut();
+                if let Some(mode) = mode {
+                    clip.interpolation = mode;
+                }
+                if let Some(looping) = looping {
+                    clip.looping = looping;
+                }
+                let (mode, looping) = (clip.interpolation, clip.looping);
                 self.sync_working_pose();
-                Ok(json!({ "interpolation": mode.as_str(), "clip": target }))
+                Ok(json!({ "interpolation": mode.as_str(), "looping": looping, "clip": target }))
             }
             "retime_segments" => {
                 let arr = params["segments"]
@@ -1230,8 +1244,9 @@ impl AnimSession {
                     .current_stack_mut()
                     .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
                 let n = make_seamless_loop(&skel, st.active_clip_mut(), blend);
+                let looping = st.active_clip().looping;
                 self.sync_working_pose();
-                Ok(json!({ "adjusted_bones": n }))
+                Ok(json!({ "adjusted_bones": n, "looping": looping }))
             }
             "make_in_place" => {
                 let lock_y = params["lock_y"].as_bool().unwrap_or(false);

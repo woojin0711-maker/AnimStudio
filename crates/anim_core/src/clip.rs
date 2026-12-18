@@ -181,6 +181,10 @@ pub struct Clip {
     /// Older project files have no such field and keep playing as `Linear`.
     #[serde(default)]
     pub interpolation: Interpolation,
+    /// The clip is a cycle (walk, run, idle): its last key leads back into its first. A `Smooth`
+    /// curve then keeps its speed through the seam instead of easing to a stop at each end.
+    #[serde(default)]
+    pub looping: bool,
 }
 
 impl Clip {
@@ -191,7 +195,15 @@ impl Clip {
             fps: fps.max(1.0),
             tracks: Vec::new(),
             interpolation: Interpolation::Linear,
+            looping: false,
         }
+    }
+
+    /// The cycle length that `Smooth` sampling wraps across, or `None` when the clip is not a
+    /// loop (or is not `Smooth`, where the seam needs no special care).
+    pub fn loop_span(&self) -> Option<f64> {
+        (self.looping && self.interpolation == Interpolation::Smooth && self.duration > 1e-6)
+            .then_some(self.duration)
     }
 
     pub fn set_bone_key(&mut self, bone_index: usize, time: f64, tf: Transform, eps: f64) {
@@ -437,6 +449,7 @@ impl Clip {
         let orig_duration = self.duration;
 
         let mode = self.interpolation;
+        let loop_span = self.loop_span();
         let mut updated_selected = Vec::new();
         for tr in &mut self.tracks {
             if !affected_bones.contains(&tr.bone_index) {
@@ -466,6 +479,7 @@ impl Clip {
                     snap_fps,
                     eps,
                     mode,
+                    loop_span,
                 );
                 tr.rotations = stretch_quat_channel(
                     &tr.rotations,
@@ -478,6 +492,7 @@ impl Clip {
                     snap_fps,
                     eps,
                     mode,
+                    loop_span,
                 );
                 tr.scales = stretch_vec3_channel(
                     &tr.scales,
@@ -490,6 +505,7 @@ impl Clip {
                     snap_fps,
                     eps,
                     mode,
+                    loop_span,
                 );
                 for kt in tr.key_times() {
                     if kt >= new_start - eps && kt <= new_end + eps {
@@ -605,9 +621,10 @@ impl Clip {
             0.0
         };
         let mode = self.interpolation;
-        let tr = sample_vec3_interp(&track.translations, t, mode);
-        let rot = sample_quat_interp(&track.rotations, t, mode);
-        let sc = sample_vec3_interp(&track.scales, t, mode);
+        let span = self.loop_span();
+        let tr = sample_vec3_looped(&track.translations, t, mode, span);
+        let rot = sample_quat_looped(&track.rotations, t, mode, span);
+        let sc = sample_vec3_looped(&track.scales, t, mode, span);
         if tr.is_none() && rot.is_none() && sc.is_none() {
             None
         } else {
@@ -625,17 +642,18 @@ pub fn sample_pose(skeleton: &Skeleton, clip: &Clip, time_sec: f64) -> Vec<Trans
     };
 
     let mode = clip.interpolation;
+    let span = clip.loop_span();
     for track in &clip.tracks {
         let Some(bone_tf) = pose.get_mut(track.bone_index) else {
             continue;
         };
-        if let Some(tr) = sample_vec3_interp(&track.translations, t, mode) {
+        if let Some(tr) = sample_vec3_looped(&track.translations, t, mode, span) {
             bone_tf.translation = tr;
         }
-        if let Some(rot) = sample_quat_interp(&track.rotations, t, mode) {
+        if let Some(rot) = sample_quat_looped(&track.rotations, t, mode, span) {
             bone_tf.rotation = rot;
         }
-        if let Some(sc) = sample_vec3_interp(&track.scales, t, mode) {
+        if let Some(sc) = sample_vec3_looped(&track.scales, t, mode, span) {
             bone_tf.scale = sc;
         }
     }
@@ -767,9 +785,39 @@ fn smooth_scalar(
     h00 * k0.1 + h10 * dt * m0 + h01 * k1.1 + h11 * dt * m1
 }
 
+/// The keys on either side of segment `[i0, i1]`, which set the `Smooth` slopes at its ends.
+/// With `loop_span` (a cycle of that length whose first key is at 0 and last key at the end),
+/// the first key's left neighbour is the key before the last, one cycle earlier, and the last
+/// key's right neighbour is the second key, one cycle later, so the seam is crossed at speed.
+fn segment_neighbours<T: Copy>(
+    keys: &[(f64, T)],
+    i0: usize,
+    i1: usize,
+    loop_span: Option<f64>,
+) -> (Option<(f64, T)>, Option<(f64, T)>) {
+    let n = keys.len();
+    let wraps = loop_span.filter(|&span| {
+        n >= 3 && keys[0].0.abs() < 1e-3 && (keys[n - 1].0 - span).abs() < 1e-3
+    });
+    let prev = match i0.checked_sub(1) {
+        Some(i) => Some(keys[i]),
+        None => wraps.map(|span| (keys[n - 2].0 - span, keys[n - 2].1)),
+    };
+    let next = match keys.get(i1 + 1) {
+        Some(&k) => Some(k),
+        None => wraps.map(|span| (keys[1].0 + span, keys[1].1)),
+    };
+    (prev, next)
+}
+
 /// Samples one scalar curve given as `(time, value)` keys with the clip's `Smooth` rule.
 /// Used by playback and by the Graph Editor so both draw the same curve.
 pub fn sample_scalar_smooth(keys: &[(f64, f32)], t: f64) -> Option<f32> {
+    sample_scalar_smooth_looped(keys, t, None)
+}
+
+/// `sample_scalar_smooth` for a clip that may loop (see `Clip::loop_span`).
+pub fn sample_scalar_smooth_looped(keys: &[(f64, f32)], t: f64, loop_span: Option<f64>) -> Option<f32> {
     let first = keys.first()?;
     if keys.len() == 1 || t <= first.0 {
         return Some(first.1);
@@ -777,13 +825,22 @@ pub fn sample_scalar_smooth(keys: &[(f64, f32)], t: f64) -> Option<f32> {
     let Some((i0, i1, u)) = key_segment(keys, t) else {
         return Some(keys[keys.len() - 1].1);
     };
-    let prev = i0.checked_sub(1).map(|i| keys[i]);
-    let next = keys.get(i1 + 1).copied();
+    let (prev, next) = segment_neighbours(keys, i0, i1, loop_span);
     Some(smooth_scalar(prev, keys[i0], keys[i1], next, u as f32))
 }
 
 /// Like `sample_vec3`, honouring the clip's interpolation mode.
 pub fn sample_vec3_interp(keys: &[(f64, Vec3)], t: f64, mode: Interpolation) -> Option<Vec3> {
+    sample_vec3_looped(keys, t, mode, None)
+}
+
+/// `sample_vec3_interp` for a clip that may loop (see `Clip::loop_span`).
+pub fn sample_vec3_looped(
+    keys: &[(f64, Vec3)],
+    t: f64,
+    mode: Interpolation,
+    loop_span: Option<f64>,
+) -> Option<Vec3> {
     match mode {
         Interpolation::Linear => return sample_vec3(keys, t),
         Interpolation::Step | Interpolation::Smooth => {}
@@ -800,8 +857,7 @@ pub fn sample_vec3_interp(keys: &[(f64, Vec3)], t: f64, mode: Interpolation) -> 
     if mode == Interpolation::Step {
         return Some(keys[i0].1);
     }
-    let prev = i0.checked_sub(1).map(|i| keys[i]);
-    let next = keys.get(i1 + 1).copied();
+    let (prev, next) = segment_neighbours(keys, i0, i1, loop_span);
     let (t0, v0) = keys[i0];
     let (t1, v1) = keys[i1];
     let axis = |f: fn(Vec3) -> f32| {
@@ -820,6 +876,16 @@ pub fn sample_vec3_interp(keys: &[(f64, Vec3)], t: f64, mode: Interpolation) -> 
 /// quaternion component (on keys flipped into one hemisphere) and normalizes, as glTF's
 /// CUBICSPLINE does, so rotations ease in and out the same way positions do.
 pub fn sample_quat_interp(keys: &[(f64, Quat)], t: f64, mode: Interpolation) -> Option<Quat> {
+    sample_quat_looped(keys, t, mode, None)
+}
+
+/// `sample_quat_interp` for a clip that may loop (see `Clip::loop_span`).
+pub fn sample_quat_looped(
+    keys: &[(f64, Quat)],
+    t: f64,
+    mode: Interpolation,
+    loop_span: Option<f64>,
+) -> Option<Quat> {
     match mode {
         Interpolation::Linear => return sample_quat(keys, t),
         Interpolation::Step | Interpolation::Smooth => {}
@@ -838,12 +904,9 @@ pub fn sample_quat_interp(keys: &[(f64, Quat)], t: f64, mode: Interpolation) -> 
     let same_side = |q: Quat, reference: Quat| if q.dot(reference) < 0.0 { -q } else { q };
     let (t0, q0) = (keys[i0].0, keys[i0].1.normalize());
     let (t1, q1) = (keys[i1].0, same_side(keys[i1].1.normalize(), q0));
-    let prev = i0
-        .checked_sub(1)
-        .map(|i| (keys[i].0, same_side(keys[i].1.normalize(), q0)));
-    let next = keys
-        .get(i1 + 1)
-        .map(|&(nt, nq)| (nt, same_side(nq.normalize(), q1)));
+    let (prev, next) = segment_neighbours(keys, i0, i1, loop_span);
+    let prev = prev.map(|(pt, pq)| (pt, same_side(pq.normalize(), q0)));
+    let next = next.map(|(nt, nq)| (nt, same_side(nq.normalize(), q1)));
     let comp = |f: fn(Quat) -> f32| {
         smooth_scalar(
             prev.map(|(pt, pq)| (pt, f(pq))),
@@ -929,6 +992,7 @@ fn stretch_vec3_channel(
     snap_fps: Option<f32>,
     eps: f64,
     mode: Interpolation,
+    loop_span: Option<f64>,
 ) -> Vec<(f64, Vec3)> {
     if orig_keys.is_empty() {
         return Vec::new();
@@ -967,7 +1031,7 @@ fn stretch_vec3_channel(
                     for fi in f0..=f1 {
                         let u = (fi - f0) as f64 / (f1 - f0) as f64;
                         let sample_t = mid_t0 + u * (mid_t1 - mid_t0);
-                        if let Some(val) = sample_vec3_interp(orig_keys, sample_t, mode) {
+                        if let Some(val) = sample_vec3_looped(orig_keys, sample_t, mode, loop_span) {
                             new_mid.push(((fi.max(0) as f64) / f, val));
                         }
                     }
@@ -1015,6 +1079,7 @@ fn stretch_quat_channel(
     snap_fps: Option<f32>,
     eps: f64,
     mode: Interpolation,
+    loop_span: Option<f64>,
 ) -> Vec<(f64, Quat)> {
     if orig_keys.is_empty() {
         return Vec::new();
@@ -1053,7 +1118,7 @@ fn stretch_quat_channel(
                     for fi in f0..=f1 {
                         let u = (fi - f0) as f64 / (f1 - f0) as f64;
                         let sample_t = mid_t0 + u * (mid_t1 - mid_t0);
-                        if let Some(q) = sample_quat_interp(orig_keys, sample_t, mode) {
+                        if let Some(q) = sample_quat_looped(orig_keys, sample_t, mode, loop_span) {
                             new_mid.push(((fi.max(0) as f64) / f, q));
                         }
                     }
@@ -1189,6 +1254,47 @@ mod tests {
     }
 
     #[test]
+    fn stretch_resamples_a_looping_clip_with_its_seam_slope() {
+        // Dense keys over one full sine cycle. Resampling between keys must follow the looped
+        // curve, so the seam keeps its speed instead of easing out and in again.
+        let keys: Vec<(f64, Vec3)> = (0..=10)
+            .map(|i| {
+                let t = i as f64 / 10.0;
+                (t, Vec3::new((t * std::f64::consts::TAU).sin() as f32, 0.0, 0.0))
+            })
+            .collect();
+        let stretch = |span: Option<f64>| {
+            stretch_vec3_channel(
+                &keys,
+                0.0,
+                1.0,
+                0.0,
+                2.0,
+                false,
+                0.0,
+                Some(10.0),
+                1e-6,
+                Interpolation::Smooth,
+                span,
+            )
+        };
+        let at = |out: &[(f64, Vec3)], t: f64| {
+            out.iter()
+                .find(|(kt, _)| (kt - t).abs() < 1e-6)
+                .map(|(_, v)| v.x)
+                .unwrap()
+        };
+        let looped = stretch(Some(1.0));
+        let flat = stretch(None);
+        let want = sample_vec3_looped(&keys, 0.05, Interpolation::Smooth, Some(1.0))
+            .unwrap()
+            .x;
+        // Stretched to twice its length at 10 fps: the frame at 0.1 s plays source time 0.05 s.
+        assert!((at(&looped, 0.1) - want).abs() < 1e-5);
+        assert!(at(&looped, 0.1) > at(&flat, 0.1) + 1e-3);
+    }
+
+    #[test]
     fn stretch_keeps_step_values_when_resampling_dense_keys() {
         // Dense frame keys with a held jump: resampling at new frame times must only ever give
         // values that a Step clip actually plays, never a blend of two keys.
@@ -1206,6 +1312,7 @@ mod tests {
             Some(10.0),
             1e-6,
             Interpolation::Step,
+            None,
         );
         assert!(out.len() > keys.len());
         for (t, v) in out {
@@ -1250,16 +1357,83 @@ mod tests {
         assert!((t.unwrap().x - smooth).abs() < 1e-6);
     }
 
+    /// One cycle of a sine wave, keyed every quarter: 0, 1, 0, -1, 0.
+    fn sine_cycle_clip() -> Clip {
+        let mut clip = Clip::new_empty("walk", 1.0, 30.0);
+        clip.interpolation = Interpolation::Smooth;
+        for (t, x) in [(0.0, 0.0), (0.25, 1.0), (0.5, 0.0), (0.75, -1.0), (1.0, 0.0)] {
+            clip.set_bone_key_channels(0, t, Some(Vec3::new(x, 0.0, 0.0)), None, None, 1e-6);
+            let q = Quat::from_rotation_z(x * 0.5);
+            clip.set_bone_key_channels(0, t, None, Some(q), None, 1e-6);
+        }
+        clip
+    }
+
+    #[test]
+    fn looping_smooth_clip_keeps_its_speed_through_the_seam() {
+        let skel = one_bone();
+        let mut clip = sine_cycle_clip();
+        let h = 1e-3;
+        let x = |c: &Clip, t: f64| sample_pose(&skel, c, t)[0].translation.x;
+        let rot = |c: &Clip, t: f64| sample_pose(&skel, c, t)[0].rotation;
+
+        // Not marked as a cycle: Smooth eases to a stop at both ends.
+        let start = (x(&clip, h) - x(&clip, 0.0)) / h as f32;
+        assert!(start.abs() < 0.1, "a plain clip should start from rest, got {start}");
+
+        clip.looping = true;
+        let start = (x(&clip, h) - x(&clip, 0.0)) / h as f32;
+        let end = (x(&clip, 1.0) - x(&clip, 1.0 - h)) / h as f32;
+        assert!(start > 3.0, "should leave the first key moving, got {start}");
+        assert!((start - end).abs() < 0.05, "speed changes across the seam: {end} then {start}");
+        // Rotation crosses the seam at speed too.
+        let r_start = rot(&clip, h).angle_between(rot(&clip, 0.0)) / h as f32;
+        let r_end = rot(&clip, 1.0).angle_between(rot(&clip, 1.0 - h)) / h as f32;
+        assert!(r_start > 1.0, "rotation stalled at the start: {r_start}");
+        assert!((r_start - r_end).abs() < 0.05, "rotation speed jumps: {r_end} then {r_start}");
+        // Keys are still hit exactly and nothing overshoots.
+        assert!((x(&clip, 0.25) - 1.0).abs() < 1e-5);
+        for i in 0..=200 {
+            let v = x(&clip, i as f64 / 200.0);
+            assert!((-1.0 - 1e-4..=1.0 + 1e-4).contains(&v), "overshoot: {v}");
+        }
+        // Layers sample their clip the same way.
+        let tr = clip.sample_track_transform(0, h).unwrap().0.unwrap();
+        assert!((tr.x - x(&clip, h)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn looping_changes_nothing_for_linear_step_or_tracks_that_do_not_span_the_cycle() {
+        let skel = one_bone();
+        let x = |c: &Clip, t: f64| sample_pose(&skel, c, t)[0].translation.x;
+        for mode in [Interpolation::Linear, Interpolation::Step] {
+            let mut clip = sine_cycle_clip();
+            clip.interpolation = mode;
+            let plain = x(&clip, 0.1);
+            clip.looping = true;
+            assert_eq!(plain, x(&clip, 0.1), "{mode:?} changed");
+            assert_eq!(clip.loop_span(), None);
+        }
+        // Keys that stop before the end of the clip are not a cycle: no wrapping.
+        let keys = x_keys(&[(0.0, 0.0), (0.25, 1.0), (0.5, 0.0)]);
+        let plain = sample_vec3_looped(&keys, 0.01, Interpolation::Smooth, None).unwrap();
+        let looped = sample_vec3_looped(&keys, 0.01, Interpolation::Smooth, Some(1.0)).unwrap();
+        assert_eq!(plain, looped);
+    }
+
     #[test]
     fn interpolation_saved_with_clip_and_old_files_load_as_linear() {
         let old = r#"{"name":"old","duration":1.0,"fps":30.0,"tracks":[]}"#;
         let clip: Clip = serde_json::from_str(old).unwrap();
         assert_eq!(clip.interpolation, Interpolation::Linear);
+        assert!(!clip.looping, "old files are not cycles");
 
         let mut clip = Clip::new_empty("new", 1.0, 30.0);
         clip.interpolation = Interpolation::Smooth;
+        clip.looping = true;
         let back: Clip = serde_json::from_str(&serde_json::to_string(&clip).unwrap()).unwrap();
         assert_eq!(back.interpolation, Interpolation::Smooth);
+        assert!(back.looping);
         assert_eq!(Interpolation::parse("STEP"), Some(Interpolation::Step));
         assert_eq!(Interpolation::parse("wobbly"), None);
     }
@@ -1293,6 +1467,7 @@ mod tests {
                 scales: vec![],
             }],
             interpolation: Interpolation::Linear,
+            looping: false,
         };
         let pose = sample_pose(&skel, &clip, 0.5);
         assert!(pose[0].rotation.dot(expected).abs() > 0.9999);

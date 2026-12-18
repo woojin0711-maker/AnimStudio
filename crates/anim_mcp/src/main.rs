@@ -428,13 +428,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_interpolation",
-            "description": "활성 클립(활성 레이어가 있으면 그 레이어)의 키 사이 보간을 정합니다. 재생과 glTF/FBX 내보내기에 반영되고 프로젝트에 저장됩니다. smooth: 처음·끝·방향이 바뀌는 키에서 감속하는 부드러운 곡선(넘침 없음), linear: 일정 속도 직선, step: 다음 키까지 값 유지(블로킹). 현재 값은 get_scene_info의 clips[].interpolation에 있습니다.",
+            "description": "활성 클립(활성 레이어가 있으면 그 레이어)의 키 사이 보간을 정합니다. 재생과 glTF/FBX 내보내기에 반영되고 프로젝트에 저장됩니다. smooth: 처음·끝·방향이 바뀌는 키에서 감속하는 부드러운 곡선(넘침 없음), linear: 일정 속도 직선, step: 다음 키까지 값 유지(블로킹). looping: true면 반복 클립(걷기·달리기 등)으로 보고 smooth 곡선이 끝에서 처음으로 이어질 때 멈추지 않고 같은 속도로 넘어갑니다(make_seamless_loop이 자동으로 켬). 둘 중 하나만 줘도 됩니다. 현재 값은 get_scene_info의 clips[].interpolation, clips[].looping에 있습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["smooth", "linear", "step"] }
-                },
-                "required": ["mode"]
+                    "mode": { "type": "string", "enum": ["smooth", "linear", "step"] },
+                    "looping": { "type": "boolean" }
+                }
             }
         },
         {
@@ -455,7 +455,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "make_seamless_loop",
-            "description": "클립 마지막 구간을 시작 포즈로 부드럽게 블렌딩해 루프 오차를 제거합니다.",
+            "description": "클립 마지막 구간을 시작 포즈로 부드럽게 블렌딩해 루프 오차를 제거하고, 클립을 반복 클립(looping)으로 표시합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

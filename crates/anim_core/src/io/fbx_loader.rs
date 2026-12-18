@@ -411,6 +411,7 @@ fn extract_fbx_clips(
             fps: fps as f32,
             tracks,
             interpolation: Default::default(),
+            looping: false,
         });
     }
     clips

@@ -369,6 +369,7 @@ fn extract_gltf_clips(
                 } else {
                     crate::clip::Interpolation::Linear
                 },
+                looping: false,
             });
         }
     }
