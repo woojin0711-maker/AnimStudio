@@ -6,7 +6,7 @@ use eframe::egui;
 use glam::{EulerRot, Quat, Vec3};
 
 use crate::features::Feature;
-use crate::lang::t;
+use crate::lang::{num_box, t};
 
 pub struct ProductionUiState {
     pub retarget_cfg: RetargetConfig,
@@ -125,11 +125,13 @@ pub fn draw_retarget_settings(
             };
         }
         if let Some(scale) = &mut state.retarget_cfg.root_scale_override {
-            ui.add(
+            num_box(
+                ui,
+                "x",
                 egui::DragValue::new(scale)
                     .speed(0.02)
-                    .range(0.05..=5.0)
-                    .prefix("x"),
+                    .range(0.05..=5.0),
+                "",
             );
         }
     });
@@ -245,20 +247,26 @@ pub fn draw_production_panel(
                         prop.socket_bone = socket.unwrap_or(prop.socket_bone);
                         ui.horizontal(|ui| {
                             ui.label(t("위치", "Pos"));
-                            ui.add(
+                            num_box(
+                                ui,
+                                "X:",
                                 egui::DragValue::new(&mut prop.local_offset.translation.x)
-                                    .speed(0.005)
-                                    .prefix("X:"),
+                                    .speed(0.005),
+                                "",
                             );
-                            ui.add(
+                            num_box(
+                                ui,
+                                "Y:",
                                 egui::DragValue::new(&mut prop.local_offset.translation.y)
-                                    .speed(0.005)
-                                    .prefix("Y:"),
+                                    .speed(0.005),
+                                "",
                             );
-                            ui.add(
+                            num_box(
+                                ui,
+                                "Z:",
                                 egui::DragValue::new(&mut prop.local_offset.translation.z)
-                                    .speed(0.005)
-                                    .prefix("Z:"),
+                                    .speed(0.005),
+                                "",
                             );
                         });
                         let (rx, ry, rz) = prop.local_offset.rotation.to_euler(EulerRot::XYZ);
@@ -266,30 +274,30 @@ pub fn draw_production_panel(
                         let mut rot_changed = false;
                         ui.horizontal(|ui| {
                             ui.label(t("회전", "Rot"));
-                            rot_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut deg[0])
-                                        .speed(1.0)
-                                        .prefix("X:")
-                                        .suffix("°"),
-                                )
-                                .changed();
-                            rot_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut deg[1])
-                                        .speed(1.0)
-                                        .prefix("Y:")
-                                        .suffix("°"),
-                                )
-                                .changed();
-                            rot_changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut deg[2])
-                                        .speed(1.0)
-                                        .prefix("Z:")
-                                        .suffix("°"),
-                                )
-                                .changed();
+                            rot_changed |= num_box(
+                                ui,
+                                "X:",
+                                egui::DragValue::new(&mut deg[0])
+                                    .speed(1.0),
+                                "°",
+                            )
+                            .changed();
+                            rot_changed |= num_box(
+                                ui,
+                                "Y:",
+                                egui::DragValue::new(&mut deg[1])
+                                    .speed(1.0),
+                                "°",
+                            )
+                            .changed();
+                            rot_changed |= num_box(
+                                ui,
+                                "Z:",
+                                egui::DragValue::new(&mut deg[2])
+                                    .speed(1.0),
+                                "°",
+                            )
+                            .changed();
                         });
                         if rot_changed {
                             prop.local_offset.rotation = Quat::from_euler(
@@ -316,20 +324,26 @@ pub fn draw_production_panel(
                         });
                         ui.horizontal(|ui| {
                             ui.label(t("잡는 자리", "Grip"));
-                            ui.add(
+                            num_box(
+                                ui,
+                                "X:",
                                 egui::DragValue::new(&mut prop.grip_local_pos.x)
-                                    .speed(0.005)
-                                    .prefix("X:"),
+                                    .speed(0.005),
+                                "",
                             );
-                            ui.add(
+                            num_box(
+                                ui,
+                                "Y:",
                                 egui::DragValue::new(&mut prop.grip_local_pos.y)
-                                    .speed(0.005)
-                                    .prefix("Y:"),
+                                    .speed(0.005),
+                                "",
                             );
-                            ui.add(
+                            num_box(
+                                ui,
+                                "Z:",
                                 egui::DragValue::new(&mut prop.grip_local_pos.z)
-                                    .speed(0.005)
-                                    .prefix("Z:"),
+                                    .speed(0.005),
+                                "",
                             );
                         })
                         .response
@@ -355,12 +369,13 @@ pub fn draw_production_panel(
                 );
                 ui.small(range_note)
                     .on_hover_text("타임라인의 작업 구간 동안만 잡습니다. 작업 구간을 끄면 클립 전체에 적용됩니다.");
-                ui.add(
+                num_box(
+                    ui,
+                    t("양끝 이음", "Blend"),
                     egui::DragValue::new(&mut state.two_hand_blend)
                         .speed(0.01)
-                        .range(0.0..=1.0)
-                        .prefix(t("양끝 이음 ", "Blend "))
-                        .suffix("s"),
+                        .range(0.0..=1.0),
+                    "s",
                 )
                 .on_hover_text("양손 고정 구간 양끝의 블렌드 시간(초)");
                 let can_bake_two_hand = has_model
@@ -389,44 +404,54 @@ pub fn draw_production_panel(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(t("바닥 높이", "Floor Y"));
-                    ui.add(
+                    num_box(
+                        ui,
+                        "",
                         egui::DragValue::new(&mut state.foot_cfg.floor_y)
-                            .speed(0.01)
-                            .suffix("m"),
+                            .speed(0.01),
+                        "m",
                     );
                     ui.label(t("닿았다고 볼 높이", "Height"));
-                    ui.add(
+                    num_box(
+                        ui,
+                        "",
                         egui::DragValue::new(&mut state.foot_cfg.height_threshold)
                             .speed(0.005)
-                            .range(0.005..=0.5)
-                            .suffix("m"),
+                            .range(0.005..=0.5),
+                        "m",
                     )
                     .on_hover_text("지면 접촉으로 판정할 발 높이 임계값");
                 });
                 ui.horizontal(|ui| {
                     ui.label(t("멈췄다고 볼 속도", "Speed"));
-                    ui.add(
+                    num_box(
+                        ui,
+                        "",
                         egui::DragValue::new(&mut state.foot_cfg.speed_threshold)
                             .speed(0.01)
-                            .range(0.01..=2.0)
-                            .suffix("m/s"),
+                            .range(0.01..=2.0),
+                        "m/s",
                     )
                     .on_hover_text("발이 정지했다고 판정할 최대 수평 속도");
                     ui.label(t("최소 길이", "Min dur"));
-                    ui.add(
+                    num_box(
+                        ui,
+                        "",
                         egui::DragValue::new(&mut state.foot_cfg.min_duration)
                             .speed(0.01)
-                            .range(0.01..=1.0)
-                            .suffix("s"),
+                            .range(0.01..=1.0),
+                        "s",
                     );
                 });
                 ui.horizontal(|ui| {
                     ui.label(t("양끝 이음", "Blend"));
-                    ui.add(
+                    num_box(
+                        ui,
+                        "",
                         egui::DragValue::new(&mut state.foot_cfg.blend_time)
                             .speed(0.005)
-                            .range(0.0..=0.5)
-                            .suffix("s"),
+                            .range(0.0..=0.5),
+                        "s",
                     );
                 });
 
@@ -526,11 +551,13 @@ pub fn draw_production_panel(
 
                 ui.horizontal(|ui| {
                     ui.label(t("겹치는 길이", "Crossfade"));
-                    ui.add(
+                    num_box(
+                        ui,
+                        "",
                         egui::DragValue::new(&mut state.crossfade_cfg.crossfade_sec)
                             .speed(0.01)
-                            .range(0.02..=2.0)
-                            .suffix("s"),
+                            .range(0.02..=2.0),
+                        "s",
                     )
                     .on_hover_text("두 클립이 겹치며 부드럽게 전환되는 시간(초)");
                 });

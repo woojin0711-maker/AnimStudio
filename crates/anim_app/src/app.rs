@@ -45,7 +45,7 @@ use crate::gizmo::{
     draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSpace, GizmoState,
 };
 use crate::help::{HelpTopic, HelpUi};
-use crate::lang::{frames as frames_txt, t};
+use crate::lang::{frames as frames_txt, num_box, t};
 use crate::physics_ui::{
     draw_colliders_3d_overlay, draw_physics_panel, PhysicsUiAction, PhysicsUiState,
 };
@@ -4112,15 +4112,15 @@ impl AnimApp {
         ui.checkbox(&mut r.target_on, t("적 기둥 보이기", "Show the Enemy Post"))
             .on_hover_text("캐릭터가 시작하는 자리에서 잰 거리와 방향에 사람 크기 기둥을 세웁니다. 켜 두면 아래 판정도 이 자리를 적으로 봅니다. 끄면 무기 끝이 가장 빠른 곳을 적의 자리로 봅니다.");
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::DragValue::new(&mut r.distance).speed(0.02).range(0.2..=10.0).prefix(t("거리 ", "Distance ")).suffix("m"));
-            ui.add(egui::DragValue::new(&mut r.angle).speed(1.0).range(-180.0..=180.0).prefix(t("방향 ", "Angle ")).suffix("°"))
+            num_box(ui, t("거리", "Distance"), egui::DragValue::new(&mut r.distance).speed(0.02).range(0.2..=10.0), "m");
+            num_box(ui, t("방향", "Angle"), egui::DragValue::new(&mut r.angle).speed(1.0).range(-180.0..=180.0), "°")
                 .on_hover_text("0 = 정면, 90 = 오른쪽, 180 = 뒤, -90 = 왼쪽");
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(t("맞힐 높이", "Hit height"));
-            ui.add(egui::DragValue::new(&mut r.height[0]).speed(0.02).range(0.0..=3.0).suffix("m"));
+            num_box(ui, "", egui::DragValue::new(&mut r.height[0]).speed(0.02).range(0.0..=3.0), "m");
             ui.label("~");
-            ui.add(egui::DragValue::new(&mut r.height[1]).speed(0.02).range(0.0..=3.0).suffix("m"));
+            num_box(ui, "", egui::DragValue::new(&mut r.height[1]).speed(0.02).range(0.0..=3.0), "m");
         });
         ui.checkbox(&mut r.trail, t("무기 끝이 지나간 길 보이기", "Show the Weapon's Path"))
             .on_hover_text("눈금 하나가 1프레임이라, 눈금 사이가 넓을수록 빠른 곳입니다. 흐린 쪽이 시작입니다. 무기가 없으면 오른손의 길을 그립니다. 작업 구간이 켜져 있으면 그 구간만 그립니다.");
@@ -5952,7 +5952,7 @@ impl AnimApp {
 
                     ui.label(t("회전", "R"));
                     for v in &mut deg {
-                        let r = ui.add(egui::DragValue::new(v).speed(0.5).suffix("°").fixed_decimals(1));
+                        let r = num_box(ui, "", egui::DragValue::new(v).speed(0.5).fixed_decimals(1), "°");
                         any_drag_started |= r.drag_started();
                         any_drag_stopped |= r.drag_stopped();
                         if r.changed() {
@@ -6439,43 +6439,54 @@ impl AnimApp {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut c.overlap, t("늦게 따라오기", "Overlap"))
                     .on_hover_text("척추 → 목 → 머리, 어깨 → 팔 → 손 순서로 관절마다 조금씩 늦게 따라옵니다. 발이 미끄러지지 않게 다리는 제외합니다.");
-                ui.add_enabled(
-                    c.overlap,
-                    egui::DragValue::new(&mut c.overlap_frames)
-                        .speed(0.05)
-                        .range(0.0..=3.0)
-                        .max_decimals(2)
-                        .suffix(t(" 프레임/관절", " f/joint")),
-                )
+                ui.add_enabled_ui(c.overlap, |ui| {
+                    num_box(
+                        ui,
+                        "",
+                        egui::DragValue::new(&mut c.overlap_frames)
+                            .speed(0.05)
+                            .range(0.0..=3.0)
+                            .max_decimals(2),
+                        t("프레임/관절", "f/joint"),
+                    )
+                })
+                .inner
                 .on_hover_text("관절 하나당 늦어지는 프레임 수. 골반에서 멀수록 쌓입니다 (최대 6관절).");
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut c.life, t("숨쉬기·흔들림", "Life"))
                     .on_hover_text("가만히 있는 포즈에도 숨쉬기, 좌우 체중 이동, 머리·팔의 미세한 흔들림을 넣습니다. 발은 제자리에 고정됩니다.");
-                ui.add_enabled(
-                    c.life,
-                    egui::DragValue::new(&mut c.life_strength)
-                        .speed(0.05)
-                        .range(0.0..=3.0)
-                        .max_decimals(2)
-                        .prefix(t("세기 ", "Strength ")),
-                )
+                ui.add_enabled_ui(c.life, |ui| {
+                    num_box(
+                        ui,
+                        t("세기", "Strength"),
+                        egui::DragValue::new(&mut c.life_strength)
+                            .speed(0.05)
+                            .range(0.0..=3.0)
+                            .max_decimals(2),
+                        "",
+                    )
+                })
+                .inner
                 .on_hover_text("1이 기본(작게 보이는 정도)입니다.");
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut c.detwin, t("좌우 어긋나게", "De-twin"))
                     .on_hover_text("오른팔을 왼팔보다 조금 늦게 움직여 양팔이 거울처럼 똑같이 움직이지 않게 합니다.");
-                ui.add_enabled(
-                    c.detwin,
-                    egui::DragValue::new(&mut c.detwin_frames)
-                        .speed(0.1)
-                        .range(0.0..=8.0)
-                        .max_decimals(1)
-                        .suffix(t(" 프레임", " f")),
-                );
+                ui.add_enabled_ui(c.detwin, |ui| {
+                    num_box(
+                        ui,
+                        "",
+                        egui::DragValue::new(&mut c.detwin_frames)
+                            .speed(0.1)
+                            .range(0.0..=8.0)
+                            .max_decimals(1),
+                        t("프레임", "f"),
+                    )
+                });
             });
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut c.seed).prefix(t("무작위 값 ", "Seed ")))
+                num_box(ui, t("무작위 값", "Seed"), egui::DragValue::new(&mut c.seed), "")
                     .on_hover_text("흔들림 패턴을 바꿉니다. 같은 클립을 여러 캐릭터가 쓸 때 값을 다르게 주면 똑같이 흔들리지 않습니다.");
                 ui.checkbox(&mut c.seamless_loop, t("루프에 맞춤", "Fit Loop"))
                     .on_hover_text("반복 재생할 클립이면 켜세요. 끝과 처음이 끊기지 않게 흔들림 주기와 지연을 맞춥니다.");
@@ -6514,11 +6525,13 @@ impl AnimApp {
             let ranged = self.work_range_on();
             ui.horizontal(|ui| {
                 ui.label(t("배속", "Speed"));
-                ui.add(
+                num_box(
+                    ui,
+                    "",
                     egui::DragValue::new(&mut self.cleanup_speed)
                         .speed(0.05)
-                        .range(0.1..=10.0)
-                        .suffix(t("배", "x")),
+                        .range(0.1..=10.0),
+                    t("배", "x"),
                 )
                 .on_hover_text("속도 바꾸기에 쓸 배속 (2.0 = 2배 빠르게, 0.5 = 2배 느리게)");
             });
@@ -6570,7 +6583,7 @@ impl AnimApp {
             });
 
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut self.cleanup_smooth_radius).range(1..=10).prefix(t("부드럽게: 앞뒤 ", "Smooth: ±")).suffix(t("프레임", " f")))
+                num_box(ui, t("부드럽게: 앞뒤", "Smooth: ±"), egui::DragValue::new(&mut self.cleanup_smooth_radius).range(1..=10), t("프레임", "f"))
                     .on_hover_text("스무딩 반경(앞뒤 프레임 수)");
                 ui.add(
                     egui::Slider::new(&mut self.cleanup_smooth_strength, 0.1..=1.0)
@@ -6626,12 +6639,13 @@ impl AnimApp {
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.add(
+                num_box(
+                    ui,
+                    t("이어 붙일 길이", "Blend"),
                     egui::DragValue::new(&mut self.loop_blend_time)
                         .speed(0.01)
-                        .range(0.03..=2.0)
-                        .prefix(t("이어 붙일 길이 ", "Blend "))
-                        .suffix("s"),
+                        .range(0.03..=2.0),
+                    "s",
                 )
                 .on_hover_text("루프 연결 시 클립 끝에서 시작 포즈로 부드럽게 수렴할 블렌드 시간(초)");
                 if ui
@@ -6712,21 +6726,24 @@ impl AnimApp {
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.add(
+                num_box(
+                    ui,
+                    t("위치 오차", "Pos tol"),
                     egui::DragValue::new(&mut self.reduce_pos_tol)
                         .speed(0.0005)
                         .range(0.0..=1.0)
-                        .max_decimals(4)
-                        .prefix(t("위치 오차 ", "Pos tol ")),
+                        .max_decimals(4),
+                    "",
                 )
                 .on_hover_text("위치·크기 허용 오차(장면 단위, 보통 미터). 이보다 작은 차이는 키를 지워도 된다고 봅니다.");
-                ui.add(
+                num_box(
+                    ui,
+                    t("회전 오차", "Rot tol"),
                     egui::DragValue::new(&mut self.reduce_rot_tol_deg)
                         .speed(0.05)
                         .range(0.0..=45.0)
-                        .max_decimals(2)
-                        .prefix(t("회전 오차 ", "Rot tol "))
-                        .suffix("°"),
+                        .max_decimals(2),
+                    "°",
                 )
                 .on_hover_text("회전 허용 오차(도). 본마다 따로 적용되므로 손끝·발끝처럼 사슬 끝에서는 오차가 쌓입니다 (0.25°일 때 보통 5mm 이내).");
                 if ui
@@ -6763,14 +6780,18 @@ impl AnimApp {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.kinematics.apply_limits, t("관절 제한", "Joint Limits"))
                 .on_hover_text("IK 계산 시 무릎·팔꿈치 등 관절 각도 제한을 적용합니다.");
-            ui.add_enabled(
-                self.kinematics.full_body_pull,
-                egui::DragValue::new(&mut self.kinematics.body_pull_strength)
-                    .range(0.0..=1.0)
-                    .speed(0.02)
-                    .prefix(t("전신 당김 세기 ", "Body pull "))
-                    .fixed_decimals(2),
-            )
+            ui.add_enabled_ui(self.kinematics.full_body_pull, |ui| {
+                num_box(
+                    ui,
+                    t("전신 당김 세기", "Body pull"),
+                    egui::DragValue::new(&mut self.kinematics.body_pull_strength)
+                        .range(0.0..=1.0)
+                        .speed(0.02)
+                        .fixed_decimals(2),
+                    "",
+                )
+            })
+            .inner
             .on_hover_text("전신 당김 강도 (0.0 = 팔다리만, 1.0 = 전신 최대 추종)")
             .on_disabled_hover_text("위쪽 도구 줄에서 전신 당김을 켜면 조절할 수 있습니다.");
         });
@@ -6929,15 +6950,15 @@ impl AnimApp {
             {
                 self.sync_working_pose();
             }
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.floor_y)
-                        .speed(0.01)
-                        .prefix(t("바닥 높이 ", "Floor Y "))
-                        .suffix("m"),
-                )
-                .on_hover_text("바닥 기준 높이(기본 0.00m)")
-                .changed()
+            if num_box(
+                ui,
+                t("바닥 높이", "Floor Y"),
+                egui::DragValue::new(&mut self.floor_y)
+                    .speed(0.01),
+                "m",
+            )
+            .on_hover_text("바닥 기준 높이(기본 0.00m)")
+            .changed()
             {
                 self.sync_working_pose();
             }
@@ -7026,12 +7047,13 @@ impl AnimApp {
         ui.separator();
         ui.strong(t("구간 동안 제자리에 고정 (선택한 손·발)", "Pin in Range (selected hand or foot)"));
         self.range_note(ui);
-        ui.add(
+        num_box(
+            ui,
+            t("양끝 이음", "Blend"),
             egui::DragValue::new(&mut self.pin_blend)
                 .speed(0.01)
-                .range(0.0..=1.0)
-                .prefix(t("양끝 이음 ", "Blend "))
-                .suffix("s"),
+                .range(0.0..=1.0),
+            "s",
         )
         .on_hover_text("고정 구간 양끝의 부드러운 블렌드 시간(초)");
         if ui
@@ -7289,16 +7311,16 @@ impl AnimApp {
                     let mut dur = st.base.duration;
                     let mut fps = st.base.fps;
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut dur)
-                                    .speed(0.05)
-                                    .range(0.1..=120.0)
-                                    .prefix(t("길이 ", "Length "))
-                                    .suffix("s"),
-                            )
-                            .on_hover_text("클립 전체 길이(초)를 직접 조절합니다.")
-                            .changed()
+                        if num_box(
+                            ui,
+                            t("길이", "Length"),
+                            egui::DragValue::new(&mut dur)
+                                .speed(0.05)
+                                .range(0.1..=120.0),
+                            "s",
+                        )
+                        .on_hover_text("클립 전체 길이(초)를 직접 조절합니다.")
+                        .changed()
                         {
                             st.base.duration = dur;
                             // Layers follow both ways, or a longer layer keeps the clip from shrinking.
@@ -7307,16 +7329,17 @@ impl AnimApp {
                                 l.clip.duration = dur.max(last_key);
                             }
                         }
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut fps)
-                                    .speed(1.0)
-                                    .range(1.0..=240.0)
-                                    .fixed_decimals(0)
-                                    .suffix("fps"),
-                            )
-                            .on_hover_text("클립 기준 프레임레이트(FPS)를 조절합니다.")
-                            .changed()
+                        if num_box(
+                            ui,
+                            "",
+                            egui::DragValue::new(&mut fps)
+                                .speed(1.0)
+                                .range(1.0..=240.0)
+                                .fixed_decimals(0),
+                            "fps",
+                        )
+                        .on_hover_text("클립 기준 프레임레이트(FPS)를 조절합니다.")
+                        .changed()
                         {
                             st.base.fps = fps;
                             for l in &mut st.layers {
