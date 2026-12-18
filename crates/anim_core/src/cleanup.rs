@@ -452,6 +452,7 @@ pub fn make_seamless_loop(skeleton: &Skeleton, clip: &mut Clip, blend_time: f64)
     }
 
     fix_rotation_flips(clip);
+    clip.prune_key_kinds(1e-4);
     adjusted_bones
 }
 
@@ -537,6 +538,7 @@ pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool) -> Opti
             clip.set_bone_key_channels(hip_idx, t, Some(v), None, None, 1e-5);
         }
     }
+    clip.prune_key_kinds(1e-4);
 
     Some(hip_idx)
 }
@@ -906,8 +908,19 @@ mod tests {
             Transform::new(Vec3::new(0.1, 0.92, 0.4), Quat::from_rotation_y(0.6), Vec3::ONE),
             1e-4,
         );
+        clip.set_bone_key(
+            0,
+            0.9,
+            Transform::new(Vec3::new(0.05, 0.95, 0.35), Quat::from_rotation_y(0.5), Vec3::ONE),
+            1e-4,
+        );
+        assert!(clip.set_key_kind(0, 0.9, crate::clip::KeyKind::Extreme, 1e-4));
         let n = make_seamless_loop(&skel, &mut clip, 0.2);
         assert_eq!(n, 1);
+        assert!(
+            clip.tracks[0].key_kinds.is_empty(),
+            "the rewritten tail drops the mark of the key it removed"
+        );
         let rep = check_loop_continuity(&skel, &clip);
         assert!(rep.max_pos_diff_m < 1e-4, "pos diff {}", rep.max_pos_diff_m);
         assert!(rep.max_rot_diff_deg < 0.02, "rot diff {}", rep.max_rot_diff_deg);

@@ -376,11 +376,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_keys",
-            "description": "활성 클립(활성 레이어가 있으면 그 레이어)의 본별 키 시간과 키 종류(key, breakdown, extreme)를 돌려줍니다. bones로 본 이름 목록을 주면 그 본만 봅니다. 키 종류는 재생에 영향이 없고, 동작의 주 포즈(key), 사이 포즈(breakdown), 가장 멀리 간 지점(extreme)을 구분해 읽기 쉽게 합니다.",
+            "description": "활성 클립(활성 레이어가 있으면 그 레이어)의 본별 키 시간과 키 종류(key, breakdown, extreme)를 돌려줍니다. bones로 본 이름이나 본 인덱스 목록을 주면 그 본만 봅니다. 이름이 같은 본이 둘 있으면 뒤의 본은 \"이름#인덱스\"로 나오니, 그 본만 보려면 인덱스를 주세요. 키 종류는 재생에 영향이 없고, 동작의 주 포즈(key), 사이 포즈(breakdown), 가장 멀리 간 지점(extreme)을 구분해 읽기 쉽게 합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "bones": { "type": "array", "items": { "type": "string" } }
+                    "bones": { "type": "array", "items": { "type": ["string", "integer"] } }
                 }
             }
         },

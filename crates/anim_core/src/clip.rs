@@ -359,6 +359,10 @@ impl Clip {
             self.tracks.insert(pos, Track::new(bone_index));
             &mut self.tracks[pos]
         };
+        // A key made where none was starts plain, even if an old mark was left at this time.
+        if !track.has_key_at(time, eps.max(1e-4)) {
+            track.key_kinds.retain(|(kt, _)| (*kt - time).abs() > eps.max(1e-4));
+        }
         if let Some(tr) = t {
             track.upsert_translation(time, tr, eps);
         }
@@ -1567,6 +1571,19 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert!((keys[0] - 0.25).abs() < 1e-4);
         assert!((keys[1] - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_new_key_does_not_pick_up_a_stale_mark() {
+        let mut clip = kinds_clip();
+        // A rewrite that dropped the key at 1.0 but left its mark behind.
+        clip.tracks[0].translations.retain(|(t, _)| (*t - 1.0).abs() > 1e-6);
+        assert_eq!(clip.key_kind(0, 1.0, 1e-6), None);
+        clip.set_bone_key(0, 1.0, Transform::IDENTITY, 1e-6);
+        assert_eq!(clip.key_kind(0, 1.0, 1e-6), Some(KeyKind::Key), "a new key starts plain");
+        // Re-keying an existing key keeps its mark.
+        clip.set_bone_key(0, 0.5, Transform::IDENTITY, 1e-6);
+        assert_eq!(clip.key_kind(0, 0.5, 1e-6), Some(KeyKind::Breakdown));
     }
 
     #[test]

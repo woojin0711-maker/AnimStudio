@@ -1055,7 +1055,12 @@ impl AnimSession {
                             json!({ "time": t, "kind": kind.as_str() })
                         })
                         .collect();
-                    bones.insert(bone.name.clone(), Value::Array(keys));
+                    // Two bones can share a name; the second one is listed as "name#index".
+                    let mut name = bone.name.clone();
+                    if bones.contains_key(&name) {
+                        name = format!("{}#{}", bone.name, tr.bone_index);
+                    }
+                    bones.insert(name, Value::Array(keys));
                 }
                 Ok(json!({ "duration": clip.duration, "bones": bones }))
             }
