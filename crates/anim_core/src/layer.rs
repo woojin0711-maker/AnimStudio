@@ -447,6 +447,10 @@ impl LayerStack {
 
         let num_frames = ((dur * fps).round() as usize).max(1) + 1;
         let mut baked = Clip::new_empty(self.base.name.clone(), dur, self.fps());
+        baked.looping = self.base.looping;
+        if self.holds_between_keys() {
+            baked.interpolation = Interpolation::Step;
+        }
         for f in 0..num_frames {
             let t = if f + 1 == num_frames {
                 dur
@@ -739,6 +743,21 @@ mod tests {
         assert!(layer.active_range.is_none());
         assert!(layer.weight_keys.is_empty());
         assert!((layer.weight_at(0.3) - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bake_keeps_the_loop_mark_and_held_keys() {
+        let skel = test_skeleton();
+        let mut base = Clip::new_empty("base", 1.0, 30.0);
+        base.set_bone_key(1, 0.0, Transform::IDENTITY, 1e-4);
+        base.set_bone_key(1, 0.5, Transform::new(Vec3::X, Quat::IDENTITY, Vec3::ONE), 1e-4);
+        base.looping = true;
+        base.interpolation = Interpolation::Step;
+        let mut stack = LayerStack::from_base(base);
+        stack.bake_to_base(&skel);
+        assert!(stack.base.looping, "baking turned the loop mark off");
+        let x = stack.evaluate(&skel, 0.49)[1].translation.x;
+        assert!(x < 1e-4, "a held pose slides between keys after baking: {x}");
     }
 
     #[test]
