@@ -2776,21 +2776,26 @@ impl AnimApp {
                 if stitch_at_time.is_some() && self.current_stack().is_some() {
                     self.record_history("Stitch Anim Preset");
                     let mut cur = self.current_stack().unwrap().clone();
+                    let interpolation = cur.base.interpolation;
                     cur.bake_to_base(&skel);
                     let cf = self.production_ui.crossfade_cfg.crossfade_sec;
                     cut_clip_for_stitch(&mut cur.base, stitch_at_time, cf);
-                    let stitched = stitch_clips_crossfade(
+                    let mut stitched = stitch_clips_crossfade(
                         &skel,
                         &cur.base,
                         &clip,
                         &self.production_ui.crossfade_cfg,
                     );
+                    stitched.interpolation = interpolation;
                     let dur = stitched.duration;
+                    // What came after the drop point is cut away, and its markers with it.
+                    let mut markers = cur.markers;
+                    markers.retain(|m| m.time <= cur.base.duration + KEY_EPS);
                     if let Some(st) = self.current_stack_mut() {
                         *st = LayerStack::from_base(stitched);
+                        st.markers = markers;
                     }
-                    self.work_end = dur;
-                    self.tl_view_end = dur.max(0.2);
+                    self.reset_clip_view();
                     self.sync_working_pose();
                     self.status_msg = format!(
                         "애니메이션 프리셋 이어붙이기 완료: {} (총 {:.2}s)",
@@ -8106,6 +8111,7 @@ impl AnimApp {
             self.tl_top_bones = if self.all_bones_selected { Vec::new() } else { self.render_opts.selected_bones.clone() };
         }
         let mut part_keys: Vec<Vec<f64>> = vec![Vec::new(); TL_PARTS.len()];
+        let mut part_bones: Vec<Vec<usize>> = vec![Vec::new(); TL_PARTS.len()];
         let track_rows = match &self.model {
             Some(m) if show_dopesheet && !self.dopesheet_only_selected => {
                 let (mut rows, rest): (Vec<_>, Vec<_>) =
@@ -8122,6 +8128,7 @@ impl AnimApp {
                     keys.sort_by(|a, b| a.total_cmp(b));
                     keys.dedup_by(|a, b| (*a - *b).abs() <= KEY_EPS);
                     part_keys[pi] = keys;
+                    part_bones[pi] = members.iter().map(|r| r.0).collect();
                     let arrow = if open { "▼" } else { "▶" };
                     rows.push((GROUP_ROW + pi, format!("{arrow} {} ({})", part_name(*part), members.len()), Vec::new(), Vec::new()));
                     if open {
@@ -8247,7 +8254,7 @@ impl AnimApp {
                 if sel_bone_set.contains(bi) {
                     max_selected_vis_y = max_selected_vis_y.max((y0 + row_h).min(body_bottom - 1.0));
                 }
-                // A header row shows every key of its folded bones, only to look at.
+                // A header row shows every key of its bones; a box over it selects them.
                 let is_group = *bi >= GROUP_ROW;
                 let bkeys = if is_group { &part_keys[*bi - GROUP_ROW] } else { bkeys };
                 let is_sel = !is_group && self.is_bone_selected(*bi);
@@ -8313,7 +8320,11 @@ impl AnimApp {
                     if x < track_area_left || x > track_area_right {
                         continue;
                     }
-                    let key_sel = self.has_key_selected(*bi, *t);
+                    let key_sel = if is_group {
+                        part_bones[*bi - GROUP_ROW].iter().any(|&b| self.has_key_selected(b, *t))
+                    } else {
+                        self.has_key_selected(*bi, *t)
+                    };
                     let kind = kind_of(Some(*bi), *t);
                     if key_sel {
                         let r = key_kind_radius(kind, 5.3);
@@ -9426,14 +9437,24 @@ impl AnimApp {
                                 .enumerate()
                             {
                                 let cy = summary_y0 + row_h * (vis_ri as f32 + 1.5);
-                                if cy >= r.min.y && cy <= r.max.y {
-                                    for &kt in bkeys {
-                                        if kt >= t_min - KEY_EPS && kt <= t_max + KEY_EPS {
-                                            picked.push((*bi, kt));
+                                if cy < r.min.y || cy > r.max.y {
+                                    continue;
+                                }
+                                let in_box = |kt: f64| kt >= t_min - KEY_EPS && kt <= t_max + KEY_EPS;
+                                if *bi >= GROUP_ROW {
+                                    let bones = &part_bones[*bi - GROUP_ROW];
+                                    if let Some(st) = self.current_stack() {
+                                        for tr in st.active_clip().tracks.iter().filter(|tr| bones.contains(&tr.bone_index)) {
+                                            picked.extend(tr.key_times().into_iter().filter(|&kt| in_box(kt)).map(|kt| (tr.bone_index, kt)));
                                         }
                                     }
+                                } else {
+                                    picked.extend(bkeys.iter().filter(|&&kt| in_box(kt)).map(|&kt| (*bi, kt)));
                                 }
                             }
+                            // An open part is in the box twice: its header and its bones.
+                            picked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                            picked.dedup();
                         }
 
                         if ctrl_down {
