@@ -87,13 +87,13 @@ impl PresetDrawerState {
             ui.selectable_value(
                 &mut self.tab,
                 PresetKind::Anim,
-                format!("Animations ({})", self.store.anims.len()),
+                format!("{} ({})", crate::lang::t("동작", "Animations"), self.store.anims.len()),
             )
             .on_hover_text("애니메이션 전용 프리셋 목록(메시 제외)");
             ui.selectable_value(
                 &mut self.tab,
                 PresetKind::Mesh,
-                format!("Meshes ({})", self.store.meshes.len()),
+                format!("{} ({})", crate::lang::t("메시", "Meshes"), self.store.meshes.len()),
             )
             .on_hover_text("메시·스켈레톤 전용 프리셋 목록(애니메이션 제외)");
 
