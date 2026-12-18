@@ -659,6 +659,13 @@ impl Body {
         out
     }
 
+    /// Where the body's weight sits, in metres.
+    pub(crate) fn centre_of_mass(&self, world: &[Mat4]) -> Vec3 {
+        let at = self.place(world);
+        let kg: f32 = self.points.iter().map(|p| p.kg).sum();
+        self.points.iter().zip(&at).map(|(p, at)| *at * p.kg).sum::<Vec3>() / kg.max(1e-6)
+    }
+
     /// World positions in metres of every point mass, then of every joint's pivot.
     fn place(&self, world: &[Mat4]) -> Vec<Vec3> {
         let pos = |b: usize| world[b].w_axis.truncate();

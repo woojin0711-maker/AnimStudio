@@ -7,11 +7,13 @@ pub mod compose;
 pub mod curve;
 pub mod history;
 pub mod humanize;
+pub mod intent;
 pub mod ik;
 pub mod io;
 pub mod layer;
 pub mod mesh;
 pub mod motion_ops;
+pub mod overlay;
 pub mod physics;
 pub mod pose_tools;
 pub mod presets;
@@ -23,6 +25,7 @@ pub mod session;
 pub mod skeleton;
 
 pub use anatomy::{bake_body_limits_to_layer, check_body, sample_stack, BodyLimits, BodyReport, JointLimits};
+pub use overlay::{capture_overlay, CaptureOverlay, Target};
 pub use bone_edit::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
 pub use camera::{
     pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, view_yaw, CameraNavMode, OrbitCamera,

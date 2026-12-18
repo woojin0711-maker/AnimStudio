@@ -40,6 +40,8 @@ struct CliArgs {
     bones: bool,
     silhouette: bool,
     snapshot: Option<PathBuf>,
+    /// A `CaptureOverlay` as JSON, written by the MCP server.
+    overlay: Option<PathBuf>,
     width: u32,
     height: u32,
 }
@@ -58,6 +60,7 @@ fn parse_args() -> CliArgs {
         bones: false,
         silhouette: false,
         snapshot: None,
+        overlay: None,
         width: 1280,
         height: 720,
     };
@@ -84,6 +87,7 @@ fn parse_args() -> CliArgs {
             "--bones" => out.bones = true,
             "--silhouette" => out.silhouette = true,
             "--snapshot" => out.snapshot = args.next().map(PathBuf::from),
+            "--overlay" => out.overlay = args.next().map(PathBuf::from),
             "--size" => {
                 if let Some(s) = args.next() {
                     if let Some((w, h)) = s.split_once('x') {
@@ -104,6 +108,12 @@ fn parse_args() -> CliArgs {
 fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String> {
     let times = if cli.times.is_empty() { vec![cli.time] } else { cli.times.clone() };
     let mut prop = None;
+    let overlay: anim_core::CaptureOverlay = match &cli.overlay {
+        Some(p) => serde_json::from_slice(&std::fs::read(p).map_err(|e| format!("오버레이 읽기 실패: {e}"))?)
+            .map_err(|e| format!("오버레이 형식 오류: {e}"))?,
+        None => Default::default(),
+    };
+    let mut extra = RenderOptions::default();
     let (model, poses) = if let Some(proj_path) = &cli.project {
         let proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
         let mut mpath = PathBuf::from(&proj.model_path);
@@ -131,6 +141,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
                     .unwrap_or_else(|| model.skeleton.rest_pose())
             })
             .collect();
+        crate::renderer::apply_capture_overlay(&mut extra, &overlay, &model.skeleton, stack);
         (model, poses)
     } else {
         let model_path = cli
@@ -178,6 +189,12 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         let (a, b) = model.compute_posed_bounds(skin);
         posed_min = posed_min.min(a);
         posed_max = posed_max.max(b);
+    }
+
+    // The enemy's place and a path may reach outside the body: keep them in the picture.
+    for v in &extra.overlay_lines {
+        posed_min = posed_min.min(v.position.into());
+        posed_max = posed_max.max(v.position.into());
     }
 
     let mut camera = OrbitCamera::default();
@@ -228,6 +245,8 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             silhouette: cli.silhouette,
             selected_bone: None,
             prop_world_matrix: prop.as_ref().map(|p| compute_prop_world_matrix(world_mats, p)),
+            ghost_poses: extra.ghost_poses.clone(),
+            overlay_lines: extra.overlay_lines.clone(),
             ..Default::default()
         };
         renderer.render(

@@ -35,6 +35,16 @@ pub struct LineVertex {
     pub color: [f32; 4],
 }
 
+/// Adds what a capture asked for to `opts`: the overlay's lines, and the skeleton at each of
+/// its ghost times.
+pub fn apply_capture_overlay(opts: &mut RenderOptions, overlay: &anim_core::CaptureOverlay, skel: &anim_core::Skeleton, stack: Option<&anim_core::LayerStack>) {
+    opts.overlay_lines.extend(overlay.lines.iter().map(|l| LineVertex { position: [l[0], l[1], l[2]], color: [l[3], l[4], l[5], l[6]] }));
+    for &t in stack.iter().flat_map(|_| &overlay.ghost_times) {
+        let pose = stack.unwrap().evaluate(skel, t);
+        opts.ghost_poses.push((skel.compute_world_matrices(&pose), [0.95, 0.95, 0.95, 0.45]));
+    }
+}
+
 pub struct RenderOptions {
     pub show_mesh: bool,
     pub show_bones: bool,
@@ -47,6 +57,8 @@ pub struct RenderOptions {
     pub ghost_meshes: Vec<(Vec<Mat4>, [f32; 4])>,
     pub ghost_bone_filter: Option<Vec<usize>>,
     pub motion_trail: Vec<Vec<Vec3>>,
+    /// Lines a capture asked for: paths, the weapon at other moments, the enemy's place.
+    pub overlay_lines: Vec<LineVertex>,
     pub prop_world_matrix: Option<Mat4>,
     /// Weight painting: colour the mesh by this bone's skin weight instead of its material.
     pub weight_bone: Option<usize>,
@@ -66,6 +78,7 @@ impl Default for RenderOptions {
             ghost_meshes: Vec::new(),
             ghost_bone_filter: None,
             motion_trail: Vec::new(),
+            overlay_lines: Vec::new(),
             prop_world_matrix: None,
             weight_bone: None,
         }
@@ -729,6 +742,7 @@ impl ViewportRenderer {
                     opts.ghost_bone_filter.as_deref(),
                 ));
             }
+            verts.extend_from_slice(&opts.overlay_lines);
             for trail in &opts.motion_trail {
                 if trail.len() >= 2 {
                     let trail_col = [1.0, 0.78, 0.18, 0.95];

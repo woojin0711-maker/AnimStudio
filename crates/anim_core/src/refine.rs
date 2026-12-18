@@ -31,6 +31,25 @@ pub struct Hit {
     pub height: Option<[f32; 2]>,
 }
 
+/// The hit a plan states itself with `target` and `strike`, for a search that was given no other.
+pub fn hit_from_plan(plan: &Value) -> Result<Option<Hit>, String> {
+    let strike = &plan["strike"];
+    let (Some(t), Some(at)) = (crate::overlay::Target::read(&plan["target"])?, strike.as_f64().or_else(|| strike["time"].as_f64())) else {
+        return Ok(None);
+    };
+    let window = strike["window"].as_f64().unwrap_or(0.1);
+    Ok(Some(Hit {
+        from: at - window,
+        until: at + window,
+        angles: vec![t.angle],
+        distances: vec![t.distance],
+        part: 0.35,
+        radius: (t.radius - TARGET.0 + 0.1).max(0.02),
+        thrust: plan["aim"] == "front",
+        height: Some(t.height),
+    }))
+}
+
 #[derive(Default)]
 pub struct Goals {
     pub hits: Vec<Hit>,

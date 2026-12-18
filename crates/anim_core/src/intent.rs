@@ -1,0 +1,634 @@
+//! Reading a motion back in the terms it was meant in: a pose as the numbers a plan is written
+//! in, and a clip as the story of an attack (who looks, winds up, strikes and recovers, and
+//! when), set against what the attack is for.
+
+use glam::{Mat3, Mat4, Quat, Vec3};
+use serde_json::{json, Map, Value};
+
+use crate::anatomy::{metres_per_unit, Body, BodyLimits};
+use crate::compose::Weapon;
+use crate::motion_ops::bone_for_role;
+use crate::overlay::Target;
+use crate::pose_tools::character_forward;
+use crate::skeleton::{Skeleton, Transform};
+
+fn pos(m: &Mat4) -> Vec3 {
+    m.w_axis.truncate()
+}
+
+fn rot(m: &Mat4) -> Quat {
+    m.to_scale_rotation_translation().1
+}
+
+fn flat(v: Vec3) -> Vec3 {
+    Vec3::new(v.x, 0.0, v.z)
+}
+
+/// Degrees to the right of +Z, the way a plan counts turns.
+pub(crate) fn azimuth(v: Vec3) -> f32 {
+    (-v.x).atan2(v.z).to_degrees()
+}
+
+pub(crate) fn wrap(a: f32) -> f32 {
+    (a + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// The `[turn, lean, tilt]` that `compose::body_delta` made `delta` from, for a part that faced `facing0`.
+fn turn_lean_tilt(delta: Quat, facing0: f32) -> [f32; 3] {
+    let a = facing0.to_radians();
+    let ahead = delta * Vec3::new(-a.sin(), 0.0, a.cos());
+    let turned = azimuth(ahead).to_radians();
+    let left = Vec3::Y.cross(Vec3::new(-turned.sin(), 0.0, turned.cos()));
+    let lean = (-ahead.y).clamp(-1.0, 1.0).asin();
+    let tilt = (-(delta * Vec3::Y).dot(left)).clamp(-1.0, 1.0).asin();
+    [wrap(turned.to_degrees() - facing0), lean.to_degrees(), tilt.to_degrees()]
+}
+
+/// A pose in the numbers of a plan's keys.
+#[derive(Debug, Clone, Default)]
+pub struct Reading {
+    pub pelvis: [f32; 3],
+    pub weight: f32,
+    pub hips: [f32; 3],
+    pub chest: [f32; 3],
+    pub look: [f32; 2],
+    pub hand: [f32; 3],
+    pub offhand: [f32; 3],
+    pub weapon: [f32; 2],
+    /// Hand and weapon as a plan with `aim: "front"` counts them.
+    pub hand_from_front: [f32; 3],
+    pub weapon_from_front: [f32; 2],
+    /// `[right, forward]` from where each foot started, its turn, and how far it is off the floor.
+    pub foot_to: [[f32; 2]; 2],
+    pub foot_turn: [f32; 2],
+    pub foot_height: [f32; 2],
+}
+
+impl Reading {
+    /// Name, whether it is in degrees, values.
+    fn fields(&self) -> Vec<(&'static str, bool, Vec<f32>)> {
+        vec![
+            ("pelvis", false, self.pelvis.to_vec()),
+            ("weight", false, vec![self.weight]),
+            ("hips", true, self.hips.to_vec()),
+            ("chest", true, self.chest.to_vec()),
+            ("look", true, self.look.to_vec()),
+            ("hand", false, self.hand.to_vec()),
+            ("offhand", false, self.offhand.to_vec()),
+            ("weapon", true, self.weapon.to_vec()),
+            ("hand_from_front", false, self.hand_from_front.to_vec()),
+            ("weapon_from_front", true, self.weapon_from_front.to_vec()),
+            ("left_foot_to", false, self.foot_to[0].to_vec()),
+            ("left_foot_turn", true, vec![self.foot_turn[0]]),
+            ("left_foot_height", false, vec![self.foot_height[0]]),
+            ("right_foot_to", false, self.foot_to[1].to_vec()),
+            ("right_foot_turn", true, vec![self.foot_turn[1]]),
+            ("right_foot_height", false, vec![self.foot_height[1]]),
+        ]
+    }
+
+    /// Counts every turn on from `before`, so that a chest that went round to 190 does not read -170.
+    pub fn follow(&mut self, before: &Reading) {
+        let on = |now: &mut f32, was: f32| *now += 360.0 * ((was - *now) / 360.0).round();
+        on(&mut self.hips[0], before.hips[0]);
+        on(&mut self.chest[0], before.chest[0]);
+        on(&mut self.look[0], before.look[0]);
+        on(&mut self.weapon[0], before.weapon[0]);
+        on(&mut self.weapon_from_front[0], before.weapon_from_front[0]);
+        for s in 0..2 {
+            on(&mut self.foot_turn[s], before.foot_turn[s]);
+        }
+    }
+
+    fn values(&self, minus: Option<&Reading>) -> Value {
+        let other = minus.map(Reading::fields);
+        let mut out = Map::new();
+        for (i, (name, degrees, v)) in self.fields().into_iter().enumerate() {
+            let unit = if degrees { 10.0 } else { 100.0 };
+            let v: Vec<f64> = v
+                .iter()
+                .enumerate()
+                .map(|(c, x)| ((x - other.as_ref().map_or(0.0, |o| o[i].2[c])) as f64 * unit).round() / unit)
+                .collect();
+            out.insert(name.to_string(), if v.len() == 1 { json!(v[0]) } else { json!(v) });
+        }
+        Value::Object(out)
+    }
+
+    pub fn to_json(&self) -> Value {
+        self.values(None)
+    }
+
+    /// This reading less `other`, value by value: what to add to the plan's keys to get from one to the other.
+    pub fn less(&self, other: &Reading) -> Value {
+        self.values(Some(other))
+    }
+}
+
+/// Reads poses in a plan's numbers, against the pose the motion starts from.
+pub struct PoseReader<'a> {
+    skel: &'a Skeleton,
+    w0: Vec<Mat4>,
+    pelvis: usize,
+    chest: usize,
+    head: usize,
+    uppers: [usize; 2],
+    hands: [usize; 2],
+    feet: [usize; 2],
+    balls: [usize; 2],
+    right: Vec3,
+    forward: Vec3,
+    front: f32,
+    hips0: f32,
+    chest0: f32,
+    axes0: Mat3,
+    front_axes: Mat3,
+    shift0: Vec3,
+    floor0: f32,
+    blade: Option<(usize, Vec3)>,
+}
+
+impl<'a> PoseReader<'a> {
+    /// `use_butt` as the plan's `weapon_end: "butt"`.
+    pub fn bind(skel: &'a Skeleton, start: &[Transform], weapon: Option<Weapon>, use_butt: bool) -> Result<Self, String> {
+        let need = |role: &str| bone_for_role(skel, role).ok_or_else(|| format!("사람형 본을 찾을 수 없습니다: {role}"));
+        let (pelvis, neck, head) = (need("Hips")?, need("Neck")?, need("Head")?);
+        let chest = skel.bones[neck].parent.ok_or("목에 부모 본이 없습니다.")?;
+        let side = |s: &str| -> Result<[usize; 5], String> {
+            let foot = need(&format!("Foot_{s}"))?;
+            Ok([need(&format!("UpperLeg_{s}"))?, need(&format!("UpperArm_{s}"))?, need(&format!("Hand_{s}"))?, foot, bone_for_role(skel, &format!("Toe_{s}")).unwrap_or(foot)])
+        };
+        let (l, r) = (side("L")?, side("R")?);
+        let w0 = skel.compute_world_matrices(start);
+        let p0 = |b: usize| pos(&w0[b]);
+        let forward = character_forward(skel, &skel.rest_pose());
+        let facing_of = |right_side: Vec3| azimuth(Vec3::Y.cross(right_side));
+        let axes = |yaw: f32| {
+            let a = yaw.to_radians();
+            let f = Vec3::new(-a.sin(), 0.0, a.cos());
+            Mat3::from_cols(f.cross(Vec3::Y), Vec3::Y, f)
+        };
+        let (front, chest0) = (azimuth(forward), facing_of(p0(r[1]) - p0(l[1])));
+        let (fl, fr) = (flat(p0(l[3])), flat(p0(r[3])));
+        let d = fr - fl;
+        let w_start = ((flat(p0(pelvis)) - fl).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        Ok(Self {
+            skel,
+            pelvis,
+            chest,
+            head,
+            uppers: [l[1], r[1]],
+            hands: [l[2], r[2]],
+            feet: [l[3], r[3]],
+            balls: [l[4], r[4]],
+            right: forward.cross(Vec3::Y),
+            forward,
+            front,
+            hips0: facing_of(p0(r[0]) - p0(l[0])),
+            chest0,
+            axes0: axes(chest0),
+            front_axes: axes(front),
+            shift0: flat(p0(pelvis)) - fl.lerp(fr, w_start),
+            floor0: p0(l[4]).y.min(p0(r[4]).y),
+            blade: weapon.map(|w| (w.bone, if use_butt { w.butt - w.tip } else { w.tip - w.butt }.normalize_or(Vec3::Y))),
+            w0,
+        })
+    }
+
+    pub fn read(&self, pose: &[Transform]) -> Reading {
+        let w = self.skel.compute_world_matrices(pose);
+        let (p, p0) = (|b: usize| pos(&w[b]), |b: usize| pos(&self.w0[b]));
+        let delta = |b: usize| rot(&w[b]) * rot(&self.w0[b]).inverse();
+        let ground = |v: Vec3| [v.dot(self.right), v.dot(self.forward)];
+        let hips = turn_lean_tilt(delta(self.pelvis), self.hips0);
+        let body = delta(self.chest);
+        let chest = turn_lean_tilt(body, self.chest0);
+        let head = turn_lean_tilt(delta(self.head), self.chest0);
+
+        // The pelvis stands over the feet as the weight says; what is left over is the plan's offset.
+        let (g0, g1) = (flat(p(self.feet[0])), flat(p(self.feet[1])));
+        let over = flat(p(self.pelvis)) - Quat::from_rotation_y(-hips[0].to_radians()) * self.shift0;
+        let d = g1 - g0;
+        let weight = ((over - g0).dot(d) / d.length_squared().max(1e-6)).clamp(-0.2, 1.2);
+        let off = ground(over - g0.lerp(g1, weight));
+
+        let reach = |s: usize| (self.axes0.transpose() * (body.inverse() * (p(self.hands[s]) - p(self.uppers[s])))).to_array();
+        let between0 = (p0(self.uppers[0]) + p0(self.uppers[1])) * 0.5;
+        let hand_from_front = self.front_axes.transpose() * (p(self.hands[1]) - p(self.uppers[1]) + body * (p0(self.uppers[1]) - between0));
+        let (weapon, weapon_from_front) = self.blade.map_or(([0.0; 2], [0.0; 2]), |(bone, along)| {
+            let d = rot(&w[bone]) * along;
+            let (az, el) = (azimuth(d), d.y.clamp(-1.0, 1.0).asin().to_degrees());
+            ([wrap(az - self.chest0 - chest[0]), el], [wrap(az - self.front), el])
+        });
+        let foot = |s: usize| -> ([f32; 2], f32, f32) {
+            let moved = p(self.balls[s]) - p0(self.balls[s]);
+            let faces = flat(delta(self.feet[s]) * self.forward).normalize_or(self.forward);
+            (ground(moved), wrap(azimuth(faces) - self.front), p(self.balls[s]).y - self.floor0)
+        };
+        let (left, right) = (foot(0), foot(1));
+        Reading {
+            pelvis: [off[0], p(self.pelvis).y - p0(self.pelvis).y, off[1]],
+            weight,
+            hips,
+            chest,
+            // The head carries a quarter of the chest's lean before it nods itself.
+            look: [head[0], 0.25 * chest[1] - head[1]],
+            hand: reach(1),
+            offhand: reach(0),
+            weapon,
+            hand_from_front: hand_from_front.to_array(),
+            weapon_from_front,
+            foot_to: [left.0, right.0],
+            foot_turn: [left.1, right.1],
+            foot_height: [left.2, right.2],
+        }
+    }
+}
+
+// ---- the story of an attack ----------------------------------------------------------------
+
+fn smooth(x: &[f32]) -> Vec<f32> {
+    let at = |i: isize| x[i.clamp(0, x.len() as isize - 1) as usize];
+    (0..x.len() as isize).map(|i| (at(i - 1) + 2.0 * at(i) + at(i + 1)) * 0.25).collect()
+}
+
+/// Speed along a path, per second.
+fn speed(p: &[Vec3], dt: f32) -> Vec<f32> {
+    let n = p.len();
+    smooth(&(0..n).map(|i| p[(i + 1).min(n - 1)].distance(p[i.saturating_sub(1)]) / (dt * ((i + 1).min(n - 1) - i.saturating_sub(1)) as f32)).collect::<Vec<_>>())
+}
+
+/// Turning speed of a direction, degrees per second.
+fn turning(d: &[Vec3], dt: f32) -> Vec<f32> {
+    let n = d.len();
+    smooth(&(0..n).map(|i| d[(i + 1).min(n - 1)].angle_between(d[i.saturating_sub(1)]).to_degrees() / (dt * ((i + 1).min(n - 1) - i.saturating_sub(1)) as f32)).collect::<Vec<_>>())
+}
+
+/// Longest unbroken stretch of frames in `from..=until` where `on` holds: its first frame and length.
+fn longest_run(from: usize, until: usize, on: impl Fn(usize) -> bool) -> (usize, usize) {
+    let (mut best, mut start) = ((from, 0), None);
+    for i in from..=until + 1 {
+        match (i <= until && on(i), start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                if i - s > best.1 {
+                    best = (s, i - s);
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+fn argmax(x: &[f32], from: usize, until: usize) -> usize {
+    (from..=until.min(x.len() - 1)).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap_or(from)
+}
+
+/// Reads sampled poses as an attack and holds it against what it is for. `target` is where the
+/// enemy stands; without one the place the weapon is fastest stands in for it.
+#[allow(clippy::too_many_lines)]
+pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: Option<Weapon>, use_butt: bool, target: Option<Target>) -> Result<Value, String> {
+    let n = poses.len();
+    if n < 12 {
+        return Err("의도를 읽기에는 동작이 너무 짧습니다(12프레임 이상 필요).".to_string());
+    }
+    let dt = ((times[n - 1] - times[0]) / (n - 1) as f64) as f32;
+    let t = |i: usize| times[i.min(n - 1)];
+    let need = |role: &str| bone_for_role(skel, role).ok_or_else(|| format!("사람형 본을 찾을 수 없습니다: {role}"));
+    let (pelvis, neck, head) = (need("Hips")?, need("Neck")?, need("Head")?);
+    let chest = skel.bones[neck].parent.ok_or("목에 부모 본이 없습니다.")?;
+    let ball = |s: &str| Ok::<_, String>(bone_for_role(skel, &format!("Toe_{s}")).unwrap_or(need(&format!("Foot_{s}"))?));
+    let balls = [ball("L")?, ball("R")?];
+    let hand_r = need("Hand_R")?;
+    // The arm that strikes: the one the weapon is in, else the right.
+    let side = match weapon {
+        Some(w) if w.bone == need("Hand_L")? => "L",
+        _ => "R",
+    };
+    let (upper, lower, hand) = (need(&format!("UpperArm_{side}"))?, need(&format!("LowerArm_{side}"))?, need(&format!("Hand_{side}"))?);
+    let unit = metres_per_unit(skel);
+    let worlds: Vec<Vec<Mat4>> = poses.iter().map(|p| skel.compute_world_matrices(p)).collect();
+    let rest = skel.compute_world_matrices(&skel.rest_pose());
+    let forward = character_forward(skel, &skel.rest_pose());
+    let facing = |b: usize| -> Vec<Vec3> { worlds.iter().map(|w| flat(rot(&w[b]) * rot(&rest[b]).inverse() * forward).normalize_or(forward)).collect() };
+    let path = |b: usize| -> Vec<Vec3> { worlds.iter().map(|w| pos(&w[b]) * unit).collect() };
+    let (head_f, chest_f, hips_f) = (facing(head), facing(chest), facing(pelvis));
+    let (head_p, pelvis_p, hand_p, foot_p) = (path(head), path(pelvis), path(hand), balls.map(path));
+    let ends = |w: &[Mat4]| match weapon {
+        Some(p) => {
+            let (e, o) = if use_butt { (p.butt, p.tip) } else { (p.tip, p.butt) };
+            (w[p.bone].transform_point3(e) * unit, w[p.bone].transform_point3(o) * unit)
+        }
+        None => (pos(&w[hand_r]) * unit, pos(&w[hand_r]) * unit),
+    };
+    let end_p: Vec<Vec3> = worlds.iter().map(|w| ends(w).0).collect();
+    let body = Body::bind(skel, weapon, &BodyLimits::default())?;
+    let com: Vec<Vec3> = worlds.iter().map(|w| body.centre_of_mass(w)).collect();
+    let leg = (pos(&rest[need("UpperLeg_L")?]).y - pos(&rest[balls[0]]).y).abs() * unit;
+    let arm = (pos(&rest[upper]).distance(pos(&rest[lower])) + pos(&rest[lower]).distance(pos(&rest[hand]))) * unit;
+
+    let (v_end, v_hand, v_pelvis, v_com) = (speed(&end_p, dt), speed(&hand_p, dt), speed(&pelvis_p, dt), speed(&com, dt));
+    let v_foot = [speed(&foot_p[0], dt), speed(&foot_p[1], dt)];
+    let (r_head, r_chest, r_hips) = (turning(&head_f, dt), turning(&chest_f, dt), turning(&hips_f, dt));
+    let peak_at = argmax(&v_end, 0, n - 1);
+    let peak = v_end[peak_at];
+    if peak < 1.5 {
+        return Err(format!("타격으로 읽을 만큼 빠른 움직임이 없습니다(무기 끝 최고 {peak:.1}m/s)."));
+    }
+
+    // ---- where the enemy is, and when it is hit
+    let foot = target.map(|tg| tg.foot(skel, pos(&worlds[0][pelvis])) * unit);
+    let gap = |i: usize| match (target, foot) {
+        (Some(tg), Some(f)) => {
+            let (e, o) = ends(&worlds[i]);
+            tg.gap(f, e, o, 0.35)
+        }
+        _ => 0.0,
+    };
+    // The pass at speed, not the wind-up brushing by. A weapon that never comes near has no such
+    // moment, and is read by where it is fastest instead.
+    let nearest = (0..n).filter(|&i| v_end[i] >= 0.5 * peak).min_by(|&a, &b| gap(a).total_cmp(&gap(b))).unwrap_or(peak_at);
+    let hit = if target.is_some() && gap(nearest) <= 0.3 { nearest } else { peak_at };
+    let aim_at = match (target, foot) {
+        (Some(tg), Some(f)) => f + Vec3::Y * (0.5 * (tg.height[0] + tg.height[1])),
+        // No enemy given: one is taken to stand where the weapon lands, and no nearer than a
+        // step and a half, so that a bare hand close to the body still gives a direction.
+        _ => {
+            let out = flat(end_p[hit] - pelvis_p[hit]);
+            Vec3::new(pelvis_p[hit].x, end_p[hit].y, pelvis_p[hit].z) + out.normalize_or(forward) * out.length().max(1.5 * leg)
+        }
+    };
+    // The strike runs from the last dip in the weapon's speed before the hit to the first after it.
+    let dip = |at: usize, next: usize| v_end[next] > v_end[at] && v_end[at] < 0.6 * peak;
+    let (mut s0, mut s1) = (hit.min(peak_at), hit.max(peak_at));
+    while s0 > 0 && v_end[s0 - 1] > 0.25 * peak && !dip(s0, s0 - 1) {
+        s0 -= 1;
+    }
+    while s1 + 1 < n && v_end[s1 + 1] > 0.25 * peak && !dip(s1, s1 + 1) {
+        s1 += 1;
+    }
+
+    // ---- who moves when
+    let moving = |i: usize| -> [bool; 4] {
+        [
+            r_head[i] > 20.0,
+            v_hand[i] > 0.35,
+            r_chest[i] > 15.0,
+            v_pelvis[i] > 0.12 || r_hips[i] > 15.0 || v_foot[0][i] > 0.4 || v_foot[1][i] > 0.4,
+        ]
+    };
+    let begins = (0..s0).find(|&i| (i..(i + 3).min(n)).all(|j| moving(j).iter().any(|m| *m))).unwrap_or(0);
+    // Deepest in the wind-up: the weapon as far as it gets from where it will land.
+    let deepest = (begins..=s0).max_by(|&a, &b| end_p[a].distance(end_p[hit]).total_cmp(&end_p[b].distance(end_p[hit]))).unwrap_or(s0);
+    let quiet = |i: usize| v_end[i] < 0.08 * peak && v_pelvis[i] < 0.15 && r_chest[i] < 20.0;
+    let settled = (s1..n).find(|&i| (i..n).all(quiet)).unwrap_or(n - 1);
+
+    let mut checks: Vec<Value> = Vec::new();
+    let mut add = |about: &str, verdict: &str, found: String, fix: &str| {
+        checks.push(json!({ "about": about, "verdict": verdict, "found": found, "fix": if verdict == "좋음" { "" } else { fix } }));
+    };
+    let r2 = |x: f32| (x as f64 * 100.0).round() / 100.0;
+
+    // ---- eyes: the head finds the enemy before the weapon goes
+    let off_target: Vec<f32> = (0..n).map(|i| head_f[i].angle_between(flat(aim_at - head_p[i]).normalize_or(head_f[i])).to_degrees()).collect();
+    const SEEN: f32 = 40.0;
+    let head_turns = (0..n).find(|&i| off_target[i] < off_target[0] - 8.0);
+    let sees = (0..n).find(|&i| off_target[i] <= SEEN);
+    // Two things make an attack read as aimed: the head goes to the enemy before the weapon
+    // does, and it is there when the weapon lands. It is the look of it that counts, so a head
+    // well on its way when the swing starts is enough for the first.
+    let glance = (0..=s0).min_by(|&a, &b| off_target[a].total_cmp(&off_target[b])).unwrap_or(0);
+    let turned = off_target[0] - off_target[glance];
+    let looks_first = off_target[0] <= SEEN || sees.is_some_and(|i| i <= s0) || (turned >= 20.0 && t(glance) <= t(s0) - 0.1);
+    let on_at_hit = off_target[hit] <= 50.0;
+    let mut found = if off_target[0] <= SEEN {
+        "처음부터 적을 보고 있습니다.".to_string()
+    } else if turned >= 8.0 {
+        format!("휘두르기 시작({:.2}초) 전에 고개가 적 쪽으로 {turned:.0}도 돌아갑니다({:.2}초에 가장 많이, 적에게서 {:.0}도).", t(s0), t(glance), off_target[glance])
+    } else {
+        format!("휘두르기 시작할 때({:.2}초)까지 고개가 적 쪽으로 돌지 않습니다.", t(s0))
+    };
+    found += &format!(" 맞는 순간({:.2}초) 고개는 적에게서 {:.0}도입니다.", t(hit), off_target[hit]);
+    match sees {
+        Some(i) if i > hit => found += &format!(" 적은 맞힌 뒤인 {:.2}초에야 시야에 들어옵니다.", t(i)),
+        None => found += " 끝까지 적을 보지 않습니다.",
+        _ => {}
+    }
+    match (looks_first, on_at_hit) {
+        // Where the weapon is fastest is only a guess at where the enemy stands.
+        _ if target.is_none() => add("시선", "참고", found, "적의 자리를 모르면 시선은 판정할 수 없습니다. target을 주고 다시 부르세요."),
+        (true, true) => add("시선", "좋음", found, ""),
+        (true, false) => add(
+            "시선",
+            "약함",
+            found,
+            "무기가 고개보다 먼저 도착합니다. 보고 맞혀야 하니 look에 [타격 0.1초 전, \"target\"] 키를 넣어 고개를 무기보다 먼저 보내세요. 목은 가슴에서 75도쯤까지만 도니, 그 시각에 chest가 적 방향에서 75도 안쪽까지 와 있어야 합니다.",
+        ),
+        (false, true) => add(
+            "시선",
+            "약함",
+            found,
+            "치기 전에 고개가 먼저 적 쪽으로 가야 왜 치는지 보입니다. look에 [준비 초반 시각, \"target\"] 키를 넣으세요. 다 돌아볼 필요는 없고, 그쪽을 알아챈 느낌이면 됩니다.",
+        ),
+        (false, false) => add(
+            "시선",
+            "없음",
+            found,
+            "왜 치는지가 안 보입니다. look에 [준비 초반 시각, \"target\"]과 [타격 0.1초 전, \"target\"] 키를 넣으세요. 목은 가슴에서 75도쯤까지만 도니, 뒤쪽 적이면 chest와 hips도 그쪽으로 돌아야 보입니다.",
+        ),
+    }
+
+    // ---- together: the look, the wind-up and the body overlap; no part acts alone
+    let still_but_head = |i: usize| {
+        let m = moving(i);
+        r_head[i] > 30.0 && !m[1] && !m[2] && !m[3]
+    };
+    let alone = longest_run(0, s0, still_but_head);
+    let prep = begins..=s0;
+    let together = prep.clone().filter(|&i| moving(i).iter().filter(|m| **m).count() >= 3).count() as f32 / prep.clone().count().max(1) as f32;
+    let first = |k: usize| (0..=s0).find(|&i| (i..(i + 3).min(n)).all(|j| moving(j)[k])).map(t);
+    let order = [("고개", first(0)), ("무기 팔", first(1)), ("가슴", first(2)), ("골반·다리", first(3))];
+    let said: Vec<String> = order.iter().map(|(name, at)| at.map_or(format!("{name} 안 움직임"), |at| format!("{name} {at:.2}초"))).collect();
+    let never: Vec<&str> = order.iter().filter(|(_, at)| at.is_none()).map(|(name, _)| *name).collect();
+    let found = format!("준비 동안 움직이기 시작하는 때: {}. 그 구간의 {:.0}%에서 세 부위 이상이 함께 움직입니다.", said.join(", "), 100.0 * together);
+    if alone.1 as f32 * dt > 0.17 {
+        add(
+            "함께 움직임",
+            "약함",
+            format!("{:.2}초부터 {:.2}초 동안 고개만 돌고 몸은 멈춰 있습니다. {found}", t(alone.0), alone.1 as f32 * dt),
+            "목만 돌려 보고 나서 몸이 따로 움직이면 인형 같습니다. 고개가 돌기 시작하고 2~4프레임 안에 hand(준비 자세)와 chest·hips·weight 키도 움직이기 시작하게 겹치세요.",
+        );
+    } else if !never.is_empty() || together < 0.35 {
+        add(
+            "함께 움직임",
+            "약함",
+            found,
+            "준비 동안 몸의 일부만 움직입니다. 팔이 뒤로 가면 가슴이 같이 돌고, 가슴이 돌면 골반과 무게(weight)도 따라가야 합니다. 빠진 부위에 준비 구간 키를 넣으세요.",
+        );
+    } else {
+        add("함께 움직임", "좋음", found, "");
+    }
+
+    // ---- tempo: a slow wind-up, a fast strike
+    let (wind, swing) = ((t(s0) - t(begins)) as f32, (t(hit) - t(s0)).max(f64::from(dt)) as f32);
+    let wind_peak = v_end[begins..=s0.max(begins)].iter().copied().fold(0.0, f32::max).min(peak);
+    let away = end_p[deepest].distance(end_p[hit]) - end_p[0].distance(end_p[hit]);
+    let stretch = |i: usize| hand_p[i].distance(pos(&worlds[i][upper]) * unit) / arm.max(1e-3);
+    // The hand against the body: a thrust winds up by leaving the hand behind while the body goes on.
+    let chest_p = path(chest);
+    let held = |i: usize| hand_p[i] - chest_p[i];
+    let along = (held(hit) - held(s0)).normalize_or(forward);
+    let back = (begins..=s0).map(|i| (held(begins) - held(i)).dot(along)).fold(0.0, f32::max);
+    // A stance that already holds the weapon back is its own wind-up.
+    let cocked = held(hit).distance(held(s0));
+    let found = format!(
+        "준비 {wind:.2}초(무기 끝 최고 {wind_peak:.1}m/s) 뒤 타격 {swing:.2}초(최고 {peak:.1}m/s). 준비 때 무기 끝은 맞힐 곳에서 {away:.2}m 더 멀어지고, 손은 몸에 대해 칠 방향의 반대로 {back:.2}m 물러났다가 {cocked:.2}m를 나갑니다."
+    );
+    if wind < 0.2 || wind < 1.5 * swing {
+        add("준비와 타격의 박자", "약함", found, "준비가 짧아 갑자기 칩니다. 준비 구간을 타격의 2~4배 길이로 늘리세요(키 시간을 앞으로 당기거나 duration을 늘림).");
+    } else if peak < 2.0 * wind_peak {
+        add("준비와 타격의 박자", "약함", found, "준비와 타격의 빠르기가 비슷해 밋밋합니다. 준비는 천천히 감고(키 간격을 넓게), 타격은 chest·hand·weapon 키를 0.1~0.2초 안에 몰아 빠르게 하세요.");
+    } else if away < 0.15 * arm && back < 0.12 * arm && cocked < 0.6 * arm {
+        add("준비와 타격의 박자", "약함", found, "감는 준비가 거의 없습니다. 휘두르기는 칠 방향의 반대로 hand와 chest를 먼저 보냈다가 치고, 찌르기는 몸이 나아가는 동안 hand를 어깨 쪽으로 접어 두었다가 내미세요.");
+    } else {
+        add("준비와 타격의 박자", "좋음", found, "");
+    }
+
+    // ---- weight: the body goes into the hit
+    let toward = flat(aim_at - com[s0]).normalize_or(forward);
+    let (loaded, carried) = ((com[s0] - com[begins]).dot(toward), (com[hit] - com[s0]).dot(toward));
+    let com_speed = (com[(hit + 1).min(n - 1)] - com[hit.saturating_sub(1)]).dot(toward) / (2.0 * dt);
+    let near = usize::from(flat(foot_p[1][hit] - aim_at).length() < flat(foot_p[0][hit] - aim_at).length());
+    let (a, b) = (flat(foot_p[1 - near][hit]), flat(foot_p[near][hit]));
+    let on_near = ((flat(com[hit]) - a).dot(b - a) / (b - a).length_squared().max(1e-6)).clamp(0.0, 1.0);
+    let drop = pelvis_p[0].y - pelvis_p[s0..=hit].iter().map(|p| p.y).fold(f32::MAX, f32::min);
+    let found = format!(
+        "준비 동안 무게중심이 적 쪽으로 {loaded:+.2}m, 타격 동안 {carried:+.2}m 갑니다(맞는 순간 {com_speed:+.1}m/s). 맞는 순간 무게의 {:.0}%가 적 쪽 발에 있고 골반은 {:.0}cm 낮습니다.",
+        100.0 * on_near,
+        100.0 * drop
+    );
+    let step = 0.08 * leg;
+    if carried >= step || (on_near >= 0.6 && carried >= 0.4 * step) {
+        add("무게 싣기", "좋음", found, "");
+    } else if carried <= -0.4 * step {
+        add("무게 싣기", "없음", found, "치면서 몸이 적에게서 물러납니다. 타격 시각에 weight를 적 쪽 발로 옮기고 pelvis를 적 쪽으로 보내세요. 준비 때는 반대쪽 발에 실어 두면 넘어가는 폭이 커집니다.");
+    } else {
+        add("무게 싣기", "약함", found, "팔과 상체로만 칩니다. 준비 때 weight를 적 반대쪽 발에 두었다가 타격 직전에 적 쪽 발로 넘기고, pelvis를 적 쪽으로 5~15cm 보내면서 조금 낮추세요. 디디는 발(steps)이 타격 직전에 닿으면 더 실립니다.");
+    }
+
+    // ---- order: hips, chest, hand, weapon
+    let from = s0.saturating_sub((0.3 / dt) as usize);
+    let drive: Vec<f32> = (0..n).map(|i| v_pelvis[i] + r_hips[i].to_radians() * 0.3).collect();
+    let peaks = [("골반", argmax(&drive, from, s1)), ("가슴", argmax(&r_chest, from, s1)), ("손", argmax(&v_hand, from, s1)), ("무기 끝", peak_at)];
+    let said: Vec<String> = peaks.iter().map(|(name, i)| format!("{name} {:.2}초", t(*i))).collect();
+    add(
+        "힘의 순서",
+        "참고",
+        format!("가장 빠른 순간: {}.", said.join(", ")),
+        "골반 → 가슴 → 손 → 무기 끝 순서로 조금씩 늦게 빨라지면 채찍처럼 보입니다. 이 순서의 판정은 전문 동작과 견주는 score_motion의 flow 묶음을 따르세요.",
+    );
+
+    // ---- reach: the arm opens into the hit, and the weapon gets there
+    let stretch = stretch(hit);
+    let end_height = end_p[hit].y;
+    let mut found = format!("맞는 순간 팔이 {:.0}% 펴져 있고, 무기 끝은 높이 {end_height:.2}m를 {:.1}m/s로 지납니다.", 100.0 * stretch, v_end[hit]);
+    let miss = gap(nearest);
+    if target.is_some() {
+        found += &if miss <= 0.01 { " 적에게 닿습니다.".to_string() } else { format!(" 적까지 {:.0}cm 모자랍니다.", 100.0 * miss) };
+    }
+    if miss > 0.01 {
+        add("뻗기와 닿기", if miss > 0.3 { "없음" } else { "약함" }, found, "무기가 적에게 닿지 않습니다. 타격 시각의 hand를 적 쪽으로 더 내밀거나, steps·pelvis로 몸을 그만큼 보내세요. 높이가 틀리면 weapon의 올림각과 hand의 높이를 고치세요.");
+    } else if stretch < 0.8 {
+        add("뻗기와 닿기", "약함", found, "맞는 순간 팔이 접혀 있어 힘이 없어 보입니다. 준비 때 접고, 맞는 순간 hand를 어깨에서 팔 길이만큼 내밀고, 지난 뒤 다시 접으세요.");
+    } else if v_end[hit] < 0.6 * peak {
+        add("뻗기와 닿기", "약함", found, "닿는 순간이 가장 빠른 순간이 아닙니다. 무기 끝이 가장 빠를 때 적을 지나도록 타격 키 시각이나 target을 맞추세요.");
+    } else {
+        add("뻗기와 닿기", "좋음", found, "");
+    }
+
+    // ---- after: the weapon carries through, the eyes stay, and the body ends somewhere meant
+    let through: f32 = (hit..s1).map(|i| end_p[i].distance(end_p[i + 1])).sum();
+    let after = (hit + (0.15 / dt) as usize).min(n - 1);
+    let found = format!(
+        "맞은 뒤 무기 끝이 {:.2}초 동안 {through:.2}m 더 나아가고, {:.2}초에 자세가 잦아듭니다. 맞고 0.15초 뒤 고개는 적에게서 {:.0}도입니다.",
+        t(s1) - t(hit),
+        t(settled),
+        off_target[after]
+    );
+    if (t(s1) - t(hit)) < 0.06 || through < 0.25 {
+        add("타격 뒤", "약함", found, "맞자마자 멈춥니다. 무기는 무게 때문에 지나쳐 가야 합니다. 타격 뒤 0.1~0.2초에 chest·hand·weapon 키를 같은 방향으로 더 보낸 다음 거두세요.");
+    } else if target.is_some() && off_target[after] > 75.0 {
+        add("타격 뒤", "약함", found, "치자마자 고개가 돌아갑니다. 맞았는지 보는 듯이 look을 0.2초쯤 더 적에게 두세요.");
+    } else {
+        add("타격 뒤", "좋음", found, "");
+    }
+    let end_off = hips_f[n - 1].angle_between(flat(aim_at - pelvis_p[n - 1]).normalize_or(hips_f[n - 1])).to_degrees();
+    add(
+        "끝 자세",
+        "참고",
+        format!("끝날 때 골반은 적에게서 {end_off:.0}도 돌아서 있습니다."),
+        "뒤나 옆의 적을 쳤다면 그쪽을 본 채 끝나야 다음 동작으로 이어집니다(end.turn). 원래 방향으로 돌아가야 하는 공격이면 그대로 두세요.",
+    );
+
+    let mut beats: Vec<(f64, String)> = vec![
+        (t(begins), "준비 시작(몸이 움직이기 시작)".to_string()),
+        (t(deepest), "가장 깊이 감김".to_string()),
+        (t(s0), "타격 시작".to_string()),
+        (t(hit), "타격(맞는 순간)".to_string()),
+        (t(s1), "휘두름이 잦아듦".to_string()),
+        (t(settled), "회복 끝".to_string()),
+    ];
+    if let Some(i) = head_turns.filter(|_| off_target[0] > SEEN) {
+        beats.push((t(i), "고개가 적 쪽으로 돌기 시작".to_string()));
+    }
+    if let Some(i) = sees.filter(|&i| i > 0) {
+        beats.push((t(i), "적이 시야에 들어옴".to_string()));
+    }
+    beats.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let weak: Vec<&str> = checks.iter().filter(|c| matches!(c["verdict"].as_str(), Some("약함" | "없음"))).filter_map(|c| c["about"].as_str()).collect();
+    let judged = checks.iter().filter(|c| c["verdict"] != "참고").count();
+    let summary = if weak.is_empty() {
+        format!("의도 {judged}가지가 모두 읽힙니다. 그림(capture_viewport의 trail·ghosts·target)으로 한 번 더 확인하세요.")
+    } else {
+        format!("의도 {judged}가지 중 {}가지가 약합니다: {}. 각 항목의 fix대로 계획을 고쳐 다시 만드세요.", weak.len(), weak.join(", "))
+    };
+    Ok(json!({
+        "summary": summary,
+        "aimed_at": if target.is_some() { "target으로 준 적의 자리" } else { "target이 없어, 무기 끝이 가장 빠른 곳을 적의 자리로 봤습니다" },
+        "beats": beats.iter().map(|(time, what)| json!({ "time": (time * 100.0).round() / 100.0, "name": what })).collect::<Vec<_>>(),
+        "checks": checks,
+        "numbers": {
+            "wind_up_seconds": r2(wind), "strike_seconds": r2(swing), "weapon_peak_speed": r2(peak), "wind_up_peak_speed": r2(wind_peak),
+            "head_off_target_at_start": r2(off_target[0]), "head_off_target_at_hit": r2(off_target[hit]),
+            "weight_toward_target_m": r2(carried), "weight_on_near_foot": r2(on_near), "pelvis_drop_m": r2(drop),
+            "arm_stretch_at_hit": r2(stretch), "gap_to_target_m": r2(miss), "moving_together": r2(together),
+            "head_alone_seconds": r2(alone.1 as f32 * dt),
+            "body_speed_at_hit": r2(v_com[hit]),
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_lean_and_tilt_read_back_as_they_were_made() {
+        for (facing, want) in [(0.0, [35.0, 20.0, -10.0]), (40.0, [-120.0, -15.0, 25.0]), (-75.0, [170.0, 40.0, 5.0])] {
+            let got = turn_lean_tilt(crate::compose::body_delta(facing, want[0], want[1], want[2]), facing);
+            for c in 0..3 {
+                assert!((got[c] - want[c]).abs() < 0.05, "{facing}: {got:?} {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_run_is_found_with_its_start() {
+        let on = [false, true, true, false, true, true, true, false];
+        assert_eq!(longest_run(0, 7, |i| on[i]), (4, 3));
+        assert_eq!(longest_run(0, 2, |i| on[i]), (1, 2));
+        assert_eq!(longest_run(0, 7, |_| false).1, 0);
+    }
+}

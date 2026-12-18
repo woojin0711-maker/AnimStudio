@@ -15,7 +15,9 @@ use std::f32::consts::{PI, TAU};
 use crate::anatomy::{check_body, metres_per_unit, Body, BodyLimits, G};
 use crate::clip::{Clip, Interpolation};
 use crate::ik::solve_two_bone_ik;
+use crate::intent::{azimuth, wrap};
 use crate::motion_ops::bone_for_role;
+use crate::overlay::Target;
 use crate::pose_tools::set_world_rotation;
 use crate::skeleton::{Skeleton, Transform};
 
@@ -123,6 +125,9 @@ pub struct ComposeReport {
     /// With `body_limits` on: what a human body still could not do in the finished motion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
+    /// With `target`: when the weapon's striking end came nearest the enemy, and how near.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strike: Option<Value>,
 }
 
 type Keys<const N: usize> = Vec<(f32, [f32; N])>;
@@ -150,7 +155,7 @@ struct Pivot {
 const FIELDS: &[&str] = &[
     "name", "duration", "fps", "start_time", "weapon_end", "pelvis", "weight", "hips", "chest", "look", "hand",
     "weapon", "offhand", "elbow", "steps", "pivots", "root_motion", "overlap", "life", "heft", "end",
-    "aim", "body_limits",
+    "aim", "body_limits", "target", "strike",
 ];
 
 fn num(v: &Value, what: &str) -> Result<f32, String> {
@@ -159,6 +164,13 @@ fn num(v: &Value, what: &str) -> Result<f32, String> {
 
 /// `[[time, a, b, ...], [time, "start"], ...]`; "start" is the value in the start pose, "end" in the final one.
 fn read_keys<const N: usize>(plan: &Value, field: &str, start: [f32; N], end: [f32; N], duration: f32) -> Result<Keys<N>, String> {
+    read_keys_at(plan, field, start, end, None, duration)
+}
+
+type KeyAt<'a, const N: usize> = Option<&'a dyn Fn(f32) -> [f32; N]>;
+
+/// As `read_keys`, with what a `[time, "target"]` key stands for at its time.
+fn read_keys_at<const N: usize>(plan: &Value, field: &str, start: [f32; N], end: [f32; N], target: KeyAt<N>, duration: f32) -> Result<Keys<N>, String> {
     let mut out: Keys<N> = Vec::new();
     for k in plan[field].as_array().into_iter().flatten() {
         let a = k.as_array().ok_or_else(|| format!("{field}: 키는 [시간, 값...] 배열입니다."))?;
@@ -168,6 +180,8 @@ fn read_keys<const N: usize>(plan: &Value, field: &str, start: [f32; N], end: [f
             start
         } else if word == Some("end") {
             end
+        } else if word == Some("target") {
+            target.ok_or_else(|| format!("{field}: \"target\" 키는 plan에 target(적의 자리)이 있을 때 look에서만 쓸 수 있습니다."))?(t)
         } else {
             if a.len() != N + 1 {
                 return Err(format!("{field}: 키마다 [시간 + 값 {N}개]가 필요합니다. 받은 값: {k}"));
@@ -304,7 +318,7 @@ fn life(i: usize, fps: f32, channel: usize) -> f32 {
 // ---- geometry ------------------------------------------------------------------------------
 
 /// Turn to the right by `turn`, then lean forward and to the right as seen after the turn.
-fn body_delta(facing0: f32, turn: f32, lean: f32, tilt: f32) -> Quat {
+pub(crate) fn body_delta(facing0: f32, turn: f32, lean: f32, tilt: f32) -> Quat {
     let a = (facing0 + turn).to_radians();
     let forward = Vec3::new(-a.sin(), 0.0, a.cos());
     let left = Vec3::Y.cross(forward);
@@ -474,6 +488,11 @@ pub fn compose(
         _ => ([0.0; 2], [0.0; 2]),
     };
 
+    // Where the head faces at the start, against the rig's front: it need not be where the chest does.
+    let faces = {
+        let rest = skel.compute_world_matrices(&skel.rest_pose());
+        wrap(azimuth(rotation(&w0[head]) * rotation(&rest[head]).inverse() * rest_forward) - front)
+    };
     let round2 = |x: f32| (100.0 * x as f64).round() / 100.0;
     let ground = |v: Vec3| [round2(v.dot(right_dir)), round2(v.dot(rest_forward))];
     let arm_len = p0(arms[1].upper).distance(p0(arms[1].lower)) + p0(arms[1].lower).distance(p0(arms[1].hand));
@@ -485,6 +504,7 @@ pub fn compose(
         "right_foot_from_pelvis": ground(p0(legs[1].ball) - p0(pelvis)),
         "hips_facing": (hips0 - front).round(),
         "chest_facing": (chest0 - front).round(),
+        "head_facing": faces.round(),
         "hand": hand0[1].map(round2),
         "hand_from_front": (chest_axes(front).transpose() * (p0(arms[1].hand) - (p0(arms[0].upper) + p0(arms[1].upper)) * 0.5)).to_array().map(round2),
         "offhand": hand0[0].map(round2),
@@ -507,7 +527,34 @@ pub fn compose(
     let k_pelvis = read_keys(plan, "pelvis", [0.0; 3], [0.0; 3], duration)?;
     let k_hips = read_keys(plan, "hips", [0.0; 3], turned, duration)?;
     let k_chest = read_keys(plan, "chest", [0.0; 3], turned, duration)?;
-    let k_look = read_keys(plan, "look", [0.0; 2], [end_turn, 0.0], duration)?;
+    // Where the enemy stands, if the plan says. The head is turned to it from however it is turned
+    // at the start, round the side the chest is turned to at that moment: over the near shoulder
+    // while winding up, then round with the body.
+    // shortcut: aimed from where the character starts, good while it stays or steps toward the
+    // enemy; aim it frame by frame if a motion ever circles one.
+    let target = Target::read(&plan["target"])?;
+    let look_at = target.map(|t| {
+        let drop = 0.5 * (t.height[0] + t.height[1]) - (p0(head).y - floor0);
+        let k_chest = &k_chest;
+        move |at: f32| {
+            let to = t.angle - faces;
+            let turns = (curve(k_chest, at)[0] - to) / 360.0;
+            // Straight behind is as near one way as the other: then the angle goes as written.
+            let turns = if (turns.fract().abs() - 0.5).abs() < 0.01 { turns.trunc() } else { turns.round() };
+            [to + 360.0 * turns, drop.atan2(t.distance.max(0.1)).to_degrees()]
+        }
+    });
+    let strike = match &plan["strike"] {
+        Value::Null => None,
+        v => {
+            let at = v.as_f64().or_else(|| v["time"].as_f64()).ok_or("strike는 맞히는 시각(초) 또는 {time, window}입니다.")? as f32;
+            if target.is_none() || !(0.0..=duration).contains(&at) {
+                return Err("strike는 plan에 target이 있고 시각이 동작 길이 안에 있어야 합니다.".to_string());
+            }
+            Some((at, v["window"].as_f64().unwrap_or(0.1).clamp(0.02, 1.0) as f32))
+        }
+    };
+    let k_look = read_keys_at(plan, "look", [0.0; 2], [end_turn, 0.0], look_at.as_ref().map(|f| f as &dyn Fn(f32) -> [f32; 2]), duration)?;
     // With aim "front" the hand is planned from between the shoulders along the line to the enemy, so a
     // thrust stays straight while the chest turns under it.
     let front_axes = chest_axes(front);
@@ -1219,6 +1266,58 @@ pub fn compose(
         report.lowest_weapon_point = 0.0;
     } else if report.lowest_weapon_point < floor0 - 0.1 {
         report.warnings.push(format!("무기가 바닥 아래로 내려갑니다({:.0}cm).", 100.0 * report.lowest_weapon_point));
+    }
+
+    if let (Some(t), Some(w)) = (target, weapon) {
+        // How near the striking end came to the enemy, so the plan need not be measured by hand.
+        let foot = t.foot(skel, p0(pelvis));
+        let (end, other) = if use_butt { (w.butt, w.tip) } else { (w.tip, w.butt) };
+        let reach: Vec<(Vec3, f32)> = poses
+            .iter()
+            .map(|p| {
+                let m = skel.compute_world_matrices(p)[w.bone];
+                let (e, o) = (m.transform_point3(end), m.transform_point3(other));
+                (e, t.gap(foot, e, o, 0.35))
+            })
+            .collect();
+        let pace = |i: usize| reach[(i + 1).min(frames - 1)].0.distance(reach[i.saturating_sub(1)].0) * fps / ((i + 1).min(frames - 1) - i.saturating_sub(1)).max(1) as f32;
+        let fastest = (0..frames).map(pace).fold(0.0, f32::max);
+        // The pass at speed, not the wind-up brushing by.
+        let nearest = |from: usize, until: usize| {
+            (from..=until.min(frames - 1))
+                .filter(|&i| pace(i) >= 0.5 * fastest)
+                .min_by(|&a, &b| reach[a].1.total_cmp(&reach[b].1))
+        };
+        let name = if use_butt { "자루 끝" } else { "끝" };
+        if let Some(i) = nearest(0, frames - 1) {
+            let round2 = |x: f32| (100.0 * f64::from(x)).round() / 100.0;
+            let mut said = serde_json::json!({
+                "time": round2(time(i)), "gap": round2(reach[i].1), "end_speed": round2(pace(i)),
+                "height": round2(reach[i].0.y - floor0), "peak_speed": round2(fastest),
+            });
+            let wanted = strike.map(|(at, window)| (at, window, nearest(((at - window) * fps).floor().max(0.0) as usize, ((at + window) * fps).ceil() as usize)));
+            match wanted {
+                Some((at, window, hit)) => {
+                    let short = hit.map_or(f32::MAX, |h| reach[h].1);
+                    said["planned"] = serde_json::json!(round2(at));
+                    said["gap_when_planned"] = if hit.is_some() { serde_json::json!(round2(short)) } else { Value::Null };
+                    if short > 0.02 {
+                        report.warnings.push(format!(
+                            "strike 시각({at:.2}초 ±{window:.2}) 안에 무기 {name}이 target에 닿지 않습니다. 빠르게 지나며 가장 가까운 때는 {:.2}초이고 그때 {:.0}cm 모자랍니다. 타격 키의 시각을 맞추거나, 그 시각의 hand를 적 쪽으로 더 내밀거나, steps·pelvis로 몸을 보내세요.",
+                            time(i),
+                            100.0 * reach[i].1
+                        ));
+                    }
+                }
+                None if reach[i].1 > 0.02 => report.warnings.push(format!(
+                    "무기 {name}이 target에 닿지 않습니다. 가장 가까운 때({:.2}초)에 {:.0}cm 모자랍니다. 그 시각의 hand를 적 쪽으로 더 내밀거나, steps·pelvis로 몸을 그만큼 보내세요.",
+                    time(i),
+                    100.0 * reach[i].1
+                )),
+                None => {}
+            }
+            report.strike = Some(said);
+        }
     }
 
     if let Some(lim) = &body {

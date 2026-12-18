@@ -3860,6 +3860,9 @@ impl AnimApp {
                         | "sample_bone_curve"
                         | "score_motion"
                         | "check_body_limits"
+                        | "review_intent"
+                        | "read_pose_as_plan"
+                        | "list_markers"
                         | "rename_clip"
                 ) {
                     self.abandon_clip_edits(self.active_stack);
@@ -4025,9 +4028,24 @@ impl AnimApp {
             ghost_meshes: self.render_opts.ghost_meshes.clone(),
             ghost_bone_filter: self.render_opts.ghost_bone_filter.clone(),
             motion_trail: self.render_opts.motion_trail.clone(),
+            overlay_lines: Vec::new(),
             prop_world_matrix: self.render_opts.prop_world_matrix,
             weight_bone: self.render_opts.weight_bone,
         };
+        let mut legend = Vec::new();
+        if let (Some(m), Some(st)) = (&self.model, self.current_stack()) {
+            let weapon = self.attached_prop.as_ref().map(|p| {
+                let (tip, butt) = anim_core::motion_ops::prop_ends(p);
+                (p.socket_bone, tip, butt)
+            });
+            match anim_core::capture_overlay(&m.skeleton, st, weapon, params) {
+                Ok(overlay) => {
+                    crate::renderer::apply_capture_overlay(&mut opts, &overlay, &m.skeleton, Some(st));
+                    legend = overlay.legend;
+                }
+                Err(e) => return RpcResponse { id, ok: false, result: serde_json::Value::Null, error: Some(e) },
+            }
+        }
         let aspect = (w as f32) / (h as f32).max(1.0);
         let mut frames = Vec::with_capacity(times.len());
         for &t in &times {
@@ -4094,7 +4112,7 @@ impl AnimApp {
             Ok(()) => RpcResponse {
                 id,
                 ok: true,
-                result: serde_json::json!({ "path": out_path.display().to_string(), "times": times, "columns": cols }),
+                result: serde_json::json!({ "path": out_path.display().to_string(), "times": times, "columns": cols, "legend": legend }),
                 error: None,
             },
             Err(e) => RpcResponse {

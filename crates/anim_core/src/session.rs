@@ -393,6 +393,14 @@ impl AnimSession {
         Ok(goals)
     }
 
+    /// What a capture of the active clip draws over the pose (`trail`, `ghosts`, `target`).
+    pub fn capture_overlay(&self, params: &Value) -> Result<crate::overlay::CaptureOverlay, String> {
+        let (Some(model), Some(stack)) = (self.model.as_ref(), self.current_stack()) else {
+            return Ok(Default::default());
+        };
+        crate::overlay::capture_overlay(&model.skeleton, stack, self.attached_prop_ends()?, params)
+    }
+
     /// The character's own thickness and whatever `keep_clear` lists, for the overlap check.
     fn read_solids(&self, params: &Value) -> Result<Solids, String> {
         let mut solids = self.model.as_ref().map(Solids::from_model).unwrap_or_default();
@@ -1580,7 +1588,12 @@ impl AnimSession {
                 let (clip, report) = compose(&model.skeleton, &start, weapon, &solids, plan)?;
                 let (idx, duration) = self.place_composed(base, clip);
                 let quality = self.score_active(&json!({ "weapon_end": plan["weapon_end"] })).ok();
-                Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report, "quality": quality }))
+                // A plan that says where the enemy is gets read back against it at once.
+                let intent = match &plan["target"] {
+                    Value::Null => None,
+                    target => self.execute_rpc("review_intent", &json!({ "target": target, "weapon_end": plan["weapon_end"] })).ok(),
+                };
+                Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report, "quality": quality, "intent": intent }))
             }
             "refine_motion" => {
                 let base = match params["base_clip"].as_u64() {
@@ -1589,7 +1602,10 @@ impl AnimSession {
                 };
                 let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
                 let solids = self.read_solids(params)?;
-                let goals = self.read_goals(params)?;
+                let mut goals = self.read_goals(params)?;
+                if goals.hits.is_empty() {
+                    goals.hits.extend(crate::refine::hit_from_plan(&params["plan"])?);
+                }
                 let model = self
                     .model
                     .as_ref()
@@ -1624,6 +1640,68 @@ impl AnimSession {
                 }))
             }
             "score_motion" => self.score_active(params),
+            "review_intent" => {
+                let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
+                let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let (times, poses) = sample_stack(&model.skeleton, st, None);
+                let target = crate::overlay::Target::read(&params["target"])?;
+                crate::intent::review(&model.skeleton, &times, &poses, weapon, params["weapon_end"] == "butt", target)
+            }
+            "read_pose_as_plan" => {
+                let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
+                let skel = &model.skeleton;
+                let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let at = params["time"].as_f64().unwrap_or(self.play_time).clamp(0.0, st.duration());
+                // Turns are counted on from the start of the clip, frame by frame, so 190 stays 190.
+                let read = |st: &LayerStack, last: Option<&[Transform]>| -> Result<crate::intent::Reading, String> {
+                    let reader = crate::intent::PoseReader::bind(skel, &st.evaluate(skel, 0.0), weapon, params["weapon_end"] == "butt")?;
+                    let fps = f64::from(st.fps().max(1.0));
+                    let mut r = reader.read(&st.evaluate(skel, 0.0));
+                    for f in 1..=(at * fps).floor() as usize {
+                        let mut next = reader.read(&st.evaluate(skel, f as f64 / fps));
+                        next.follow(&r);
+                        r = next;
+                    }
+                    let mut end = reader.read(last.unwrap_or(&st.evaluate(skel, at)));
+                    end.follow(&r);
+                    Ok(end)
+                };
+                // Without a time it is the pose on screen, keyed or not.
+                let on_screen = params["time"].is_null() && self.working_pose.len() == skel.bones.len();
+                let pose = read(st, on_screen.then_some(&self.working_pose[..]))?;
+                let mut out = json!({
+                    "clip": st.base.name, "time": at, "pose": pose.to_json(),
+                    "how": "시작 자세(이 클립의 0초) 기준 값이며 plan의 키와 같은 단위입니다. pelvis [오른쪽, 위, 앞] m, hips·chest [회전, 숙임, 옆기울임] 도, look [회전, 올려봄] 도, hand·offhand 어깨에서 [오른쪽, 위, 앞] m(가슴 기준), weapon [방위, 올림] 도(가슴 기준). aim이 front인 계획은 hand_from_front·weapon_from_front를 쓰세요. 엔진이 관성과 지연을 더하므로 키에 그대로 넣지 말고, compare_clip을 주어 나온 delta를 그 시각의 키에 더하세요.",
+                });
+                if let Some(i) = params["compare_clip"].as_u64() {
+                    let other = self.stacks.get(i as usize).ok_or_else(|| format!("클립 인덱스 범위 초과: {i}"))?;
+                    out["compared_with"] = json!(other.base.name);
+                    out["delta"] = pose.less(&read(other, None)?);
+                }
+                Ok(out)
+            }
+            "list_markers" => {
+                let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
+                Ok(json!({ "clip": st.base.name, "duration": st.duration(), "markers": st.markers }))
+            }
+            "add_marker" => {
+                let one = [params.clone()];
+                let list = params["markers"].as_array().map_or(&one[..], Vec::as_slice);
+                let mut add = Vec::new();
+                for m in list {
+                    let name = m["name"].as_str().filter(|n| !n.trim().is_empty()).ok_or("마커마다 name이 필요합니다.")?;
+                    add.push((m["time"].as_f64().ok_or("마커마다 time(초)이 필요합니다.")?, name.to_string()));
+                }
+                self.record_history("MCP Add Marker");
+                let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
+                let dur = st.duration();
+                for (time, name) in add {
+                    // A marker of the same name moves instead of doubling, so a re-run stays tidy.
+                    st.markers.retain(|m| m.name != name);
+                    st.add_marker(time.clamp(0.0, dur), name);
+                }
+                Ok(json!({ "markers": st.markers }))
+            }
             "check_body_limits" => self.check_body_active(params),
             "apply_body_limits" => {
                 let (lim, weapon, range) = self.body_limit_params(params)?;
@@ -1922,6 +2000,93 @@ mod tests {
         // Turning right carries the left shoulder (world +X) forward.
         assert!(at(0.8, "upperarm_l").z > at(0.8, "upperarm_r").z + 0.1);
         assert!((at(2.0, "head") - at(0.0, "head")).length() < 0.01, "ends where it began");
+    }
+
+    #[test]
+    fn a_pose_reads_back_in_the_numbers_of_the_plan_that_made_it() {
+        let mut s = session();
+        steady(&mut s);
+        // Held from 0.6 to 1.2, so what the engine adds in passing has died away by 1.0.
+        let plan = json!({
+            "name": "held", "duration": 2.0, "life": 0.0, "overlap": 0.0, "heft": 0.0,
+            "hips": [[0.0, 0, 0, 0], [0.6, 20, 0, 0], [1.2, 20, 0, 0], [2.0, 0, 0, 0]],
+            "chest": [[0.0, 0, 0, 0], [0.6, 50, 12, 0], [1.2, 50, 12, 0], [2.0, 0, 0, 0]],
+            "look": [[0.0, 0, 0], [0.6, 70, 0], [1.2, 70, 0], [2.0, 0, 0]],
+            "steps": [{ "foot": "right", "lift": 0.15, "plant": 0.45, "to": [0.1, 0.2], "turn": 20 }]
+        });
+        let made = s.execute_rpc("compose_motion", &json!({ "plan": plan })).unwrap();
+        let r = s.execute_rpc("read_pose_as_plan", &json!({ "time": 1.0 })).unwrap();
+        let near = |name: &str, want: &[f64], by: f64| {
+            let got: Vec<f64> = r["pose"][name].as_array().map_or_else(|| vec![r["pose"][name].as_f64().unwrap()], |a| a.iter().map(|x| x.as_f64().unwrap()).collect());
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= by), "{name}: {got:?} {want:?}");
+        };
+        near("hips", &[20.0, 0.0, 0.0], 2.0);
+        near("chest", &[50.0, 12.0, 0.0], 2.0);
+        near("look", &[70.0, 0.0], 4.0);
+        near("right_foot_to", &[0.1, 0.2], 0.02);
+        near("right_foot_turn", &[20.0], 2.0);
+        near("left_foot_to", &[0.0, 0.0], 0.02);
+        // The hand was not planned, so it rides on the chest where it was at the start.
+        let start = &made["report"]["start_pose"]["hand"];
+        near("hand", &[start[0].as_f64().unwrap(), start[1].as_f64().unwrap(), start[2].as_f64().unwrap()], 0.05);
+        // Against itself there is nothing to add, and the pose on screen is read when no time is given.
+        let same = s.execute_rpc("read_pose_as_plan", &json!({ "time": 1.0, "compare_clip": made["clip_index"] })).unwrap();
+        assert!(same["delta"]["chest"].as_array().unwrap().iter().all(|x| x.as_f64().unwrap().abs() < 0.01), "{same}");
+        s.execute_rpc("set_time", &json!({ "time": 1.0 })).unwrap();
+        assert_eq!(s.execute_rpc("read_pose_as_plan", &json!({})).unwrap()["pose"], r["pose"]);
+    }
+
+    #[test]
+    fn an_enemy_behind_is_struck_blind_until_the_head_is_sent_there_first() {
+        // A quarter turn to the left to wind up, then round to the right: the staff sweeps the back.
+        let plan = |look: Value| {
+            let mut p = json!({
+                "name": "back", "duration": 2.0, "life": 0.0,
+                "target": { "distance": 1.2, "angle": 180, "height": [0.4, 1.6] }, "strike": 1.0,
+                "hips": [[0.0, 0, 0, 0], [0.7, -30, 0, 0], [0.9, 60, 0, 0], [1.1, 150, 0, 0], [2.0, 180, 0, 0]],
+                "chest": [[0.0, 0, 0, 0], [0.7, -70, 0, 0], [0.9, 60, 0, 0], [1.1, 170, 0, 0], [2.0, 180, 0, 0]]
+            });
+            if !look.is_null() {
+                p["look"] = look;
+            }
+            p
+        };
+        let run = |look: Value| {
+            let mut s = session();
+            steady(&mut s);
+            let r = s.execute_rpc("compose_motion", &json!({ "plan": plan(look) })).unwrap();
+            (r, s)
+        };
+        let gaze = |r: &Value| r["intent"]["checks"].as_array().unwrap().iter().find(|c| c["about"] == "시선").unwrap().clone();
+        let (blind, _) = run(Value::Null);
+        assert_eq!(gaze(&blind)["verdict"], "없음", "{}", blind["intent"]);
+        assert!(blind["report"]["strike"]["time"].is_number() && blind["report"]["strike"]["planned"] == 1.0, "{}", blind["report"]);
+
+        // The same swing with the head sent to the enemy over the near shoulder, then round with the body.
+        let (seen, mut s) = run(json!([[0.0, 0, 0], [0.45, "target"], [0.7, "target"], [0.95, "target"], [1.3, "target"], [2.0, 180, 0]]));
+        assert_ne!(gaze(&seen)["verdict"], "없음", "{}", seen["intent"]);
+        let off = |r: &Value| r["intent"]["numbers"]["head_off_target_at_hit"].as_f64().unwrap();
+        assert!(off(&seen) + 40.0 < off(&blind), "{} {}", off(&seen), off(&blind));
+
+        // The beats go on the timeline as markers, and a second run moves them instead of doubling them.
+        let beats = seen["intent"]["beats"].clone();
+        s.execute_rpc("add_marker", &json!({ "markers": beats })).unwrap();
+        s.execute_rpc("add_marker", &json!({ "markers": beats })).unwrap();
+        s.execute_rpc("add_marker", &json!({ "time": 0.8, "name": "손목 이상함" })).unwrap();
+        let listed = s.execute_rpc("list_markers", &json!({})).unwrap();
+        let names: Vec<&str> = listed["markers"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), beats.as_array().unwrap().len() + 1, "{names:?}");
+        assert!(names.contains(&"손목 이상함") && names.contains(&"타격(맞는 순간)"));
+
+        // Without an enemy in the plan there is nothing for a look to be keyed at.
+        let mut s = session();
+        steady(&mut s);
+        let err = s.execute_rpc("compose_motion", &json!({ "plan": { "duration": 1.0, "look": [[0.5, "target"]] } })).unwrap_err();
+        assert!(err.contains("target"), "{err}");
+        // A search given no hits takes the plan's own.
+        let hit = crate::refine::hit_from_plan(&plan(Value::Null)).unwrap().unwrap();
+        assert!((hit.from - 0.9).abs() < 1e-6 && (hit.until - 1.1).abs() < 1e-6 && hit.angles == [180.0] && hit.distances == [1.2]);
+        assert!(crate::refine::hit_from_plan(&json!({ "duration": 1.0 })).unwrap().is_none());
     }
 
     #[test]

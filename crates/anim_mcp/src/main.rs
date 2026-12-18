@@ -131,19 +131,29 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
     if let (Some(w), Some(h)) = (params["width"].as_u64(), params["height"].as_u64()) {
         cmd.arg("--size").arg(format!("{w}x{h}"));
     }
+    let overlay = session.capture_overlay(params)?;
+    let tmp_overlay = std::env::temp_dir().join(format!("animstudio_mcp_{}.overlay.json", std::process::id()));
+    if !overlay.is_empty() {
+        std::fs::write(&tmp_overlay, serde_json::to_vec(&overlay).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        cmd.arg("--overlay").arg(&tmp_overlay);
+    }
 
     let output = cmd
         .output()
         .map_err(|e| format!("anim_app 스냅샷 실행 실패({}): {e}", exe.display()))?;
     let _ = std::fs::remove_file(&tmp_proj);
+    let _ = std::fs::remove_file(&tmp_overlay);
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("스냅샷 캡처 실패: {stderr}"));
     }
     let times = if times.is_empty() { vec![session.play_time] } else { times };
-    Ok(json!({ "path": out_path.display().to_string(), "times": times }))
+    Ok(json!({ "path": out_path.display().to_string(), "times": times, "legend": overlay.legend }))
 }
+
+/// How to make an attack from its intent, for any client to read before it plans one.
+const GUIDE: &str = include_str!("../../../docs/공격동작_제작_가이드.md");
 
 fn tool_definitions() -> Value {
     json!([
@@ -412,7 +422,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture_viewport",
-            "description": "현재 포즈와 뷰포트를 PNG 스크린샷으로 저장합니다. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍습니다. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다.",
+            "description": "현재 포즈와 뷰포트를 PNG 스크린샷으로 저장합니다. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍습니다. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다. 정지 그림 한 장으로 움직임을 읽으려면: trail에 본 이름이나 \"tip\"·\"butt\"(쥔 무기의 양 끝)를 주면 그 점이 지나는 길이 그려지고 프레임마다 눈금이 찍힙니다(눈금 간격이 넓으면 빠른 구간, 긴 눈금은 5프레임마다, 흐린 쪽이 시작). trail_range [시작, 끝]으로 구간을 좁힙니다. ghosts에 시각들을 주면 그 순간의 뼈대와 무기가 옅게 겹쳐 그려집니다. target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리를 빨간 기둥으로 세웁니다(시작 위치에서 m, 오른쪽 +도, 뒤는 180). 결과의 legend가 색의 뜻입니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -423,6 +433,10 @@ fn tool_definitions() -> Value {
                     "pitch": { "type": "number" },
                     "bones": { "type": "boolean" },
                     "silhouette": { "type": "boolean" },
+                    "trail": { "type": "array", "items": { "type": "string" } },
+                    "trail_range": { "type": "array", "items": { "type": "number" } },
+                    "ghosts": { "type": "array", "items": { "type": "number" } },
+                    "target": { "type": "object" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" }
                 },
@@ -570,7 +584,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "compose_motion",
-            "description": "계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. 활성 클립의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] 추가 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 골반이 확 튀어 옮겨 가는 구간은 완만하게 펴지고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, too_sudden(확 튀는 구간 수, 0이 정상), sideways_drive_g로 돌아옵니다. 근력과 가속은 사람 기준이 아니라 넉넉한 기준(strength 8, friction 4)으로 봅니다). 결과의 report.warnings와 quality.metrics의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
+            "description": "계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. 활성 클립의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] 추가 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 골반이 확 튀어 옮겨 가는 구간은 완만하게 펴지고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, too_sudden(확 튀는 구간 수, 0이 정상), sideways_drive_g로 돌아옵니다. 근력과 가속은 사람 기준이 아니라 넉넉한 기준(strength 8, friction 4)으로 봅니다), target(적이 서 있는 자리 {distance(시작 위치에서 m), angle(오른쪽 +도, 뒤는 180), height:[최저,최고], radius}. 주면 look에 [시간, \"target\"] 키를 쓸 수 있어 고개가 그쪽을 보고(그 시각에 가슴이 향한 쪽에서 가까운 어깨 너머로 돌아봄. 목이 도는 만큼만 돌므로 뒤쪽이면 chest·hips도 돌려야 보이고, 처음에 고개와 가슴이 보는 방향은 report.start_pose의 head_facing·chest_facing), 결과의 intent로 review_intent의 의도 되읽기가 함께 오고, report.strike로 무기의 때리는 끝이 빠르게 지나며 적에게 가장 가까웠던 시각 time, 모자란 거리 gap(0이면 닿음), 그때 속도 end_speed와 높이 height가 돌아옵니다), strike(맞히려는 시각(초) 또는 {time, window}. 그 시각 ±window(기본 0.1초) 안에 닿지 않으면 경고하고, refine_motion이 hits 없이도 이것을 판정으로 씁니다). 처음이면 animation_guide를 먼저 읽고, 만든 뒤에는 review_intent로 의도가 보이는지 확인하세요. 결과의 report.warnings와 quality.metrics의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -583,7 +597,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "refine_motion",
-            "description": "compose_motion의 계획 수치를 조금씩 바꿔 보며 자동으로 다듬습니다(키 개수와 순서는 그대로, 원래 값에서 멀어지면 감점). 품질 점수와 경고에 더해 목표를 줄 수 있습니다. hits: 판정마다 {from, until(초), distances(시작 위치에서 m), angles(오른쪽 +도, 기본 0), part(때리는 끝에서부터 무기의 몇 할이 판정인지), radius, thrust(찌르기면 true), height:[최저,최고]}. keep_clear: 무기가 닿으면 안 되는 물건 {bone, path, offset_translation, offset_rotation_deg, offset_scale}(예: 방패). seconds(기본 12, 최대 20), keep(의도 유지 강도, 기본 1), seed. hits의 시간과 거리는 먼저 compose_motion 결과의 무기 궤적(sample_bone_curve의 prop)에서 읽어 맞추세요. 틀린 목표를 주면 점수는 올라도 동작이 망가집니다. 다듬은 plan과 hit_coverage, guard_gap을 돌려주니, 포즈를 capture_viewport로 확인하고 이상하면 계획을 고쳐 다시 부르세요.",
+            "description": "compose_motion의 계획 수치를 조금씩 바꿔 보며 자동으로 다듬습니다(키 개수와 순서는 그대로, 원래 값에서 멀어지면 감점). 품질 점수와 경고에 더해 목표를 줄 수 있습니다. hits: 판정마다 {from, until(초), distances(시작 위치에서 m), angles(오른쪽 +도, 기본 0), part(때리는 끝에서부터 무기의 몇 할이 판정인지), radius, thrust(찌르기면 true), height:[최저,최고]}. keep_clear: 무기가 닿으면 안 되는 물건 {bone, path, offset_translation, offset_rotation_deg, offset_scale}(예: 방패). seconds(기본 12, 최대 20), keep(의도 유지 강도, 기본 1), seed. hits를 주지 않았고 plan에 target과 strike가 있으면 그것이 판정이 됩니다. hits를 직접 줄 때는 시간과 거리를 compose_motion의 report.strike나 무기 궤적(sample_bone_curve의 prop)에서 읽어 맞추세요. 틀린 목표를 주면 점수는 올라도 동작이 망가집니다. 다듬은 plan과 hit_coverage, guard_gap을 돌려주니, 포즈를 capture_viewport로 확인하고 이상하면 계획을 고쳐 다시 부르세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -607,6 +621,51 @@ fn tool_definitions() -> Value {
                     "weapon_end": { "type": "string", "enum": ["tip", "butt"] },
                     "hit_start": { "type": "number" },
                     "hit_end": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "animation_guide",
+            "description": "공격 동작을 만들기 전에 먼저 읽는 안내서입니다. 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 처음 동작을 만들 때, 그리고 review_intent가 약하다고 한 항목을 고칠 때 읽으세요.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "review_intent",
+            "description": "활성 클립을 공격으로 읽어, 의도가 보이는지 항목별로 돌려줍니다(읽기 전용). target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리(시작 위치에서 m, 오른쪽 +도, 뒤는 180)이고, 없으면 무기 끝이 가장 빠른 곳을 적의 자리로 봅니다. 보는 것: 시선(치기 전에 고개가 적을 찾는가), 함께 움직임(고개만 먼저 돌고 몸이 멈춰 있지 않은가, 준비 동안 팔·가슴·골반이 겹쳐 움직이는가), 준비와 타격의 박자(준비는 길고 느리게, 타격은 짧고 빠르게, 반대로 감았다가 치는가), 무게 싣기(무게중심이 적 쪽으로 넘어가며 치는가), 힘의 순서(골반 → 가슴 → 손 → 무기 끝), 뻗기와 닿기(맞는 순간 팔이 펴지고 무기가 적에게 닿는가), 타격 뒤(지나쳐 흐르는가, 친 뒤에도 보는가), 끝 자세. 결과: summary, checks[{about, verdict(좋음·약함·없음·참고), found(잰 값), fix(plan에서 고칠 곳)}], beats[{time, name}](준비 시작, 가장 깊이 감김, 타격 시작, 타격, 회복 끝 등. add_marker의 markers에 그대로 넘기면 타임라인에 찍힘), numbers. 기준값은 경험칙이라, 약함이 나오면 capture_viewport(trail·ghosts·target)로 그 시각을 직접 보고 판단하세요. weapon_end는 때리는 쪽(tip 또는 butt).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "object" },
+                    "weapon_end": { "type": "string", "enum": ["tip", "butt"] }
+                }
+            }
+        },
+        {
+            "name": "read_pose_as_plan",
+            "description": "자세 하나를 compose_motion 계획의 숫자로 읽습니다(읽기 전용). 사람이 앱에서 손으로 고친 자세를 계획에 옮길 때 씁니다. time을 주면 활성 클립의 그 시각, 안 주면 지금 화면의 자세입니다. 기준은 그 클립의 0초 자세입니다. pose: pelvis, weight, hips, chest, look, hand, offhand, weapon, hand_from_front, weapon_from_front(aim이 front인 계획용), 두 발의 to·turn·height. compare_clip(클립 인덱스)을 주면 그 클립의 같은 시각과의 차이 delta도 돌려줍니다. 엔진은 키에 관성과 지연을 더하므로, 고친 클립을 읽고 compare_clip에 고치기 전 클립(같은 계획으로 다시 만든 것)을 주어 나온 delta를 그 시각의 키에 더하는 것이 정확합니다. 회전은 0초부터 이어서 세므로 190도가 -170도로 읽히지 않습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "time": { "type": "number" },
+                    "compare_clip": { "type": "integer" },
+                    "weapon_end": { "type": "string", "enum": ["tip", "butt"] }
+                }
+            }
+        },
+        {
+            "name": "list_markers",
+            "description": "활성 클립의 타임라인 마커(시각과 이름)를 읽습니다(읽기 전용). 사람이 앱에서 '0.8초 손목 이상함'처럼 고칠 곳을 마커 이름으로 적어 두면 여기서 읽을 수 있습니다.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "add_marker",
+            "description": "활성 클립의 타임라인에 마커를 찍습니다. time과 name 하나, 또는 markers: [{time, name}] 여러 개. 같은 이름의 마커가 있으면 옮깁니다. review_intent의 beats를 markers로 넘기면 준비·타격·회복 구간이 앱의 타임라인에 보입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "time": { "type": "number" },
+                    "name": { "type": "string" },
+                    "markers": { "type": "array", "items": { "type": "object" } }
                 }
             }
         },
@@ -733,6 +792,13 @@ fn handle_jsonrpc_message(session: &mut AnimSession, msg: &Value, next_rpc_id: &
                 params: args.clone(),
             };
 
+            if tool_name == "animation_guide" {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [{ "type": "text", "text": GUIDE }], "isError": false }
+                }));
+            }
             let call_res = match try_forward_to_gui(&rpc_req) {
                 GuiForward::Replied(gui_resp) if gui_resp.ok => Ok(gui_resp.result),
                 GuiForward::Replied(gui_resp) => {
@@ -833,6 +899,15 @@ mod tests {
         )
         .unwrap();
         assert!(tools["result"]["tools"].as_array().unwrap().len() >= 20);
+
+        // The guide is answered here, with no model loaded and no app running.
+        let guide = handle_jsonrpc_message(
+            &mut session,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "animation_guide", "arguments": {} } }),
+            &mut next_id,
+        )
+        .unwrap();
+        assert!(guide["result"]["content"][0]["text"].as_str().unwrap().contains("review_intent"));
 
         let glb = Path::new(r"D:\3dmaking\outputs\heavenly_demon_motion\HeavenlyDemon_motions.glb");
         if !glb.exists() {
