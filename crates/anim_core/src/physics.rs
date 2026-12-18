@@ -14,7 +14,7 @@ use crate::pose_tools::{
 };
 use crate::skeleton::{Skeleton, Transform};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyCollider {
     pub bone_index: usize,
     pub offset: Vec3,
@@ -32,7 +32,7 @@ pub enum PhysicsToolMode {
     WeaponInertia,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhysicsRangeConfig {
     pub use_subrange: bool,
     pub start_time: f64,
@@ -51,7 +51,7 @@ impl Default for PhysicsRangeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpringChainConfig {
     pub stiffness: f32,
     pub damping: f32,
@@ -380,7 +380,7 @@ impl SpringLiveState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BallisticConfig {
     pub gravity_scale: f32,
     pub impact_duration: f64,
@@ -401,7 +401,7 @@ impl Default for BallisticConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RagdollConfig {
     pub gravity_y: f32,
     pub active_follow: f32,
@@ -426,7 +426,7 @@ impl Default for RagdollConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelfCollisionConfig {
     pub margin: f32,
     pub strength: f32,
@@ -460,7 +460,7 @@ impl Default for SelfCollisionConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeaponInertiaConfig {
     pub mass_kg: f32,
     pub stiffness: f32,

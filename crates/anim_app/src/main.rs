@@ -14,6 +14,7 @@ mod renderer;
 mod rig_ui;
 mod rpc;
 mod shortcuts;
+mod undo;
 mod updater;
 
 use std::path::PathBuf;

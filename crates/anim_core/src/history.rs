@@ -31,18 +31,44 @@ impl<T> EditHistory<T> {
         }
     }
 
-    pub fn undo(&mut self, current: T) -> Option<(String, T)> {
-        let (label, prev) = self.undo_stack.pop()?;
+    /// Takes out the step to undo (or to redo). Its reverse goes back in with `put_back`.
+    pub fn take(&mut self, undo: bool) -> Option<(String, T)> {
+        if undo {
+            self.undo_stack.pop()
+        } else {
+            self.redo_stack.pop()
+        }
+    }
+
+    pub fn put_back(&mut self, undo: bool, label: String, reverse: T) {
         self.revision += 1;
-        self.redo_stack.push((label.clone(), current));
+        if undo {
+            self.redo_stack.push((label, reverse));
+        } else {
+            self.undo_stack.push((label, reverse));
+        }
+    }
+
+    pub fn undo(&mut self, current: T) -> Option<(String, T)> {
+        let (label, prev) = self.take(true)?;
+        self.put_back(true, label.clone(), current);
         Some((label, prev))
     }
 
     pub fn redo(&mut self, current: T) -> Option<(String, T)> {
-        let (label, next) = self.redo_stack.pop()?;
-        self.revision += 1;
-        self.undo_stack.push((label.clone(), current));
+        let (label, next) = self.take(false)?;
+        self.put_back(false, label.clone(), current);
         Some((label, next))
+    }
+
+    /// The names of the steps Undo and Redo would take next.
+    pub fn next_labels(&self) -> (Option<&str>, Option<&str>) {
+        (self.undo_stack.last().map(|(l, _)| l.as_str()), self.redo_stack.last().map(|(l, _)| l.as_str()))
+    }
+
+    /// The recorded steps, oldest first.
+    pub fn into_steps(self) -> Vec<(String, T)> {
+        self.undo_stack
     }
 
     pub fn can_undo(&self) -> bool {

@@ -18,7 +18,8 @@ pub struct SkinnedVertex {
 pub struct TextureData {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    /// Shared, so a copy of the model (undo keeps some) does not copy its textures.
+    pub rgba: std::sync::Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]

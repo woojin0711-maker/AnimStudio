@@ -17,7 +17,7 @@ use crate::skeleton::Transform;
 pub const PROJECT_VERSION: u32 = 1;
 
 /// An attached prop without its mesh: enough to rebuild it from `source` on load.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedProp {
     pub source: PropSource,
     pub socket_bone: usize,

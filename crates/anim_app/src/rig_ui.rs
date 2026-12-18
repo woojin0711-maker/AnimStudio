@@ -23,7 +23,8 @@ pub struct RigUiState {
     pub brush_strength: f32,
     pub brush_subtract: bool,
     pub last_dab: Option<Vec3>,
-    pub stroke_undo: Vec<WeightSnapshot>,
+    /// The weights before the stroke in progress.
+    pub stroke_before: Option<WeightSnapshot>,
     /// Weights changed on the CPU; the viewport re-uploads them before drawing.
     pub needs_upload: bool,
     /// The rig differs from the model file; saving the project writes it out as a GLB.
@@ -47,7 +48,7 @@ impl Default for RigUiState {
             brush_strength: 0.3,
             brush_subtract: false,
             last_dab: None,
-            stroke_undo: Vec::new(),
+            stroke_before: None,
             needs_upload: false,
             unsaved: false,
             rev: 0,
@@ -65,7 +66,7 @@ impl RigUiState {
         self.apply_confirm = false;
         self.paint = false;
         self.last_dab = None;
-        self.stroke_undo.clear();
+        self.stroke_before = None;
         self.needs_upload = false;
         self.unsaved = false;
     }
@@ -78,7 +79,6 @@ pub enum RigUiAction {
     Apply,
     Cancel,
     DeleteJoint,
-    UndoStroke,
 }
 
 pub fn draw_rig_panel(
@@ -195,15 +195,6 @@ pub fn draw_rig_panel(
             });
             ui.add(egui::Slider::new(&mut st.brush_size, 0.01..=0.25).text("크기"));
             ui.add(egui::Slider::new(&mut st.brush_strength, 0.05..=1.0).text("세기"));
-            if ui
-                .add_enabled(
-                    !st.stroke_undo.is_empty(),
-                    egui::Button::new("마지막 칠 되돌리기"),
-                )
-                .clicked()
-            {
-                action = Some(RigUiAction::UndoStroke);
-            }
         }
     }
     if st.unsaved {

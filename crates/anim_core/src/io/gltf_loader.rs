@@ -466,6 +466,6 @@ fn decode_gltf_image(img: &gltf::image::Data) -> Option<TextureData> {
     Some(TextureData {
         width: w,
         height: h,
-        rgba,
+        rgba: rgba.into(),
     })
 }

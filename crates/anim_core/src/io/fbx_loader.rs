@@ -582,7 +582,7 @@ fn decode_fbx_texture(
             return Some(TextureData {
                 width: rgba.width(),
                 height: rgba.height(),
-                rgba: rgba.into_raw(),
+                rgba: rgba.into_raw().into(),
             });
         }
     }
@@ -616,7 +616,7 @@ fn decode_fbx_texture(
                     return Some(TextureData {
                         width: rgba.width(),
                         height: rgba.height(),
-                        rgba: rgba.into_raw(),
+                        rgba: rgba.into_raw().into(),
                     });
                 }
             }

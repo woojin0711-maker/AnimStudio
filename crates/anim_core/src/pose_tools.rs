@@ -1330,13 +1330,13 @@ fn blend_transform(a: Transform, b: Transform, w: f32) -> Transform {
     )
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoseAsset {
     pub name: String,
     pub bone_transforms: BTreeMap<String, Transform>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PoseLibrary {
     pub poses: Vec<PoseAsset>,
 }

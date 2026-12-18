@@ -55,6 +55,7 @@ use crate::renderer::{contact_sheet, sheet_cols, RenderOptions, ViewportRenderer
 use crate::rig_ui::{draw_rig_panel, RigUiAction, RigUiState, WeightSnapshot};
 use crate::rpc::RpcBridge;
 use crate::shortcuts::{pressed_chords, Action, Shortcuts};
+use crate::undo::{ModelState, PhysicsSettings, Side, UndoStep};
 use crate::updater;
 
 const KEY_EPS: f64 = 1e-3;
@@ -477,9 +478,14 @@ pub struct AnimApp {
     stacks: Vec<LayerStack>,
     active_stack: Option<usize>,
     working_pose: Vec<Transform>,
-    history: EditHistory<LayerStack>,
-    /// Deleted clips with their old position; undo brings them back once `history` is used up.
-    deleted_clips: Vec<(usize, LayerStack)>,
+    history: EditHistory<UndoStep>,
+    /// `side()` as the last undo step left it. `None` takes whatever is there as the new start.
+    side_seen: Option<Side>,
+    /// One value changing over many frames, and the history revision its step was recorded at.
+    edit_run: Option<(egui::Id, u64)>,
+    /// An undo changed the model or the props; the viewport uploads them before drawing.
+    model_upload: bool,
+    props_upload: bool,
     gizmo: GizmoState,
 
     playing: bool,
@@ -511,7 +517,6 @@ pub struct AnimApp {
     curve_channel: CurveChannel,
     curve_clamp_overshoot: bool,
     curve_drag_key: Option<usize>,
-    curve_drag_snapshot: Option<LayerStack>,
 
     cleanup_speed: f64,
     cleanup_smooth_radius: usize,
@@ -525,13 +530,11 @@ pub struct AnimApp {
     new_pose_name: String,
     pin_blend: f64,
     tween_alpha: f32,
-    tween_drag_pair: Option<(Vec<Transform>, Vec<Transform>, LayerStack)>,
+    tween_drag_pair: Option<(Vec<Transform>, Vec<Transform>)>,
 
     gizmo_drag_snapshot: Option<LayerStack>,
     ik_drag_start_pose: Option<Vec<Transform>>,
     gizmo_drag_start_world: Option<Vec<Mat4>>,
-    inspector_drag_snapshot: Option<LayerStack>,
-    weight_drag_snapshot: Option<LayerStack>,
     all_bones_selected: bool,
     vp_box_select_start: Option<egui::Pos2>,
     vp_box_select_cur: Option<egui::Pos2>,
@@ -653,6 +656,10 @@ impl AnimApp {
             active_stack: None,
             working_pose: Vec::new(),
             history: EditHistory::new(64),
+            side_seen: None,
+            edit_run: None,
+            model_upload: false,
+            props_upload: false,
             gizmo: GizmoState::default(),
             playing: false,
             looping: true,
@@ -681,7 +688,6 @@ impl AnimApp {
             curve_channel: CurveChannel::Rz,
             curve_clamp_overshoot: true,
             curve_drag_key: None,
-            curve_drag_snapshot: None,
             cleanup_speed: 2.0,
             cleanup_smooth_radius: 2,
             cleanup_smooth_strength: 0.7,
@@ -697,8 +703,6 @@ impl AnimApp {
             gizmo_drag_snapshot: None,
             ik_drag_start_pose: None,
             gizmo_drag_start_world: None,
-            inspector_drag_snapshot: None,
-            weight_drag_snapshot: None,
             all_bones_selected: false,
             vp_box_select_start: None,
             vp_box_select_cur: None,
@@ -742,7 +746,6 @@ impl AnimApp {
             physics_preview: None,
             saved_hash: None,
             checked_key: 0,
-            deleted_clips: Vec::new(),
             last_autosave: Instant::now(),
             recovery_prompt: !existing_autosaves().is_empty(),
             reduce_pos_tol: 0.001,
@@ -791,7 +794,7 @@ impl AnimApp {
                 self.vp_box_select_start = None;
                 self.vp_box_select_cur = None;
                 self.selected_keys.clear();
-                self.history.clear();
+                self.forget_history();
                 self.bone_edits.clear();
                 self.bone_remove_confirm = None;
                 self.rig_ui.reset_for_new_model();
@@ -837,15 +840,8 @@ impl AnimApp {
         };
         match load_clips_for_skeleton(path, &model.skeleton) {
             Ok(new_clips) if !new_clips.is_empty() => {
-                let first_new = self.stacks.len();
                 let count = new_clips.len();
-                self.stacks
-                    .extend(new_clips.into_iter().map(LayerStack::from_base));
-                self.active_stack = Some(first_new);
-                self.play_time = 0.0;
-                self.playing = false;
-                self.history.clear();
-                self.sync_working_pose();
+                self.add_clips("애니메이션 가져오기", new_clips.into_iter().map(LayerStack::from_base).collect());
                 self.status_msg = format!("애니메이션 {count}개 추가 완료");
             }
             Ok(_) => {
@@ -890,7 +886,7 @@ impl AnimApp {
                         self.vp_box_select_start = None;
                         self.vp_box_select_cur = None;
                         self.selected_keys.clear();
-                        self.history.clear();
+                        self.forget_history();
                         self.model_path = Some(mpath);
                         self.project_path = Some(path.to_path_buf());
                         self.pose_library = proj.pose_library;
@@ -1311,7 +1307,7 @@ impl AnimApp {
             return;
         };
         let next = current.next();
-        self.record_history("Set Key Kind");
+        self.record_history("키 종류");
         let mut marked = 0;
         if let Some(st) = self.current_stack_mut() {
             let clip = st.active_clip_mut();
@@ -1331,13 +1327,11 @@ impl AnimApp {
             Action::Save => self.quick_save_project(),
             Action::SaveAs => self.save_project_dialog(),
             Action::Undo => {
-                if self.rig_ui.paint && !self.rig_ui.stroke_undo.is_empty() {
-                    self.undo_paint_stroke();
-                } else {
-                    self.perform_undo();
-                }
+                self.step_history(true);
             }
-            Action::Redo => self.perform_redo(),
+            Action::Redo => {
+                self.step_history(false);
+            }
             Action::CopyPose => {
                 let sub = self.has_any_bone_selected() && !self.all_bones_selected;
                 self.copy_pose_to_clipboard(ctx, sub, true);
@@ -1527,21 +1521,23 @@ impl AnimApp {
     }
 
     fn draw_edit_tools(&mut self, ui: &mut egui::Ui) {
+        let (undo_name, redo_name) = self.history.next_labels();
+        let (undo_name, redo_name) = (undo_name.map(str::to_string), redo_name.map(str::to_string));
         if ui
-            .add_enabled(self.history.can_undo() || !self.deleted_clips.is_empty(), egui::Button::new(t("되돌리기", "Undo")))
-            .on_hover_text(format!("마지막 편집을 취소합니다 ({}).", self.prefs.shortcuts.text(Action::Undo)))
+            .add_enabled(undo_name.is_some(), egui::Button::new(t("되돌리기", "Undo")))
+            .on_hover_text(format!("되돌리기 ({}): {}", self.prefs.shortcuts.text(Action::Undo), undo_name.unwrap_or_default()))
             .on_disabled_hover_text("취소할 편집 내역이 없습니다.")
             .clicked()
         {
-            self.perform_undo();
+            self.step_history(true);
         }
         if ui
-            .add_enabled(self.history.can_redo(), egui::Button::new(t("다시 하기", "Redo")))
-            .on_hover_text(format!("취소한 편집을 다시 실행합니다 ({}).", self.prefs.shortcuts.text(Action::Redo)))
+            .add_enabled(redo_name.is_some(), egui::Button::new(t("다시 하기", "Redo")))
+            .on_hover_text(format!("다시 하기 ({}): {}", self.prefs.shortcuts.text(Action::Redo), redo_name.unwrap_or_default()))
             .on_disabled_hover_text("다시 실행할 내역이 없습니다.")
             .clicked()
         {
-            self.perform_redo();
+            self.step_history(false);
         }
 
         ui.separator();
@@ -2292,7 +2288,7 @@ impl AnimApp {
         if self.current_stack().is_none() {
             return;
         }
-        self.record_history("Add Marker");
+        self.record_history("마커 추가");
         let t = self.play_time;
         let Some(name) = self.current_stack_mut().map(|st| {
             let name = format!("Marker_{}", st.markers.len() + 1);
@@ -2320,8 +2316,9 @@ impl AnimApp {
             }
         }
         let name = format!("Clip_{}", self.stacks.len() + 1);
+        let idx = self.stacks.len();
+        self.record_added_clips("새 클립", 1);
         self.stacks.push(LayerStack::from_base(Clip::new_empty(name, 2.0, 30.0)));
-        let idx = self.stacks.len() - 1;
         self.active_stack = Some(idx);
         self.play_time = 0.0;
         Some(idx)
@@ -2617,6 +2614,10 @@ impl AnimApp {
                     self.add_prop(prop, rs);
                 } else {
                     self.abandon_clip_edits(self.active_stack);
+                    match self.model_state() {
+                        Some(before) => self.history.record("캐릭터 바꾸기", UndoStep::Model(Box::new(before))),
+                        None => self.history.clear(),
+                    }
                     self.reset_bone_indexed_state();
                     let prev_model = self.model.clone();
                     let prev_stacks = self.stacks.clone();
@@ -2670,8 +2671,8 @@ impl AnimApp {
                     self.play_time = 0.0;
                     self.select_single_bone(None);
                     self.selected_keys.clear();
-                    self.history.clear();
                     self.init_model_helpers();
+                    self.side_seen = None;
                     if let Some(dur) = self.current_stack().map(|s| s.duration()) {
                         self.work_start = 0.0;
                         self.work_end = dur;
@@ -2726,7 +2727,7 @@ impl AnimApp {
                 };
 
                 if stitch_at_time.is_some() && self.current_stack().is_some() {
-                    self.record_history("Stitch Anim Preset");
+                    self.record_history("프리셋 이어 붙이기");
                     let mut cur = self.current_stack().unwrap().clone();
                     cur.bake_to_base(&skel);
                     let cf = self.production_ui.crossfade_cfg.crossfade_sec;
@@ -2749,17 +2750,7 @@ impl AnimApp {
                         payload.name, dur
                     );
                 } else {
-                    let dur = clip.duration;
-                    self.stacks.push(LayerStack::from_base(clip));
-                    self.active_stack = Some(self.stacks.len() - 1);
-                    self.play_time = 0.0;
-                    self.playing = false;
-                    self.history.clear();
-                    self.work_start = 0.0;
-                    self.work_end = dur;
-                    self.tl_view_start = 0.0;
-                    self.tl_view_end = dur.max(0.2);
-                    self.sync_working_pose();
+                    self.add_clips("애니메이션 프리셋", vec![LayerStack::from_base(clip)]);
                     self.status_msg = format!(
                         "애니메이션 프리셋 적용 완료: {}{}",
                         payload.name,
@@ -2815,7 +2806,7 @@ impl AnimApp {
                 let colliders = self.physics_ui.colliders.clone();
                 let ik_limits = self.kinematics.apply_limits;
 
-                self.record_history(format!("Physics Bake ({mode:?})"));
+                self.record_history("물리 굳히기");
                 let res = {
                     let st = &mut self.stacks[stack_idx];
                     match mode {
@@ -2871,6 +2862,7 @@ impl AnimApp {
                         );
                     }
                     Err(e) => {
+                        self.drop_last_record();
                         self.status_msg = format!("물리 베이크 실패: {e}");
                     }
                 }
@@ -2895,24 +2887,10 @@ impl AnimApp {
                 {
                     match load_and_retarget_clips(&path, &skel, &self.production_ui.retarget_cfg) {
                         Ok((clips, mapping, _)) => {
-                            self.abandon_clip_edits(self.active_stack);
-                            let first_new = self.stacks.len();
                             let count = clips.len();
                             let mapped = mapping.len();
                             self.production_ui.last_mapping = mapping;
-                            self.stacks
-                                .extend(clips.into_iter().map(LayerStack::from_base));
-                            self.active_stack = Some(first_new);
-                            self.play_time = 0.0;
-                            self.playing = false;
-                            self.history.clear();
-                            if let Some(dur) = self.current_stack().map(|s| s.duration()) {
-                                self.work_start = 0.0;
-                                self.work_end = dur;
-                                self.tl_view_start = 0.0;
-                                self.tl_view_end = dur.max(0.2);
-                            }
-                            self.sync_working_pose();
+                            self.add_clips("리타게팅", clips.into_iter().map(LayerStack::from_base).collect());
                             self.status_msg = format!(
                                 "리타게팅 완료: 클립 {count}개 추가 ({mapped}개 본 매핑)"
                             );
@@ -2988,7 +2966,7 @@ impl AnimApp {
                 let e = self.production_ui.two_hand_end;
                 let b = self.production_ui.two_hand_blend;
                 let lim = self.kinematics.apply_limits;
-                self.record_history("Two-Hand Grip Lock");
+                self.record_history("양손 잡기");
                 let st = self.current_stack_mut().unwrap();
                 match bake_two_hand_grip_lock(
                     &skel,
@@ -3006,6 +2984,7 @@ impl AnimApp {
                         self.status_msg = format!("양손 그립 IK 베이크 완료 ({n}프레임)");
                     }
                     Err(err) => {
+                        self.drop_last_record();
                         self.status_msg = format!("양손 그립 베이크 실패: {err}");
                     }
                 }
@@ -3029,7 +3008,7 @@ impl AnimApp {
                 let plants = self.production_ui.detected_plants.clone();
                 let blend = self.production_ui.foot_cfg.blend_time;
                 let lim = self.kinematics.apply_limits;
-                self.record_history("Auto Foot-Lock Bake");
+                self.record_history("자동 발 붙이기");
                 let st = self.current_stack_mut().unwrap();
                 match bake_detected_foot_plants(&skel, st, &plants, blend, lim) {
                     Ok(n) => {
@@ -3037,6 +3016,7 @@ impl AnimApp {
                         self.status_msg = format!("자동 발 고정 베이크 완료 ({n}프레임)");
                     }
                     Err(err) => {
+                        self.drop_last_record();
                         self.status_msg = format!("자동 발 고정 실패: {err}");
                     }
                 }
@@ -3061,16 +3041,7 @@ impl AnimApp {
                 );
                 let dur = stitched.duration;
                 let name = stitched.name.clone();
-                self.stacks.push(LayerStack::from_base(stitched));
-                self.active_stack = Some(self.stacks.len() - 1);
-                self.play_time = 0.0;
-                self.playing = false;
-                self.history.clear();
-                self.work_start = 0.0;
-                self.work_end = dur;
-                self.tl_view_start = 0.0;
-                self.tl_view_end = dur.max(0.2);
-                self.sync_working_pose();
+                self.add_clips("클립 잇기", vec![LayerStack::from_base(stitched)]);
                 self.status_msg = format!("클립 연결 완료: {name} ({dur:.2}s)");
             }
         }
@@ -3180,7 +3151,6 @@ impl AnimApp {
         self.active_stack = Some(next);
         self.play_time = 0.0;
         self.selected_keys.clear();
-        self.history.clear();
         self.work_start = 0.0;
         self.work_end = self.stacks[next].duration();
         self.tl_view_start = 0.0;
@@ -3263,7 +3233,7 @@ impl AnimApp {
         }
         self.playing = false;
         self.ensure_active_stack();
-        self.record_history("Reset Transform");
+        self.record_history("기본 자세로");
         for bi in &targets {
             if let (Some(slot), Some(bone)) = (self.working_pose.get_mut(*bi), skel.bones.get(*bi)) {
                 if reset_t {
@@ -3310,7 +3280,7 @@ impl AnimApp {
         }
         self.playing = false;
         self.ensure_active_stack();
-        self.record_history("Key All Bones");
+        self.record_history("전체 본에 키");
         let pose = self.working_pose.clone();
         for (bi, &tf) in pose.iter().enumerate().take(n_bones) {
             self.key_bone_at_current_time(bi, tf);
@@ -3328,7 +3298,7 @@ impl AnimApp {
             let Some(n_bones) = self.model.as_ref().map(|m| m.skeleton.bones.len()) else {
                 return;
             };
-            self.record_history("Delete All Keys at Time");
+            self.record_history("이 시간의 키 모두 지우기");
             let mut removed = 0;
             if let Some(st) = self.current_stack_mut() {
                 let clip = st.active_clip_mut();
@@ -3345,7 +3315,7 @@ impl AnimApp {
             if sel.is_empty() {
                 return;
             }
-            self.record_history("Delete Key");
+            self.record_history("키 지우기");
             let mut removed = 0;
             if let Some(st) = self.current_stack_mut() {
                 let clip = st.active_clip_mut();
@@ -3517,7 +3487,7 @@ impl AnimApp {
         }
         self.playing = false;
         self.ensure_active_stack();
-        self.record_history(if sel.len() == 1 { "Key Bone" } else { "Key Selected Bones" });
+        self.record_history(if sel.len() == 1 { "본에 키" } else { "선택한 본에 키" });
         let pose = self.working_pose.clone();
         for &bi in &sel {
             if let Some(&tf) = pose.get(bi) {
@@ -3656,7 +3626,7 @@ impl AnimApp {
         Self::sync_layer_durations_on_stack(&mut next_stack);
         let new_dur = next_stack.duration();
 
-        self.history.record("Stretch/Shrink Keys", base);
+        self.record_clip("키 간격 바꾸기", base);
         self.stacks[idx] = next_stack;
         self.selected_keys = updated;
 
@@ -3721,15 +3691,11 @@ impl AnimApp {
         self.gizmo.active_drag = None;
         self.ik_drag_start_pose = None;
         self.gizmo_drag_start_world = None;
-        self.inspector_drag_snapshot = None;
-        self.weight_drag_snapshot = None;
-        self.curve_drag_snapshot = None;
     }
 
     /// Bone indices kept outside the clips, which mean nothing once the skeleton is another one.
     fn reset_bone_indexed_state(&mut self) {
         self.kinematics.bone_overrides.clear();
-        self.deleted_clips.clear();
         self.pose_clipboard = None;
         self.production_ui.last_mapping.clear();
         self.render_opts.ghost_bone_filter = None;
@@ -3786,7 +3752,7 @@ impl AnimApp {
             return false;
         }
         let items = std::mem::take(&mut self.selected_keys);
-        self.record_history("Delete Selected Keys");
+        self.record_history("선택한 키 지우기");
         let mut removed = 0;
         if let Some(st) = self.current_stack_mut() {
             let clip = st.active_clip_mut();
@@ -3870,7 +3836,7 @@ impl AnimApp {
         };
         self.playing = false;
         self.ensure_active_stack();
-        self.record_history(if mirrored { "Paste Mirrored Pose" } else { "Paste Pose" });
+        self.record_history(if mirrored { "포즈 반전 붙여넣기" } else { "포즈 붙여넣기" });
         let next = paste_copied_pose(&skel, &self.working_pose, &cb.full_pose, &cb.bones, mirrored);
         self.apply_pose_diff_to_working_and_key(&skel, &next);
         self.apply_floor_to_working_pose(None);
@@ -3897,63 +3863,233 @@ impl AnimApp {
 
     fn record_history(&mut self, label: impl Into<String>) {
         if let Some(stack) = self.current_stack().cloned() {
-            self.history.record(label, stack);
+            self.record_clip(label, stack);
         }
     }
 
-    fn perform_undo(&mut self) {
-        if !self.history.can_undo() && !self.deleted_clips.is_empty() {
-            self.restore_deleted_clip();
-            return;
-        }
-        let Some(idx) = self.active_stack else {
-            return;
-        };
-        self.abandon_clip_edits(Some(idx));
-        let Some(cur) = self.stacks.get(idx).cloned() else {
-            return;
-        };
-        if let Some((label, prev)) = self.history.undo(cur) {
-            self.stacks[idx] = prev;
-            self.sync_working_pose();
-            self.status_msg = format!("실행 취소: {label}");
+    /// `before` is the active clip as it was before an edit.
+    fn record_clip(&mut self, label: impl Into<String>, before: LayerStack) {
+        if let Some(at) = self.active_stack {
+            self.history.record(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: Some(at) });
         }
     }
 
-    fn restore_deleted_clip(&mut self) {
-        let Some((idx, stack)) = self.deleted_clips.pop() else {
-            return;
-        };
+    /// Call before a value of the active clip changes. Records one step per mouse press or typing
+    /// run, however many frames the value changes in. Returns whether this starts a new run.
+    fn record_run(&mut self, id: impl std::hash::Hash + std::fmt::Debug, label: &str) -> bool {
+        let id = egui::Id::unique(id);
+        if self.edit_run == Some((id, self.history.revision())) {
+            return false;
+        }
+        self.record_history(label);
+        self.edit_run = Some((id, self.history.revision()));
+        true
+    }
+
+    /// The edit just recorded did nothing, so there is nothing to undo.
+    fn drop_last_record(&mut self) {
+        let _ = self.history.take(true);
+    }
+
+    /// Call before `count` clips are added to the end of the list.
+    fn record_added_clips(&mut self, label: &str, count: usize) {
+        let (at, active) = (self.stacks.len(), self.active_stack);
+        self.history.record(label, UndoStep::Clips { at, remove: count, insert: Vec::new(), active });
+    }
+
+    /// Adds clips to the end of the list as one undo step and opens the first of them.
+    fn add_clips(&mut self, label: &str, clips: Vec<LayerStack>) {
         self.abandon_clip_edits(self.active_stack);
-        self.status_msg = format!("클립 삭제 취소: {}", stack.base.name);
-        let at = idx.min(self.stacks.len());
-        self.stacks.insert(at, stack);
-        if self.history.can_redo() {
-            // The redo entries belong to the active clip, so stay on it.
-            self.active_stack = self.active_stack.map(|i| if i >= at { i + 1 } else { i });
-            return;
-        }
-        self.active_stack = Some(at);
+        self.record_added_clips(label, clips.len());
+        self.active_stack = Some(self.stacks.len());
+        self.stacks.extend(clips);
         self.playing = false;
         self.play_time = 0.0;
-        self.history.clear();
         self.reset_clip_view();
         self.sync_working_pose();
     }
 
-    fn perform_redo(&mut self) {
-        let Some(idx) = self.active_stack else {
-            return;
-        };
-        self.abandon_clip_edits(Some(idx));
-        let Some(cur) = self.stacks.get(idx).cloned() else {
-            return;
-        };
-        if let Some((label, next)) = self.history.redo(cur) {
-            self.stacks[idx] = next;
-            self.sync_working_pose();
-            self.status_msg = format!("다시 실행: {label}");
+    /// Another model or project is open: the steps of the last one mean nothing in it.
+    fn forget_history(&mut self) {
+        self.history.clear();
+        self.side_seen = None;
+    }
+
+    fn side(&self) -> Side {
+        let p = &self.physics_ui;
+        Side {
+            colliders: p.colliders.clone(),
+            joint_limits: anim_core::joint_limit_overrides(),
+            props: self.saved_props(),
+            poses: self.pose_library.clone(),
+            rig: (self.rig_ui.draft.clone(), self.rig_ui.chain_mode),
+            physics: PhysicsSettings {
+                blend_sec: p.range.blend_sec,
+                spring: p.spring_cfg.clone(),
+                ballistic: p.ballistic_cfg.clone(),
+                ragdoll: p.ragdoll_cfg.clone(),
+                self_collision: p.self_col_cfg.clone(),
+                weapon: p.weapon_cfg.clone(),
+            },
         }
+    }
+
+    fn set_side(&mut self, side: Side) {
+        if side.props != self.saved_props() {
+            let mut failed = Vec::new();
+            self.attached_props = side
+                .props
+                .iter()
+                .filter_map(|sp| sp.rebuild(&self.preset_drawer.store).map_err(|e| failed.push(e)).ok())
+                .collect();
+            self.props_upload = true;
+            if !failed.is_empty() {
+                self.status_msg = format!("소품을 다시 불러오지 못했습니다: {}", failed.join(", "));
+            }
+        }
+        let p = &mut self.physics_ui;
+        p.colliders = side.colliders;
+        p.range.blend_sec = side.physics.blend_sec;
+        p.spring_cfg = side.physics.spring;
+        p.ballistic_cfg = side.physics.ballistic;
+        p.ragdoll_cfg = side.physics.ragdoll;
+        p.self_col_cfg = side.physics.self_collision;
+        p.weapon_cfg = side.physics.weapon;
+        p.spring_live.reset();
+        anim_core::set_joint_limit_overrides(side.joint_limits);
+        self.pose_library = side.poses;
+        let rig = &mut self.rig_ui;
+        (rig.draft, rig.chain_mode) = side.rig;
+        rig.dragging = None;
+        let joints = rig.draft.as_ref().map_or(0, |d| d.joints.len());
+        rig.selected = rig.selected.filter(|&i| i < joints);
+    }
+
+    /// Records a change of `side()` since the last step. One mouse press or typing run is one step.
+    fn track_side_edits(&mut self) {
+        let now = self.side();
+        let Some(seen) = self.side_seen.as_ref() else {
+            self.side_seen = Some(now);
+            return;
+        };
+        let Some(label) = seen.changed(&now) else {
+            return;
+        };
+        let seen = self.side_seen.replace(now);
+        let id = egui::Id::unique(label);
+        if self.edit_run != Some((id, self.history.revision())) {
+            self.history.record(label, UndoStep::Side(Box::new(seen.expect("checked above"))));
+            self.edit_run = Some((id, self.history.revision()));
+        }
+    }
+
+    fn model_state(&self) -> Option<ModelState> {
+        let pu = &self.production_ui;
+        Some(ModelState {
+            model: self.model.clone()?,
+            model_path: self.model_path.clone(),
+            bone_edits: self.bone_edits.clone(),
+            rig_unsaved: self.rig_ui.unsaved,
+            stacks: self.stacks.clone(),
+            active: self.active_stack,
+            bone_modes: self.kinematics.bone_overrides.clone(),
+            hands: [pu.prop_socket_bone, pu.two_hand_primary, pu.two_hand_secondary],
+            side: self.side(),
+        })
+    }
+
+    fn set_model_state(&mut self, st: ModelState) {
+        self.reset_bone_indexed_state();
+        self.bone_hulls = st.model.compute_bone_local_hulls();
+        self.model = Some(st.model);
+        self.model_upload = true;
+        self.model_path = st.model_path;
+        self.bone_edits = st.bone_edits;
+        self.bone_remove_confirm = None;
+        self.rig_ui.unsaved = st.rig_unsaved;
+        self.rig_ui.rev += 1;
+        self.stacks = st.stacks;
+        self.active_stack = st.active;
+        self.kinematics.bone_overrides = st.bone_modes;
+        let pu = &mut self.production_ui;
+        [pu.prop_socket_bone, pu.two_hand_primary, pu.two_hand_secondary] = st.hands;
+        pu.detected_plants.clear();
+        self.selected_keys.clear();
+        self.select_single_bone(None);
+        self.set_side(st.side);
+    }
+
+    /// Puts a step in place and returns the one that reverses it.
+    fn apply_step(&mut self, step: UndoStep) -> UndoStep {
+        match step {
+            UndoStep::Clips { at, remove, insert, active } => {
+                let (was_active, put) = (self.active_stack, insert.len());
+                let at = at.min(self.stacks.len());
+                let end = (at + remove).min(self.stacks.len());
+                let out: Vec<LayerStack> = self.stacks.splice(at..end, insert).collect();
+                self.active_stack = active.filter(|&i| i < self.stacks.len());
+                // Going back shows the clips it brings back, whichever clip is open by then.
+                let active = if out.is_empty() { was_active } else { Some(at) };
+                UndoStep::Clips { at, remove: put, insert: out, active }
+            }
+            UndoStep::Side(side) => {
+                let now = self.side();
+                self.set_side(*side);
+                UndoStep::Side(Box::new(now))
+            }
+            UndoStep::Model(state) => {
+                let now = self.model_state().expect("a model step is recorded only with a model open");
+                self.set_model_state(*state);
+                UndoStep::Model(Box::new(now))
+            }
+            UndoStep::Weights(mut snap) => {
+                if let Some(model) = self.model.as_mut() {
+                    for (prim, ws) in model.primitives.iter_mut().zip(&mut snap) {
+                        for (v, (j, w)) in prim.vertices.iter_mut().zip(ws) {
+                            std::mem::swap(&mut v.joints, j);
+                            std::mem::swap(&mut v.weights, w);
+                        }
+                    }
+                    self.bone_hulls = model.compute_bone_local_hulls();
+                }
+                self.rig_ui.needs_upload = true;
+                self.rig_ui.unsaved = true;
+                self.rig_ui.rev += 1;
+                UndoStep::Weights(snap)
+            }
+        }
+    }
+
+    /// Undoes (or redoes) one step and returns its name.
+    fn step_history(&mut self, undo: bool) -> Option<String> {
+        // First, or a change of this very frame would be lost instead of undone.
+        self.track_side_edits();
+        self.abandon_clip_edits(self.active_stack);
+        let (label, step) = self.history.take(undo)?;
+        let (clip, dur) = (self.active_stack, self.current_stack().map(|s| s.duration()));
+        self.status_msg = format!("{}: {label}", if undo { "되돌림" } else { "다시 실행" });
+        let reverse = self.apply_step(step);
+        self.history.put_back(undo, label.clone(), reverse);
+        self.side_seen = Some(self.side());
+        self.edit_run = None;
+        let new_dur = self.current_stack().map(|s| s.duration());
+        if self.active_stack != clip {
+            self.playing = false;
+            self.play_time = 0.0;
+            self.reset_clip_view();
+        } else if let Some(d) = new_dur.filter(|_| new_dur != dur) {
+            self.play_time = self.play_time.min(d);
+            if !self.work_range_on() {
+                (self.work_start, self.work_end) = (0.0, d);
+            }
+        }
+        let keys = std::mem::take(&mut self.selected_keys);
+        if let Some(clip) = self.current_stack().map(|s| s.active_clip()) {
+            let kept = keys.into_iter().filter(|&(b, t)| clip.key_kind(b, t, KEY_EPS).is_some()).collect();
+            self.selected_keys = kept;
+        }
+        self.sync_working_pose();
+        Some(label)
     }
 
     fn current_pose_matrices(&self) -> (Vec<Mat4>, Vec<Mat4>) {
@@ -4266,7 +4402,7 @@ impl AnimApp {
             None => {}
         }
         if let Some(beats) = mark_beats {
-            self.record_history("Mark Beats");
+            self.record_history("판정 순간 마커");
             if let Some(st) = self.current_stack_mut() {
                 for (time, name) in beats {
                     st.markers.retain(|m| m.name != name);
@@ -4289,7 +4425,7 @@ impl AnimApp {
         });
         if add_note {
             let (time, note) = (self.play_time, std::mem::take(&mut self.review.note));
-            self.record_history("Add Note");
+            self.record_history("메모 남기기");
             if let Some(st) = self.current_stack_mut() {
                 st.add_marker(time, note.trim());
             }
@@ -4308,7 +4444,7 @@ impl AnimApp {
             });
         }
         if let Some(i) = delete_idx {
-            self.record_history("Delete Marker");
+            self.record_history("마커 지우기");
             if let Some(st) = self.current_stack_mut() {
                 st.markers.remove(i);
             }
@@ -4363,7 +4499,7 @@ impl AnimApp {
             selected_bones: self.render_opts.selected_bones.clone(),
             play_time: self.play_time,
             ik_limits: self.kinematics.apply_limits,
-            history: std::mem::replace(&mut self.history, EditHistory::new(64)),
+            history: EditHistory::new(1),
             pose_library: std::mem::take(&mut self.pose_library),
             colliders: None,
             props: self.saved_props(),
@@ -4375,7 +4511,6 @@ impl AnimApp {
         self.project_path = sess.project_path;
         self.stacks = sess.stacks;
         self.working_pose = sess.working_pose;
-        self.history = sess.history;
         self.pose_library = sess.pose_library;
         self.bone_edits = sess.bone_edits;
         res
@@ -4457,6 +4592,24 @@ impl AnimApp {
                 }
             } else if req.method == "capture_viewport" {
                 self.handle_capture_viewport_rpc(req_id, &req.params, render_state)
+            } else if matches!(req.method.as_str(), "undo" | "redo") {
+                // The app's own history: it holds more than the session's, which knows only clips.
+                let undo = req.method == "undo";
+                self.playing = false;
+                match self.step_history(undo) {
+                    Some(label) => RpcResponse {
+                        id: req_id,
+                        ok: true,
+                        result: if undo { serde_json::json!({ "undone": label }) } else { serde_json::json!({ "redone": label }) },
+                        error: None,
+                    },
+                    None => RpcResponse {
+                        id: req_id,
+                        ok: false,
+                        result: serde_json::Value::Null,
+                        error: Some(if undo { "실행 취소할 내역이 없습니다." } else { "다시 실행할 내역이 없습니다." }.to_string()),
+                    },
+                }
             } else {
                 if matches!(req.method.as_str(), "load_model" | "open_project") {
                     // Same as opening from the File menu: unsaved work goes to an autosave first.
@@ -4493,20 +4646,20 @@ impl AnimApp {
                     selected_bones: self.render_opts.selected_bones.clone(),
                     play_time: self.play_time,
                     ik_limits: self.kinematics.apply_limits,
-                    history: std::mem::replace(&mut self.history, EditHistory::new(64)),
+                    // Empty, so what it holds afterwards is what this call did.
+                    history: EditHistory::new(64),
                     pose_library: std::mem::take(&mut self.pose_library),
                     colliders: Some(self.physics_ui.colliders.clone()),
                     props: self.saved_props(),
                     bone_edits: std::mem::take(&mut self.bone_edits),
                 };
 
-                let doomed = req.params["index"].as_u64().filter(|_| req.method == "delete_clip").map(|i| i as usize);
-                let doomed = doomed.and_then(|i| Some((i, sess.stacks.get(i)?.clone())));
+                let prev_count = sess.stacks.len();
+                // These replace or remove a clip without an entry in the session's history.
+                let method = req.method.as_str();
+                let before = matches!(method, "delete_clip" | "rename_clip" | "compose_motion" | "refine_motion")
+                    .then(|| sess.stacks.clone());
                 let rpc_res = sess.execute_rpc(&req.method, &req.params);
-                if rpc_res.is_ok() {
-                    // Undo in the app brings it back, as after deleting it there.
-                    self.deleted_clips.extend(doomed);
-                }
                 let new_props = sess.props.clone();
                 let reload_gpu = rpc_res.is_ok()
                     && matches!(req.method.as_str(), "load_model" | "open_project");
@@ -4524,11 +4677,27 @@ impl AnimApp {
                 }
                 self.play_time = sess.play_time;
                 self.kinematics.apply_limits = sess.ik_limits;
-                self.history = sess.history;
+                let steps = sess.history.into_steps();
                 self.pose_library = sess.pose_library;
                 self.bone_edits = sess.bone_edits;
 
+                if let (Ok(res), false) = (&rpc_res, reload_gpu) {
+                    let at = res["clip_index"].as_u64().or(req.params["index"].as_u64()).map(|i| i as usize);
+                    if let Some((at, clip)) = before.zip(at).and_then(|(b, at)| Some((at, b.into_iter().nth(at)?))) {
+                        let remove = usize::from(method != "delete_clip");
+                        self.history.record(format!("MCP {method}"), UndoStep::Clips { at, remove, insert: vec![clip], active: Some(at) });
+                    }
+                    if self.stacks.len() > prev_count {
+                        let remove = self.stacks.len() - prev_count;
+                        let added = UndoStep::Clips { at: prev_count, remove, insert: Vec::new(), active: prev_active };
+                        self.history.record(format!("MCP {method}"), added);
+                    }
+                    for (label, clip) in steps {
+                        self.record_clip(label, clip);
+                    }
+                }
                 if reload_gpu {
+                    self.forget_history();
                     if let (Some(model), Some(rs)) = (&self.model, render_state) {
                         self.renderer.upload_model(&rs.device, &rs.queue, model);
                         self.camera.frame_bounds(model.bounds_min, model.bounds_max);
@@ -4596,6 +4765,8 @@ impl AnimApp {
                     },
                 }
             };
+            self.edit_run = None;
+            self.track_side_edits();
             let _ = pending.reply.send(resp);
         }
     }
@@ -4769,6 +4940,10 @@ impl eframe::App for AnimApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let (pressed, down) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_down()));
+        if pressed || (!down && ctx.memory(|m| m.focused()).is_none()) {
+            self.edit_run = None;
+        }
         self.tick_autosave(&ctx);
         self.poll_updater(&ctx);
         if !ctx.input(|i| i.pointer.secondary_down() || i.pointer.button_released(egui::PointerButton::Secondary)) {
@@ -5275,6 +5450,7 @@ impl eframe::App for AnimApp {
         if let Some(act) = pending_rig_action {
             self.handle_rig_action(act, rs);
         }
+        self.track_side_edits();
     }
 }
 
@@ -5283,7 +5459,8 @@ impl AnimApp {
     fn apply_bone_edit(&mut self, edit: BoneEdit, rs: Option<&egui_wgpu::RenderState>) {
         // Pending clip edits hold copies with the old bone indices.
         self.abandon_clip_edits(self.active_stack);
-        let Some(model) = self.model.as_mut() else {
+        let before = self.model_state();
+        let (Some(before), Some(model)) = (before, self.model.as_mut()) else {
             return;
         };
         let find = |name: &str| model.skeleton.bones.iter().position(|b| b.name == name);
@@ -5351,12 +5528,7 @@ impl AnimApp {
                 self.selected_keys.clear();
                 self.pose_clipboard = None;
                 self.render_opts.ghost_bone_filter = None;
-                // Paint-stroke snapshots still name the old joint indices.
-                self.rig_ui.stroke_undo.clear();
-                // Undo snapshots still use the old indices.
-                self.history.clear();
-                self.deleted_clips.clear();
-                self.status_msg = format!("본 삭제: {name} (자식과 스킨은 부모로 옮김, 되돌리기 기록 초기화)");
+                self.status_msg = format!("본 삭제: {name} (자식과 스킨은 부모로 옮김)");
                 Some(parent)
             }
         };
@@ -5365,6 +5537,9 @@ impl AnimApp {
         if let Some(rs) = rs {
             self.renderer.upload_model(&rs.device, &rs.queue, model);
         }
+        let label = if matches!(edit, BoneEdit::Add { .. }) { "본 추가" } else { "본 삭제" };
+        self.history.record(label, UndoStep::Model(Box::new(before)));
+        self.side_seen = None;
         self.bone_edits.push(edit);
         self.bone_remove_confirm = None;
         // The baked preview copy was made with the old skeleton.
@@ -5380,7 +5555,6 @@ impl AnimApp {
         let st = &mut self.rig_ui;
         match action {
             RigUiAction::Apply => self.apply_rig_draft(rs),
-            RigUiAction::UndoStroke => self.undo_paint_stroke(),
             RigUiAction::Template | RigUiAction::Blank | RigUiAction::EditCurrent => {
                 st.draft = Some(match action {
                     RigUiAction::Template => fit_humanoid_template(model),
@@ -5418,7 +5592,8 @@ impl AnimApp {
     }
 
     fn apply_rig_draft(&mut self, rs: Option<&egui_wgpu::RenderState>) {
-        let (Some(draft), Some(model)) = (self.rig_ui.draft.clone(), self.model.as_mut()) else {
+        let before = self.model_state();
+        let (Some(draft), Some(before), Some(model)) = (self.rig_ui.draft.clone(), before, self.model.as_mut()) else {
             return;
         };
         let old_bones: Vec<String> = model.skeleton.bones.iter().map(|b| b.name.clone()).collect();
@@ -5437,7 +5612,6 @@ impl AnimApp {
         st.dragging = None;
         st.chain_mode = false;
         st.apply_confirm = false;
-        st.stroke_undo.clear();
         st.unsaved = true;
         st.rev += 1;
         // Every bone index the app held belonged to the old skeleton.
@@ -5450,8 +5624,8 @@ impl AnimApp {
         self.selected_keys.clear();
         self.pose_clipboard = None;
         self.render_opts.ghost_bone_filter = None;
-        self.history.clear();
-        self.deleted_clips.clear();
+        self.history.record("리그 적용", UndoStep::Model(Box::new(before)));
+        self.side_seen = None;
         self.init_model_helpers();
         // Each prop stays on the bone of the same name, so a shield does not end up in the sword hand.
         let model = self.model.as_ref();
@@ -5467,23 +5641,6 @@ impl AnimApp {
         self.status_msg = format!(
             "리그 적용: 본 {bones}개, 자동 가중치 완료. '가중치 칠하기'로 다듬고 프로젝트를 저장하세요."
         );
-    }
-
-    fn undo_paint_stroke(&mut self) {
-        let (Some(snap), Some(model)) = (self.rig_ui.stroke_undo.pop(), self.model.as_mut()) else {
-            return;
-        };
-        for (prim, ws) in model.primitives.iter_mut().zip(snap) {
-            for (v, (j, w)) in prim.vertices.iter_mut().zip(ws) {
-                v.joints = j;
-                v.weights = w;
-            }
-        }
-        self.bone_hulls = model.compute_bone_local_hulls();
-        self.rig_ui.needs_upload = true;
-        self.rig_ui.unsaved = true;
-        self.rig_ui.rev += 1;
-        self.status_msg = "마지막 칠을 되돌렸습니다.".to_string();
     }
 
     /// Left mouse in the viewport while placing joints (drag, click to add) or painting weights.
@@ -5627,10 +5784,7 @@ impl AnimApp {
                 .iter()
                 .map(|p| p.vertices.iter().map(|v| (v.joints, v.weights)).collect())
                 .collect();
-            if st.stroke_undo.len() >= 30 {
-                st.stroke_undo.remove(0);
-            }
-            st.stroke_undo.push(snap);
+            st.stroke_before = Some(snap);
             st.last_dab = None;
         }
         // Space the dabs by distance, not by frame, so the stroke does not depend on frame rate.
@@ -5647,12 +5801,10 @@ impl AnimApp {
             }
         }
         if stop {
-            if st.last_dab.is_none() {
-                // The stroke never touched the mesh: its snapshot would undo nothing.
-                st.stroke_undo.pop();
+            // A stroke that never touched the mesh has nothing to undo.
+            if let (Some(before), Some(_)) = (st.stroke_before.take(), st.last_dab) {
+                self.history.record("가중치 칠하기", UndoStep::Weights(before));
             }
-            // Closes the stroke, so a later release that started no stroke (Alt orbit) pops nothing.
-            st.last_dab = Some(Vec3::ZERO);
             self.bone_hulls = model.compute_bone_local_hulls();
         }
     }
@@ -5737,7 +5889,7 @@ impl AnimApp {
             if let Some(name) = self.bone_remove_confirm.clone() {
                 ui.colored_label(
                     egui::Color32::from_rgb(240, 170, 80),
-                    format!("'{name}'을 지울까요? 이 본의 키는 사라지고, 되돌리기 기록이 초기화됩니다."),
+                    format!("'{name}'을 지울까요? 이 본의 키는 사라집니다."),
                 );
                 ui.horizontal(|ui| {
                     if ui.button("삭제").clicked() {
@@ -5997,16 +6149,12 @@ impl AnimApp {
                 let (rx, ry, rz) = tf.rotation.to_euler(EulerRot::XYZ);
                 let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
                 let mut any_changed = false;
-                let mut any_drag_started = false;
-                let mut any_drag_stopped = false;
                 let mut rot_changed = false;
 
                 egui::Grid::new("bone_trs_grid").num_columns(4).spacing([4.0, 4.0]).show(ui, |ui| {
                     ui.label(t("위치", "T"));
                     for v in [&mut tf.translation.x, &mut tf.translation.y, &mut tf.translation.z] {
                         let r = ui.add(egui::DragValue::new(v).speed(0.005).fixed_decimals(3));
-                        any_drag_started |= r.drag_started();
-                        any_drag_stopped |= r.drag_stopped();
                         any_changed |= r.changed();
                     }
                     ui.end_row();
@@ -6014,8 +6162,6 @@ impl AnimApp {
                     ui.label(t("회전", "R"));
                     for v in &mut deg {
                         let r = num_box(ui, "", egui::DragValue::new(v).speed(0.5).fixed_decimals(1), "°");
-                        any_drag_started |= r.drag_started();
-                        any_drag_stopped |= r.drag_stopped();
                         if r.changed() {
                             rot_changed = true;
                             any_changed = true;
@@ -6031,8 +6177,6 @@ impl AnimApp {
                                 .range(0.05..=10.0)
                                 .fixed_decimals(3),
                         );
-                        any_drag_started |= r.drag_started();
-                        any_drag_stopped |= r.drag_stopped();
                         any_changed |= r.changed();
                     }
                     ui.end_row();
@@ -6048,11 +6192,9 @@ impl AnimApp {
                     .normalize();
                 }
 
-                if any_drag_started && self.inspector_drag_snapshot.is_none() {
-                    self.ensure_active_stack();
-                    self.inspector_drag_snapshot = self.current_stack().cloned();
-                }
                 if any_changed {
+                    self.ensure_active_stack();
+                    self.record_run(("bone trs", bi), "본 위치·회전·크기");
                     self.playing = false;
                     if let Some(slot) = self.working_pose.get_mut(bi) {
                         *slot = tf;
@@ -6061,11 +6203,6 @@ impl AnimApp {
                         self.key_bone_at_current_time(bi, tf);
                     }
                     self.apply_floor_to_working_pose(Some(bi));
-                }
-                if any_drag_stopped {
-                    if let Some(snap) = self.inspector_drag_snapshot.take() {
-                        self.history.record("Edit Bone Transform", snap);
-                    }
                 }
             }
         } else {
@@ -6172,7 +6309,7 @@ impl AnimApp {
                         .clicked()
                     {
                         self.ensure_active_stack();
-                        self.record_history("Add Additive Layer");
+                        self.record_history("더하기 레이어 추가");
                         if let Some(st) = self.current_stack_mut() {
                             let n = st.layers.len() + 1;
                             st.add_layer(format!("Additive_{n}"), LayerMode::Additive);
@@ -6186,7 +6323,7 @@ impl AnimApp {
                         .clicked()
                     {
                         self.ensure_active_stack();
-                        self.record_history("Add Override Layer");
+                        self.record_history("덮어쓰기 레이어 추가");
                         if let Some(st) = self.current_stack_mut() {
                             let n = st.layers.len() + 1;
                             st.add_layer(format!("Override_{n}"), LayerMode::Override);
@@ -6200,7 +6337,7 @@ impl AnimApp {
                         .on_disabled_hover_text("베이크할 추가 레이어가 없습니다.")
                         .clicked()
                     {
-                        self.record_history("Bake Layers");
+                        self.record_history("레이어 합치기");
                         if let (Some(skel), Some(idx)) = (
                             self.model.as_ref().map(|m| m.skeleton.clone()),
                             self.active_stack,
@@ -6265,7 +6402,7 @@ impl AnimApp {
                                                 .changed()
                                             {
                                                 let before = self.stacks[idx].clone();
-                                                self.history.record("Toggle Layer", before);
+                                                self.record_clip("레이어 켜기·끄기", before);
                                                 self.stacks[idx].layers[li].enabled = enabled;
                                                 layer_changed = true;
                                             }
@@ -6276,13 +6413,15 @@ impl AnimApp {
                                             {
                                                 self.stacks[idx].active_layer = Some(li);
                                             }
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.stacks[idx].layers[li].name,
-                                                )
-                                                .desired_width(92.0),
-                                            )
-                                            .on_hover_text("레이어 이름을 직접 수정할 수 있습니다.");
+                                            let mut name = self.stacks[idx].layers[li].name.clone();
+                                            if ui
+                                                .add(egui::TextEdit::singleline(&mut name).desired_width(92.0))
+                                                .on_hover_text("레이어 이름을 직접 수정할 수 있습니다.")
+                                                .changed()
+                                            {
+                                                self.record_run(("layer name", li), "레이어 이름");
+                                                self.stacks[idx].layers[li].name = name;
+                                            }
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
@@ -6323,20 +6462,10 @@ impl AnimApp {
                                                     .fixed_decimals(2),
                                             )
                                             .on_hover_text("레이어 영향 강도(가중치 0.00~1.00)");
-                                        if slider_resp.drag_started()
-                                            && self.weight_drag_snapshot.is_none()
-                                        {
-                                            self.weight_drag_snapshot =
-                                                Some(self.stacks[idx].clone());
-                                        }
                                         if slider_resp.changed() {
+                                            self.record_run(("layer weight", li), "레이어 세기");
                                             self.stacks[idx].layers[li].weight = weight;
                                             layer_changed = true;
-                                        }
-                                        if slider_resp.drag_stopped() {
-                                            if let Some(snap) = self.weight_drag_snapshot.take() {
-                                                self.history.record("Adjust Layer Weight", snap);
-                                            }
                                         }
 
                                         ui.horizontal(|ui| {
@@ -6361,7 +6490,7 @@ impl AnimApp {
                                                     let mask = self.collect_selected_subtrees(&skel);
                                                     if !mask.is_empty() {
                                                         let before = self.stacks[idx].clone();
-                                                        self.history.record("Set Layer Bone Mask", before);
+                                                        self.record_clip("레이어 적용 본", before);
                                                         self.stacks[idx].layers[li].bone_mask = mask;
                                                         layer_changed = true;
                                                     }
@@ -6374,7 +6503,7 @@ impl AnimApp {
                                                     .clicked()
                                             {
                                                 let before = self.stacks[idx].clone();
-                                                self.history.record("Clear Layer Bone Mask", before);
+                                                self.record_clip("레이어 적용 본 전체로", before);
                                                 self.stacks[idx].layers[li].bone_mask.clear();
                                                 layer_changed = true;
                                             }
@@ -6399,7 +6528,7 @@ impl AnimApp {
                                                 .clicked()
                                             {
                                                 let before = self.stacks[idx].clone();
-                                                self.history.record("Set Layer Range", before);
+                                                self.record_clip("레이어 구간", before);
                                                 let (a, b) = (self.work_start.min(self.work_end), self.work_start.max(self.work_end));
                                                 self.stacks[idx].layers[li].active_range = Some((a, b));
                                                 layer_changed = true;
@@ -6411,7 +6540,7 @@ impl AnimApp {
                                                     .clicked()
                                             {
                                                 let before = self.stacks[idx].clone();
-                                                self.history.record("Clear Layer Range", before);
+                                                self.record_clip("레이어 구간 전체로", before);
                                                 self.stacks[idx].layers[li].active_range = None;
                                                 layer_changed = true;
                                             }
@@ -6423,7 +6552,7 @@ impl AnimApp {
                                             ] {
                                                 if ui.small_button(format!("{}{label}", t("세기 ", "W"))).on_hover_text(tip).clicked() {
                                                     let before = self.stacks[idx].clone();
-                                                    self.history.record("Set Layer Weight Key", before);
+                                                    self.record_clip("세기 키", before);
                                                     let t = self.play_time;
                                                     self.stacks[idx].layers[li].set_weight_key(t, factor);
                                                     layer_changed = true;
@@ -6436,7 +6565,7 @@ impl AnimApp {
                                                     .clicked()
                                             {
                                                 let before = self.stacks[idx].clone();
-                                                self.history.record("Clear Layer Weight Keys", before);
+                                                self.record_clip("세기 키 지우기", before);
                                                 self.stacks[idx].layers[li].weight_keys.clear();
                                                 layer_changed = true;
                                             }
@@ -6463,7 +6592,7 @@ impl AnimApp {
                     }
 
                     if let Some((a, b)) = move_pair {
-                        self.record_history("Reorder Layer");
+                        self.record_history("레이어 순서");
                         if let Some(st) = self.current_stack_mut() {
                             if a < st.layers.len() && b < st.layers.len() {
                                 st.layers.swap(a, b);
@@ -6477,7 +6606,7 @@ impl AnimApp {
                         layer_changed = true;
                     }
                     if let Some(li) = remove_idx {
-                        self.record_history("Remove Layer");
+                        self.record_history("레이어 지우기");
                         if let Some(st) = self.current_stack_mut() {
                             st.remove_layer(li);
                         }
@@ -6566,13 +6695,16 @@ impl AnimApp {
                 return;
             };
             let cfg = self.humanize_cfg.clone();
-            self.record_history("Humanize");
+            self.record_history("자연스럽게");
             match self.current_stack_mut().map(|st| bake_humanize_to_layer(&skel, st, &cfg)) {
                 Some(Ok((li, frames))) => {
                     self.sync_working_pose();
                     self.status_msg = format!("자연스럽게 만들기 완료: 레이어 #{li} ({frames}프레임)");
                 }
-                Some(Err(e)) => self.status_msg = format!("자연스럽게 만들기 실패: {e}"),
+                Some(Err(e)) => {
+                    self.drop_last_record();
+                    self.status_msg = format!("자연스럽게 만들기 실패: {e}");
+                }
                 None => {}
             }
         });
@@ -6603,7 +6735,7 @@ impl AnimApp {
                     .on_disabled_hover_text("활성 클립과 타임라인의 작업 구간이 필요합니다.")
                     .clicked()
                 {
-                    self.record_history("Trim Clip");
+                    self.record_history("구간만 남기기");
                     let (s, e) = self.tool_range();
                     if let Some(st) = self.current_stack_mut() {
                         trim_clip(st.active_clip_mut(), s, e);
@@ -6618,7 +6750,7 @@ impl AnimApp {
                     .on_disabled_hover_text("활성 클립이 없습니다.")
                     .clicked()
                 {
-                    self.record_history("Retime Segment");
+                    self.record_history("속도 바꾸기");
                     let (start, end) = self.tool_range();
                     let seg = RetimeSegment { start, end, speed: self.cleanup_speed };
                     if let Some(st) = self.current_stack_mut() {
@@ -6633,7 +6765,7 @@ impl AnimApp {
                     .on_disabled_hover_text("활성 클립이 없습니다.")
                     .clicked()
                 {
-                    self.record_history("Fix Rotation Flips");
+                    self.record_history("회전 튐 고치기");
                     let mut n = 0;
                     if let Some(st) = self.current_stack_mut() {
                         n = fix_rotation_flips(st.active_clip_mut());
@@ -6663,7 +6795,7 @@ impl AnimApp {
                 {
                     let targets = self.effective_selected_bones();
                     if !targets.is_empty() {
-                        self.record_history("Smooth Range");
+                        self.record_history("구간 부드럽게");
                         let ((s, e), r, st_v) = (self.tool_range(), self.cleanup_smooth_radius, self.cleanup_smooth_strength);
                         if let Some(st) = self.current_stack_mut() {
                             for bi in &targets {
@@ -6716,7 +6848,7 @@ impl AnimApp {
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
-                        self.record_history("Make Seamless Loop");
+                        self.record_history("루프 만들기");
                         let bt = self.loop_blend_time;
                         let mut n = 0;
                         if let Some(st) = self.current_stack_mut() {
@@ -6744,7 +6876,7 @@ impl AnimApp {
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
-                        self.record_history("Make In-Place");
+                        self.record_history("제자리 만들기");
                         let lock_y = self.in_place_lock_y;
                         let locked = self
                             .current_stack_mut()
@@ -6752,7 +6884,10 @@ impl AnimApp {
                         self.sync_working_pose();
                         self.status_msg = match locked {
                             Some(bi) => format!("제자리 고정 완료: {}", skel.bones[bi].name),
-                            None => "고정할 루트/골반 본을 찾지 못했습니다.".to_string(),
+                            None => {
+                                self.drop_last_record();
+                                "고정할 루트/골반 본을 찾지 못했습니다.".to_string()
+                            }
                         };
                     }
                 }
@@ -6769,7 +6904,7 @@ impl AnimApp {
                     if let (Some(skel), Some(mut clip)) = (skel, clip) {
                         match extract_root_motion(&skel, &mut clip) {
                             Ok((root, hip)) => {
-                                self.record_history("Extract Root Motion");
+                                self.record_history("루트 모션 뽑기");
                                 if let Some(st) = self.current_stack_mut() {
                                     *st.active_clip_mut() = clip;
                                 }
@@ -6819,7 +6954,7 @@ impl AnimApp {
                         Vec::new()
                     };
                     let (pos_tol, rot_tol) = (self.reduce_pos_tol, self.reduce_rot_tol_deg);
-                    self.record_history("Reduce Keys");
+                    self.record_history("키 줄이기");
                     if let Some((before, after)) = self
                         .current_stack_mut()
                         .map(|st| reduce_keys(st.active_clip_mut(), &bones, pos_tol, rot_tol))
@@ -6927,7 +7062,7 @@ impl AnimApp {
                     let sel = self.effective_selected_bones();
                     self.playing = false;
                     self.ensure_active_stack();
-                    self.record_history("Plant Foot");
+                    self.record_history("발 붙이기");
                     let hulls =
                         (!self.bone_hulls.is_empty()).then_some(self.bone_hulls.as_slice());
                     let next = plant_feet_to_floor(
@@ -6953,7 +7088,7 @@ impl AnimApp {
                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                     self.playing = false;
                     self.ensure_active_stack();
-                    self.record_history("Drop Body to Floor");
+                    self.record_history("몸 내리기");
                     let hulls =
                         (!self.bone_hulls.is_empty()).then_some(self.bone_hulls.as_slice());
                     let next =
@@ -6974,7 +7109,7 @@ impl AnimApp {
                     if !targets.is_empty() {
                         self.playing = false;
                         self.ensure_active_stack();
-                        self.record_history("Align Wrist");
+                        self.record_history("부모와 일직선");
                         let mut next = self.working_pose.clone();
                         for bi in targets {
                             next = align_bone_with_parent(&skel, &next, bi);
@@ -6992,7 +7127,7 @@ impl AnimApp {
                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                     self.playing = false;
                     self.ensure_active_stack();
-                    self.record_history("Mirror Pose");
+                    self.record_history("좌우 반전");
                     let next = mirror_pose(&skel, &self.working_pose);
                     self.apply_pose_diff_to_working_and_key(&skel, &next);
                     self.apply_floor_to_working_pose(None);
@@ -7040,7 +7175,7 @@ impl AnimApp {
                 .clicked()
             {
                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
-                    self.record_history("Bake Floor Collision");
+                    self.record_history("바닥 굳히기");
                     let (fy, slide) = (self.floor_y, self.floor_limb_slide);
                     if let Some(idx) = self.active_stack {
                         if let Some(st) = self.stacks.get_mut(idx) {
@@ -7128,7 +7263,7 @@ impl AnimApp {
                 if !targets.is_empty() {
                     self.playing = false;
                     self.ensure_active_stack();
-                    self.record_history("Pin Bone Range");
+                    self.record_history("구간 고정");
                     let ((ps, pe), pb, lim) = (self.tool_range(), self.pin_blend, self.kinematics.apply_limits);
                     let mut total_frames = 0_usize;
                     let mut last_err: Option<String> = None;
@@ -7144,6 +7279,7 @@ impl AnimApp {
                     if total_frames > 0 {
                         self.status_msg = format!("발/손 고정 완료 ({total_frames}프레임 키)");
                     } else if let Some(e) = last_err {
+                        self.drop_last_record();
                         self.status_msg = e;
                     }
                 }
@@ -7158,7 +7294,7 @@ impl AnimApp {
                 egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25).fixed_decimals(2),
             )
             .on_hover_text("이전 키와 다음 키 사이를 비율(0~1) 또는 오버슈트(-0.25~1.25)로 보간해 브레이크다운 포즈를 만듭니다.");
-        if tween_resp.drag_started() && self.tween_drag_pair.is_none() {
+        if tween_resp.changed() && self.record_run("tween", "앞뒤 키 섞기") {
             if let (Some(skel), Some(st)) =
                 (self.model.as_ref().map(|m| &m.skeleton), self.current_stack())
             {
@@ -7176,16 +7312,13 @@ impl AnimApp {
                     .unwrap_or(st.duration());
                 let pa = st.evaluate(skel, t_prev);
                 let pb = st.evaluate(skel, t_next);
-                self.tween_drag_pair = Some((pa, pb, st.clone()));
+                self.tween_drag_pair = Some((pa, pb));
             }
         }
         if tween_resp.changed() {
-            if let (Some(skel), Some((pa, pb, _))) = (
-                self.model.as_ref().map(|m| m.skeleton.clone()),
-                self.tween_drag_pair
-                    .as_ref()
-                    .map(|(a, b, s)| (a.clone(), b.clone(), s.base.duration)),
-            ) {
+            if let (Some(skel), Some((pa, pb))) =
+                (self.model.as_ref().map(|m| m.skeleton.clone()), self.tween_drag_pair.clone())
+            {
                 let blended = tween_pose(&pa, &pb, self.tween_alpha);
                 self.working_pose = blended.clone();
                 if self.auto_key {
@@ -7206,11 +7339,6 @@ impl AnimApp {
                     }
                 }
                 self.apply_floor_to_working_pose(None);
-            }
-        }
-        if tween_resp.drag_stopped() {
-            if let Some((_, _, snap)) = self.tween_drag_pair.take() {
-                self.history.record("Tween Pose", snap);
             }
         }
 
@@ -7253,7 +7381,7 @@ impl AnimApp {
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                         self.ensure_active_stack();
-                        self.record_history("Apply Pose");
+                        self.record_history("보관한 포즈 적용");
                         let next =
                             self.pose_library.apply_pose(pi, &skel, &self.working_pose, None);
                         self.apply_pose_diff_to_working_and_key(&skel, &next);
@@ -7268,7 +7396,7 @@ impl AnimApp {
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                         self.ensure_active_stack();
-                        self.record_history("Apply Subtree Pose");
+                        self.record_history("보관한 포즈 일부 적용");
                         let next = self.pose_library.apply_pose(
                             pi,
                             &skel,
@@ -7362,7 +7490,6 @@ impl AnimApp {
             }
             if stack_switched {
                 self.abandon_clip_edits(prev_active);
-                self.history.clear();
                 self.selected_keys.clear();
                 if let Some(dur) = self.current_stack().map(|s| s.duration()) {
                     self.work_start = 0.0;
@@ -7374,13 +7501,18 @@ impl AnimApp {
             }
 
             sticky_menu(ui, t("클립 ▼", "Clip ▼"), |ui| {
-                if let Some(st) = self.active_stack.and_then(|i| self.stacks.get_mut(i)) {
+                if let Some((mut name, mut dur, mut fps)) =
+                    self.current_stack().map(|st| (st.base.name.clone(), st.base.duration, st.base.fps))
+                {
                     ui.horizontal(|ui| {
                         ui.label(t("이름", "Name"));
-                        ui.add(egui::TextEdit::singleline(&mut st.base.name).desired_width(150.0));
+                        if ui.add(egui::TextEdit::singleline(&mut name).desired_width(150.0)).changed() {
+                            self.record_run("clip name", "클립 이름");
+                            if let Some(st) = self.current_stack_mut() {
+                                st.base.name = name;
+                            }
+                        }
                     });
-                    let mut dur = st.base.duration;
-                    let mut fps = st.base.fps;
                     ui.horizontal(|ui| {
                         if num_box(
                             ui,
@@ -7393,11 +7525,14 @@ impl AnimApp {
                         .on_hover_text("클립 전체 길이(초)를 직접 조절합니다.")
                         .changed()
                         {
-                            st.base.duration = dur;
-                            // Layers follow both ways, or a longer layer keeps the clip from shrinking.
-                            for l in &mut st.layers {
-                                let last_key = l.clip.all_key_times().last().copied().unwrap_or(0.0);
-                                l.clip.duration = dur.max(last_key);
+                            self.record_run("clip length", "클립 길이");
+                            if let Some(st) = self.current_stack_mut() {
+                                st.base.duration = dur;
+                                // Layers follow both ways, or a longer layer keeps the clip from shrinking.
+                                for l in &mut st.layers {
+                                    let last_key = l.clip.all_key_times().last().copied().unwrap_or(0.0);
+                                    l.clip.duration = dur.max(last_key);
+                                }
                             }
                         }
                         if num_box(
@@ -7412,9 +7547,12 @@ impl AnimApp {
                         .on_hover_text("클립 기준 프레임레이트(FPS)를 조절합니다.")
                         .changed()
                         {
-                            st.base.fps = fps;
-                            for l in &mut st.layers {
-                                l.clip.fps = fps;
+                            self.record_run("clip fps", "클립 FPS");
+                            if let Some(st) = self.current_stack_mut() {
+                                st.base.fps = fps;
+                                for l in &mut st.layers {
+                                    l.clip.fps = fps;
+                                }
                             }
                         }
                     });
@@ -7427,15 +7565,8 @@ impl AnimApp {
                     .clicked()
                 {
                     ui.close();
-                    self.abandon_clip_edits(self.active_stack);
                     let name = format!("Clip_{}", self.stacks.len() + 1);
-                    self.stacks.push(LayerStack::from_base(Clip::new_empty(name, 2.0, 30.0)));
-                    self.active_stack = Some(self.stacks.len() - 1);
-                    self.play_time = 0.0;
-                    self.reset_clip_view();
-                    self.playing = false;
-                    self.history.clear();
-                    self.sync_working_pose();
+                    self.add_clips("새 클립", vec![LayerStack::from_base(Clip::new_empty(name, 2.0, 30.0))]);
                 }
                 if ui
                     .add_enabled(has_stack, egui::Button::new(t("복제", "Duplicate")))
@@ -7447,12 +7578,7 @@ impl AnimApp {
                     self.abandon_clip_edits(self.active_stack);
                     if let Some(mut dup) = self.current_stack().cloned() {
                         dup.base.name = format!("{}_copy", dup.base.name);
-                        self.stacks.push(dup);
-                        self.active_stack = Some(self.stacks.len() - 1);
-                        self.playing = false;
-                        self.history.clear();
-                        self.reset_clip_view();
-                        self.sync_working_pose();
+                        self.add_clips("클립 복제", vec![dup]);
                         self.status_msg = "클립 복제 완료".to_string();
                     }
                 }
@@ -7466,7 +7592,8 @@ impl AnimApp {
                     if let Some(idx) = self.active_stack {
                         if idx < self.stacks.len() {
                             self.abandon_clip_edits(Some(idx));
-                            self.deleted_clips.push((idx, self.stacks.remove(idx)));
+                            let gone = self.stacks.remove(idx);
+                            self.history.record("클립 삭제", UndoStep::Clips { at: idx, remove: 0, insert: vec![gone], active: Some(idx) });
                             self.active_stack = if self.stacks.is_empty() {
                                 None
                             } else {
@@ -7474,7 +7601,6 @@ impl AnimApp {
                             };
                             self.playing = false;
                             self.play_time = 0.0;
-                            self.history.clear();
                             self.reset_clip_view();
                             self.sync_working_pose();
                             self.status_msg = format!("클립 삭제 완료 (복구: {})", self.prefs.shortcuts.text(Action::Undo));
@@ -7640,18 +7766,21 @@ impl AnimApp {
 
             if self.shown(Feature::Markers) {
                 let marker_count = self.current_stack().map_or(0, |s| s.markers.len());
-                let (mut jump_to, mut delete_idx, mut add) = (None, None, false);
+                let (mut jump_to, mut delete_idx, mut rename, mut add) = (None, None, None, false);
                 sticky_menu(ui, format!("{} ({marker_count}) ▼", t("마커", "Markers")), |ui| {
                     add = ui
                         .add_enabled(has_stack, egui::Button::new(t("+ 지금 시간에 마커", "+ Marker Here")).shortcut_text(self.prefs.shortcuts.text(Action::AddMarker)))
                         .on_hover_text("'발 닿음', '타격'처럼 중요한 순간을 표시해 둡니다. 이름에 적은 말은 AI도 읽습니다(list_markers).")
                         .clicked();
-                    if let Some(st) = self.active_stack.and_then(|i| self.stacks.get_mut(i)) {
+                    if let Some(st) = self.current_stack() {
                         let fps = f64::from(st.fps().max(1.0));
-                        for (i, m) in st.markers.iter_mut().enumerate() {
+                        for (i, m) in st.markers.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(150.0))
-                                    .on_hover_text("마커 이름");
+                                let mut name = m.name.clone();
+                                let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(150.0));
+                                if edit.on_hover_text("마커 이름").changed() {
+                                    rename = Some((i, name));
+                                }
                                 if ui
                                     .button(format!("{}F", (m.time * fps).round() as i64))
                                     .on_hover_text("이 마커 시간으로 이동")
@@ -7667,6 +7796,12 @@ impl AnimApp {
                     }
                 })
                 .on_hover_text("마커 추가, 이름 변경, 이동, 삭제");
+                if let Some((i, name)) = rename {
+                    self.record_run(("marker name", i), "마커 이름");
+                    if let Some(st) = self.current_stack_mut() {
+                        st.markers[i].name = name;
+                    }
+                }
                 if add {
                     self.add_marker_at_current_time();
                 }
@@ -7676,7 +7811,7 @@ impl AnimApp {
                     self.sync_working_pose();
                 }
                 if let Some(i) = delete_idx {
-                    self.record_history("Delete Marker");
+                    self.record_history("마커 지우기");
                     if let Some(st) = self.current_stack_mut() {
                         st.markers.remove(i);
                     }
@@ -8628,7 +8763,7 @@ impl AnimApp {
                 }
                 match pick {
                     Pick::DeleteKey(bi, kt) => {
-                        self.record_history("Delete Key");
+                        self.record_history("키 지우기");
                         if let Some(st) = self.current_stack_mut() {
                             st.active_clip_mut().remove_bone_key(bi, kt, KEY_EPS);
                         }
@@ -8639,7 +8774,7 @@ impl AnimApp {
                     Pick::DeleteColumn(kt) => {
                         let col_items = self.collect_all_bone_keys_at(kt);
                         if !col_items.is_empty() {
-                            self.record_history("Delete Column Keys");
+                            self.record_history("세로줄 키 지우기");
                             let mut removed = 0;
                             if let Some(st) = self.current_stack_mut() {
                                 let clip = st.active_clip_mut();
@@ -8746,8 +8881,8 @@ impl AnimApp {
                     ..
                 }) => {
                     if changed {
-                        let label = if duplicate { "Duplicate Keys" } else { "Move Keys" };
-                        self.history.record(label, base_stack);
+                        let label = if duplicate { "키 복제" } else { "키 옮기기" };
+                        self.record_clip(label, base_stack);
                         self.status_msg = if duplicate {
                             format!("키 {}개 복제 확정", items.len())
                         } else {
@@ -8765,7 +8900,7 @@ impl AnimApp {
                     ..
                 }) => {
                     if changed {
-                        self.history.record("Stretch/Shrink Keys", base_stack);
+                        self.record_clip("키 간격 바꾸기", base_stack);
                         if cur_max > self.tl_view_end {
                             self.tl_view_end = cur_max + 0.1;
                         }
@@ -9224,8 +9359,8 @@ impl AnimApp {
                             ..
                         }) => {
                             if changed {
-                                let label = if duplicate { "Duplicate Keys" } else { "Move Keys" };
-                                self.history.record(label, base_stack);
+                                let label = if duplicate { "키 복제" } else { "키 옮기기" };
+                                self.record_clip(label, base_stack);
                                 self.status_msg = if duplicate {
                                     format!("키 {}개 복제 완료", items.len())
                                 } else {
@@ -9243,7 +9378,7 @@ impl AnimApp {
                             ..
                         }) => {
                             if changed {
-                                self.history.record("Stretch/Shrink Keys", base_stack);
+                                self.record_clip("키 간격 바꾸기", base_stack);
                                 if cur_max > self.tl_view_end {
                                     self.tl_view_end = cur_max + 0.1;
                                 }
@@ -9356,7 +9491,7 @@ impl AnimApp {
                 .on_hover_text(hover);
             if resp.clicked() && !selected {
                 self.abandon_clip_edits(self.active_stack);
-                self.record_history("Set Interpolation");
+                self.record_history("보간 바꾸기");
                 if let Some(st) = self.current_stack_mut() {
                     st.active_clip_mut().interpolation = mode;
                 }
@@ -9372,7 +9507,7 @@ impl AnimApp {
             .on_hover_text("걷기·달리기처럼 끝이 처음으로 이어지는 클립이면 켜세요. 보간이 부드럽게일 때 끝에서 처음으로 넘어가는 곳에서 멈칫하지 않고 같은 속도로 이어집니다. 루프 만들기를 누르면 자동으로 켜집니다.");
         if resp.changed() {
             self.abandon_clip_edits(self.active_stack);
-            self.record_history("Set Looping");
+            self.record_history("반복 클립");
             if let Some(st) = self.current_stack_mut() {
                 st.active_clip_mut().looping = checked;
             }
@@ -9592,7 +9727,7 @@ impl AnimApp {
                         .distance(mpos);
                     if d <= 10.0 {
                         let kt = curve_keys[ki].time;
-                        self.record_history("Delete Curve Key");
+                        self.record_history("커브 키 지우기");
                         if let Some(st) = self.current_stack_mut() {
                             st.active_clip_mut().remove_bone_key(bi, kt, KEY_EPS);
                         }
@@ -9616,7 +9751,6 @@ impl AnimApp {
                         .distance(mpos);
                     if d <= 10.0 {
                         self.curve_drag_key = Some(ki);
-                        self.curve_drag_snapshot = self.current_stack().cloned();
                     }
                 }
             }
@@ -9627,14 +9761,12 @@ impl AnimApp {
             if resp.dragged_by(egui::PointerButton::Primary) {
                 if let Some(mpos) = resp.interact_pointer_pos() {
                     if let Some(k) = curve_keys.get_mut(ki) {
+                        self.record_run("curve key", "커브 키 옮기기");
                         k.value = v_for_y(mpos.y);
                         edited_curve = true;
                     }
                 }
             } else {
-                if let Some(snap) = self.curve_drag_snapshot.take() {
-                    self.history.record("Edit Curve Key", snap);
-                }
                 self.curve_drag_key = None;
             }
         } else if resp.clicked_by(egui::PointerButton::Primary)
@@ -9776,6 +9908,14 @@ impl AnimApp {
                 }
                 _ => self.current_pose_matrices(),
             };
+            if std::mem::take(&mut self.model_upload) {
+                if let Some(m) = &self.model {
+                    self.renderer.upload_model(&render_state.device, &render_state.queue, m);
+                }
+            }
+            if std::mem::take(&mut self.props_upload) {
+                self.renderer.upload_props(&render_state.device, &render_state.queue, &self.attached_props);
+            }
             if self.rig_ui.needs_upload {
                 if let Some(m) = &self.model {
                     self.renderer.update_vertices(&render_state.queue, m);
@@ -10127,7 +10267,7 @@ impl AnimApp {
                             self.gizmo_drag_start_world = None;
                             if changed {
                                 if let Some(snap) = self.gizmo_drag_snapshot.take() {
-                                    self.history.record("Gizmo Pose Edit", snap);
+                                    self.record_clip("포즈 편집", snap);
                                 }
                             } else {
                                 self.gizmo_drag_snapshot = None;
