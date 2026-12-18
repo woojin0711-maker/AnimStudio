@@ -418,11 +418,7 @@ impl PresetDrawerState {
                         self.renaming_id = Some((PresetKind::Anim, item.id.clone()));
                         self.rename_buf = item.name.clone();
                     }
-                    if ui
-                        .small_button("X")
-                        .on_hover_text("프리셋 삭제")
-                        .clicked()
-                    {
+                    if confirm_delete(ui) {
                         *pending_delete = Some((PresetKind::Anim, item.id.clone()));
                     }
                 });
@@ -561,11 +557,7 @@ impl PresetDrawerState {
                         self.renaming_id = Some((PresetKind::Mesh, item.id.clone()));
                         self.rename_buf = item.name.clone();
                     }
-                    if ui
-                        .small_button("X")
-                        .on_hover_text("프리셋 삭제")
-                        .clicked()
-                    {
+                    if confirm_delete(ui) {
                         *pending_delete = Some((PresetKind::Mesh, item.id.clone()));
                     }
                 });
@@ -723,6 +715,17 @@ impl PresetDrawerState {
 
         None
     }
+}
+
+/// The card's X. It erases the preset's file for good, so it asks first; true once confirmed.
+fn confirm_delete(ui: &mut egui::Ui) -> bool {
+    let button = egui::containers::menu::MenuButton::from_button(egui::Button::new("X").small());
+    let (resp, menu) = button.ui(ui, |ui| {
+        ui.label(crate::lang::t("이 프리셋을 지울까요? 되돌릴 수 없습니다.", "Delete this preset? This cannot be undone."));
+        ui.button(crate::lang::t("지우기", "Delete")).clicked()
+    });
+    resp.on_hover_text("프리셋 삭제");
+    menu.is_some_and(|m| m.inner)
 }
 
 fn project_normalized_point(p: [f32; 3], yaw: f32, rect: egui::Rect) -> egui::Pos2 {
