@@ -5023,12 +5023,14 @@ impl eframe::App for AnimApp {
         } else {
             120.0
         };
+        // The viewport and the side panels above always keep some height, also in a low window.
+        let middle_min = 200.0;
         if self.prefs.show_timeline {
             egui::Panel::bottom("timeline_bar")
                 .resizable(true)
                 .default_size(190.0)
                 .min_size(bottom_min)
-                .max_size(640.0)
+                .max_size((ui.available_height() - middle_min).clamp(bottom_min, 640.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.bottom_tab, BottomTab::Timeline, t("타임라인", "Timeline"))
@@ -5060,7 +5062,7 @@ impl eframe::App for AnimApp {
                 .resizable(true)
                 .default_size(210.0)
                 .min_size(135.0)
-                .max_size(380.0)
+                .max_size((ui.available_height() - middle_min).clamp(135.0, 380.0))
                 .show(ui, |ui| {
                     if let Some(act) = self.preset_drawer.draw_drawer(
                         ui,
@@ -5659,6 +5661,22 @@ impl AnimApp {
 
     fn draw_outliner_and_inspector(&mut self, ui: &mut egui::Ui) -> Option<BoneEdit> {
         let mut bone_edit = None;
+        // The inspector takes its area first and scrolls inside it, so a long tree can neither push
+        // it off the panel nor make the panel taller than its place. It keeps one height for when
+        // the preset drawer squeezes the panel and one for when it does not.
+        let inspector_max = (ui.available_height() - 170.0).max(90.0);
+        egui::Panel::bottom(("bone_inspector", self.preset_drawer.expanded))
+            .resizable(true)
+            .default_size(235.0)
+            .min_size(90.0)
+            .max_size(inspector_max)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin { top: 4, ..Default::default() }))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("bone_inspector_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.draw_bone_inspector(ui));
+            });
         ui.horizontal_wrapped(|ui| {
             ui.heading(t("본 목록", "Skeleton"));
             if let Some(model) = &self.model {
@@ -5751,7 +5769,6 @@ impl AnimApp {
         }
         ui.separator();
 
-        let avail_h = (ui.available_height() - 215.0).max(110.0);
         let (outliner_shift, outliner_ctrl) = ui.ctx().input(|i| {
             (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command)
         });
@@ -5778,8 +5795,11 @@ impl AnimApp {
             }
         }
         self.revealed_bone = self.render_opts.selected_bone;
-        egui::ScrollArea::vertical()
-            .max_height(avail_h)
+        // Both ways: a deep row with a long name scrolls sideways instead of widening the panel.
+        egui::ScrollArea::both()
+            .id_salt("bone_tree_scroll")
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
             .show(ui, |ui| {
                 if let Some(model) = &self.model {
                     let filter = self.bone_filter.trim().to_ascii_lowercase();
@@ -5866,8 +5886,11 @@ impl AnimApp {
                 self.select_single_bone(Some(clicked));
             }
         }
+        bone_edit
+    }
 
-        ui.separator();
+    /// The selected bone's buttons, its numbers and its joint limit.
+    fn draw_bone_inspector(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading(t("본 정보", "Bone Inspector"));
             if self.has_any_bone_selected() {
@@ -6074,7 +6097,6 @@ impl AnimApp {
         if let Some(bi) = inspect_bone {
             self.draw_joint_limit_editor(ui, bi);
         }
-        bone_edit
     }
 
     /// Lets the user replace the name-based joint limit of one bone (used by IK and ragdoll).
