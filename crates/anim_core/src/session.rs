@@ -10,7 +10,7 @@ use crate::cleanup::{
     check_loop_continuity, fix_rotation_flips, insert_clip_range, make_in_place, make_seamless_loop,
     retime_clip_segments, smooth_bone_range, trim_clip, RetimeSegment,
 };
-use crate::clip::{Clip, Interpolation};
+use crate::clip::{Clip, Interpolation, KeyKind};
 use crate::compose::{compose, Guard, Solids, Weapon};
 use crate::history::EditHistory;
 use crate::ik::{
@@ -1023,6 +1023,95 @@ impl AnimSession {
                 st.active_clip_mut().interpolation = mode;
                 self.sync_working_pose();
                 Ok(json!({ "interpolation": mode.as_str(), "clip": target }))
+            }
+            "list_keys" => {
+                let model = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let st = self
+                    .current_stack()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let mut only = Vec::new();
+                if let Some(arr) = params["bones"].as_array() {
+                    for v in arr {
+                        only.push(self.resolve_bone(v)?);
+                    }
+                }
+                let clip = st.active_clip();
+                let mut bones = serde_json::Map::new();
+                for tr in &clip.tracks {
+                    if !only.is_empty() && !only.contains(&tr.bone_index) {
+                        continue;
+                    }
+                    let Some(bone) = model.skeleton.bones.get(tr.bone_index) else {
+                        continue;
+                    };
+                    let keys: Vec<Value> = tr
+                        .key_times()
+                        .into_iter()
+                        .map(|t| {
+                            let kind = tr.key_kind_at(t, 1e-4).unwrap_or_default();
+                            json!({ "time": t, "kind": kind.as_str() })
+                        })
+                        .collect();
+                    bones.insert(bone.name.clone(), Value::Array(keys));
+                }
+                Ok(json!({ "duration": clip.duration, "bones": bones }))
+            }
+            "set_key_kind" => {
+                let raw = params["kind"]
+                    .as_str()
+                    .ok_or_else(|| "kind가 필요합니다 (key, breakdown, extreme).".to_string())?;
+                let kind = KeyKind::parse(raw).ok_or_else(|| {
+                    format!("알 수 없는 키 종류 '{raw}'. key, breakdown, extreme 중 하나를 쓰세요.")
+                })?;
+                let time = params["time"]
+                    .as_f64()
+                    .ok_or_else(|| "time(초)이 필요합니다.".to_string())?;
+                let mut bones = Vec::new();
+                if let Some(arr) = params["bones"].as_array() {
+                    for v in arr {
+                        bones.push(self.resolve_bone(v)?);
+                    }
+                }
+                let st = self
+                    .current_stack()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let eps = 0.5 / st.fps().max(1.0) as f64;
+                let targets: Vec<usize> = st
+                    .active_clip()
+                    .tracks
+                    .iter()
+                    .filter(|tr| bones.is_empty() || bones.contains(&tr.bone_index))
+                    .filter(|tr| tr.has_key_at(time, eps))
+                    .map(|tr| tr.bone_index)
+                    .collect();
+                if targets.is_empty() {
+                    return Err(format!("{time:.3}초에 키가 없습니다. list_keys로 키 시간을 확인하세요."));
+                }
+                self.record_history("MCP Set Key Kind");
+                let st = self
+                    .current_stack_mut()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let clip = st.active_clip_mut();
+                let mut marked = 0;
+                for bi in targets {
+                    // Mark the key nearest `time`, so a time a little off the frame still lands.
+                    let Some(tr) = clip.tracks.iter_mut().find(|tr| tr.bone_index == bi) else {
+                        continue;
+                    };
+                    let nearest = tr
+                        .key_times()
+                        .into_iter()
+                        .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()));
+                    if let Some(kt) = nearest {
+                        if tr.set_key_kind(kt, kind, 1e-4) {
+                            marked += 1;
+                        }
+                    }
+                }
+                Ok(json!({ "kind": kind.as_str(), "time": time, "keys_marked": marked }))
             }
             "retime_segments" => {
                 let arr = params["segments"]

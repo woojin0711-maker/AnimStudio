@@ -364,6 +364,7 @@ fn extract_fbx_clips(
                 translations: Vec::with_capacity(num_frames),
                 rotations: Vec::with_capacity(num_frames),
                 scales: Vec::with_capacity(num_frames),
+                key_kinds: Vec::new(),
             })
             .collect();
 

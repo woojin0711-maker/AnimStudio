@@ -137,6 +137,18 @@ pub fn insert_clip_range(clip: &mut Clip, start: f64, end: f64, at: f64, blend: 
         track.translations = splice_channel(&track.translations, v3, s, e, at, blend, dur);
         track.rotations = splice_channel(&track.rotations, q, s, e, at, blend, dur);
         track.scales = splice_channel(&track.scales, v3, s, e, at, blend, dur);
+        track.remap_key_kinds(
+            |t| {
+                if t < at - blend - 1e-4 {
+                    Some(t)
+                } else if t > at + blend + 1e-4 {
+                    Some(t + len)
+                } else {
+                    None
+                }
+            },
+            1e-4,
+        );
     }
     clip.duration = dur + len;
     clip.duration
@@ -195,6 +207,7 @@ pub fn trim_clip(clip: &mut Clip, t_start: f64, t_end: f64) {
         track.translations = trim_vec3_channel(&track.translations, ts, te, mode, fps);
         track.rotations = trim_quat_channel(&track.rotations, ts, te, mode, fps);
         track.scales = trim_vec3_channel(&track.scales, ts, te, mode, fps);
+        track.remap_key_kinds(|t| (t > ts - 1e-4 && t < te + 1e-4).then(|| (t - ts).max(0.0)), 1e-4);
     }
     clip.tracks.retain(|tr| !Track::is_empty(tr));
     clip.duration = new_dur;
@@ -327,6 +340,9 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
             *t = map_t(*t);
         }
         for (t, _) in &mut track.scales {
+            *t = map_t(*t);
+        }
+        for (t, _) in &mut track.key_kinds {
             *t = map_t(*t);
         }
     }
@@ -545,6 +561,7 @@ pub fn reduce_keys(clip: &mut Clip, bones: &[usize], pos_tol: f32, rot_tol_deg: 
         reduce_channel_for(&mut track.translations, mode, lerp, vec_sample, vec_dist, pos_tol);
         reduce_channel_for(&mut track.rotations, mode, slerp_shortest, quat_sample, quat_dist, rot_tol);
         reduce_channel_for(&mut track.scales, mode, lerp, vec_sample, vec_dist, pos_tol);
+        track.prune_key_kinds(1e-4);
         after += track.translations.len() + track.rotations.len() + track.scales.len();
     }
     (before, after)
@@ -770,6 +787,7 @@ mod tests {
             translations: vec![],
             rotations: vec![(0.0, q0), (0.5, q1)],
             scales: vec![],
+            key_kinds: vec![],
         });
         let fixed = fix_rotation_flips(&mut clip);
         assert_eq!(fixed, 1);
@@ -796,6 +814,7 @@ mod tests {
             translations: vec![],
             rotations: rots,
             scales: vec![],
+            key_kinds: vec![],
         });
 
         smooth_bone_range(&mut clip, 0, 0.0, 0.5, 2, 1.0);

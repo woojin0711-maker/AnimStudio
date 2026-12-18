@@ -22,7 +22,7 @@ use anim_core::{
     CameraNavMode, Clip, CurveKey, EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack,
     Model, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
     RetargetConfig, RetimeSegment, RpcResponse, SavedProp, TangentMode, Transform,
-    Interpolation, PROJECT_VERSION, sample_euler_curves_deg, sample_scalar_smooth,
+    Interpolation, KeyKind, PROJECT_VERSION, sample_euler_curves_deg, sample_scalar_smooth,
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
@@ -1171,9 +1171,39 @@ impl AnimApp {
                     self.status_msg = "늘리거나 줄일 구간(2프레임 이상)을 먼저 타임라인에서 드래그해 선택하세요.".to_string();
                 }
             }
+            Action::TimelineKeyKind => {
+                if busy || self.selected_keys.is_empty() {
+                    return false;
+                }
+                self.cycle_selected_key_kind();
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Key, then Breakdown, then Extreme, then Key again, for every selected key. The first
+    /// selected key decides the next kind, so a mixed selection ends up all the same kind.
+    fn cycle_selected_key_kind(&mut self) {
+        let items = self.selected_keys.clone();
+        let Some(current) = self.current_stack().and_then(|st| {
+            let clip = st.active_clip();
+            items.iter().find_map(|&(bi, t)| clip.key_kind(bi, t, KEY_EPS))
+        }) else {
+            return;
+        };
+        let next = current.next();
+        self.record_history("Set Key Kind");
+        let mut marked = 0;
+        if let Some(st) = self.current_stack_mut() {
+            let clip = st.active_clip_mut();
+            for &(bi, t) in &items {
+                if clip.set_key_kind(bi, t, next, KEY_EPS) {
+                    marked += 1;
+                }
+            }
+        }
+        self.status_msg = format!("키 {marked}개를 '{}'(으)로 표시했습니다.", next.label());
     }
 
     fn run_action(&mut self, action: Action, ctx: &egui::Context) {
@@ -1328,7 +1358,8 @@ impl AnimApp {
             Action::TimelineSelectAll
             | Action::TimelineMove
             | Action::TimelineDuplicate
-            | Action::TimelineScale => {}
+            | Action::TimelineScale
+            | Action::TimelineKeyKind => {}
         }
     }
 
@@ -6538,9 +6569,19 @@ impl AnimApp {
                     let blended = tween_pose(&pa, &pb, self.tween_alpha);
                     self.working_pose = blended.clone();
                     if self.auto_key {
+                        let mut keyed = Vec::new();
                         for (bi, &tf) in blended.iter().enumerate() {
                             if bi < skel.bones.len() && (tf != pa[bi] || tf != pb[bi]) {
                                 self.key_bone_at_current_time(bi, tf);
+                                keyed.push(bi);
+                            }
+                        }
+                        // A tween is an in-between, so its keys show as Breakdowns.
+                        let t = self.play_time;
+                        if let Some(st) = self.current_stack_mut() {
+                            let clip = st.active_clip_mut();
+                            for bi in keyed {
+                                clip.set_key_kind(bi, t, KeyKind::Breakdown, KEY_EPS);
                             }
                         }
                     }
@@ -7273,6 +7314,30 @@ impl AnimApp {
             egui::Stroke::new(1.2, egui::Color32::from_rgb(72, 80, 98)),
         );
 
+        // Keys marked Breakdown or Extreme, by bone, for the diamond colours below.
+        let kind_marks: Vec<(usize, f64, KeyKind)> = self
+            .current_stack()
+            .map(|st| {
+                st.active_clip()
+                    .tracks
+                    .iter()
+                    .flat_map(|tr| tr.key_kinds.iter().map(move |&(t, k)| (tr.bone_index, t, k)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let kind_of = |bi: Option<usize>, t: f64| -> KeyKind {
+            // On the summary row (no bone) the strongest mark in the column wins.
+            kind_marks
+                .iter()
+                .filter(|&&(b, kt, _)| bi.is_none_or(|bi| bi == b) && (kt - t).abs() <= KEY_EPS)
+                .map(|&(_, _, k)| k)
+                .max_by_key(|k| match k {
+                    KeyKind::Key => 0,
+                    KeyKind::Breakdown => 1,
+                    KeyKind::Extreme => 2,
+                })
+                .unwrap_or_default()
+        };
         let (all_keys, track_rows): (
             Vec<f64>,
             Vec<(usize, String, Vec<f64>, Vec<(f64, f64)>)>,
@@ -7410,13 +7475,17 @@ impl AnimApp {
                 .selected_keys
                 .iter()
                 .any(|&(_, kt)| (kt - *t).abs() <= KEY_EPS);
+            let kind = kind_of(None, *t);
             if any_sel_at_t {
-                draw_diamond(&painter, egui::pos2(x, summary_cy), 6.5, egui::Color32::from_rgb(20, 24, 32));
-                draw_diamond(&painter, egui::pos2(x, summary_cy), 5.5, egui::Color32::from_rgb(255, 240, 85));
+                let r = key_kind_radius(kind, 5.5);
+                draw_diamond(&painter, egui::pos2(x, summary_cy), r + 1.0, egui::Color32::from_rgb(20, 24, 32));
+                draw_diamond(&painter, egui::pos2(x, summary_cy), r, egui::Color32::from_rgb(255, 240, 85));
             } else if self.all_bones_selected {
-                draw_diamond(&painter, egui::pos2(x, summary_cy), 4.3, egui::Color32::from_rgb(205, 145, 52));
+                let (r, c) = key_kind_style(kind, 4.3, egui::Color32::from_rgb(205, 145, 52));
+                draw_diamond(&painter, egui::pos2(x, summary_cy), r, c);
             } else {
-                draw_diamond(&painter, egui::pos2(x, summary_cy), 4.1, egui::Color32::from_rgb(198, 204, 214));
+                let (r, c) = key_kind_style(kind, 4.1, egui::Color32::from_rgb(198, 204, 214));
+                draw_diamond(&painter, egui::pos2(x, summary_cy), r, c);
             }
         }
 
@@ -7496,13 +7565,17 @@ impl AnimApp {
                         continue;
                     }
                     let key_sel = self.has_key_selected(*bi, *t);
+                    let kind = kind_of(Some(*bi), *t);
                     if key_sel {
-                        draw_diamond(&painter, egui::pos2(x, cy), 6.3, egui::Color32::from_rgb(22, 26, 34));
-                        draw_diamond(&painter, egui::pos2(x, cy), 5.3, egui::Color32::from_rgb(255, 240, 85));
+                        let r = key_kind_radius(kind, 5.3);
+                        draw_diamond(&painter, egui::pos2(x, cy), r + 1.0, egui::Color32::from_rgb(22, 26, 34));
+                        draw_diamond(&painter, egui::pos2(x, cy), r, egui::Color32::from_rgb(255, 240, 85));
                     } else if is_sel {
-                        draw_diamond(&painter, egui::pos2(x, cy), 4.0, egui::Color32::from_rgb(190, 132, 48));
+                        let (r, c) = key_kind_style(kind, 4.0, egui::Color32::from_rgb(190, 132, 48));
+                        draw_diamond(&painter, egui::pos2(x, cy), r, c);
                     } else {
-                        draw_diamond(&painter, egui::pos2(x, cy), 3.8, egui::Color32::from_rgb(142, 152, 170));
+                        let (r, c) = key_kind_style(kind, 3.8, egui::Color32::from_rgb(142, 152, 170));
+                        draw_diamond(&painter, egui::pos2(x, cy), r, c);
                     }
                 }
             }
@@ -9627,6 +9700,26 @@ impl AnimApp {
             );
         }
     }
+}
+
+/// Breakdowns draw smaller and Extremes larger than a plain key, as in Blender's Dope Sheet.
+fn key_kind_radius(kind: KeyKind, base: f32) -> f32 {
+    match kind {
+        KeyKind::Key => base,
+        KeyKind::Breakdown => base * 0.75,
+        KeyKind::Extreme => base * 1.2,
+    }
+}
+
+/// Size and colour of an unselected key diamond: plain keys keep `base_color`, Breakdowns are
+/// light blue and Extremes pink-red, so the kinds read at a glance.
+fn key_kind_style(kind: KeyKind, base_r: f32, base_color: egui::Color32) -> (f32, egui::Color32) {
+    let color = match kind {
+        KeyKind::Key => base_color,
+        KeyKind::Breakdown => egui::Color32::from_rgb(110, 200, 236),
+        KeyKind::Extreme => egui::Color32::from_rgb(236, 104, 136),
+    };
+    (key_kind_radius(kind, base_r), color)
 }
 
 fn draw_diamond(painter: &egui::Painter, center: egui::Pos2, r: f32, color: egui::Color32) {
