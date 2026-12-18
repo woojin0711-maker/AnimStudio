@@ -1912,6 +1912,32 @@ mod tests {
     }
 
     #[test]
+    fn the_wrist_gives_only_so_far_and_the_report_says_so() {
+        let mut s = session();
+        steady(&mut s);
+        let skel = s.model.as_ref().unwrap().skeleton.clone();
+        let fore = |s: &AnimSession, t: f64| {
+            let w = skel.compute_world_matrices(&s.current_stack().unwrap().evaluate(&skel, t));
+            let p = |b: &str| w[skel.find_bone_by_name(b).unwrap()].w_axis.truncate();
+            (p("hand_r") - p("lowerarm_r")).normalize()
+        };
+        let grip = shaft(&mut s, 0.0).angle_between(fore(&s, 0.0));
+        let mut warned = false;
+        // Three square directions: the fist cannot reach them all.
+        for (az, el) in [(0, 0), (90, 0), (0, 90)] {
+            let plan = json!({
+                "name": "aim", "duration": 1.0, "life": 0.0, "heft": 0.0, "aim": "front",
+                "weapon": [[0.0, "start"], [0.5, az, el], [1.0, "start"]]
+            });
+            let r = s.execute_rpc("compose_motion", &json!({ "plan": plan })).unwrap();
+            let off = (shaft(&mut s, 0.5).angle_between(fore(&s, 0.5)) - grip).abs().to_degrees();
+            assert!(off < 31.0, "{az} {el}: {off}");
+            warned |= r["report"]["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("버티는"));
+        }
+        assert!(warned);
+    }
+
+    #[test]
     fn a_weapon_passing_through_a_leg_is_reported() {
         let mut s = session();
         steady(&mut s);

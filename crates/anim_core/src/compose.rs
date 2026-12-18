@@ -864,10 +864,17 @@ pub fn compose(
             Vec3::new(-az.sin() * el.cos(), el.sin(), az.cos() * el.cos())
         })
         .collect();
+    // The angle the fist holds the weapon at against the forearm.
+    let grip_angle = weapon.zip(blade).map_or(0.0, |(w, b)| (rotation(&w0[w.bone]) * b).angle_between(p0(arms[1].hand) - p0(arms[1].lower)));
     let mut aim = intent.clone();
     if let (Some(w), true) = (weapon.filter(|w| w.bone == arms[1].hand), heft > 0.0) {
         let size = w0[w.bone].transform_vector3(Vec3::X).length();
         let reach = (if use_butt { w.butt } else { w.tip }.length() * size).max(0.2);
+        // A rod turns about the grip by where its weight sits, not by where it ends: a spear held
+        // near the middle barely trails, and its short end runs ahead while the long end stays behind.
+        let along = blade.unwrap_or(Vec3::Y);
+        let (lo, hi) = (w.butt.dot(along).min(w.tip.dot(along)) * size, w.butt.dot(along).max(w.tip.dot(along)) * size);
+        let lever = 0.5 * (lo + hi) / ((hi.powi(3) - lo.powi(3)) / (3.0 * (hi - lo).max(1e-3))).max(0.01);
         let shoulder = p0(arms[1].upper) - p0(pelvis);
         let accel = |p: &[Vec3]| -> Vec<Vec3> {
             let [x, y, z] = [0, 1, 2].map(|c| blur(&second_difference(&p.iter().map(|p| p[c]).collect::<Vec<_>>(), fps), 1.0));
@@ -878,7 +885,7 @@ pub fn compose(
         for _ in 0..2 {
             let out: Vec<Vec3> = (0..frames).map(|i| chest_turn(i) * (axes0 * arm_path[i])).collect();
             let grip: Vec<Vec3> = (0..frames).map(|i| body_at[i] + chest_turn(i) * shoulder + out[i]).collect();
-            aim = trail(&intent, &accel(&grip), fps, 1.5 * heft / reach);
+            aim = trail(&intent, &accel(&grip), fps, 1.5 * heft * lever, &out, grip_angle);
             for i in 0..frames {
                 aim[i] = intent[i].lerp(aim[i], edge(i)).normalize_or(intent[i]);
             }
@@ -894,7 +901,7 @@ pub fn compose(
 
     // ---- pose every frame
     let mut poses: Vec<Vec<Transform>> = Vec::with_capacity(frames);
-    let (mut worst_miss, mut worst_wrist) = ((0.0_f32, 0), (0.0_f32, 0));
+    let (mut worst_miss, mut worst_wrist, mut worst_give) = ((0.0_f32, 0), (0.0_f32, 0), (0.0_f32, 0));
     let clash = Clash::new(skel, weapon, solids, chest, head, &arms, &legs);
     let clash_start = clash.depths(&w0);
     let (mut clash_sum, mut clash_worst) = (0.0_f32, vec![(0.0_f32, 0usize); clash_start.len()]);
@@ -973,7 +980,13 @@ pub fn compose(
             if side == 1 {
                 if let (Some(w), Some(b)) = (weapon.filter(|w| w.bone == a.hand), blade) {
                     let now = rotation(&world[w.bone]);
-                    set_world_rotation(skel, &mut pose, a.hand, Quat::from_rotation_arc(now * b, aim[i]) * now);
+                    let fore = (position(&world[a.hand]) - position(&world[a.lower])).normalize_or(Vec3::Y);
+                    let held = within_wrist(aim[i], fore, grip_angle);
+                    let give = held.angle_between(aim[i]).to_degrees();
+                    if give > worst_give.0 {
+                        worst_give = (give, i);
+                    }
+                    set_world_rotation(skel, &mut pose, a.hand, Quat::from_rotation_arc(now * b, held) * now);
                 }
             }
             if side == 0 {
@@ -1081,7 +1094,9 @@ pub fn compose(
     }
     report.penalty += (worst_jump.0 - 30.0).max(0.0) * 0.3
         + 60.0 * (worst_miss.0 - 0.01).max(0.0)
-        + (worst_wrist.0 - 40.0).max(0.0) * 0.3
+        // A fist holds the shaft square to the forearm and the wrist gives about 35 degrees.
+        + (worst_wrist.0 - 30.0).max(0.0) * 1.5
+        + (worst_give.0 - 5.0).max(0.0) * 0.5
         + 25.0 * clash_sum
         // Cutting through a leg in one quick frame is no better than resting in it.
         + 100.0 * clash_worst.iter().map(|w| (w.0 - 0.015).max(0.0)).sum::<f32>()
@@ -1095,8 +1110,14 @@ pub fn compose(
     if worst_miss.0 > 0.02 {
         report.warnings.push(format!("{:.2}초: 손이 목표에 {:.0}cm 못 닿습니다. hand/offhand를 어깨에 가깝게 잡으세요.", time(worst_miss.1), 100.0 * worst_miss.0));
     }
-    if worst_wrist.0 > 60.0 {
-        report.warnings.push(format!("{:.2}초: 손목이 {:.0}도 꺾입니다. weapon 방향이나 hand 위치를 바꾸세요.", time(worst_wrist.1), worst_wrist.0));
+    if worst_wrist.0 > 35.0 {
+        report.warnings.push(format!("{:.2}초: 손목이 {:.0}도 꺾입니다(35도까지 자연스럽습니다). hand 위치나 weapon 방향을 바꾸세요.", time(worst_wrist.1), worst_wrist.0));
+    }
+    if worst_give.0 > 10.0 {
+        report.warnings.push(format!(
+            "{:.2}초: 손목이 버티는 만큼만 돌아가서 무기가 계획보다 {:.0}도 덜 갑니다. 무기는 아래팔과 직각에 가깝게 쥐어지니, 그 순간 팔이 무기와 55도 넘게 벌어지도록 hand 위치를 옮기세요.",
+            time(worst_give.1), worst_give.0
+        ));
     }
     for (k, (d, i)) in clash_worst.iter().enumerate().filter(|(_, w)| w.0 > 0.02) {
         let (a, b) = clash.names[k];
@@ -1129,10 +1150,13 @@ pub fn compose(
     Ok((clip, report))
 }
 
+/// How far a firm fist lets the weapon swing against the forearm, either way.
+const WRIST: f32 = 0.52;
+
 /// Where a heavy stick points when the hand drags it about: it wants to follow `intent`, but its far
 /// end stays behind when the grip is pulled away and swings past when the grip slows. The hold is
 /// loose while the weapon is dragged along and firm once it runs past, which is how a swing is caught.
-fn trail(intent: &[Vec3], grip_accel: &[Vec3], fps: f32, inertia: f32) -> Vec<Vec3> {
+fn trail(intent: &[Vec3], grip_accel: &[Vec3], fps: f32, inertia: f32, arm: &[Vec3], grip: f32) -> Vec<Vec3> {
     const SUB: usize = 8;
     let z = 0.75;
     let dt = 1.0 / (fps * SUB as f32);
@@ -1150,10 +1174,32 @@ fn trail(intent: &[Vec3], grip_accel: &[Vec3], fps: f32, inertia: f32) -> Vec<Ve
             v += (w * w * toward + 2.0 * z * w * (across(follow) - v) - across(pull) * inertia) * dt;
             v -= u * v.dot(u);
             u = (u + v * dt).normalize_or(want);
+            // The wrist stops it: the weapon never swings far from the angle the fist holds it at.
+            let fore = arm[i - 1].lerp(arm[i], s).normalize_or(u);
+            let off = u.angle_between(fore) - grip;
+            let turn = fore.cross(u).normalize_or_zero();
+            if off.abs() > WRIST && turn != Vec3::ZERO {
+                u = Quat::from_axis_angle(turn, grip + off.signum() * WRIST) * fore;
+                let away = turn.cross(u) * off.signum();
+                v -= away * v.dot(away).max(0.0);
+            }
         }
         out.push(u);
     }
     out
+}
+
+/// Where the weapon can point when the wrist only gives so much: `aim`, pulled back toward the
+/// angle the fist holds it at against the forearm. Free for 20 degrees, never past `WRIST`.
+fn within_wrist(aim: Vec3, fore: Vec3, grip: f32) -> Vec3 {
+    let (free, most) = (0.35, WRIST);
+    let off = aim.angle_between(fore) - grip;
+    if off.abs() <= free {
+        return aim;
+    }
+    let held = off.signum() * (free + (most - free) * ((off.abs() - free) / (most - free)).tanh());
+    let axis = fore.cross(aim).normalize_or(fore.any_orthonormal_vector());
+    Quat::from_axis_angle(axis, grip + held) * fore
 }
 
 /// Roll of the hand runs up the forearm, so the wrist skin does not wring.
