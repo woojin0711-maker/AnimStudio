@@ -47,7 +47,8 @@ use crate::gizmo::{
 use crate::help::{HelpTopic, HelpUi};
 use crate::lang::{frames as frames_txt, num_box, t};
 use crate::physics_ui::{
-    draw_colliders_3d_overlay, draw_physics_panel, PhysicsUiAction, PhysicsUiState,
+    collider_handles, draw_colliders_3d_overlay, draw_physics_panel, physics_view_toggles, PhysicsUiAction,
+    PhysicsUiState,
 };
 use crate::preset_drawer::{PresetDrawerAction, PresetDrawerState};
 use crate::production_ui::{draw_production_panel, draw_retarget_settings, ProductionUiAction, ProductionUiState};
@@ -1676,6 +1677,9 @@ impl AnimApp {
             .on_hover_text("바닥 그리드 및 X/Z 원점 축 표시");
         ui.checkbox(&mut self.render_opts.silhouette, t("실루엣", "Silhouette"))
             .on_hover_text("포즈 실루엣 가독성을 확인하는 단색 실루엣 모드");
+        if self.shown(Feature::PhysicsTab) {
+            physics_view_toggles(ui, &mut self.physics_ui);
+        }
     }
 
     /// Set once per user, so it lives in Settings rather than beside the viewport.
@@ -2782,22 +2786,11 @@ impl AnimApp {
                     );
                 }
             }
-            PhysicsUiAction::AddColliderForBone(bi) => {
+            PhysicsUiAction::SelectBone(bi) => self.select_single_bone(Some(bi)),
+            PhysicsUiAction::SelectSubtree => {
                 if let Some(model) = &self.model {
-                    if bi < model.skeleton.bones.len() {
-                        self.physics_ui.colliders.push(BodyCollider {
-                            bone_index: bi,
-                            offset: Vec3::ZERO,
-                            end_offset: Vec3::ZERO,
-                            radius: 0.09,
-                            enabled: true,
-                        });
-                        self.physics_ui.show_colliders = true;
-                        self.status_msg = format!(
-                            "충돌 캡슐 추가: [{}] {}",
-                            bi, model.skeleton.bones[bi].name
-                        );
-                    }
+                    let bones = self.collect_selected_subtrees(&model.skeleton);
+                    self.set_selected_bones(bones, None);
                 }
             }
             PhysicsUiAction::Bake(mode) => {
@@ -2865,6 +2858,8 @@ impl AnimApp {
                 match res {
                     Ok((layer_idx, frames)) => {
                         self.physics_ui.spring_live.reset();
+                        // Left on, the preview would run the physics again on top of its own result.
+                        self.physics_ui.live_preview = false;
                         self.sync_working_pose();
                         self.status_msg = format!(
                             "물리 베이크 완료: 레이어 #{layer_idx} ({frames}프레임)"
@@ -5139,10 +5134,9 @@ impl eframe::App for AnimApp {
                                     pending_physics_action = draw_physics_panel(
                                         ui,
                                         &mut self.physics_ui,
-                                        has_model_now,
+                                        self.model.as_ref().map(|m| &m.skeleton),
                                         has_stack_now,
                                         &selected,
-                                        &bone_names,
                                         &range_note,
                                     );
                                 });
@@ -5262,6 +5256,11 @@ impl eframe::App for AnimApp {
         let rs = frame.wgpu_render_state();
         if let Some(act) = pending_physics_action {
             self.handle_physics_ui_action(act);
+        }
+        // Playing recomputes the pose every frame anyway.
+        if std::mem::take(&mut self.physics_ui.preview_dirty) && !self.playing {
+            self.sync_working_pose();
+            ctx.request_repaint();
         }
         if let Some(act) = pending_prod_action {
             self.handle_production_ui_action(act, rs);
@@ -9928,6 +9927,7 @@ impl AnimApp {
             let vp_painter = ui.painter_at(rect);
 
             // 3D Physics Collider wireframe overlay
+            let mut capsule_busy = false;
             if self.physics_ui.show_colliders {
                 if let Some(model) = &self.model {
                     let sel_bones = self.effective_selected_bones();
@@ -9940,6 +9940,12 @@ impl AnimApp {
                         view_proj,
                         rect,
                     );
+                    let rigging = self.rig_ui.draft.is_some() || self.rig_ui.paint;
+                    if !rigging && !self.gizmo.is_dragging() && !ctx.input(|i| i.modifiers.alt) {
+                        let eye = self.camera.eye();
+                        capsule_busy =
+                            collider_handles(ui, &mut self.physics_ui, &world_mats, &sel_bones, view_proj, eye, rect);
+                    }
                 }
             }
 
@@ -9982,7 +9988,7 @@ impl AnimApp {
                 (Some(a), Some(b)) => Some(egui::Rect::from_two_pos(a, b)),
                 _ => None,
             };
-            let mut gizmo_busy = self.gizmo.is_dragging();
+            let mut gizmo_busy = self.gizmo.is_dragging() || capsule_busy;
             // Placing joints or painting weights owns the left mouse button.
             let rig_mode = self.rig_ui.draft.is_some() || self.rig_ui.paint;
             if self.show_controls && !rig_mode {
@@ -10049,7 +10055,7 @@ impl AnimApp {
                         self.camera.eye(),
                         self.camera.target,
                         rect,
-                        effective_bone,
+                        effective_bone.filter(|_| !capsule_busy),
                     );
                     if !matches!(outcome, GizmoOutcome::Idle) {
                         gizmo_busy = true;

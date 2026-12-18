@@ -14,7 +14,7 @@ use crate::pose_tools::{
 };
 use crate::skeleton::{Skeleton, Transform};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BodyCollider {
     pub bone_index: usize,
     pub offset: Vec3,
@@ -32,7 +32,7 @@ pub enum PhysicsToolMode {
     WeaponInertia,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhysicsRangeConfig {
     pub use_subrange: bool,
     pub start_time: f64,
@@ -51,7 +51,7 @@ impl Default for PhysicsRangeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpringChainConfig {
     pub stiffness: f32,
     pub damping: f32,
@@ -380,7 +380,7 @@ impl SpringLiveState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BallisticConfig {
     pub gravity_scale: f32,
     pub impact_duration: f64,
@@ -401,7 +401,7 @@ impl Default for BallisticConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RagdollConfig {
     pub gravity_y: f32,
     pub active_follow: f32,
@@ -426,7 +426,7 @@ impl Default for RagdollConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelfCollisionConfig {
     pub margin: f32,
     pub strength: f32,
@@ -460,7 +460,7 @@ impl Default for SelfCollisionConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeaponInertiaConfig {
     pub mass_kg: f32,
     pub stiffness: f32,
@@ -601,6 +601,12 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
                 enabled: true,
             });
         }
+    }
+
+    // The sizes above are in each bone's local units, but every solver reads the radius in world
+    // metres. On an armature scaled by 0.01 the capsules came out 100 times too thick.
+    for c in &mut colliders {
+        c.radius *= scale.body / scale.local(c.bone_index);
     }
 
     // Guarantee at least one collider for minimal test skeletons if none matched above.
@@ -2133,6 +2139,23 @@ mod tests {
             .find(|c| c.bone_index == 2)
             .expect("chest collider missing");
         assert!(chest_col.radius >= 0.08 && chest_col.radius <= 0.35);
+    }
+
+    #[test]
+    fn auto_colliders_keep_their_thickness_on_a_scaled_armature() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let mut cm = skel.clone();
+        for b in &mut cm.bones {
+            b.rest_local.translation *= if b.parent.is_some() { 100.0 } else { 1.0 };
+            if b.parent.is_none() {
+                b.rest_local.scale = Vec3::splat(0.01);
+            }
+        }
+        let (a, b) = (auto_generate_colliders(&skel, &[]), auto_generate_colliders(&cm, &[]));
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(&b) {
+            assert!((a.radius - b.radius).abs() < 1e-4, "bone {}: {} vs {}", a.bone_index, a.radius, b.radius);
+        }
     }
 
     #[test]
