@@ -1,3 +1,4 @@
+pub mod anatomy;
 pub mod bone_edit;
 pub mod camera;
 pub mod cleanup;
@@ -21,6 +22,7 @@ pub mod rig;
 pub mod session;
 pub mod skeleton;
 
+pub use anatomy::{bake_body_limits_to_layer, check_body, sample_stack, BodyLimits, BodyReport, JointLimits};
 pub use bone_edit::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
 pub use camera::{
     pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, view_yaw, CameraNavMode, OrbitCamera,

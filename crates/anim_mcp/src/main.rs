@@ -570,7 +570,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "compose_motion",
-            "description": "계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. 활성 클립의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] 추가 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통). 결과의 report.warnings와 quality.metrics의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
+            "description": "계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. 활성 클립의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] 추가 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 몸이 옮겨 가는 가속이 발 마찰 안에 들고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, strength_needed(1=센 성인, 넘으면 그 구간을 그 제곱근 배만큼 길게), sideways_drive_g로 돌아옵니다). 결과의 report.warnings와 quality.metrics의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -607,6 +607,31 @@ fn tool_definitions() -> Value {
                     "weapon_end": { "type": "string", "enum": ["tip", "butt"] },
                     "hit_start": { "type": "number" },
                     "hit_end": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "check_body_limits",
+            "description": "활성 클립이 사람 몸으로 할 수 있는 동작인지 검사합니다. 관절 가동범위(굽힘·벌림·비틀림, 무릎이 펴지면 고관절이 덜 올라가는 것처럼 근육으로 묶인 범위 포함), 관절 속도, 필요한 근력(팔·허리, 무기 무게 포함), 몸 전체 가속(발 마찰), 뼈 길이를 봅니다. findings는 심한 순서이고(kind: range 가동범위, speed, strength, body, bone, 그리고 rig), peaks는 관절별 최댓값입니다(lean: 앞·바깥·뒤·안쪽 도, twist: 안·바깥 도, speed: 꺾기·비틀기 도/초, torque: 굽히기·비틀기 N·m). kind가 rig인 항목(쇄골, 팔꿈치·무릎이 꺾이는 방향, 팔·다리 뼈 자체의 비틀림, 발끝 안팎)은 리그가 뼈를 어떻게 굴리느냐에 달려 실제 모션 캡처도 넘는 참고값이니, 그 부위 메시가 꼬여 보일 때만 보세요. 붙어 있는 소품은 그 손이 쥔 무기로 봅니다. limits로 기본값을 일부만 바꿀 수 있고(예: {\"wrist_grip\":[30,20,30,27], \"strength\":1.5, \"weapon_kg\":3, \"body_kg\":90, \"slack_deg\":5, \"knee\":{\"swing\":[0,10,150,10]}}), show_limits로 쓰인 값 전체를 봅니다. 기본값은 건강한 젊은 성인이고 strength 1은 관절 하나만 쓸 때의 한계라서, 던지듯 온몸을 차례로 쓰는 동작은 속도가 이를 넘는 것이 정상입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limits": { "type": "object" },
+                    "show_limits": { "type": "boolean" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "apply_body_limits",
+            "description": "가동범위를 벗어난 관절을 한계 안으로 되돌리고 늘어난 뼈를 원래 길이로 맞춰 새 Override 레이어(Body Limits)에 굽습니다. 속도와 근력은 고치지 않습니다(박자를 바꿔야 하는 문제). rig 항목도 건드리지 않습니다. 관절만 돌려놓으므로 손·발 위치가 움직이며, 얼마나 움직였는지 baked.moved(m)로 알려 줍니다. 몇 cm면 그대로 써도 되지만, 수십 cm 이상이면 동작의 뜻(무기 궤적, 디딘 발)이 바뀐 것이니 굽지 말고 동작을 다시 짜세요(허리 대신 골반과 발로 돌기 등). 고칠 곳이 없으면 baked는 null입니다. 인자는 check_body_limits와 같습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limits": { "type": "object" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" }
                 }
             }
         },

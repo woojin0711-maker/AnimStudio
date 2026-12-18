@@ -1668,7 +1668,7 @@ pub fn bake_weapon_inertia_to_layer(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_override_physics_layer(
+pub(crate) fn write_override_physics_layer(
     skeleton: &Skeleton,
     stack: &mut LayerStack,
     layer_name: &str,

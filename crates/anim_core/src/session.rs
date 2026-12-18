@@ -4,6 +4,7 @@ use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::anatomy::{bake_body_limits_to_layer, check_body, sample_stack, BodyLimits};
 use crate::bone_edit::{apply_bone_edits, BoneEdit};
 use crate::cleanup::{
     check_loop_continuity, fix_rotation_flips, insert_clip_range, make_in_place, make_seamless_loop,
@@ -421,6 +422,32 @@ impl AnimSession {
             "공격 동작으로 읽을 수 없습니다. 타격 앞에 0.2초, 뒤에 0.15초 이상이 필요합니다.".to_string()
         })?;
         serde_json::to_value(report).map_err(|e| e.to_string())
+    }
+
+    /// `limits`, the attached weapon and `start_time`/`end_time` as the body-limit calls take them.
+    fn body_limit_params(&self, params: &Value) -> Result<(BodyLimits, Option<Weapon>, Option<(f64, f64)>), String> {
+        let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+        let dur = self.current_stack().map_or(0.0, |s| s.duration());
+        let range = (params["start_time"].is_number() || params["end_time"].is_number())
+            .then(|| (params["start_time"].as_f64().unwrap_or(0.0), params["end_time"].as_f64().unwrap_or(dur)));
+        Ok((BodyLimits::with_overrides(&params["limits"])?, weapon, range))
+    }
+
+    fn check_body_active(&self, params: &Value) -> Result<Value, String> {
+        let (lim, weapon, range) = self.body_limit_params(params)?;
+        let model = self
+            .model
+            .as_ref()
+            .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+        let stack = self
+            .current_stack()
+            .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+        let (times, poses) = sample_stack(&model.skeleton, stack, range);
+        let mut out = serde_json::to_value(check_body(&model.skeleton, &times, &poses, &lim, weapon)?).map_err(|e| e.to_string())?;
+        if params["show_limits"].as_bool() == Some(true) {
+            out["limits"] = serde_json::to_value(&lim).map_err(|e| e.to_string())?;
+        }
+        Ok(out)
     }
 
     pub fn execute_rpc(&mut self, method: &str, params: &Value) -> Result<Value, String> {
@@ -1597,6 +1624,23 @@ impl AnimSession {
                 }))
             }
             "score_motion" => self.score_active(params),
+            "check_body_limits" => self.check_body_active(params),
+            "apply_body_limits" => {
+                let (lim, weapon, range) = self.body_limit_params(params)?;
+                let skel = self
+                    .model
+                    .as_ref()
+                    .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
+                    .skeleton
+                    .clone();
+                self.record_history("MCP Body Limits");
+                let st = self
+                    .current_stack_mut()
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let baked = bake_body_limits_to_layer(&skel, st, &lim, weapon, range)?;
+                self.sync_working_pose();
+                Ok(json!({ "baked": baked, "report": self.check_body_active(params)? }))
+            }
             "attach_prop" => {
                 let bone = self.resolve_bone(&params["bone"])?;
                 let source = if let Some(p) = params["path"].as_str() {
@@ -1680,6 +1724,40 @@ mod tests {
         };
         s.sync_working_pose();
         s
+    }
+
+    #[test]
+    fn body_limits_are_checked_and_applied_on_a_layer() {
+        let mut s = session();
+        // The neck thrown 120 degrees back, held for the whole clip.
+        let pose = s.execute_rpc("get_bone_pose", &json!({ "bone": "neck_01" })).unwrap();
+        assert!(pose.is_object());
+        let neck = s.model.as_ref().unwrap().skeleton.find_bone_by_name("neck_01").unwrap();
+        let mut tf = s.model.as_ref().unwrap().skeleton.bones[neck].rest_local;
+        tf.rotation = Quat::from_rotation_x(-120.0_f32.to_radians());
+        s.stacks[0].base.set_bone_key(neck, 0.0, tf, 1e-4);
+        s.stacks[0].base.set_bone_key(neck, 2.0, tf, 1e-4);
+
+        let r = s.execute_rpc("check_body_limits", &json!({ "show_limits": true })).unwrap();
+        assert_eq!(r["counts"]["range"], 1, "{r}");
+        assert_eq!(r["findings"][0]["joint"], "목");
+        assert_eq!(r["limits"]["neck"]["swing"][2], 70.0);
+        // A wider neck in the request passes it.
+        let wide = s.execute_rpc("check_body_limits", &json!({ "limits": { "neck": { "swing": [50, 45, 130, 45] } } })).unwrap();
+        assert!(wide["counts"]["range"].is_null(), "{wide}");
+        assert!(s.execute_rpc("check_body_limits", &json!({ "limits": { "nek": {} } })).is_err());
+
+        let a = s.execute_rpc("apply_body_limits", &json!({})).unwrap();
+        assert_eq!(a["baked"]["layer_index"], 0, "{a}");
+        assert!(a["report"]["counts"]["range"].is_null(), "{a}");
+        assert_eq!(s.stacks[0].layers.len(), 1);
+        // Nothing left to fix: no second layer.
+        let again = s.execute_rpc("apply_body_limits", &json!({})).unwrap();
+        assert!(again["baked"].is_null());
+        assert_eq!(s.stacks[0].layers.len(), 1);
+        s.execute_rpc("undo", &json!({})).unwrap();
+        s.execute_rpc("undo", &json!({})).unwrap();
+        assert!(s.stacks[0].layers.is_empty());
     }
 
     #[test]
@@ -1844,6 +1922,41 @@ mod tests {
         // Turning right carries the left shoulder (world +X) forward.
         assert!(at(0.8, "upperarm_l").z > at(0.8, "upperarm_r").z + 0.1);
         assert!((at(2.0, "head") - at(0.0, "head")).length() < 0.01, "ends where it began");
+    }
+
+    #[test]
+    fn a_plan_held_to_body_limits_turns_the_hips_with_the_chest() {
+        // The chest wound 130 degrees on hips that stay, and the body thrown half a metre in a blink.
+        let plan = |on: bool| {
+            json!({
+                "name": "wind", "duration": 2.0, "life": 0.0, "body_limits": on,
+                "chest": [[0.0, 0, 0, 0], [0.8, 130, 0, 0], [1.2, 130, 0, 0], [2.0, 0, 0, 0]],
+                "pelvis": [[0.0, 0, 0, 0], [0.9, 0, 0, 0], [1.0, 0.3, 0, 0], [1.1, 0, 0, 0], [2.0, 0, 0, 0]]
+            })
+        };
+        let run = |on: bool| {
+            let mut s = session();
+            steady(&mut s);
+            let r = s.execute_rpc("compose_motion", &json!({ "plan": plan(on) })).unwrap();
+            let check = s.execute_rpc("check_body_limits", &json!({})).unwrap();
+            let skel = s.model.as_ref().unwrap().skeleton.clone();
+            let w = skel.compute_world_matrices(&s.current_stack().unwrap().evaluate(&skel, 1.0));
+            let at = |b: &str| w[skel.find_bone_by_name(b).unwrap()].w_axis.truncate();
+            (r, check, at("upperarm_l") - at("upperarm_r"), at("ball_l"))
+        };
+        let waist = |check: &Value| check["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "range" && f["joint"] == "허리");
+        let (free, free_check, free_chest, free_foot) = run(false);
+        let (held, held_check, held_chest, held_foot) = run(true);
+        assert!(free["report"]["body"].is_null() && waist(&free_check), "{free_check}");
+        assert!(!waist(&held_check), "{held_check}");
+        assert!(free_check["body_drive_g"].as_f64().unwrap() > 2.0 * held_check["body_drive_g"].as_f64().unwrap(), "{free_check} {held_check}");
+        assert_eq!(held["report"]["body"]["sideways_drive_g"], held_check["body_drive_g"]);
+        // The chest still faces where the plan sent it, and the feet stay where they stood.
+        assert!(free_chest.angle_between(held_chest).to_degrees() < 5.0, "{free_chest} {held_chest}");
+        assert!((free_foot - held_foot).length() < 0.02, "{free_foot} {held_foot}");
+        let mut s = session();
+        steady(&mut s);
+        assert!(s.execute_rpc("compose_motion", &json!({ "plan": { "duration": 1.0, "body_limits": { "spin": {} } } })).is_err());
     }
 
     /// Where the staff points at `t`, in the world.

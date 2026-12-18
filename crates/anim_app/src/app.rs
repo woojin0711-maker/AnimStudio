@@ -3859,6 +3859,7 @@ impl AnimApp {
                         | "check_loop"
                         | "sample_bone_curve"
                         | "score_motion"
+                        | "check_body_limits"
                         | "rename_clip"
                 ) {
                     self.abandon_clip_edits(self.active_stack);

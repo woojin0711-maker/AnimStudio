@@ -12,6 +12,7 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use serde_json::Value;
 use std::f32::consts::{PI, TAU};
 
+use crate::anatomy::{check_body, metres_per_unit, Body, BodyLimits, G};
 use crate::clip::{Clip, Interpolation};
 use crate::ik::solve_two_bone_ik;
 use crate::motion_ops::bone_for_role;
@@ -119,6 +120,9 @@ pub struct ComposeReport {
     pub penalty: f32,
     /// The start pose in the plan's own terms, to plan steps and reaches from.
     pub start_pose: Value,
+    /// With `body_limits` on: what a human body still could not do in the finished motion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
 }
 
 type Keys<const N: usize> = Vec<(f32, [f32; N])>;
@@ -146,7 +150,7 @@ struct Pivot {
 const FIELDS: &[&str] = &[
     "name", "duration", "fps", "start_time", "weapon_end", "pelvis", "weight", "hips", "chest", "look", "hand",
     "weapon", "offhand", "elbow", "steps", "pivots", "root_motion", "overlap", "life", "heft", "end",
-    "aim",
+    "aim", "body_limits",
 ];
 
 fn num(v: &Value, what: &str) -> Result<f32, String> {
@@ -365,6 +369,13 @@ pub fn compose(
     let overlap = plan["overlap"].as_f64().unwrap_or(1.0).clamp(0.0, 3.0) as f32;
     let alive = plan["life"].as_f64().unwrap_or(1.0).clamp(0.0, 3.0) as f32;
     let heft = plan["heft"].as_f64().unwrap_or(1.0).clamp(0.0, 3.0) as f32;
+    // Off unless asked for: the motion is then held to what a human body can do.
+    let body = match &plan["body_limits"] {
+        Value::Null | Value::Bool(false) => None,
+        Value::Bool(true) => Some(BodyLimits::default()),
+        over => Some(BodyLimits::with_overrides(over)?),
+    };
+    let human = body.as_ref().map(|lim| Body::bind(skel, weapon, lim)).transpose()?;
     let mut report = ComposeReport { lowest_weapon_point: f32::MAX, ..Default::default() };
 
     // ---- the body in its start pose
@@ -695,6 +706,20 @@ pub fn compose(
             hip_pos[1][i] += x * overlap.min(1.0) * edge(i);
         }
     }
+    if let Some(lim) = &body {
+        // Feet push the body sideways only as hard as friction lets them. A shift the plan wants
+        // sooner than that is spread over more time, which is what gives a body its weight.
+        let most = lim.friction * G / metres_per_unit(skel);
+        for _ in 0..40 {
+            let (x, z) = (second_difference(&hip_pos[0], fps), second_difference(&hip_pos[2], fps));
+            if x.iter().zip(&z).all(|(x, z)| x.hypot(*z) <= most) {
+                break;
+            }
+            for c in [0, 2] {
+                hip_pos[c] = blur(&hip_pos[c], 1.0);
+            }
+        }
+    }
     for i in 0..frames {
         for c in 0..3 {
             hip_pos[c][i] += 0.004 * leg_len * alive * edge(i) * life(i, fps, 20 + c);
@@ -730,6 +755,27 @@ pub fn compose(
         upper[2][i] += e * (tilt_lag[i] + 0.7 * alive * life(i, fps, 2));
         hips[1][i] += e * 0.5 * alive * life(i, fps, 3);
         hips[2][i] += e * 0.6 * alive * life(i, fps, 4);
+    }
+    if let (Some(lim), Some(human)) = (&body, &human) {
+        // Hips lead a turn only as far as the waist winds, bends and tilts. Past that the pelvis
+        // goes with the chest, which keeps its timing because the strike hangs on it.
+        for i in 0..frames {
+            let mut h = [hips[0][i], hips[1][i], hips[2][i]];
+            for _ in 0..6 {
+                let over = human.waist_over(
+                    lim,
+                    body_delta(hips0, h[0], h[1], h[2]) * rotation(&w0[pelvis]),
+                    body_delta(chest0, upper[0][i], upper[1][i], upper[2][i]) * rotation(&w0[chest]),
+                );
+                // Turns and tilts grow to the right here and to the left there.
+                h = [h[0] - over[0], h[1] + over[1], h[2] - over[2]];
+            }
+            // The clip still starts and ends in the start pose, however that one stands.
+            let ends = smoothstep(time(i) / 0.15) * smoothstep((duration - time(i)) / 0.15);
+            for c in 0..3 {
+                hips[c][i] += (h[c] - hips[c][i]) * ends;
+            }
+        }
     }
     let chest_spin = blur(&second_difference(&upper[0], fps), 1.0);
     let lift_push = acc[1].clone();
@@ -797,11 +843,54 @@ pub fn compose(
             100.0 * d.dot(rest_forward)
         ));
     }
+    // The knee keeps its start-pose bend, turned with the toes and a little with the hips.
+    let knee_pole = |i: usize, s: usize, turn: f32, hip: Vec3, target: Vec3| {
+        let l = &legs[s];
+        let knee0 = p0(l.calf) - p0(l.thigh).lerp(p0(l.foot), 0.5);
+        let aim = turn + 0.25 * (hips[0][i] - turn).clamp(-60.0, 60.0);
+        hip.lerp(target, 0.5) + Quat::from_rotation_y(-aim.to_radians()) * knee0 * 3.0
+    };
+    // How far the head still turns each way from where the start pose holds it.
+    let neck_room = match (&body, &human) {
+        (Some(lim), Some(human)) => {
+            let turned = human.neck_twist(&w0);
+            [(lim.neck.twist[0] - turned).max(0.0), (lim.neck.twist[1] + turned).max(0.0)]
+        }
+        _ => [78.0; 2],
+    };
+    // Whether the shin leans further over the foot than the ankle gives, with the heel up by `heel`.
+    // Measured from the rest pose as the body check does; the start pose may already stand past it.
+    let rest_world = skel.compute_world_matrices(&skel.rest_pose());
+    let shin_over = |i: usize, s: usize, f: &FootFrame, heel: f32| -> bool {
+        let (Some(lim), l) = (&body, &legs[s]) else { return false };
+        if l.ball == l.foot {
+            return false;
+        }
+        let bent = |shin: Vec3, toes: Vec3| shin.angle_between(toes).to_degrees();
+        let at_rest = bent(position(&rest_world[l.foot]) - position(&rest_world[l.calf]), position(&rest_world[l.ball]) - position(&rest_world[l.foot]));
+        let at_start = bent(p0(l.foot) - p0(l.calf), p0(l.ball) - p0(l.foot)) - at_rest;
+        let (hip, (target, rot)) = (hip_at(i, s, body_at[i]), ankle(s, f, heel));
+        // The knee where the leg solver will put it.
+        let (a, b) = (p0(l.thigh).distance(p0(l.calf)), p0(l.calf).distance(p0(l.foot)));
+        let along = (target - hip).normalize_or(Vec3::NEG_Y);
+        let d = hip.distance(target).clamp((a - b).abs() + 1e-4, a + b - 1e-4);
+        let cos = ((a * a + d * d - b * b) / (2.0 * a * d)).clamp(-1.0, 1.0);
+        let pole = knee_pole(i, s, f.turn, hip, target) - hip;
+        let out = (pole - along * pole.dot(along)).normalize_or(Vec3::Z);
+        let knee = hip + (along * cos + out * (1.0 - cos * cos).sqrt()) * a;
+        let toes = rot * rotation(&w0[l.foot]).inverse() * (p0(l.ball) - p0(l.foot));
+        let fold = (knee - hip).angle_between(target - knee).to_degrees();
+        bent(target - knee, toes) - at_rest > (lim.ankle_front(fold) + lim.slack_deg).max(at_start)
+    };
     for s in 0..2 {
         let needed: Vec<f32> = (0..frames)
             .map(|i| {
                 let mut heel = 0.0;
-                while heel < 50.0 && !feet[s][i].airborne && hip_at(i, s, body_at[i]).distance(ankle(s, &feet[s][i], heel).0) > full[s] {
+                // A foot in the air has no floor to reach, but its ankle bends no further for that.
+                while heel < 50.0
+                    && (!feet[s][i].airborne && hip_at(i, s, body_at[i]).distance(ankle(s, &feet[s][i], heel).0) > full[s]
+                        || shin_over(i, s, &feet[s][i], heel))
+                {
                     heel += 1.0;
                 }
                 heel
@@ -932,7 +1021,7 @@ pub fn compose(
         }
         // Eyes go first, and the head can only turn so far on the chest.
         let look = curve(&k_look, lead(i, 3.2));
-        let turn = upper[0][i] + (look[0] - upper[0][i]).clamp(-78.0, 78.0) + e * (head_lag[i] + 1.2 * alive * life(i, fps, 5));
+        let turn = upper[0][i] + (look[0] - upper[0][i]).clamp(-neck_room[0], neck_room[1]) + e * (head_lag[i] + 1.2 * alive * life(i, fps, 5));
         let nod_to = -look[1] + e * (nod[i] + 0.9 * alive * life(i, fps, 6));
         let m = neck_chain.len() as f32;
         for (k, &b) in neck_chain.iter().enumerate() {
@@ -999,11 +1088,7 @@ pub fn compose(
             let f = &feet[s][i];
             let (target, rot) = ankle(s, f, f.heel);
             let hip = position(&skel.compute_world_matrices(&pose)[l.thigh]);
-            // The knee keeps its start-pose bend, turned with the toes and a little with the hips.
-            let knee0 = p0(l.calf) - p0(l.thigh).lerp(p0(l.foot), 0.5);
-            let aim = f.turn + 0.25 * (hips[0][i] - f.turn).clamp(-60.0, 60.0);
-            let pole = hip.lerp(target, 0.5) + Quat::from_rotation_y(-aim.to_radians()) * knee0 * 3.0;
-            pose = solve_two_bone_ik(skel, &pose, l.thigh, l.calf, l.foot, target, Some(pole), false);
+            pose = solve_two_bone_ik(skel, &pose, l.thigh, l.calf, l.foot, target, Some(knee_pole(i, s, f.turn, hip, target)), false);
             set_world_rotation(skel, &mut pose, l.foot, rot);
             // Toes stay flat on the floor while the heel is up.
             if l.ball != l.foot && f.heel > 0.0 {
@@ -1132,6 +1217,26 @@ pub fn compose(
         report.lowest_weapon_point = 0.0;
     } else if report.lowest_weapon_point < floor0 - 0.1 {
         report.warnings.push(format!("무기가 바닥 아래로 내려갑니다({:.0}cm).", 100.0 * report.lowest_weapon_point));
+    }
+
+    if let Some(lim) = &body {
+        // What the engine could not settle by itself goes back to the plan.
+        let times: Vec<f64> = (0..frames).map(|i| f64::from(time(i))).collect();
+        let found = check_body(skel, &times, &poses, lim, weapon)?;
+        let ranges: Vec<_> = found.findings.iter().filter(|f| f.kind == "range").collect();
+        for f in &ranges {
+            report.penalty += 0.5 * (f.value - f.limit - lim.slack_deg).max(0.0);
+        }
+        for f in ranges.iter().take(4) {
+            report.warnings.push(format!("{} 사람 몸으로는 안 되는 자세입니다. 그 부위의 키를 줄이거나 골반과 발을 그쪽으로 옮기세요.", f.message));
+        }
+        let needs = found.findings.iter().filter(|f| f.kind == "strength").map(|f| f.value / f.limit.max(1e-6)).fold(0.0, f32::max);
+        report.body = Some(serde_json::json!({
+            "out_of_range": found.counts.get("range").copied().unwrap_or(0),
+            // 1 is what a strong adult can do; a game attack may well ask for more.
+            "strength_needed": (needs * 10.0).round() / 10.0,
+            "sideways_drive_g": found.body_drive_g,
+        }));
     }
 
     let name = plan["name"].as_str().unwrap_or("Composed");
