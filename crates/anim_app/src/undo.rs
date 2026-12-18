@@ -10,8 +10,6 @@ use anim_core::project::SavedProp;
 use anim_core::rig::RigDraft;
 use anim_core::{BoneEdit, JointLimit, KinematicMode, LayerStack, Model, PoseLibrary};
 
-use crate::rig_ui::WeightSnapshot;
-
 /// Applying a step returns the step that reverses it.
 pub enum UndoStep {
     /// Puts `insert` in place of `remove` clips from `at` on. A clip edit swaps one for one.
@@ -23,7 +21,8 @@ pub enum UndoStep {
     },
     Side(Box<Side>),
     Model(Box<ModelState>),
-    Weights(WeightSnapshot),
+    /// Joints and weights of the vertices one paint stroke changed: (primitive, vertex, ..).
+    Weights(Vec<(usize, usize, [u32; 4], [f32; 4])>),
 }
 
 /// What a project saves beside its clips and skeleton, plus the settings those tools run with.

@@ -2,7 +2,7 @@ use anim_core::rig::RigDraft;
 use eframe::egui;
 use glam::Vec3;
 
-/// Joints and weights of every vertex, per primitive: what one paint stroke can undo.
+/// Joints and weights of every vertex, per primitive: as a paint stroke starts.
 pub type WeightSnapshot = Vec<Vec<([u32; 4], [f32; 4])>>;
 
 const WARN: egui::Color32 = egui::Color32::from_rgb(255, 170, 60);

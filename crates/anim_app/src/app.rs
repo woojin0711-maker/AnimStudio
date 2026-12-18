@@ -4044,11 +4044,10 @@ impl AnimApp {
             }
             UndoStep::Weights(mut snap) => {
                 if let Some(model) = self.model.as_mut() {
-                    for (prim, ws) in model.primitives.iter_mut().zip(&mut snap) {
-                        for (v, (j, w)) in prim.vertices.iter_mut().zip(ws) {
-                            std::mem::swap(&mut v.joints, j);
-                            std::mem::swap(&mut v.weights, w);
-                        }
+                    for (pi, vi, joints, weights) in &mut snap {
+                        let v = &mut model.primitives[*pi].vertices[*vi];
+                        std::mem::swap(&mut v.joints, joints);
+                        std::mem::swap(&mut v.weights, weights);
                     }
                     self.bone_hulls = model.compute_bone_local_hulls();
                 }
@@ -5801,9 +5800,17 @@ impl AnimApp {
             }
         }
         if stop {
+            let mut changed = Vec::new();
+            for (pi, (prim, ws)) in model.primitives.iter().zip(st.stroke_before.take().unwrap_or_default()).enumerate() {
+                for (vi, (v, (j, w))) in prim.vertices.iter().zip(ws).enumerate() {
+                    if (v.joints, v.weights) != (j, w) {
+                        changed.push((pi, vi, j, w));
+                    }
+                }
+            }
             // A stroke that never touched the mesh has nothing to undo.
-            if let (Some(before), Some(_)) = (st.stroke_before.take(), st.last_dab) {
-                self.history.record("가중치 칠하기", UndoStep::Weights(before));
+            if !changed.is_empty() {
+                self.history.record("가중치 칠하기", UndoStep::Weights(changed));
             }
             self.bone_hulls = model.compute_bone_local_hulls();
         }
