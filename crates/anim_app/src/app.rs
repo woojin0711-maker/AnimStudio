@@ -1422,11 +1422,11 @@ impl AnimApp {
             Action::ToggleIk => {
                 if self.kinematics.any_ik_enabled() {
                     self.kinematics.set_all(KinematicMode::Fk);
-                    self.status_msg = "전신 키네마틱스 전환: All FK".to_string();
+                    self.status_msg = "전신을 FK로 바꿨습니다.".to_string();
                 } else {
                     self.kinematics.set_all(KinematicMode::Ik);
                     self.gizmo.mode = GizmoMode::Translate;
-                    self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
+                    self.status_msg = "전신을 IK로 바꿨습니다.".to_string();
                 }
             }
             Action::ToggleIkPart => {
@@ -1625,7 +1625,7 @@ impl AnimApp {
         let all_fk = !free && self.kinematics.all_fk_enabled();
         let all_ik = !free && self.kinematics.all_ik_enabled();
         // Clicking the lit FK or IK again turns both off: Move(G) then drags the bone itself.
-        const OFF_TIP: &str = "켜져 있을 때 다시 누르면 FK·IK가 모두 꺼집니다. 그때 Move(G)로 끌면 본 자체가 그 위치로 옮겨집니다(관절이 떨어질 수 있으니 얼굴 본·무기 본·늘어나는 표현에 씁니다).";
+        const OFF_TIP: &str = "켜져 있을 때 다시 누르면 FK·IK가 모두 꺼집니다. 그때 이동(G)으로 끌면 본 자체가 그 위치로 옮겨집니다(관절이 떨어질 수 있으니 얼굴 본·무기 본·늘어나는 표현에 씁니다).";
         if ui
             .selectable_label(all_fk, "FK")
             .on_hover_text(format!("전신 FK 모드: 관절을 직접 회전·스윙합니다 (Move 드래그 시 탈구 없이 스윙).\n{OFF_TIP}"))
@@ -1638,7 +1638,7 @@ impl AnimApp {
             } else {
                 self.kinematics.set_all(KinematicMode::Fk);
                 self.gizmo.mode = GizmoMode::Rotate;
-                self.status_msg = "전신 키네마틱스 전환: All FK".to_string();
+                self.status_msg = "전신을 FK로 바꿨습니다.".to_string();
             }
         }
         if ui
@@ -1655,7 +1655,7 @@ impl AnimApp {
                 self.status_msg = "FK·IK 끔: 이동(G)으로 본 자체를 옮깁니다".to_string();
             } else {
                 self.kinematics.set_all(KinematicMode::Ik);
-                self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
+                self.status_msg = "전신을 IK로 바꿨습니다.".to_string();
             }
             self.gizmo.mode = GizmoMode::Translate;
         }
@@ -1670,7 +1670,7 @@ impl AnimApp {
                 };
                 format!("{} ({}:{m})", t("부위별 IK/FK", "Part IK/FK"), part_name(g))
             } else {
-                "Part IK/FK".to_string()
+                t("부위별 IK/FK", "Part IK/FK").to_string()
             };
             if ui
                 .selectable_label(true, badge_txt)
@@ -1735,7 +1735,7 @@ impl AnimApp {
             .on_hover_text("이전·이후 프레임 잔상(Onion Skin) 표시 켜기/끄기");
         if ui
             .small_button(t("잔상 설정", "Ghost Settings"))
-            .on_hover_text("잔상(Onion Skin) 세부 설정 창 열기 (개수·간격·메쉬/본·투명도·색상)")
+            .on_hover_text("잔상(Onion Skin) 세부 설정 창 열기 (개수·간격·메쉬/본·진하기·색상)")
             .clicked()
         {
             self.show_ghost_settings = !self.show_ghost_settings;
@@ -1754,12 +1754,12 @@ impl AnimApp {
         for (mode, label, tip) in [
             (
                 CameraNavMode::BlenderCursorZoom,
-                "Blender (마우스 줌)",
+                t("Blender (마우스 줌)", "Blender (zoom to mouse)"),
                 "휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 커서 위치 기준 확대/축소",
             ),
             (
                 CameraNavMode::BlenderClassic,
-                "Blender (기본)",
+                t("Blender (기본)", "Blender (default)"),
                 "휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 화면 중앙(피벗) 기준 확대/축소",
             ),
             (
@@ -1775,7 +1775,7 @@ impl AnimApp {
         }
         ui.add_enabled_ui(self.camera_nav_mode == CameraNavMode::Unreal, |ui| {
             changed |= ui
-                .add(egui::Slider::new(&mut self.fly_speed, 0.3..=20.0).text("비행 속도 (m/s)"))
+                .add(egui::Slider::new(&mut self.fly_speed, 0.3..=20.0).text(t("비행 속도 (m/s)", "Fly speed (m/s)")))
                 .changed();
         });
         changed
@@ -2058,7 +2058,7 @@ impl AnimApp {
 
     fn recent_files_menu(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
         if self.prefs.recent_files.is_empty() {
-            ui.weak("최근 파일 없음");
+            ui.weak(t("최근 파일 없음", "No recent files"));
             return;
         }
         let mut open = None;
@@ -2093,7 +2093,7 @@ impl AnimApp {
     fn autosaves_menu(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
         let saves = existing_autosaves();
         if saves.is_empty() {
-            ui.weak("자동 저장본 없음");
+            ui.weak(t("자동 저장본 없음", "No autosaves"));
             return;
         }
         let mut pick = None;
@@ -2128,24 +2128,28 @@ impl AnimApp {
                 }
             }
         });
-        ui.menu_button("자동 저장", |ui| {
+        ui.menu_button(t("자동 저장", "Auto Save"), |ui| {
             changed |= ui
-                .checkbox(&mut self.prefs.autosave_enabled, "자동 저장")
+                .checkbox(&mut self.prefs.autosave_enabled, t("자동 저장", "Auto Save"))
                 .on_hover_text("저장하지 않은 작업을 정한 간격마다 저장합니다. 꺼 두어도 저장하지 않고 닫을 때는 복구용으로 한 번 저장합니다.")
                 .changed();
             ui.add_enabled_ui(self.prefs.autosave_enabled, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("간격");
+                    ui.label(t("간격", "Every"));
                     for m in [1, 2, 5, 10] {
                         changed |= ui
-                            .radio_value(&mut self.prefs.autosave_minutes, m, format!("{m}분"))
+                            .radio_value(&mut self.prefs.autosave_minutes, m, format!("{m}{}", t("분", " min")))
                             .changed();
                     }
                 });
             });
-            ui.weak(format!("최근 {AUTOSAVE_SLOTS}개를 압축해 보관하고, 저장하면 지웁니다."));
+            ui.weak(if crate::lang::is_english() {
+                format!("Keeps the last {AUTOSAVE_SLOTS}, compressed, until you save.")
+            } else {
+                format!("최근 {AUTOSAVE_SLOTS}개를 압축해 보관하고, 저장하면 지웁니다.")
+            });
         });
-        ui.menu_button("화면 크기", |ui| {
+        ui.menu_button(t("화면 크기", "UI Scale"), |ui| {
             for s in [0.8_f32, 0.9, 1.0, 1.1, 1.25, 1.5] {
                 if ui
                     .radio_value(&mut self.prefs.ui_scale, s, format!("{:.0}%", s * 100.0))
@@ -2156,25 +2160,25 @@ impl AnimApp {
                 }
             }
         });
-        ui.menu_button("카메라", |ui| changed |= self.camera_settings(ui));
-        ui.menu_button("편집", |ui| {
-            ui.strong("바닥 굳히기 뒤 키 정리");
+        ui.menu_button(t("카메라", "Camera"), |ui| changed |= self.camera_settings(ui));
+        ui.menu_button(t("편집", "Editing"), |ui| {
+            ui.strong(t("바닥 굳히기 뒤 키 정리", "Key cleanup after Bake Floor"));
             changed |= ui
-                .radio_value(&mut self.prefs.floor_bake_auto_reduce, true, "자동")
+                .radio_value(&mut self.prefs.floor_bake_auto_reduce, true, t("자동", "Automatic"))
                 .on_hover_text("바닥에 맞춰 보정한 본의 키를 바로 줄입니다. 다듬기 탭 클립 정리의 위치 오차, 회전 오차만큼 어긋날 수 있습니다.")
                 .changed();
             changed |= ui
-                .radio_value(&mut self.prefs.floor_bake_auto_reduce, false, "수동")
+                .radio_value(&mut self.prefs.floor_bake_auto_reduce, false, t("수동", "Manual"))
                 .on_hover_text("모든 프레임에 키를 남깁니다. 필요할 때 다듬기 탭 클립 정리의 '키 줄이기'로 직접 줄입니다.")
                 .changed();
         });
-        ui.menu_button("업데이트", |ui| {
+        ui.menu_button(t("업데이트", "Updates"), |ui| {
             changed |= ui
-                .checkbox(&mut self.prefs.check_updates_on_start, "시작할 때 업데이트 확인")
+                .checkbox(&mut self.prefs.check_updates_on_start, t("시작할 때 업데이트 확인", "Check at startup"))
                 .on_hover_text("켜면 앱을 시작할 때 GitHub에서 새 버전을 확인합니다.")
                 .changed();
             if ui
-                .add_enabled(self.update_check.is_none(), egui::Button::new("지금 확인"))
+                .add_enabled(self.update_check.is_none(), egui::Button::new(t("지금 확인", "Check Now")))
                 .clicked()
             {
                 self.update_check = Some(updater::spawn_check(ui.ctx().clone()));
@@ -2183,7 +2187,7 @@ impl AnimApp {
             }
         });
         ui.separator();
-        if ui.button("단축키...").clicked() {
+        if ui.button(t("단축키...", "Shortcuts...")).clicked() {
             ui.close();
             self.show_shortcut_editor = true;
         }
@@ -2195,7 +2199,7 @@ impl AnimApp {
     /// Which parts of the editor are on screen.
     fn window_menu(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        ui.strong("패널");
+        ui.strong(t("패널", "Panels"));
         changed |= ui
             .checkbox(&mut self.prefs.show_outliner, t("본 목록 · 본 정보 (왼쪽)", "Skeleton · Bone Inspector (left)"))
             .changed();
@@ -2210,7 +2214,7 @@ impl AnimApp {
             self.preset_drawer.set_expanded(presets);
         }
         ui.separator();
-        ui.strong("도구 줄");
+        ui.strong(t("도구 줄", "Toolbars"));
         changed |= ui
             .checkbox(&mut self.prefs.show_edit_tools, t("편집 도구 (되돌리기 · 회전/이동/크기 · FK/IK)", "Edit tools (Undo · Rotate/Move/Scale · FK/IK)"))
             .changed();
@@ -2221,7 +2225,7 @@ impl AnimApp {
             .checkbox(&mut self.prefs.show_camera_tools, t("보는 방향 (앞 · 옆 · 위 …)", "Views (Front · Side · Top …)"))
             .changed();
         ui.separator();
-        ui.menu_button("기능 고르기", |ui| {
+        ui.menu_button(t("기능 고르기", "Choose Features"), |ui| {
             // Placed joints exist only in the Rig tab; hiding it would leave them stuck on screen.
             let locked = self
                 .rig_ui
@@ -2258,9 +2262,9 @@ impl AnimApp {
 
     fn help_menu(&mut self, ui: &mut egui::Ui) {
         for (label, topic) in [
-            ("사용 예시", HelpTopic::Example(0)),
-            ("설명서", HelpTopic::Manual(0)),
-            ("단축키", HelpTopic::Shortcuts),
+            (t("사용 예시", "Examples"), HelpTopic::Example(0)),
+            (t("설명서", "Manual"), HelpTopic::Manual(0)),
+            (t("단축키", "Shortcuts"), HelpTopic::Shortcuts),
         ] {
             if ui.button(label).clicked() {
                 ui.close();
@@ -5028,7 +5032,7 @@ impl eframe::App for AnimApp {
 
         if self.show_shortcut_editor {
             let mut open = true;
-            egui::Window::new("단축키 설정")
+            egui::Window::new(t("단축키 설정", "Shortcuts"))
                 .open(&mut open)
                 .default_size([460.0, 520.0])
                 .show(&ctx, |ui| {
@@ -5054,12 +5058,12 @@ impl eframe::App for AnimApp {
                 .collapsible(false)
                 .show(&ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("기준:");
+                        ui.label(t("기준:", "Step by:"));
                         prefs_dirty |= ui
                             .selectable_value(
                                 &mut self.ghost_settings.mode,
                                 GhostStepMode::Frames,
-                                "프레임 간격",
+                                t("프레임 간격", "Frames"),
                             )
                             .on_hover_text("현재 시간 앞뒤로 지정한 프레임 간격마다 잔상을 표시합니다.")
                             .changed();
@@ -5067,7 +5071,7 @@ impl eframe::App for AnimApp {
                             .selectable_value(
                                 &mut self.ghost_settings.mode,
                                 GhostStepMode::Keys,
-                                "키프레임",
+                                t("키프레임", "Keys"),
                             )
                             .on_hover_text("실제 키프레임이 찍힌 위치의 포즈만 잔상으로 표시합니다.")
                             .changed();
@@ -5076,14 +5080,14 @@ impl eframe::App for AnimApp {
                     prefs_dirty |= ui
                         .add(
                             egui::Slider::new(&mut self.ghost_settings.before_count, 0..=8)
-                                .text("이전 잔상 수"),
+                                .text(t("이전 잔상 수", "Before")),
                         )
                         .on_hover_text("현재 프레임보다 이전 포즈를 몇 개까지 표시할지 설정합니다.")
                         .changed();
                     prefs_dirty |= ui
                         .add(
                             egui::Slider::new(&mut self.ghost_settings.after_count, 0..=8)
-                                .text("이후 잔상 수"),
+                                .text(t("이후 잔상 수", "After")),
                         )
                         .on_hover_text("현재 프레임보다 이후 포즈를 몇 개까지 표시할지 설정합니다.")
                         .changed();
@@ -5091,7 +5095,7 @@ impl eframe::App for AnimApp {
                         prefs_dirty |= ui
                             .add(
                                 egui::Slider::new(&mut self.ghost_settings.frame_step, 1..=15)
-                                    .text("프레임 간격"),
+                                    .text(t("프레임 간격", "Frame step")),
                             )
                             .on_hover_text("잔상 사이의 프레임 간격입니다(예: 2 = 2프레임마다 표시).")
                             .changed();
@@ -5100,33 +5104,33 @@ impl eframe::App for AnimApp {
                         .add(
                             egui::Slider::new(&mut self.ghost_settings.opacity, 0.10..=0.85)
                                 .fixed_decimals(2)
-                                .text("투명도"),
+                                .text(t("진하기", "Opacity")),
                         )
-                        .on_hover_text("잔상의 기본 불투명도입니다. 멀어질수록 자동으로 더 투명해집니다.")
+                        .on_hover_text("클수록 잔상이 진하게 보입니다. 멀어질수록 자동으로 더 옅어집니다.")
                         .changed();
                     ui.separator();
                     prefs_dirty |= ui
-                        .checkbox(&mut self.ghost_settings.show_mesh, "반투명 메쉬 잔상")
+                        .checkbox(&mut self.ghost_settings.show_mesh, t("반투명 메쉬 잔상", "Mesh ghosts"))
                         .on_hover_text("캐릭터 3D 메쉬 자체를 반투명 색조로 잔상 표시합니다.")
                         .changed();
                     prefs_dirty |= ui
-                        .checkbox(&mut self.ghost_settings.show_bones, "본 라인 잔상")
+                        .checkbox(&mut self.ghost_settings.show_bones, t("본 라인 잔상", "Bone line ghosts"))
                         .on_hover_text("스켈레톤 본 선을 잔상으로 표시합니다.")
                         .changed();
                     prefs_dirty |= ui
                         .checkbox(
                             &mut self.ghost_settings.selected_subtree_only,
-                            "선택 본 하위만 (본 잔상)",
+                            t("선택 본 하위만 (본 잔상)", "Selected bones and below only (bone lines)"),
                         )
                         .on_hover_text("켜면 본 라인 잔상을 현재 선택한 본과 자식 본에만 표시합니다.")
                         .changed();
                     ui.horizontal(|ui| {
-                        ui.label("이전 색:");
+                        ui.label(t("이전 색:", "Before:"));
                         prefs_dirty |= ui
                             .color_edit_button_rgb(&mut self.ghost_settings.before_color)
                             .on_hover_text("이전 프레임 잔상 색상")
                             .changed();
-                        ui.label("이후 색:");
+                        ui.label(t("이후 색:", "After:"));
                         prefs_dirty |= ui
                             .color_edit_button_rgb(&mut self.ghost_settings.after_color)
                             .on_hover_text("이후 프레임 잔상 색상")
@@ -5852,12 +5856,12 @@ impl AnimApp {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_bone_name)
-                        .hint_text("새 본 이름")
+                        .hint_text(t("새 본 이름", "New bone name"))
                         .desired_width(110.0),
                 )
                 .on_hover_text("새 본의 이름을 입력합니다.");
                 let add = ui
-                    .add_enabled(sel.is_some(), egui::Button::new("+ 본").small())
+                    .add_enabled(sel.is_some(), egui::Button::new(t("+ 본", "+ Bone")).small())
                     .on_hover_text("선택한 본의 자식으로 새 본을 만듭니다. 메시는 따라 움직이지 않습니다. 키를 찍어 움직이거나 무기 소켓으로 쓰고, 내보내기에도 포함됩니다.")
                     .on_disabled_hover_text("부모가 될 본을 하나 선택하세요.");
                 if add.clicked() {
@@ -5874,7 +5878,7 @@ impl AnimApp {
                     }
                 }
                 let del = ui
-                    .add_enabled(sel.is_some(), egui::Button::new("- 본").small())
+                    .add_enabled(sel.is_some(), egui::Button::new(t("- 본", "- Bone")).small())
                     .on_hover_text("선택한 본을 지웁니다. 자식 본과 스킨 가중치는 부모 본으로 옮기고, 자식의 애니메이션은 그대로 유지됩니다.")
                     .on_disabled_hover_text("지울 본을 하나 선택하세요.");
                 if del.clicked() {
@@ -5887,10 +5891,10 @@ impl AnimApp {
                     format!("'{name}'을 지울까요? 이 본의 키는 사라지고, 되돌리기 기록이 초기화됩니다."),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("삭제").clicked() {
+                    if ui.button(t("삭제", "Delete")).clicked() {
                         bone_edit = Some(BoneEdit::Remove { name });
                     }
-                    if ui.button("취소").clicked() {
+                    if ui.button(t("취소", "Cancel")).clicked() {
                         self.bone_remove_confirm = None;
                     }
                 });
@@ -5978,7 +5982,7 @@ impl AnimApp {
                         }
                     }
                 } else {
-                    ui.label("로드된 모델이 없습니다.");
+                    ui.label(t("로드된 모델이 없습니다.", "No model loaded."));
                 }
             });
 
@@ -6083,7 +6087,7 @@ impl AnimApp {
 
         let inspect_bone = self.effective_gizmo_bone();
         if self.all_bones_selected {
-            ui.small("★ 전체 본 선택됨 (루트/골반 기준 전체 이동 · 타임라인 전체 키 편집)");
+            ui.small(t("★ 전체 본 선택됨 (루트/골반 기준 전체 이동 · 타임라인 전체 키 편집)", "★ All bones selected (moves the whole body, edits every key)"));
         } else if self.render_opts.selected_bones.len() > 1 {
             ui.small(format!(
                 "★ {}개 본 선택됨 (기즈모 동시 조작 · 수치 입력은 활성 본 기준)",
@@ -6223,7 +6227,7 @@ impl AnimApp {
                 }
             }
         } else {
-            ui.label("본을 클릭하면 위치·회전·크기를 고칠 수 있습니다.");
+            ui.label(t("본을 클릭하면 위치·회전·크기를 고칠 수 있습니다.", "Click a bone to edit its position, rotation and scale."));
         }
         if let Some(bi) = inspect_bone {
             self.draw_joint_limit_editor(ui, bi);
@@ -6259,8 +6263,8 @@ impl AnimApp {
                 let mut changed = false;
                 egui::Grid::new(("joint_limit_grid", bi)).num_columns(3).show(ui, |ui| {
                     ui.label("");
-                    ui.label("최소°");
-                    ui.label("최대°");
+                    ui.label(t("최소°", "Min°"));
+                    ui.label(t("최대°", "Max°"));
                     ui.end_row();
                     for (axis, label) in [(0usize, "X"), (1, "Y"), (2, "Z")] {
                         ui.label(label);
@@ -6292,21 +6296,21 @@ impl AnimApp {
                 ui.horizontal_wrapped(|ui| {
                     if custom.is_some()
                         && ui
-                            .small_button("기본값으로")
+                            .small_button(t("기본값으로", "Reset"))
                             .on_hover_text("직접 설정한 값을 지우고 본 이름으로 추정한 값으로 되돌립니다.")
                             .clicked()
                     {
                         anim_core::set_joint_limit_override(&name, None);
                     }
                     if ui
-                        .small_button("제한 없음")
+                        .small_button(t("제한 없음", "No Limit"))
                         .on_hover_text("이 본은 각도 제한 없이 움직이게 합니다.")
                         .clicked()
                     {
                         anim_core::set_joint_limit_override(&name, Some(free));
                     }
                 });
-                ui.small("각도는 기본(Rest) 포즈 기준 오일러 XYZ입니다. 프로젝트 파일에 함께 저장됩니다.");
+                ui.small(t("각도는 기본(Rest) 포즈 기준 오일러 XYZ입니다. 프로젝트 파일에 함께 저장됩니다.", "Angles are Euler XYZ from the rest pose, saved with the project."));
             });
     }
 
@@ -6377,8 +6381,8 @@ impl AnimApp {
                 ui.separator();
 
                 if !has_stack {
-                    ui.label("활성 클립이 없습니다.");
-                    ui.label("새 클립을 만들거나 본을 움직이면 자동으로 생성됩니다.");
+                    ui.label(t("활성 클립이 없습니다.", "No active clip."));
+                    ui.label(t("새 클립을 만들거나 본을 움직이면 자동으로 생성됩니다.", "Add a clip, or move a bone and one is made."));
                 } else {
                     let mut layer_changed = false;
                     let mut remove_idx: Option<usize> = None;
@@ -7083,7 +7087,7 @@ impl AnimApp {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(has_model, egui::Button::new(t("발 붙이기", "Plant Foot")))
-                .on_hover_text("선택한 발(또는 골반/미선택 시 양발)을 바닥 높이(Floor Y)에 평평하게 접지합니다. 공중에 뜬 캐릭터는 골반까지 자동으로 내려줍니다.")
+                .on_hover_text("선택한 발(또는 골반/미선택 시 양발)을 바닥 높이에 평평하게 접지합니다. 공중에 뜬 캐릭터는 골반까지 자동으로 내려줍니다.")
                 .on_disabled_hover_text("먼저 모델을 불러오세요.")
                 .clicked()
             {
@@ -7105,12 +7109,12 @@ impl AnimApp {
                     );
                     self.apply_pose_diff_to_working_and_key(&skel, &next);
                     self.status_msg =
-                        format!("발 바닥 접지 완료 (Floor Y = {:.2}m)", self.floor_y);
+                        format!("발 바닥 접지 완료 (바닥 높이 {:.2}m)", self.floor_y);
                 }
             }
             if ui
                 .add_enabled(has_model, egui::Button::new(t("몸 내리기", "Drop Body")))
-                .on_hover_text("포즈 회전은 유지한 채 캐릭터 최하단(발바닥 등)이 Floor Y에 정확히 닿도록 전신을 이동합니다.")
+                .on_hover_text("포즈 회전은 유지한 채 캐릭터 최하단(발바닥 등)이 바닥 높이에 정확히 닿도록 전신을 이동합니다.")
                 .on_disabled_hover_text("먼저 모델을 불러오세요.")
                 .clicked()
             {
@@ -7124,7 +7128,7 @@ impl AnimApp {
                         drop_body_to_floor(&skel, &self.working_pose, hulls, self.floor_y);
                     self.apply_pose_diff_to_working_and_key(&skel, &next);
                     self.status_msg =
-                        format!("전신 바닥 착지 완료 (Floor Y = {:.2}m)", self.floor_y);
+                        format!("전신 바닥 착지 완료 (바닥 높이 {:.2}m)", self.floor_y);
                 }
             }
             if ui
@@ -9396,7 +9400,7 @@ impl AnimApp {
                                     let diff_f = new_f - orig_f;
                                     self.status_msg = format!(
                                         "구간 조절 중: {orig_f}F → {new_f}F ({ratio:.2}x, {diff_f:+}F){}",
-                                        if ripple { " [Ripple ON]" } else { " [Ripple OFF]" }
+                                        if ripple { " · 뒤 키도 함께 밉니다" } else { "" }
                                     );
                                 }
                             }
@@ -9535,7 +9539,7 @@ impl AnimApp {
     /// Clip-wide interpolation: what playback, export and the curve above all use between keys.
     fn draw_interpolation_picker(&mut self, ui: &mut egui::Ui) {
         let current = self.current_stack().map(|s| s.active_clip().interpolation);
-        ui.label("보간:")
+        ui.label(t("보간:", "Interpolation:"))
             .on_hover_text("키 사이를 어떻게 채울지 정합니다. 재생과 내보내기(glTF/FBX)에 그대로 반영되고, 클립마다 프로젝트에 저장됩니다.");
         for mode in Interpolation::ALL {
             let hover = match mode {
@@ -9605,7 +9609,7 @@ impl AnimApp {
         });
 
         let (Some(bi), Some(st)) = (self.render_opts.selected_bone, self.current_stack()) else {
-            ui.label("본과 활성 클립을 선택하면 커브가 표시됩니다.");
+            ui.label(t("본과 활성 클립을 선택하면 커브가 표시됩니다.", "Select a bone and a clip to see its curves."));
             return;
         };
         let dur = st.duration().max(0.1);
