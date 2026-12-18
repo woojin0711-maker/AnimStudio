@@ -3,6 +3,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::io::glb_exporter::animated_bones;
 use crate::io::{export_glb, LoadError};
 use crate::layer::LayerStack;
 use crate::mesh::Model;
@@ -225,10 +226,12 @@ bpy.ops.export_scene.fbx(
         .map_err(|e| LoadError::Fbx(format!("내보낸 FBX를 다시 읽지 못했습니다: {}", e.description)))?
         .anim_stacks
         .len();
-    if written < stacks.len() {
+    // A clip without keys is not in the bridge file either.
+    let bones = model.skeleton.bones.len();
+    let expected = bridged.iter().filter(|s| !animated_bones(s, bones).is_empty()).count();
+    if written < expected {
         return Err(LoadError::Fbx(format!(
-            "FBX에 클립 {}개 중 {written}개만 들어갔습니다. 클립을 하나씩 내보내거나 GLB로 내보내세요.",
-            stacks.len()
+            "FBX에 클립 {expected}개 중 {written}개만 들어갔습니다. 클립을 하나씩 내보내거나 GLB로 내보내세요."
         )));
     }
     Ok(())
@@ -281,6 +284,47 @@ mod tests {
         );
         let h = reloaded.bounds_max.y - reloaded.bounds_min.y;
         assert!(h > 0.5 && h < 2.5, "unexpected fbx roundtrip height {h}");
+    }
+
+    #[test]
+    fn an_empty_clip_does_not_fail_the_export() {
+        use crate::clip::Clip;
+        use crate::mesh::{MeshPrimitive, SkinnedVertex};
+        use glam::Vec3;
+        if find_blender_exe().is_err() {
+            return;
+        }
+        let v = |x: f32, y: f32| SkinnedVertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+            joints: [2, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let model = Model {
+            name: "t".into(),
+            skeleton: crate::ik::tests::humanoid_skeleton(),
+            primitives: vec![MeshPrimitive {
+                name: "p".into(),
+                vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
+                indices: vec![0, 1, 2],
+                material_index: None,
+            }],
+            materials: vec![],
+            clips: vec![],
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ONE,
+        };
+        let mut moving = Clip::new_empty("moving", 1.0, 30.0);
+        let mut tf = model.skeleton.bones[2].rest_local;
+        moving.set_bone_key(2, 0.0, tf, 1e-4);
+        tf.translation.y -= 0.2;
+        moving.set_bone_key(2, 1.0, tf, 1e-4);
+        let stacks = [LayerStack::from_base(moving), LayerStack::from_base(Clip::new_empty("new", 1.0, 30.0))];
+        let out = std::env::temp_dir().join(format!("animstudio_empty_clip_{}.fbx", std::process::id()));
+        let res = export_fbx(&out, &model, &stacks, FbxPreset::Unity);
+        let _ = std::fs::remove_file(&out);
+        res.expect("the clip with keys is in the file");
     }
 
     /// What comes out must match what Unreal itself exports: centimetres, the clip's own frame rate,
