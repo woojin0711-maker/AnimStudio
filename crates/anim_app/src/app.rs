@@ -511,6 +511,8 @@ pub struct AnimApp {
     curve_channel: CurveChannel,
     curve_clamp_overshoot: bool,
     curve_drag_key: Option<usize>,
+    /// The value range shown, held still while a curve key is dragged.
+    curve_drag_range: Option<(f32, f32)>,
     curve_drag_snapshot: Option<LayerStack>,
 
     cleanup_speed: f64,
@@ -682,6 +684,7 @@ impl AnimApp {
             curve_channel: CurveChannel::Rz,
             curve_clamp_overshoot: true,
             curve_drag_key: None,
+            curve_drag_range: None,
             curve_drag_snapshot: None,
             cleanup_speed: 2.0,
             cleanup_smooth_radius: 2,
@@ -9450,7 +9453,7 @@ impl AnimApp {
     }
 
     fn draw_graph_editor_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for ch in [
                 CurveChannel::Tx,
                 CurveChannel::Ty,
@@ -9554,22 +9557,11 @@ impl AnimApp {
             egui::Stroke::new(1.0, egui::Color32::from_rgb(68, 76, 94)),
         );
 
-        let (mut vmin, mut vmax) = if curve_keys.is_empty() {
-            (-1.0_f32, 1.0_f32)
-        } else {
-            let mut mn = f32::INFINITY;
-            let mut mx = f32::NEG_INFINITY;
-            for k in &curve_keys {
-                mn = mn.min(k.value);
-                mx = mx.max(k.value);
-            }
-            let pad = ((mx - mn) * 0.25).max(1.0);
-            (mn - pad, mx + pad)
-        };
-        if (vmax - vmin).abs() < 1e-4 {
-            vmin -= 1.0;
-            vmax += 1.0;
-        }
+        // Fitted once per drag: refitting to the key being dragged would move the scale under the mouse.
+        let (vmin, vmax) = self.curve_drag_range.unwrap_or_else(|| {
+            let rotation = matches!(self.curve_channel, CurveChannel::Rx | CurveChannel::Ry | CurveChannel::Rz);
+            curve_view_range(curve_keys.iter().map(|k| k.value), if rotation { 1.0 } else { 0.02 })
+        });
 
         let x_for_t = |t: f64| -> f32 {
             rect.min.x + 12.0 + ((t / dur).clamp(0.0, 1.0) as f32) * (rect.width() - 24.0).max(1.0)
@@ -9583,8 +9575,8 @@ impl AnimApp {
         let v_for_y = |y: f32| -> f32 {
             let top = rect.min.y + g_ruler_h + 6.0;
             let bot = rect.max.y - 8.0;
-            let frac = ((bot - y) / (bot - top).max(1.0)).clamp(0.0, 1.0);
-            vmin + frac * (vmax - vmin)
+            // Not clamped, so a key can be dragged past the values now in view.
+            vmin + (bot - y) / (bot - top).max(1.0) * (vmax - vmin)
         };
 
         // Zero line
@@ -9593,6 +9585,16 @@ impl AnimApp {
             painter.line_segment(
                 [egui::pos2(rect.min.x, y0), egui::pos2(rect.max.x, y0)],
                 egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 62, 75)),
+            );
+        }
+
+        if curve_keys.is_empty() {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                t("지금 편집하는 레이어에는 이 본의 이 채널 키가 없습니다.", "This bone has no keys on this channel in the layer being edited."),
+                egui::FontId::proportional(12.0),
+                egui::Color32::from_rgb(150, 158, 175),
             );
         }
 
@@ -9660,6 +9662,7 @@ impl AnimApp {
                         if let Some(st) = self.current_stack_mut() {
                             st.active_clip_mut().remove_bone_key(bi, kt, KEY_EPS);
                         }
+                        self.selected_keys.retain(|&(b, st)| b != bi || (st - kt).abs() > KEY_EPS);
                         self.sync_working_pose();
                         self.status_msg = format!("커브 키 삭제 ({kt:.2}s)");
                         return;
@@ -9679,7 +9682,9 @@ impl AnimApp {
                     let d = egui::pos2(x_for_t(curve_keys[ki].time), y_for_v(curve_keys[ki].value))
                         .distance(mpos);
                     if d <= 10.0 {
+                        self.playing = false;
                         self.curve_drag_key = Some(ki);
+                        self.curve_drag_range = Some((vmin, vmax));
                         self.curve_drag_snapshot = self.current_stack().cloned();
                     }
                 }
@@ -9700,6 +9705,7 @@ impl AnimApp {
                     self.history.record("Edit Curve Key", snap);
                 }
                 self.curve_drag_key = None;
+                self.curve_drag_range = None;
             }
         } else if resp.clicked_by(egui::PointerButton::Primary)
             || resp.dragged_by(egui::PointerButton::Primary)
@@ -10529,6 +10535,16 @@ impl AnimApp {
     }
 }
 
+/// The values the curve editor shows: the keys' own span with a quarter of it above and below.
+fn curve_view_range(values: impl Iterator<Item = f32>, min_pad: f32) -> (f32, f32) {
+    let (lo, hi) = values.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    if lo > hi {
+        return (-1.0, 1.0);
+    }
+    let pad = ((hi - lo) * 0.25).max(min_pad);
+    (lo - pad, hi + pad)
+}
+
 /// `t` moved by `delta` frames. Playback stops between frames; with `snap` the step lands on a whole one.
 fn step_time(t: f64, fps: f64, delta: i32, snap: bool) -> f64 {
     let f = t * fps;
@@ -10754,6 +10770,15 @@ mod tests {
         ] {
             assert!((frame(from, delta, snap) - to).abs() < 1e-6, "{from} {delta} {snap}");
         }
+    }
+
+    #[test]
+    fn small_position_curves_fill_the_curve_editor() {
+        let (lo, hi) = curve_view_range([0.95, 1.05].into_iter(), 0.02);
+        assert!(hi - lo < 0.2 && lo < 0.95 && hi > 1.05);
+        let (lo, hi) = curve_view_range([1.0].into_iter(), 0.02);
+        assert!(lo < 1.0 && hi > 1.0);
+        assert_eq!(curve_view_range(std::iter::empty(), 1.0), (-1.0, 1.0));
     }
 
     #[test]
