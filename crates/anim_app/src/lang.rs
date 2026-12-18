@@ -1,5 +1,6 @@
 //! Screen language: Korean unless English is picked in Settings.
 
+use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ENGLISH: AtomicBool = AtomicBool::new(false);
@@ -21,7 +22,6 @@ pub fn t(ko: &'static str, en: &'static str) -> &'static str {
     }
 }
 
-/// A time as the timeline shows it: frames first, seconds after.
 /// The end of a long name, which is where clip names differ. Show the whole name on hover.
 pub fn name_tail(name: &str, max: usize) -> String {
     let n = name.chars().count();
@@ -32,8 +32,26 @@ pub fn name_tail(name: &str, max: usize) -> String {
     }
 }
 
+/// A time as the timeline shows it: frames first, seconds after.
 pub fn frames(t: f64, fps: f64) -> String {
     format!("{}F ({t:.2}s)", (t * fps).round() as i64)
+}
+
+/// A number box with its words beside it, so the grey box holds the number alone.
+/// Pass "" for a side that has no words.
+pub fn num_box(ui: &mut egui::Ui, before: &str, value: egui::DragValue<'_>, after: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        if !before.is_empty() {
+            ui.label(before);
+        }
+        let response = ui.add(value);
+        if !after.is_empty() {
+            ui.label(after);
+        }
+        response
+    })
+    .inner
 }
 
 #[cfg(test)]

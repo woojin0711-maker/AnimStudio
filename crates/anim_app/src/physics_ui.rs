@@ -6,7 +6,7 @@ use anim_core::{project_point, Skeleton};
 use eframe::egui;
 use glam::{Mat4, Vec2, Vec3};
 
-use crate::lang::t;
+use crate::lang::{num_box, t};
 
 pub struct PhysicsUiState {
     pub mode: PhysicsToolMode,
@@ -87,11 +87,13 @@ pub fn draw_physics_panel(
 
     ui.horizontal(|ui| {
         ui.label(t("양끝 이음", "Blend at ends"));
-        ui.add(
+        num_box(
+            ui,
+            "",
             egui::DragValue::new(&mut state.range.blend_sec)
                 .speed(0.01)
-                .range(0.0..=2.0)
-                .suffix("s"),
+                .range(0.0..=2.0),
+            "s",
         )
         .on_hover_text("물리 구간 시작/끝에서 원본 애니메이션과 자연스럽게 섞이는 시간(초)");
     });
@@ -166,28 +168,36 @@ pub fn draw_physics_panel(
             .on_hover_text("바람 난류 변동 강도");
             ui.horizontal(|ui| {
                 ui.label(t("바람 방향", "Wind dir"));
-                ui.add(
+                num_box(
+                    ui,
+                    "X:",
                     egui::DragValue::new(&mut state.spring_cfg.wind_dir.x)
-                        .speed(0.05)
-                        .prefix("X:"),
+                        .speed(0.05),
+                    "",
                 );
-                ui.add(
+                num_box(
+                    ui,
+                    "Y:",
                     egui::DragValue::new(&mut state.spring_cfg.wind_dir.y)
-                        .speed(0.05)
-                        .prefix("Y:"),
+                        .speed(0.05),
+                    "",
                 );
-                ui.add(
+                num_box(
+                    ui,
+                    "Z:",
                     egui::DragValue::new(&mut state.spring_cfg.wind_dir.z)
-                        .speed(0.05)
-                        .prefix("Z:"),
+                        .speed(0.05),
+                    "",
                 );
             });
             ui.horizontal(|ui| {
                 ui.label(t("루프 예열", "Loop warmup"));
-                ui.add(
+                num_box(
+                    ui,
+                    "",
                     egui::DragValue::new(&mut state.spring_cfg.loop_warmup_passes)
-                        .range(0..=4)
-                        .suffix("회"),
+                        .range(0..=4),
+                    "회",
                 )
                 .on_hover_text("루프 클립에서 첫 프레임 튐을 없애기 위한 사전 시뮬레이션 횟수");
                 ui.checkbox(&mut state.spring_cfg.seamless_loop, t("루프 이음매 없애기", "Seamless Loop"))
@@ -205,7 +215,7 @@ pub fn draw_physics_panel(
                     state.spring_cfg.floor_y = if use_floor { Some(0.0) } else { None };
                 }
                 if let Some(fy) = &mut state.spring_cfg.floor_y {
-                    ui.add(egui::DragValue::new(fy).speed(0.01).prefix(t("높이 ", "Y ")).suffix("m"));
+                    num_box(ui, t("높이", "Y"), egui::DragValue::new(fy).speed(0.01), "m");
                 }
             });
         }
@@ -217,20 +227,17 @@ pub fn draw_physics_panel(
             .on_hover_text("체공 포물선에 적용할 중력 배율 (1.0 = 지구 중력)");
             ui.add(
                 egui::Slider::new(&mut state.ballistic_cfg.impact_duration, 0.04..=1.5)
-                    .text(t("충격 시간", "Impact Dur"))
-                    .suffix("s"),
+                    .text(format!("{} (s)", t("충격 시간", "Impact Dur"))),
             )
             .on_hover_text("착지 후 충격 흡수 및 복원 시간(초)");
             ui.add(
                 egui::Slider::new(&mut state.ballistic_cfg.impact_depth_m, 0.0..=0.60)
-                    .text(t("가라앉는 깊이", "Impact Depth"))
-                    .suffix("m"),
+                    .text(format!("{} (m)", t("가라앉는 깊이", "Impact Depth"))),
             )
             .on_hover_text("착지 순간 골반 침강 깊이(미터)");
             ui.add(
                 egui::Slider::new(&mut state.ballistic_cfg.spine_pitch_deg, -45.0..=60.0)
-                    .text(t("상체 숙임", "Spine Pitch"))
-                    .suffix("°"),
+                    .text(format!("{} (°)", t("상체 숙임", "Spine Pitch"))),
             )
             .on_hover_text("착지 충격 시 상체가 앞으로 숙여지는 각도(도)");
             ui.checkbox(&mut state.ballistic_cfg.lock_feet_on_land, t("착지 때 발 고정", "Lock Feet on Land"))
@@ -254,30 +261,38 @@ pub fn draw_physics_panel(
                 .on_hover_text("속도 감쇠 계수");
             ui.horizontal(|ui| {
                 ui.label(t("충격량", "Impulse"));
-                ui.add(
+                num_box(
+                    ui,
+                    "X:",
                     egui::DragValue::new(&mut state.ragdoll_cfg.impulse_world.x)
-                        .speed(0.1)
-                        .prefix("X:"),
+                        .speed(0.1),
+                    "",
                 );
-                ui.add(
+                num_box(
+                    ui,
+                    "Y:",
                     egui::DragValue::new(&mut state.ragdoll_cfg.impulse_world.y)
-                        .speed(0.1)
-                        .prefix("Y:"),
+                        .speed(0.1),
+                    "",
                 );
-                ui.add(
+                num_box(
+                    ui,
+                    "Z:",
                     egui::DragValue::new(&mut state.ragdoll_cfg.impulse_world.z)
-                        .speed(0.1)
-                        .prefix("Z:"),
+                        .speed(0.1),
+                    "",
                 );
             })
             .response
             .on_hover_text("시작 시점에 가할 월드 충격량 벡터");
             ui.horizontal(|ui| {
                 ui.label(t("바닥 높이", "Floor Y"));
-                ui.add(
+                num_box(
+                    ui,
+                    "",
                     egui::DragValue::new(&mut state.ragdoll_cfg.floor_y)
-                        .speed(0.01)
-                        .suffix("m"),
+                        .speed(0.01),
+                    "m",
                 );
                 ui.label(t("튀어오름", "Bounce"));
                 ui.add(
@@ -296,8 +311,7 @@ pub fn draw_physics_panel(
             ));
             ui.add(
                 egui::Slider::new(&mut state.self_col_cfg.margin, 0.0..=0.15)
-                    .text(t("여유 거리", "Margin"))
-                    .suffix("m"),
+                    .text(format!("{} (m)", t("여유 거리", "Margin"))),
             )
             .on_hover_text("충돌 캡슐 표면으로부터 유지할 최소 여유 거리(미터)");
             ui.add(
@@ -346,8 +360,7 @@ pub fn draw_physics_panel(
             ));
             ui.add(
                 egui::Slider::new(&mut state.weapon_cfg.mass_kg, 0.2..=40.0)
-                    .text(t("무게", "Mass"))
-                    .suffix("kg")
+                    .text(format!("{} (kg)", t("무게", "Mass")))
                     .logarithmic(true),
             )
             .on_hover_text("무기 질량(무거울수록 가속 지연과 멈춤 오버슈트가 커짐)");
@@ -364,14 +377,12 @@ pub fn draw_physics_panel(
             .on_hover_text("감쇠비 (1.0 미만: 오버슈트 반동 발생, 1.0 이상: 묵직하게 정지)");
             ui.add(
                 egui::Slider::new(&mut state.weapon_cfg.max_lag_deg, 1.0..=90.0)
-                    .text(t("최대 처짐", "Max Lag"))
-                    .suffix("°"),
+                    .text(format!("{} (°)", t("최대 처짐", "Max Lag"))),
             )
             .on_hover_text("최대 관성 처짐 각도 제한(도)");
             ui.add(
                 egui::Slider::new(&mut state.weapon_cfg.weapon_length_m, 0.1..=3.0)
-                    .text(t("길이", "Length"))
-                    .suffix("m"),
+                    .text(format!("{} (m)", t("길이", "Length"))),
             )
             .on_hover_text("무기 유효 길이(미터)");
         }
@@ -455,45 +466,56 @@ pub fn draw_physics_panel(
                         });
                         ui.add(
                             egui::Slider::new(&mut col.radius, 0.01..=0.60)
-                                .text(t("반지름", "Radius"))
-                                .suffix("m")
+                                .text(format!("{} (m)", t("반지름", "Radius")))
                                 .fixed_decimals(3),
                         )
                         .on_hover_text("충돌 구체/캡슐 반지름(미터)");
                         ui.horizontal(|ui| {
                             ui.label(t("위치", "Offset"));
-                            ui.add(
+                            num_box(
+                                ui,
+                                "X:",
                                 egui::DragValue::new(&mut col.offset.x)
-                                    .speed(0.005)
-                                    .prefix("X:"),
+                                    .speed(0.005),
+                                "",
                             );
-                            ui.add(
+                            num_box(
+                                ui,
+                                "Y:",
                                 egui::DragValue::new(&mut col.offset.y)
-                                    .speed(0.005)
-                                    .prefix("Y:"),
+                                    .speed(0.005),
+                                "",
                             );
-                            ui.add(
+                            num_box(
+                                ui,
+                                "Z:",
                                 egui::DragValue::new(&mut col.offset.z)
-                                    .speed(0.005)
-                                    .prefix("Z:"),
+                                    .speed(0.005),
+                                "",
                             );
                         });
                         ui.horizontal(|ui| {
                             ui.label(t("끝점", "End"));
-                            ui.add(
+                            num_box(
+                                ui,
+                                "X:",
                                 egui::DragValue::new(&mut col.end_offset.x)
-                                    .speed(0.005)
-                                    .prefix("X:"),
+                                    .speed(0.005),
+                                "",
                             );
-                            ui.add(
+                            num_box(
+                                ui,
+                                "Y:",
                                 egui::DragValue::new(&mut col.end_offset.y)
-                                    .speed(0.005)
-                                    .prefix("Y:"),
+                                    .speed(0.005),
+                                "",
                             );
-                            ui.add(
+                            num_box(
+                                ui,
+                                "Z:",
                                 egui::DragValue::new(&mut col.end_offset.z)
-                                    .speed(0.005)
-                                    .prefix("Z:"),
+                                    .speed(0.005),
+                                "",
                             );
                         });
                         ui.separator();
