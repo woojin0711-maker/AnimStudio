@@ -521,6 +521,8 @@ pub struct AnimApp {
     loop_blend_time: f64,
     in_place_lock_y: bool,
     loop_report_text: String,
+    /// The active clip and the clip count `loop_report_text` and the detected foot plants belong to.
+    measured_clip: (Option<usize>, usize),
 
     pose_library: PoseLibrary,
     pose_clipboard: Option<PoseClipboard>,
@@ -692,6 +694,7 @@ impl AnimApp {
             loop_blend_time: 0.15,
             in_place_lock_y: false,
             loop_report_text: String::new(),
+            measured_clip: (None, 0),
             pose_library: PoseLibrary::default(),
             pose_clipboard: None,
             new_pose_name: "Pose_1".to_string(),
@@ -2639,6 +2642,10 @@ impl AnimApp {
                     let prev_model = self.model.clone();
                     let prev_stacks = self.stacks.clone();
                     let prev_active = self.active_stack;
+                    let old_bones: Vec<String> = prev_model
+                        .iter()
+                        .flat_map(|m| m.skeleton.bones.iter().map(|b| b.name.clone()))
+                        .collect();
 
                     let mut new_stacks = Vec::new();
                     if let Some(old_m) = prev_model {
@@ -2690,6 +2697,15 @@ impl AnimApp {
                     self.selected_keys.clear();
                     self.history.clear();
                     self.init_model_helpers();
+                    // As when a rig is applied: each prop stays on the bone of the same name.
+                    let model = self.model.as_ref();
+                    for prop in &mut self.attached_props {
+                        prop.socket_bone = old_bones
+                            .get(prop.socket_bone)
+                            .and_then(|name| model?.skeleton.find_bone_by_name(name))
+                            .or(self.production_ui.prop_socket_bone)
+                            .unwrap_or(0);
+                    }
                     if let Some(dur) = self.current_stack().map(|s| s.duration()) {
                         self.work_start = 0.0;
                         self.work_end = dur;
@@ -3757,6 +3773,12 @@ impl AnimApp {
         // Both name bones by index, so they mean other bones on a different model.
         self.physics_ui.self_col_cfg.ignore_pairs.clear();
         self.physics_preview = None;
+        self.measured_clip = (None, 0);
+        self.loop_report_text.clear();
+        self.review.compare = None;
+        self.review.intent = None;
+        self.review.score = None;
+        self.review.read_from.clear();
     }
 
     fn snap_time_if_enabled(&self, t: f64, alt_bypass: bool) -> f64 {
@@ -4825,6 +4847,14 @@ impl eframe::App for AnimApp {
             }
         }
 
+        // What was measured on one clip means nothing on another.
+        let clip_now = (self.active_stack, self.stacks.len());
+        if clip_now != self.measured_clip {
+            self.measured_clip = clip_now;
+            self.loop_report_text.clear();
+            self.production_ui.detected_plants.clear();
+        }
+
         // An undo or a retime can leave the clip shorter than where the playhead stands.
         if let Some(dur) = self.current_stack().map(|s| s.duration()) {
             if self.play_time > dur {
@@ -5830,6 +5860,8 @@ impl AnimApp {
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .show(ui, |ui| {
+                // A deep bone's name stays on one line and scrolls sideways.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 if let Some(model) = &self.model {
                     let filter = self.bone_filter.trim().to_ascii_lowercase();
                     let active_bone = self.render_opts.selected_bone;
@@ -6209,13 +6241,15 @@ impl AnimApp {
     }
 
     fn draw_layers_panel(&mut self, ui: &mut egui::Ui) {
+        let edited = |app: &Self| app.current_stack().map(|s| (s.active_layer, s.layers.len()));
+        let before = edited(self);
         egui::ScrollArea::vertical()
             .id_salt("right_panel_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.heading(t("애니메이션 레이어", "Animation Layers"));
                 let has_stack = self.active_stack.is_some();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(self.model.is_some(), egui::Button::new(t("+ 더하기 레이어", "+ Additive")))
                         .on_hover_text("기존 애니메이션 위에 보정량(델타)을 덧붙이는 비파괴 레이어를 추가합니다.")
@@ -6296,7 +6330,7 @@ impl AnimApp {
                         let num_layers = self.stacks[idx].layers.len();
                         egui::ScrollArea::vertical()
                             .id_salt("layers_list_scroll")
-                            .max_height(160.0)
+                            .max_height(f32::INFINITY)
                             .show(ui, |ui| {
                                 for li in (0..num_layers).rev() {
                                     let is_active = self.stacks[idx].active_layer == Some(li);
@@ -6540,6 +6574,10 @@ impl AnimApp {
                 }
 
             });
+        if edited(self) != before {
+            // The selected keys were keys of the layer edited until now.
+            self.selected_keys.clear();
+        }
     }
 
     fn draw_humanize_section(&mut self, ui: &mut egui::Ui) {
@@ -6635,7 +6673,7 @@ impl AnimApp {
 
             self.range_note(ui);
             let ranged = self.work_range_on();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(t("배속", "Speed"));
                 num_box(
                     ui,
@@ -6647,7 +6685,7 @@ impl AnimApp {
                 )
                 .on_hover_text("속도 바꾸기에 쓸 배속 (2.0 = 2배 빠르게, 0.5 = 2배 느리게)");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(has_stack && ranged, egui::Button::new(t("구간만 남기기", "Trim")))
                     .on_hover_text("활성 클립에서 작업 구간만 남기고 잘라냅니다.")
@@ -6699,7 +6737,7 @@ impl AnimApp {
                 }
             });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 num_box(ui, t("부드럽게: 앞뒤", "Smooth: ±"), egui::DragValue::new(&mut self.cleanup_smooth_radius).range(1..=10), t("프레임", "f"))
                     .on_hover_text("스무딩 반경(앞뒤 프레임 수)");
                 ui.add(
@@ -6709,7 +6747,7 @@ impl AnimApp {
                 )
                 .on_hover_text("스무딩 강도 (0.1~1.0)");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let any_sel_bone = self.has_any_bone_selected();
                 if ui
                     .add_enabled(has_stack && any_sel_bone, egui::Button::new(t("구간 부드럽게", "Smooth Range")))
@@ -6755,7 +6793,7 @@ impl AnimApp {
             });
 
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 num_box(
                     ui,
                     t("이어 붙일 길이", "Blend"),
@@ -6792,7 +6830,7 @@ impl AnimApp {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(has_stack, egui::Button::new(t("제자리 만들기", "In-Place")))
                     .on_hover_text("전진하는 걷기·달리기 모션의 루트/골반 수평 이동(X/Z)을 제자리로 고정합니다.")
@@ -6842,7 +6880,7 @@ impl AnimApp {
             });
 
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 num_box(
                     ui,
                     t("위치 오차", "Pos tol"),
