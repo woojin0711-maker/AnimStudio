@@ -378,12 +378,8 @@ pub fn draw_and_interact_gizmo(
                     while d_ang < -std::f32::consts::PI {
                         d_ang += std::f32::consts::TAU;
                     }
-                    let sign = if drag.axis_world.dot(cam_forward) < 0.0 {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    signed_angle = d_ang * sign;
+                    let view = view_to(cam_eye, drag.pivot_world, cam_forward);
+                    signed_angle = d_ang * turn_sign(drag.axis_world, view);
                 }
                 if signed_angle != 0.0 {
                     let world_delta = Quat::from_axis_angle(drag.axis_world, signed_angle);
@@ -500,9 +496,10 @@ pub fn draw_and_interact_gizmo(
                 .and_then(|(ro, rd)| closest_param_on_axis(pivot_world, axis_world, ro, rd));
             // A ring whose axis is nearly perpendicular to the view shows as a line through the
             // pivot, where the angle around the pivot is stuck at 0 or 180 degrees.
-            let edge_on = (state.mode == GizmoMode::Rotate && axis_world.dot(cam_forward).abs() < 0.2)
+            let view = view_to(cam_eye, pivot_world, cam_forward);
+            let edge_on = (state.mode == GizmoMode::Rotate && axis_world.dot(view).abs() < 0.2)
                 .then(|| {
-                    let side = axis_world.cross(cam_forward).normalize_or_zero();
+                    let side = axis_world.cross(view).normalize_or_zero();
                     let a = project_point(pivot_world, view_proj, rmin, rsize)?.0;
                     let b = project_point(pivot_world + side * gizmo_scale, view_proj, rmin, rsize)?.0;
                     let v = b - a;
@@ -646,6 +643,21 @@ fn hit_test_gizmo(
         }
     }
     best.map(|b| b.0)
+}
+
+/// The line of sight to the gizmo. Away from the middle of the picture it differs from the way the
+/// camera faces, enough to see a ring from its other side.
+fn view_to(eye: Vec3, pivot: Vec3, cam_forward: Vec3) -> Vec3 {
+    (pivot - eye).normalize_or(cam_forward)
+}
+
+/// +1 when turning by a positive angle about `axis` runs clockwise on screen, -1 the other way.
+fn turn_sign(axis: Vec3, view: Vec3) -> f32 {
+    if axis.dot(view) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 fn ortho_basis(axis: Vec3) -> (Vec3, Vec3) {
@@ -812,6 +824,31 @@ mod tests {
                     inverse_bind: Mat4::IDENTITY,
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn a_ring_at_the_edge_of_the_view_turns_with_the_mouse() {
+        let cam = anim_core::OrbitCamera { yaw: 0.0, pitch: 0.0, ..Default::default() };
+        let (eye, size) = (cam.eye(), Vec2::new(1600.0, 900.0));
+        let vp = cam.view_proj(size.x / size.y);
+        let forward = (cam.target - eye).normalize();
+        for side in [-1.2_f32, 0.0, 1.2] {
+            let pivot = cam.target + Vec3::X * side;
+            for deg in (0..360).step_by(5) {
+                let axis = Quat::from_rotation_y((deg as f32).to_radians()) * Vec3::Z;
+                let view = view_to(eye, pivot, forward);
+                if axis.dot((pivot - eye).normalize()).abs() < 0.2 {
+                    continue; // edge-on: dragged along a line instead
+                }
+                let c = project_point(pivot, vp, Vec2::ZERO, size).unwrap().0;
+                let (u, _) = ortho_basis(axis);
+                let on_screen = |a: f32| {
+                    project_point(pivot + Quat::from_axis_angle(axis, a) * u * 0.1, vp, Vec2::ZERO, size).unwrap().0 - c
+                };
+                let moved = on_screen(0.0).perp_dot(on_screen(0.05));
+                assert_eq!(moved.signum(), turn_sign(axis, view), "pivot {side} m to the side, axis at {deg} degrees");
+            }
         }
     }
 
