@@ -615,6 +615,20 @@ impl Body {
         self.joints.iter().find(|j| j.kind == Kind::Neck).map_or(0.0, |j| j.read(world).twist)
     }
 
+    /// The head's world rotation brought inside the neck's range on a chest turned so in the
+    /// world: it keeps what twist and lean the neck gives and lets go of the rest, as `fit` does.
+    pub(crate) fn neck_held(&self, lim: &BodyLimits, chest: Quat, head: Quat) -> Quat {
+        let Some(j) = self.joints.iter().find(|j| j.kind == Kind::Neck) else { return head };
+        let (r, slack) = (j.read_turned(chest, head), lim.slack_deg);
+        let (over, d) = j.pull_in(j.firm_swing(lim.neck.swing.map(|v| v + slack)), r.d);
+        let twist = r.twist.clamp(-lim.neck.twist[1] - slack, lim.neck.twist[0] + slack);
+        if over == 0.0 && twist == r.twist {
+            return head;
+        }
+        let q = Quat::from_rotation_arc(j.axis, d.normalize()) * Quat::from_axis_angle(j.axis, (twist * j.twist_sign()).to_radians());
+        (r.parent_turn * (q * r.q.inverse()) * r.parent_turn.inverse() * head).normalize()
+    }
+
     /// Twist to hold against the limit. The forearm's roll shows partly at the elbow and partly
     /// at the wrist depending on the rig, so the wrist answers for both and the elbow for none.
     /// Past 150 degrees of lean the split between lean and twist stops meaning anything.
@@ -1069,6 +1083,33 @@ mod tests {
             let b = skel.find_bone_by_name(name).unwrap();
             assert!(fitted[b].rotation.angle_between(pose[b].rotation) > 0.1, "{name} took no share");
         }
+    }
+
+    #[test]
+    fn a_head_turned_too_far_on_a_bent_chest_is_held_to_what_the_neck_gives() {
+        let skel = humanoid_skeleton();
+        let lim = BodyLimits::default();
+        let body = Body::bind(&skel, None, &lim).unwrap();
+        let neck = body.joints.iter().find(|j| j.kind == Kind::Neck).unwrap();
+        let (chest, head) = (neck.parent, *neck.chain.last().unwrap());
+        let at = |pose: &[Transform]| {
+            let world = skel.compute_world_matrices(pose);
+            (rot(&world[chest]), rot(&world[head]))
+        };
+        let (c, h) = at(&skel.rest_pose());
+        assert!(body.neck_held(&lim, c, h).angle_between(h) < 1e-4, "a neck within its range was moved");
+        // Bent 50 degrees forward, then the head swung a quarter turn about the upright.
+        let mut pose = turned(&skel, &[("spine_01", Vec3::X, 50.0), ("head", Vec3::Y, 90.0)]);
+        let before = check(&skel, &[pose.clone()], &lim, None);
+        assert!(before.findings.iter().any(|f| f.joint == "목" && f.kind == "range"));
+        let (c, h) = at(&pose);
+        let held = body.neck_held(&lim, c, h);
+        apply_world_rotation_delta(&skel, &mut pose, head, held * h.inverse(), false);
+        let after = check(&skel, &[pose.clone()], &lim, None);
+        assert!(!after.findings.iter().any(|f| f.joint == "목"), "{:?}", after.findings);
+        // It gave up lean only: the head is still turned as far round.
+        let twist = |r: &BodyReport| r.peaks["목"].twist[0] - r.peaks["목"].twist[1];
+        assert!((twist(&after) - twist(&before)).abs() < 1.0, "{:?} -> {:?}", before.peaks["목"], after.peaks["목"]);
     }
 
     #[test]

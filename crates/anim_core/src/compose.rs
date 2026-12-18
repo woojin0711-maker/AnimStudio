@@ -317,6 +317,15 @@ fn life(i: usize, fps: f32, channel: usize) -> f32 {
 
 // ---- geometry ------------------------------------------------------------------------------
 
+/// The look that puts the head on `to`, turned the short way round from where the chest faces
+/// (both from where the head faced at the start). Straight behind the chest is as near one way as
+/// the other: then the angle goes as written.
+fn look_round(to: f32, chest: f32) -> f32 {
+    let turns = (chest - to) / 360.0;
+    let turns = if (turns.fract().abs() - 0.5).abs() < 0.01 { turns.trunc() } else { turns.round() };
+    to + 360.0 * turns
+}
+
 /// Turn to the right by `turn`, then lean forward and to the right as seen after the turn.
 pub(crate) fn body_delta(facing0: f32, turn: f32, lean: f32, tilt: f32) -> Quat {
     let a = (facing0 + turn).to_radians();
@@ -528,21 +537,18 @@ pub fn compose(
     let k_hips = read_keys(plan, "hips", [0.0; 3], turned, duration)?;
     let k_chest = read_keys(plan, "chest", [0.0; 3], turned, duration)?;
     // Where the enemy stands, if the plan says. The head is turned to it from however it is turned
-    // at the start, round the side the chest is turned to at that moment: over the near shoulder
-    // while winding up, then round with the body.
+    // at the start, the short way round from where the chest faces at that moment: over the near
+    // shoulder while winding up, then round with the body.
     // shortcut: aimed from where the character starts, good while it stays or steps toward the
     // enemy; aim it frame by frame if a motion ever circles one.
     let target = Target::read(&plan["target"])?;
     let look_at = target.map(|t| {
         let drop = 0.5 * (t.height[0] + t.height[1]) - (p0(head).y - floor0);
         let k_chest = &k_chest;
-        move |at: f32| {
-            let to = t.angle - faces;
-            let turns = (curve(k_chest, at)[0] - to) / 360.0;
-            // Straight behind is as near one way as the other: then the angle goes as written.
-            let turns = if (turns.fract().abs() - 0.5).abs() < 0.01 { turns.trunc() } else { turns.round() };
-            [to + 360.0 * turns, drop.atan2(t.distance.max(0.1)).to_degrees()]
-        }
+        // A guard stance can hold the chest well off where the head looks, so the chest is taken
+        // by where it faces, not by how far it has turned.
+        let chest_ahead = wrap(chest0 - front) - faces;
+        move |at: f32| [look_round(t.angle - faces, curve(k_chest, at)[0] + chest_ahead), drop.atan2(t.distance.max(0.1)).to_degrees()]
     });
     let strike = match &plan["strike"] {
         Value::Null => None,
@@ -1073,11 +1079,24 @@ pub fn compose(
         let turn = upper[0][i] + (look[0] - upper[0][i]).clamp(-neck_room[0], neck_room[1]) + e * (head_lag[i] + 1.2 * alive * life(i, fps, 5));
         let nod_to = -look[1] + e * (nod[i] + 0.9 * alive * life(i, fps, 6));
         let m = neck_chain.len() as f32;
+        // The bone `s` of the way up the neck, with the head turned to `turn`.
+        let neck_turned = |turn: f32, s: f32| {
+            let mix = |a: f32, b: f32| a + (b - a) * s;
+            body_delta(chest0, mix(upper[0][i], turn), mix(upper[1][i], nod_to + 0.25 * upper[1][i]), mix(upper[2][i], 0.3 * upper[2][i]))
+        };
+        // The head turns level, and on a chest that is bent over that leans the neck as well as
+        // twisting it: past what the neck gives the head tips with the chest instead.
+        let give = match (&body, &human) {
+            (Some(lim), Some(human)) => {
+                let level = neck_turned(turn, 1.0) * rotation(&w0[head]);
+                let chest_now = body_delta(chest0, upper[0][i], upper[1][i], upper[2][i]) * rotation(&w0[chest]);
+                human.neck_held(lim, chest_now, level) * level.inverse()
+            }
+            _ => Quat::IDENTITY,
+        };
         for (k, &b) in neck_chain.iter().enumerate() {
             let s = (k + 1) as f32 / m;
-            let mix = |a: f32, b: f32| a + (b - a) * s;
-            let r = body_delta(chest0, mix(upper[0][i], turn), mix(upper[1][i], nod_to + 0.25 * upper[1][i]), mix(upper[2][i], 0.3 * upper[2][i]));
-            set_world_rotation(skel, &mut pose, b, r * rotation(&w0[b]));
+            set_world_rotation(skel, &mut pose, b, Quat::IDENTITY.slerp(give, s) * neck_turned(turn, s) * rotation(&w0[b]));
         }
 
         let body = body_delta(chest0, upper[0][i], upper[1][i], upper[2][i]);
@@ -1610,4 +1629,25 @@ fn axis_of_hand(skel: &Skeleton, hand: usize) -> Vec3 {
         .collect();
     let sum: Vec3 = kids.iter().sum();
     sum.try_normalize().unwrap_or(Vec3::X)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::look_round;
+
+    #[test]
+    fn the_head_turns_to_an_enemy_behind_over_the_shoulder_the_chest_gives() {
+        // A guard stance: the head looks ahead, the chest is turned 60 degrees to the right of it.
+        // The enemy straight behind is then nearer over the right shoulder, also once the chest
+        // has wound 30 degrees back to the left.
+        assert_eq!(look_round(173.0, 60.0), 173.0);
+        assert_eq!(look_round(173.0, 30.0), 173.0);
+        // Wound far enough that the back is past the enemy, it is the left shoulder.
+        assert_eq!(look_round(173.0, -20.0), -187.0);
+        // And once the body has come round, the same enemy is a turn further on.
+        assert_eq!(look_round(173.0, 400.0), 533.0);
+        // Dead behind the chest, the angle goes as the plan wrote it.
+        assert_eq!(look_round(180.0, 0.0), 180.0);
+        assert_eq!(look_round(-180.0, 0.0), -180.0);
+    }
 }

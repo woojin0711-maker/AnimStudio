@@ -401,7 +401,10 @@ pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: 
     // well on its way when the swing starts is enough for the first.
     let glance = (0..=s0).min_by(|&a, &b| off_target[a].total_cmp(&off_target[b])).unwrap_or(0);
     let turned = off_target[0] - off_target[glance];
-    let looks_first = off_target[0] <= SEEN || sees.is_some_and(|i| i <= s0) || (turned >= 20.0 && t(glance) <= t(s0) - 0.1);
+    // A head that keeps turning is nearest the enemy at the very end, so what counts is how far
+    // it had come a tenth of a second before the swing.
+    let early = (0..=s0).filter(|&i| t(i) <= t(s0) - 0.1).map(|i| off_target[0] - off_target[i]).fold(0.0, f32::max);
+    let looks_first = off_target[0] <= SEEN || sees.is_some_and(|i| i <= s0) || early >= 20.0;
     let on_at_hit = off_target[hit] <= 50.0;
     let mut found = if off_target[0] <= SEEN {
         "처음부터 적을 보고 있습니다.".to_string()
