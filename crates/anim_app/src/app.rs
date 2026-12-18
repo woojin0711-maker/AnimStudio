@@ -1355,10 +1355,16 @@ impl AnimApp {
                 {
                     return;
                 }
+                if self.box_select_start.take().is_some() {
+                    self.box_select_cur = None;
+                    return;
+                }
+                // The viewport reads the key itself and drops its own box.
+                if self.vp_box_select_start.is_some() {
+                    return;
+                }
                 let had_any = self.has_any_bone_selected() || !self.selected_keys.is_empty();
                 self.select_single_bone(None);
-                self.vp_box_select_start = None;
-                self.vp_box_select_cur = None;
                 self.selected_keys.clear();
                 if had_any {
                     self.status_msg = "선택 해제".to_string();
@@ -1418,6 +1424,8 @@ impl AnimApp {
                     self.key_all_bones_at_current_time();
                 } else if self.has_any_bone_selected() {
                     self.key_selected_bones_at_current_time();
+                } else {
+                    self.status_msg = "키를 찍을 본을 먼저 선택하세요.".to_string();
                 }
             }
             Action::KeyAll => self.key_all_bones_at_current_time(),
@@ -3348,6 +3356,7 @@ impl AnimApp {
         } else {
             let sel = self.effective_selected_bones();
             if sel.is_empty() {
+                self.status_msg = "키를 지울 본이나 키를 먼저 선택하세요.".to_string();
                 return;
             }
             self.record_history("Delete Key");
@@ -3367,6 +3376,8 @@ impl AnimApp {
                 } else {
                     format!("선택 본 키 {removed}개 삭제 ({t:.2}s)")
                 };
+            } else {
+                self.status_msg = format!("지울 키가 이 시간에 없습니다 ({t:.2}s)");
             }
         }
     }
@@ -7195,10 +7206,12 @@ impl AnimApp {
         let tween_resp = ui
             .add_enabled(
                 has_model && self.active_stack.is_some(),
-                egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25).fixed_decimals(2),
+                egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25).fixed_decimals(2).update_while_editing(false),
             )
             .on_hover_text("이전 키와 다음 키 사이를 비율(0~1) 또는 오버슈트(-0.25~1.25)로 보간해 브레이크다운 포즈를 만듭니다.");
-        if tween_resp.drag_started() && self.tween_drag_pair.is_none() {
+        // A number typed into the box changes the value without any drag.
+        if (tween_resp.drag_started() || tween_resp.changed()) && self.tween_drag_pair.is_none() {
+            self.playing = false;
             if let (Some(skel), Some(st)) =
                 (self.model.as_ref().map(|m| &m.skeleton), self.current_stack())
             {
@@ -7248,7 +7261,7 @@ impl AnimApp {
                 self.apply_floor_to_working_pose(None);
             }
         }
-        if tween_resp.drag_stopped() {
+        if tween_resp.drag_stopped() || (tween_resp.changed() && !tween_resp.dragged()) {
             if let Some((_, _, snap)) = self.tween_drag_pair.take() {
                 self.history.record("Tween Pose", snap);
             }
@@ -7285,13 +7298,14 @@ impl AnimApp {
         for pi in 0..self.pose_library.poses.len() {
             let pname = self.pose_library.poses[pi].name.clone();
             ui.horizontal(|ui| {
-                ui.label(&pname);
+                ui.label(crate::lang::name_tail(&pname, 16)).on_hover_text(&pname);
                 if ui
                     .small_button(t("전신에", "All"))
                     .on_hover_text("저장된 포즈를 전신에 적용합니다.")
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        self.playing = false;
                         self.ensure_active_stack();
                         self.record_history("Apply Pose");
                         let next =
@@ -7307,6 +7321,7 @@ impl AnimApp {
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        self.playing = false;
                         self.ensure_active_stack();
                         self.record_history("Apply Subtree Pose");
                         let next = self.pose_library.apply_pose(
@@ -8645,14 +8660,15 @@ impl AnimApp {
                     {
                         pick = Some(Pick::KeyHere);
                     }
-                    if ui.button(t("여기에 마커", "Marker Here")).clicked() {
+                    let has_clip = self.active_stack.is_some();
+                    if ui.add_enabled(has_clip, egui::Button::new(t("여기에 마커", "Marker Here"))).clicked() {
                         pick = Some(Pick::MarkerHere);
                     }
                     ui.separator();
-                    if ui.button(t("여기를 작업 구간 시작으로", "Work Range Starts Here")).clicked() {
+                    if ui.add_enabled(has_clip, egui::Button::new(t("여기를 작업 구간 시작으로", "Work Range Starts Here"))).clicked() {
                         pick = Some(Pick::RangeIn);
                     }
-                    if ui.button(t("여기를 작업 구간 끝으로", "Work Range Ends Here")).clicked() {
+                    if ui.add_enabled(has_clip, egui::Button::new(t("여기를 작업 구간 끝으로", "Work Range Ends Here"))).clicked() {
                         pick = Some(Pick::RangeOut);
                     }
                     if ui.button(t("전체 구간 보기", "Fit Whole Clip")).clicked() {
