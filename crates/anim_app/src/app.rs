@@ -3951,6 +3951,7 @@ impl AnimApp {
         p.self_col_cfg = side.physics.self_collision;
         p.weapon_cfg = side.physics.weapon;
         p.spring_live.reset();
+        p.preview_dirty = true;
         anim_core::set_joint_limit_overrides(side.joint_limits);
         self.pose_library = side.poses;
         let rig = &mut self.rig_ui;
