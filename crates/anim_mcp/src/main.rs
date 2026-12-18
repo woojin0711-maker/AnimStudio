@@ -416,7 +416,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "trim_clip",
-            "description": "활성 클립을 [start_time, end_time] 구간으로 자릅니다.",
+            "description": "활성 클립을 [start_time, end_time] 구간으로 자릅니다. 레이어와 마커도 함께 잘립니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -462,7 +462,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "retime_segments",
-            "description": "구간별 배속(start, end, speed)을 적용합니다.",
+            "description": "구간별 배속(start, end, speed)을 적용합니다. 레이어와 마커도 함께 옮겨집니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

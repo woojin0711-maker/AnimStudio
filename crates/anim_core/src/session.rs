@@ -9,7 +9,7 @@ use crate::anatomy::{bake_body_limits_to_layer, check_body, sample_stack, BodyLi
 use crate::bone_edit::{apply_bone_edits, BoneEdit};
 use crate::cleanup::{
     check_loop_continuity, extract_root_motion, fix_rotation_flips, insert_clip_range, make_in_place,
-    make_seamless_loop, reduce_keys, retime_clip_segments, smooth_bone_range, trim_clip, RetimeSegment,
+    make_seamless_loop, reduce_keys, retime_stack, smooth_bone_range, trim_stack, RetimeSegment,
 };
 use crate::clip::{Clip, Interpolation, KeyKind};
 use crate::compose::{compose, Guard, Solids, Weapon};
@@ -1146,7 +1146,7 @@ impl AnimSession {
                 let st = self
                     .current_stack_mut()
                     .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                trim_clip(st.active_clip_mut(), s, e);
+                trim_stack(st, s, e);
                 self.play_time = 0.0;
                 self.sync_working_pose();
                 Ok(json!({ "duration": self.current_stack().unwrap().duration() }))
@@ -1302,7 +1302,7 @@ impl AnimSession {
                 let st = self
                     .current_stack_mut()
                     .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                retime_clip_segments(st.active_clip_mut(), &segs);
+                retime_stack(st, &segs);
                 self.sync_working_pose();
                 Ok(json!({ "duration": self.current_stack().unwrap().duration() }))
             }

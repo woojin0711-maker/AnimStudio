@@ -3,6 +3,7 @@ use glam::{Mat4, Quat, Vec3};
 use crate::clip::{
     sample_pose, sample_quat_looped, sample_vec3_looped, slerp_shortest, Clip, Interpolation, Track,
 };
+use crate::layer::{weight_curve_at, LayerStack};
 use crate::skeleton::Skeleton;
 
 #[derive(Debug, Clone, Copy)]
@@ -288,9 +289,53 @@ fn trim_channel<T: Copy>(
     out
 }
 
-pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
-    if segments.is_empty() || clip.duration <= 0.0 {
+/// `trim_clip` for a clip with its layers and markers, which would otherwise stay at their old times
+/// while the motion below them moved.
+pub fn trim_stack(stack: &mut LayerStack, t_start: f64, t_end: f64) {
+    let dur = stack.duration();
+    let ts = t_start.min(t_end).clamp(0.0, dur);
+    let te = t_start.max(t_end).clamp(ts + 0.05, dur.max(ts + 0.05));
+    for clip in std::iter::once(&mut stack.base).chain(stack.layers.iter_mut().map(|l| &mut l.clip)) {
+        clip.duration = clip.duration.max(dur);
+        trim_clip(clip, ts, te);
+    }
+    for l in &mut stack.layers {
+        l.active_range = l.active_range.map(|(a, b)| (a - ts, b - ts));
+        if !l.weight_keys.is_empty() {
+            let ends = [(0.0, weight_curve_at(&l.weight_keys, ts)), (te - ts, weight_curve_at(&l.weight_keys, te))];
+            l.weight_keys.retain(|k| k.0 > ts + 1e-4 && k.0 < te - 1e-4);
+            l.weight_keys.iter_mut().for_each(|k| k.0 -= ts);
+            l.weight_keys.insert(0, ends[0]);
+            l.weight_keys.push(ends[1]);
+        }
+    }
+    stack.markers.retain(|m| m.time > ts - 1e-4 && m.time < te + 1e-4);
+    stack.markers.iter_mut().for_each(|m| m.time = (m.time - ts).max(0.0));
+}
+
+/// Changes the speed of parts of a clip, with its layers and markers.
+pub fn retime_stack(stack: &mut LayerStack, segments: &[RetimeSegment]) {
+    let dur = stack.duration();
+    let Some((map_t, new_dur)) = retime_map(dur, segments) else {
         return;
+    };
+    for clip in std::iter::once(&mut stack.base).chain(stack.layers.iter_mut().map(|l| &mut l.clip)) {
+        clip.duration = dur;
+        retime_clip_segments(clip, segments);
+    }
+    // A range cut by a trim can reach outside the clip.
+    let map_out = |t: f64| if t < 0.0 { t } else { map_t(t) + (t - dur).max(0.0) };
+    for l in &mut stack.layers {
+        l.active_range = l.active_range.map(|(a, b)| (map_out(a), map_out(b)));
+        l.weight_keys.iter_mut().for_each(|k| k.0 = map_out(k.0));
+    }
+    stack.markers.iter_mut().for_each(|m| m.time = map_t(m.time).min(new_dur));
+}
+
+/// Where each time of a clip goes when `segments` change speed, and the new duration.
+fn retime_map(duration: f64, segments: &[RetimeSegment]) -> Option<(impl Fn(f64) -> f64, f64)> {
+    if duration <= 0.0 {
+        return None;
     }
     let mut segs: Vec<RetimeSegment> = segments
         .iter()
@@ -299,7 +344,7 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
         .collect();
     segs.sort_by(|a, b| a.start.total_cmp(&b.start));
     if segs.is_empty() {
-        return;
+        return None;
     }
 
     // Build piecewise time mapping: (orig_start, orig_end, new_start, speed)
@@ -308,8 +353,8 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
     let mut new_cursor = 0.0_f64;
 
     for seg in segs {
-        let s = seg.start.clamp(orig_cursor, clip.duration);
-        let e = seg.end.clamp(s, clip.duration);
+        let s = seg.start.clamp(orig_cursor, duration);
+        let e = seg.end.clamp(s, duration);
         if s > orig_cursor {
             let len = s - orig_cursor;
             pieces.push((orig_cursor, s, new_cursor, 1.0));
@@ -322,22 +367,28 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
         }
         orig_cursor = e;
     }
-    if orig_cursor < clip.duration {
-        let len = clip.duration - orig_cursor;
-        pieces.push((orig_cursor, clip.duration, new_cursor, 1.0));
+    if orig_cursor < duration {
+        let len = duration - orig_cursor;
+        pieces.push((orig_cursor, duration, new_cursor, 1.0));
         new_cursor += len;
     }
 
-    let map_t = |t: f64| -> f64 {
+    let map_t = move |t: f64| -> f64 {
         for &(os, oe, ns, spd) in &pieces {
-            if t <= oe || (oe - clip.duration).abs() < 1e-6 {
+            if t <= oe || (oe - duration).abs() < 1e-6 {
                 let clamped = t.clamp(os, oe);
                 return ns + (clamped - os) / spd;
             }
         }
         new_cursor
     };
+    Some((map_t, new_cursor.max(0.05)))
+}
 
+pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
+    let Some((map_t, new_dur)) = retime_map(clip.duration, segments) else {
+        return;
+    };
     for track in &mut clip.tracks {
         for (t, _) in &mut track.translations {
             *t = map_t(*t);
@@ -352,7 +403,7 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
             *t = map_t(*t);
         }
     }
-    clip.duration = new_cursor.max(0.05);
+    clip.duration = new_dur;
 }
 
 pub fn check_loop_continuity(skeleton: &Skeleton, clip: &Clip) -> LoopReport {
@@ -852,6 +903,43 @@ mod tests {
         // Key outside [0.0, 0.5] (i == 8, t=0.8) stayed exact
         let (_, impact_q) = clip.tracks[0].rotations[8];
         assert!(impact_q.dot(Quat::from_rotation_z(1.5)).abs() > 0.9999);
+    }
+
+    #[test]
+    fn trim_and_retime_take_layers_and_markers_along() {
+        use crate::layer::{LayerMode, Marker};
+        let mut clip = Clip::new_empty("c", 2.0, 30.0);
+        let mut layer_clip = Clip::new_empty("l", 2.0, 30.0);
+        for (c, at) in [(&mut clip, 1.0), (&mut layer_clip, 1.2)] {
+            let mut tr = Track::new(0);
+            tr.translations = vec![(0.0, Vec3::ZERO), (at, Vec3::X), (2.0, Vec3::ZERO)];
+            c.tracks.push(tr);
+        }
+        let mut st = LayerStack::from_base(clip);
+        st.add_layer("l", LayerMode::Override);
+        st.layers[0].clip = layer_clip;
+        st.layers[0].active_range = Some((1.0, 1.4));
+        st.layers[0].weight_keys = vec![(0.0, 0.0), (2.0, 1.0)];
+        st.markers = [0.2, 1.2].map(|time| Marker { time, name: "m".into() }).to_vec();
+        st.active_layer = Some(0);
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} != {b}");
+        let peak = |c: &Clip| c.tracks[0].translations.iter().max_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap().0;
+
+        trim_stack(&mut st, 0.5, 1.5);
+        near(st.duration(), 1.0);
+        near(peak(&st.base), 0.5);
+        near(peak(&st.layers[0].clip), 0.7);
+        assert_eq!(st.layers[0].active_range.map(|r| (r.0 * 10.0).round()), Some(5.0));
+        assert!((st.layers[0].weight_at(0.7) - 0.6).abs() < 1e-4, "{}", st.layers[0].weight_at(0.7));
+        assert_eq!(st.markers.len(), 1);
+        near(st.markers[0].time, 0.7);
+
+        retime_stack(&mut st, &[RetimeSegment { start: 0.0, end: 1.0, speed: 2.0 }]);
+        near(st.duration(), 0.5);
+        near(peak(&st.base), 0.25);
+        near(peak(&st.layers[0].clip), 0.35);
+        near(st.markers[0].time, 0.35);
+        assert!((st.layers[0].weight_at(0.35) - 0.6).abs() < 1e-4 && st.layers[0].weight_at(0.1) == 0.0);
     }
 
     #[test]

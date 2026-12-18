@@ -16,9 +16,9 @@ use anim_core::{
     find_pelvis_or_root_bone, fix_rotation_flips, load_and_retarget_clips,
     load_clips_for_skeleton, load_model, load_project, make_in_place, make_seamless_loop,
     mirror_edit, mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
-    project_point, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_clip_segments,
+    project_point, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_stack,
     save_project, save_project_compressed, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
-    trim_clip, tween_pose, AnimProject, AnimSession, AttachedProp, BodyCollider, BodyPartGroup,
+    trim_stack, tween_pose, AnimProject, AnimSession, AttachedProp, BodyCollider, BodyPartGroup,
     CameraNavMode, Clip, CurveKey, EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack,
     Model, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
     RetargetConfig, RetimeSegment, RpcResponse, SavedProp, TangentMode, Transform,
@@ -6940,14 +6940,14 @@ impl AnimApp {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(has_stack && ranged, egui::Button::new(t("구간만 남기기", "Trim")))
-                    .on_hover_text("활성 클립에서 작업 구간만 남기고 잘라냅니다.")
+                    .on_hover_text("작업 구간만 남기고 앞뒤를 잘라냅니다. 레이어와 마커도 함께 잘립니다.")
                     .on_disabled_hover_text("활성 클립과 타임라인의 작업 구간이 필요합니다.")
                     .clicked()
                 {
                     self.record_history("구간만 남기기");
                     let (s, e) = self.tool_range();
                     if let Some(st) = self.current_stack_mut() {
-                        trim_clip(st.active_clip_mut(), s, e);
+                        trim_stack(st, s, e);
                     }
                     self.play_time = 0.0;
                     self.reset_clip_view();
@@ -6956,7 +6956,7 @@ impl AnimApp {
                 }
                 if ui
                     .add_enabled(has_stack, egui::Button::new(t("속도 바꾸기", "Retime")))
-                    .on_hover_text("적용 구간의 재생 속도를 위의 배속으로 바꿉니다.")
+                    .on_hover_text("적용 구간의 재생 속도를 위의 배속으로 바꿉니다. 레이어와 마커도 함께 옮겨집니다.")
                     .on_disabled_hover_text("활성 클립이 없습니다.")
                     .clicked()
                 {
@@ -6964,7 +6964,7 @@ impl AnimApp {
                     let (start, end) = self.tool_range();
                     let seg = RetimeSegment { start, end, speed: self.cleanup_speed };
                     if let Some(st) = self.current_stack_mut() {
-                        retime_clip_segments(st.active_clip_mut(), &[seg]);
+                        retime_stack(st, &[seg]);
                     }
                     self.reset_clip_view();
                     if ranged {

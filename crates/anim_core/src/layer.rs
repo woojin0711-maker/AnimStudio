@@ -58,7 +58,7 @@ impl AnimLayer {
     }
 }
 
-fn weight_curve_at(keys: &[(f64, f32)], t: f64) -> f32 {
+pub(crate) fn weight_curve_at(keys: &[(f64, f32)], t: f64) -> f32 {
     let first = keys[0];
     if t <= first.0 {
         return first.1.clamp(0.0, 1.0);

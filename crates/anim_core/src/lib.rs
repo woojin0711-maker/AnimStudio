@@ -32,7 +32,7 @@ pub use camera::{
 };
 pub use cleanup::{
     check_loop_continuity, extract_root_motion, fix_rotation_flips, insert_clip_range, make_in_place,
-    make_seamless_loop, reduce_keys, retime_clip_segments, smooth_bone_range, trim_clip,
+    make_seamless_loop, reduce_keys, retime_clip_segments, retime_stack, smooth_bone_range, trim_clip, trim_stack,
     LoopReport, RetimeSegment,
 };
 pub use clip::{
