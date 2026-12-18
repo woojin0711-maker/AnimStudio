@@ -489,14 +489,18 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
         return colliders;
     }
     let scale = ScaleInfo::of(skeleton);
+    // A hull always starts with the joint itself, so a bone has skin only when there is more.
+    let skin_of = |i: usize| bone_hulls.get(i).filter(|pts| pts.iter().any(|&p| p != Vec3::ZERO));
+    let has_mesh = (0..n).any(|i| skin_of(i).is_some());
+    let above_hips: Vec<usize> = find_pelvis_or_root_bone(skeleton)
+        .map_or_else(Vec::new, |p| ancestor_path(skeleton, p)[1..].to_vec());
+    let is_helper = |name_l: &str| name_l.contains("twist") || name_l.contains("ik") || name_l.contains("ctrl");
 
     for (i, bone) in skeleton.bones.iter().enumerate() {
         // Size limits below are in metres for a 1.7 m body; `k` converts them to this bone's units.
         let k = scale.local(i);
         let name_l = bone.name.to_ascii_lowercase();
-        if name_l.contains("twist")
-            || name_l.contains("ik")
-            || name_l.contains("ctrl")
+        if is_helper(&name_l)
             || name_l.contains("finger")
             || name_l.contains("thumb")
             || name_l.contains("index")
@@ -509,15 +513,21 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
         {
             continue;
         }
+        let named_radius = infer_collider_radius(&name_l).map(|r| r * k);
+        let hull_pts = skin_of(i);
+        // Armature, root and other bones that carry no skin are not part of the body.
+        if hull_pts.is_none() && (above_hips.contains(&i) || (has_mesh && named_radius.is_none())) {
+            continue;
+        }
 
-        let direct_children: Vec<usize> = skeleton
+        let mut direct_children: Vec<usize> = skeleton
             .bones
             .iter()
             .enumerate()
             .filter_map(|(ci, cb)| (cb.parent == Some(i)).then_some(ci))
             .collect();
-
-        let hull_pts = bone_hulls.get(i).filter(|pts| !pts.is_empty());
+        // The capsule runs to the next joint, which a twist helper is not.
+        direct_children.sort_by_key(|&c| is_helper(&skeleton.bones[c].name.to_ascii_lowercase()));
 
         if let Some(pts) = hull_pts {
             let mut min_p = Vec3::splat(f32::INFINITY);
@@ -569,7 +579,6 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
         }
 
         // Fallback without mesh hull: infer from bone name and child offset.
-        let named_radius = infer_collider_radius(&name_l).map(|r| r * k);
         if let Some(&c) = direct_children.first() {
             let c_off = skeleton.bones[c].rest_local.translation;
             let seg_len = c_off.length();
@@ -2651,5 +2660,50 @@ mod tests {
         }
         assert!((char_scale(&doll) - s1 * 0.1).abs() < 1e-3);
         assert_eq!(char_scale(&make_chain_skeleton()), 1.0);
+    }
+
+    #[test]
+    fn auto_colliders_skip_helper_bones_without_skin() {
+        let mut skel = crate::ik::tests::humanoid_skeleton();
+        let twist = |name: &str, parent| Bone {
+            name: name.into(),
+            parent: Some(parent),
+            rest_local: Transform::new(Vec3::new(0.0, -0.1, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let aim = skel.bones.len();
+        skel.bones.push(twist("aim_offset", 5));
+        skel.bones.push(twist("aim_offset_end", aim));
+        // As `compute_bone_local_hulls` gives them: every bone starts with its own joint.
+        let skinned = |i: usize| i >= 2 && i < aim;
+        let hulls: Vec<Vec<Vec3>> = (0..skel.bones.len())
+            .map(|i| if skinned(i) { vec![Vec3::ZERO, Vec3::X * 0.08, Vec3::Z * -0.08] } else { vec![Vec3::ZERO] })
+            .collect();
+        let cols = auto_generate_colliders(&skel, &hulls);
+        let has = |b: usize| cols.iter().any(|c| c.bone_index == b);
+        assert!(!has(0) && !has(1) && !has(aim), "capsule on a bone with no skin");
+        assert!((2..=11).all(has), "a skinned body bone lost its capsule");
+
+        // Without a mesh the body is guessed from names, and the bones above the hips stay out.
+        let cols = auto_generate_colliders(&skel, &[]);
+        assert!(cols.iter().all(|c| c.bone_index >= 2));
+        assert!(cols.iter().any(|c| c.bone_index == 2));
+    }
+
+    #[test]
+    fn auto_collider_follows_the_limb_not_its_twist_bone() {
+        let mut skel = make_humanoid_skeleton();
+        // thigh_l (6), then a twist helper listed before the calf.
+        skel.bones.insert(7, Bone {
+            name: "thigh_twist_01_l".into(),
+            parent: Some(6),
+            rest_local: Transform::IDENTITY,
+            inverse_bind: Mat4::IDENTITY,
+        });
+        skel.bones[8].parent = Some(6);
+        skel.bones[9].parent = Some(8);
+        let cols = auto_generate_colliders(&skel, &[]);
+        let thigh = cols.iter().find(|c| c.bone_index == 6).expect("thigh capsule");
+        assert!((thigh.end_offset - thigh.offset).length() > 0.25, "thigh capsule is a ball: {thigh:?}");
     }
 }
