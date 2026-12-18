@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 use anim_core::{
     apply_bone_edits, character_forward, compute_prop_world_matrices, load_clips_for_skeleton,
-    load_model, load_project, sample_pose, view_yaw, OrbitCamera, PresetStore, Transform,
+    load_model, load_project, sample_pose, view_yaw, OrbitCamera, PresetStore, Transform, TOP_PITCH,
 };
 use eframe::egui;
 use eframe::egui_wgpu::wgpu;
@@ -36,8 +36,13 @@ struct CliArgs {
     /// More than one time renders a contact sheet.
     times: Vec<f64>,
     view: Option<String>,
+    /// `view` is taken from where the character faces at 0 s, not in each frame.
+    fixed_view: bool,
     yaw: Option<f32>,
     pitch: Option<f32>,
+    /// Index of the bone to go close to, and how many metres around it to show.
+    focus: Option<usize>,
+    focus_radius: f32,
     bones: bool,
     silhouette: bool,
     snapshot: Option<PathBuf>,
@@ -56,8 +61,11 @@ fn parse_args() -> CliArgs {
         time: 0.0,
         times: Vec::new(),
         view: None,
+        fixed_view: false,
         yaw: None,
         pitch: None,
+        focus: None,
+        focus_radius: 0.3,
         bones: false,
         silhouette: false,
         snapshot: None,
@@ -83,8 +91,11 @@ fn parse_args() -> CliArgs {
                     .unwrap_or_default();
             }
             "--view" => out.view = args.next(),
+            "--fixed-view" => out.fixed_view = true,
             "--yaw" => out.yaw = args.next().and_then(|s| s.parse::<f32>().ok()),
             "--pitch" => out.pitch = args.next().and_then(|s| s.parse::<f32>().ok()),
+            "--focus" => out.focus = args.next().and_then(|s| s.parse().ok()),
+            "--focus-radius" => out.focus_radius = args.next().and_then(|s| s.parse().ok()).unwrap_or(0.3),
             "--bones" => out.bones = true,
             "--silhouette" => out.silhouette = true,
             "--snapshot" => out.snapshot = args.next().map(PathBuf::from),
@@ -115,7 +126,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         None => Default::default(),
     };
     let mut extra = RenderOptions::default();
-    let (model, poses) = if let Some(proj_path) = &cli.project {
+    let (model, poses, first_pose) = if let Some(proj_path) = &cli.project {
         let proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
         let mut mpath = PathBuf::from(&proj.model_path);
         if mpath.is_relative() {
@@ -143,7 +154,8 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             })
             .collect();
         crate::renderer::apply_capture_overlay(&mut extra, &overlay, &model.skeleton, stack);
-        (model, poses)
+        let first = stack.map_or_else(|| model.skeleton.rest_pose(), |st| st.evaluate(&model.skeleton, 0.0));
+        (model, poses, first)
     } else {
         let model_path = cli
             .load
@@ -169,7 +181,8 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
                 None => model.skeleton.rest_pose(),
             })
             .collect();
-        (model, poses)
+        let first = clip.map_or_else(|| model.skeleton.rest_pose(), |c| sample_pose(&model.skeleton, c, 0.0));
+        (model, poses, first)
     };
 
     let mats: Vec<_> = poses
@@ -200,7 +213,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
 
     let mut camera = OrbitCamera::default();
     camera.frame_bounds(posed_min, posed_max);
-    if let Some(p) = cli.pitch {
+    if let Some(p) = cli.pitch.or((cli.view.as_deref() == Some("top")).then_some(TOP_PITCH)) {
         camera.pitch = p;
     }
 
@@ -231,13 +244,16 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
     let mut frames = Vec::with_capacity(poses.len());
     for (pose, (world_mats, skin_mats)) in poses.iter().zip(&mats) {
         let mut cam = camera.clone();
-        // A named view follows the character's facing in each frame.
+        // A named view follows the character's facing in each frame, unless it is to stay put.
         let view_y = cli
             .view
             .as_deref()
-            .and_then(|v| view_yaw(v, character_forward(&model.skeleton, pose)));
+            .and_then(|v| view_yaw(v, character_forward(&model.skeleton, if cli.fixed_view { &first_pose } else { pose })));
         if let Some(y) = view_y.or(cli.yaw) {
             cam.yaw = y;
+        }
+        if let Some(m) = cli.focus.and_then(|b| world_mats.get(b)) {
+            cam.look_closely(m.w_axis.truncate(), cli.focus_radius);
         }
         let opts = RenderOptions {
             show_mesh: true,

@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use crate::anatomy::{bake_body_limits_to_layer, check_body, sample_stack, BodyLimits};
 use crate::bone_edit::{apply_bone_edits, BoneEdit};
 use crate::cleanup::{
-    check_loop_continuity, fix_rotation_flips, insert_clip_range, make_in_place, make_seamless_loop,
-    retime_clip_segments, smooth_bone_range, trim_clip, RetimeSegment,
+    check_loop_continuity, extract_root_motion, fix_rotation_flips, insert_clip_range, make_in_place,
+    make_seamless_loop, reduce_keys, retime_clip_segments, smooth_bone_range, trim_clip, RetimeSegment,
 };
 use crate::clip::{Clip, Interpolation};
 use crate::compose::{compose, Guard, Solids, Weapon};
@@ -99,6 +99,17 @@ impl Default for AnimSession {
             bone_edits: Vec::new(),
         }
     }
+}
+
+/// A score without the measures that are already fine (90 and up): most of them, and nothing to do about them.
+fn to_work_on(mut quality: Value) -> Value {
+    if let Some(m) = quality["metrics"].as_array_mut() {
+        let all = m.len();
+        m.retain(|x| x["score"].as_f64().is_none_or(|s| s < 90.0));
+        let fine = all - m.len();
+        quality["metrics_fine"] = json!(fine);
+    }
+    quality
 }
 
 impl AnimSession {
@@ -210,6 +221,20 @@ impl AnimSession {
         let new_clips = load_clips_for_skeleton(path, &model.skeleton).map_err(|e| e.to_string())?;
         if new_clips.is_empty() {
             return Err("일치하는 본 트랙이 있는 클립이 없습니다.".to_string());
+        }
+        // Hardly any bone has a key: either a clip for a few bones, or a file that names its bones
+        // another way and shares one by chance ("head"). Only the second is useless.
+        let bones = &model.skeleton.bones;
+        let keyed: std::collections::HashSet<usize> = new_clips.iter().flat_map(|c| &c.tracks).map(|t| t.bone_index).collect();
+        if keyed.len() * 10 < bones.len() {
+            let theirs = load_model(path).map_err(|e| e.to_string())?.skeleton.bones;
+            let shared = theirs.iter().filter(|b| model.skeleton.find_bone_by_name(&b.name).is_some()).count();
+            if shared * 10 < theirs.len() {
+                return Err(format!(
+                    "그 파일의 본 {}개 중 {shared}개만 이름이 맞아 클립을 넣지 않았습니다. 본 이름 체계가 다른 파일이니 retarget_anim을 쓰세요.",
+                    theirs.len()
+                ));
+            }
         }
         let first_new = self.stacks.len();
         let count = new_clips.len();
@@ -325,13 +350,55 @@ impl AnimSession {
             .ok_or_else(|| "본 이름/인덱스가 없고 선택된 본도 없습니다.".to_string())
     }
 
-    /// `(socket bone, tip, butt)` of the prop that counts as the weapon (see `pick_weapon`).
-    fn weapon_ends(&self) -> Result<Option<(usize, Vec3, Vec3)>, String> {
+    /// The prop that counts as the weapon (see `pick_weapon`).
+    fn weapon(&self) -> Result<Option<Weapon>, String> {
         let pick = self
             .model
             .as_ref()
             .and_then(|m| pick_weapon(&m.skeleton, self.props.iter().map(|p| (p.socket_bone, p.visible))));
-        pick.map(|i| saved_prop_ends(&self.props[i])).transpose()
+        pick.map(|i| saved_prop_weapon(&self.props[i])).transpose()
+    }
+
+    /// `(socket bone, tip, butt)` of the weapon.
+    fn weapon_ends(&self) -> Result<Option<(usize, Vec3, Vec3)>, String> {
+        Ok(self.weapon()?.map(|w| (w.bone, w.tip, w.butt)))
+    }
+
+    /// The clips in short, so that a call that changes them need not be followed by `get_scene_info`.
+    fn clip_list(&self) -> Vec<Value> {
+        self.stacks.iter().enumerate().map(|(i, s)| json!({ "index": i, "name": s.base.name, "duration": s.duration() })).collect()
+    }
+
+    /// The clips an export call asks for in `clips` (index or name; all when absent), and what they are.
+    fn clips_to_export(&self, params: &Value) -> Result<(Vec<LayerStack>, Vec<Value>), String> {
+        let chosen: Vec<usize> = match params["clips"].as_array() {
+            None => (0..self.stacks.len()).collect(),
+            Some(list) => list
+                .iter()
+                .map(|v| {
+                    let i = match v.as_str() {
+                        Some(name) => self.stacks.iter().position(|s| s.base.name == name),
+                        None => v.as_u64().map(|i| i as usize).filter(|&i| i < self.stacks.len()),
+                    };
+                    i.ok_or_else(|| format!("clips: 없는 클립입니다: {v}. 있는 클립: {}", json!(self.clip_list())))
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        if chosen.is_empty() && !self.stacks.is_empty() {
+            return Err("clips가 비어 있습니다. 내보낼 클립의 번호나 이름을 하나 이상 주세요.".to_string());
+        }
+        let all = self.clip_list();
+        Ok((chosen.iter().map(|&i| self.stacks[i].clone()).collect(), chosen.iter().map(|&i| all[i].clone()).collect()))
+    }
+
+    /// Adds the new length to `out` when a key went past the clip's end: usually a mistyped time.
+    fn note_longer_clip(&self, before: Option<f64>, mut out: Value) -> Value {
+        if let (Some(a), Some(b)) = (before, self.current_stack().map(|s| s.duration())) {
+            if b > a + KEY_EPS {
+                out["clip_extended"] = json!(format!("키가 클립 끝을 넘어가 길이가 {a:.2}초에서 {b:.2}초로 늘었습니다. 실수라면 undo 하세요."));
+            }
+        }
+        out
     }
 
     fn props_info(&self) -> Vec<Value> {
@@ -407,6 +474,19 @@ impl AnimSession {
         Ok(solids)
     }
 
+    /// Says that attached props are not in an exported file; `None` when there are none.
+    fn props_left_out(&self) -> Option<String> {
+        (!self.props.is_empty()).then(|| {
+            format!("붙여 둔 소품 {}개는 파일에 들어가지 않습니다. 게임에서 같은 본에 무기를 붙이세요. 자리는 get_scene_info의 props에 있습니다.", self.props.len())
+        })
+    }
+
+    /// A plan that says where the enemy is gets read back against it at once.
+    fn read_back(&mut self, plan: &Value) -> Option<Value> {
+        let target = plan.get("target").filter(|t| !t.is_null())?;
+        self.execute_rpc("review_intent", &json!({ "target": target, "weapon_end": plan["weapon_end"] })).ok()
+    }
+
     /// Scores the active clip as a melee attack against the professional reference.
     fn score_active(&self, params: &Value) -> Result<Value, String> {
         let model = self
@@ -429,7 +509,7 @@ impl AnimSession {
 
     /// `limits`, the attached weapon and `start_time`/`end_time` as the body-limit calls take them.
     fn body_limit_params(&self, params: &Value) -> Result<(BodyLimits, Option<Weapon>, Option<(f64, f64)>), String> {
-        let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+        let weapon = self.weapon()?;
         let dur = self.current_stack().map_or(0.0, |s| s.duration());
         let range = (params["start_time"].is_number() || params["end_time"].is_number())
             .then(|| (params["start_time"].as_f64().unwrap_or(0.0), params["end_time"].as_f64().unwrap_or(dur)));
@@ -447,6 +527,12 @@ impl AnimSession {
             .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
         let (times, poses) = sample_stack(&model.skeleton, stack, range);
         let mut out = serde_json::to_value(check_body(&model.skeleton, &times, &poses, &lim, weapon)?).map_err(|e| e.to_string())?;
+        // Real motion capture breaks the "rig" readings too: `counts` says how many there are.
+        if params["show_rig"].as_bool() != Some(true) {
+            if let Some(findings) = out["findings"].as_array_mut() {
+                findings.retain(|f| f["kind"] != "rig");
+            }
+        }
         if params["show_limits"].as_bool() == Some(true) {
             out["limits"] = serde_json::to_value(&lim).map_err(|e| e.to_string())?;
         }
@@ -456,6 +542,7 @@ impl AnimSession {
     pub fn execute_rpc(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "get_scene_info" => {
+                let with_bones = params["bones"].as_bool() != Some(false);
                 let model_info = self.model.as_ref().map(|m| {
                     let bones: Vec<Value> = m
                         .skeleton
@@ -470,13 +557,16 @@ impl AnimSession {
                             })
                         })
                         .collect();
-                    json!({
+                    let mut info = json!({
                         "name": m.name,
                         "bone_count": m.skeleton.bones.len(),
                         "vertices": m.total_vertices(),
                         "triangles": m.total_triangles(),
-                        "bones": bones,
-                    })
+                    });
+                    if with_bones {
+                        info["bones"] = json!(bones);
+                    }
+                    info
                 });
                 let clips: Vec<Value> = self
                     .stacks
@@ -519,7 +609,7 @@ impl AnimSession {
                     .as_str()
                     .ok_or_else(|| "path 파라미터가 필요합니다.".to_string())?;
                 self.load_model_path(Path::new(p))?;
-                Ok(json!({ "loaded": p }))
+                Ok(json!({ "loaded": p, "clips": self.clip_list() }))
             }
             "load_anim" => {
                 let p = params["path"]
@@ -551,6 +641,7 @@ impl AnimSession {
                     "matched_bones": matched_count,
                     "skeleton_bones": skel.bones.len(),
                     "unmatched_bones_sample": missing,
+                    "clips": self.clip_list(),
                 });
                 // Bones are matched by name only; a different naming scheme silently drops most tracks.
                 if matched_count * 2 < skel.bones.len() {
@@ -566,8 +657,12 @@ impl AnimSession {
                 let p = params["path"]
                     .as_str()
                     .ok_or_else(|| "path 파라미터가 필요합니다.".to_string())?;
+                let ext = Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if matches!(ext.as_str(), "fbx" | "glb" | "gltf") {
+                    return Err("프로젝트(.animproj.json)가 아니라 모델 파일입니다. load_model로 여세요.".to_string());
+                }
                 self.open_project_path(Path::new(p))?;
-                Ok(json!({ "opened": p }))
+                Ok(json!({ "opened": p, "clips": self.clip_list() }))
             }
             "save_project" => {
                 let p = params["path"]
@@ -643,6 +738,7 @@ impl AnimSession {
             }
             "set_bone_pose" => {
                 let bi = self.resolve_bone(&params["bone"])?;
+                let length = self.current_stack().map(|s| s.duration());
                 if let Some(t) = params["time"].as_f64() {
                     self.play_time = t.max(0.0);
                     self.sync_working_pose();
@@ -734,10 +830,11 @@ impl AnimSession {
                 }
                 self.key_bone_at_current_time(bi, tf);
                 self.sync_working_pose();
-                Ok(json!({ "bone_index": bi, "time": self.play_time }))
+                Ok(self.note_longer_clip(length, json!({ "bone_index": bi, "time": self.play_time })))
             }
             "solve_ik" => {
                 let bi = self.resolve_bone(&params["end_bone"])?;
+                let length = self.current_stack().map(|s| s.duration());
                 if let Some(t) = params["time"].as_f64() {
                     self.play_time = t.max(0.0);
                     self.sync_working_pose();
@@ -778,7 +875,7 @@ impl AnimSession {
                             .filter(|p| p.socket_bone == bi)
                             .min_by_key(|p| !p.visible)
                             .ok_or_else(|| "aim_prop_dir에는 end_bone에 붙은 소품이 필요합니다. attach_prop을 먼저 쓰세요.".to_string())?;
-                        let (_, tip, butt) = saved_prop_ends(held)?;
+                        let Weapon { tip, butt, .. } = saved_prop_weapon(held)?;
                         Some((dir, (tip - butt).normalize_or(Vec3::Y)))
                     }
                     _ => None,
@@ -846,13 +943,14 @@ impl AnimSession {
                     .rotation
                     .angle_between(self.working_pose[bi].rotation)
                     .to_degrees();
-                Ok(json!({
+                let out = json!({
                     "end_bone": bi,
                     "end_world": end_pos.to_array(),
                     "miss_distance": (end_pos - target).length(),
                     // How far the wrist/ankle is turned from its rest pose: large values look broken.
                     "end_bend_deg": bend,
-                }))
+                });
+                Ok(self.note_longer_clip(length, out))
             }
             "add_layer" => {
                 self.ensure_active_stack()
@@ -890,6 +988,57 @@ impl AnimSession {
                 }
                 self.sync_working_pose();
                 Ok(json!({ "layer_index": li }))
+            }
+            "delete_layer" => {
+                let li = params["layer_index"].as_u64().ok_or("layer_index가 필요합니다.")? as usize;
+                if li >= self.current_stack().ok_or("활성 클립이 없습니다.")?.layers.len() {
+                    return Err(format!("레이어 인덱스 범위 초과: {li}"));
+                }
+                self.record_history("MCP Delete Layer");
+                let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
+                st.remove_layer(li);
+                let out = json!({ "layers": st.layers.iter().map(|l| &l.name).collect::<Vec<_>>(), "active_layer": st.active_layer });
+                self.sync_working_pose();
+                Ok(out)
+            }
+            "delete_keys" => {
+                let (s, e) = match &params["time"] {
+                    Value::Null => time_span(params)?,
+                    t => t.as_f64().map(|t| (t, t)).ok_or("time은 숫자(초)여야 합니다.")?,
+                };
+                let bones = params["bones"].as_array().into_iter().flatten().map(|b| self.resolve_bone(b)).collect::<Result<Vec<_>, _>>()?;
+                self.record_history("MCP Delete Keys");
+                let clip = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?.active_clip_mut();
+                let keep = |t: f64| t < s - KEY_EPS || t > e + KEY_EPS;
+                let mut removed = 0;
+                for tr in clip.tracks.iter_mut().filter(|t| bones.is_empty() || bones.contains(&t.bone_index)) {
+                    let before = tr.translations.len() + tr.rotations.len() + tr.scales.len();
+                    tr.translations.retain(|k| keep(k.0));
+                    tr.rotations.retain(|k| keep(k.0));
+                    tr.scales.retain(|k| keep(k.0));
+                    removed += before - (tr.translations.len() + tr.rotations.len() + tr.scales.len());
+                }
+                clip.tracks.retain(|t| !t.is_empty());
+                self.sync_working_pose();
+                Ok(json!({ "removed_keys": removed }))
+            }
+            "reduce_keys" => {
+                let bones = params["bones"].as_array().into_iter().flatten().map(|b| self.resolve_bone(b)).collect::<Result<Vec<_>, _>>()?;
+                let pos = params["position_tolerance"].as_f64().unwrap_or(0.001).max(0.0) as f32;
+                let rot = params["rotation_tolerance_deg"].as_f64().unwrap_or(0.5).max(0.0) as f32;
+                self.record_history("MCP Reduce Keys");
+                let clip = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?.active_clip_mut();
+                let (before, after) = reduce_keys(clip, &bones, pos, rot);
+                self.sync_working_pose();
+                Ok(json!({ "keys_before": before, "keys_after": after }))
+            }
+            "extract_root_motion" => {
+                let skel = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton.clone();
+                self.record_history("MCP Extract Root Motion");
+                let clip = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?.active_clip_mut();
+                let (root, hips) = extract_root_motion(&skel, clip)?;
+                self.sync_working_pose();
+                Ok(json!({ "root": skel.bones[root].name, "hips": skel.bones[hips].name }))
             }
             "bake_layers" => {
                 let skel = self
@@ -989,8 +1138,7 @@ impl AnimSession {
                 Ok(json!({ "fixed": n }))
             }
             "trim_clip" => {
-                let s = params["start_time"].as_f64().unwrap_or(0.0);
-                let e = params["end_time"].as_f64().unwrap_or(1.0);
+                let (s, e) = time_span(params)?;
                 self.record_history("MCP Trim Clip");
                 let st = self
                     .current_stack_mut()
@@ -1038,6 +1186,9 @@ impl AnimSession {
                 if segs.len() != arr.len() {
                     return Err("segments의 각 항목에는 숫자 start, end, speed가 필요합니다.".to_string());
                 }
+                if segs.iter().any(|g| g.end <= g.start || g.speed <= 0.0) {
+                    return Err("segments: end는 start보다, speed는 0보다 커야 합니다.".to_string());
+                }
                 self.record_history("MCP Retime");
                 let st = self
                     .current_stack_mut()
@@ -1054,7 +1205,12 @@ impl AnimSession {
                 let st = self
                     .current_stack()
                     .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                let rep = check_loop_continuity(&model.skeleton, st.active_clip());
+                // What plays is every layer together, not the one being edited.
+                let mut whole = st.clone();
+                if !whole.layers.is_empty() {
+                    whole.bake_to_base(&model.skeleton);
+                }
+                let rep = check_loop_continuity(&model.skeleton, &whole.base);
                 Ok(json!({
                     "max_pos_diff_m": rep.max_pos_diff_m,
                     "max_rot_diff_deg": rep.max_rot_diff_deg,
@@ -1085,13 +1241,23 @@ impl AnimSession {
                     .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?
                     .skeleton
                     .clone();
+                let keep_sway = params["keep_sway"].as_bool().unwrap_or(false);
                 self.record_history("MCP Make In-Place");
                 let st = self
                     .current_stack_mut()
                     .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                let locked = make_in_place(&skel, st.active_clip_mut(), lock_y);
+                let dur = st.duration();
+                let hips = |st: &LayerStack, t: f64| {
+                    let b = crate::pose_tools::find_pelvis_or_root_bone(&skel)?;
+                    Some(skel.compute_world_matrices(&st.evaluate(&skel, t))[b].w_axis.truncate())
+                };
+                let before = hips(st, 0.0).zip(hips(st, dur));
+                let locked = make_in_place(&skel, st.active_clip_mut(), lock_y, keep_sway);
+                // The game has to move the character by what was taken out.
+                let removed = before.map(|(a, b)| [b.x - a.x, b.z - a.z]);
+                let speed = removed.map(|[x, z]| x.hypot(z) / (dur as f32).max(1e-3));
                 self.sync_working_pose();
-                Ok(json!({ "locked_bone": locked }))
+                Ok(json!({ "locked_bone": locked, "removed_xz_m": removed, "removed_speed_m_s": speed }))
             }
             "undo" => {
                 let label = self.undo().ok_or_else(|| "실행 취소할 내역이 없습니다.".to_string())?;
@@ -1109,8 +1275,9 @@ impl AnimSession {
                     .model
                     .as_ref()
                     .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
-                export_glb(Path::new(p), model, &self.stacks).map_err(|e| e.to_string())?;
-                Ok(json!({ "exported": p }))
+                let (stacks, clips) = self.clips_to_export(params)?;
+                export_glb(Path::new(p), model, &stacks).map_err(|e| e.to_string())?;
+                Ok(json!({ "exported": p, "clips": clips, "left_out": self.props_left_out() }))
             }
             "export_fbx" => {
                 let p = params["path"]
@@ -1124,8 +1291,9 @@ impl AnimSession {
                     "unity" => FbxPreset::Unity,
                     _ => FbxPreset::Unreal,
                 };
-                export_fbx(Path::new(p), model, &self.stacks, preset).map_err(|e| e.to_string())?;
-                Ok(json!({ "exported": p, "preset": format!("{preset:?}") }))
+                let (stacks, clips) = self.clips_to_export(params)?;
+                export_fbx(Path::new(p), model, &stacks, preset).map_err(|e| e.to_string())?;
+                Ok(json!({ "exported": p, "preset": format!("{preset:?}"), "clips": clips, "left_out": self.props_left_out() }))
             }
             "list_presets" => {
                 let mut store = PresetStore::new(PresetStore::default_root_dir());
@@ -1311,8 +1479,9 @@ impl AnimSession {
                         .as_bool()
                         .unwrap_or(true),
                     root_scale_override: params["root_scale_override"].as_f64().map(|v| v as f32),
+                    flat_feet: params["flat_feet"].as_bool().unwrap_or(false),
                 };
-                let (clips, mapping) = load_and_retarget_clips(Path::new(p), &skel, &cfg)?;
+                let (clips, mapping, heels) = load_and_retarget_clips(Path::new(p), &skel, &cfg)?;
                 let first_new = self.stacks.len();
                 let count = clips.len();
                 self.stacks.extend(clips.into_iter().map(LayerStack::from_base));
@@ -1320,11 +1489,21 @@ impl AnimSession {
                 self.play_time = 0.0;
                 self.history.clear();
                 self.sync_working_pose();
-                Ok(json!({
+                let mapped: std::collections::HashSet<usize> = mapping.iter().map(|m| m.dst_bone).collect();
+                let left: Vec<&str> = skel.bones.iter().enumerate().filter(|(i, _)| !mapped.contains(i)).map(|(_, b)| b.name.as_str()).take(30).collect();
+                let mut out = json!({
                     "loaded_clips": count,
                     "mapped_bones": mapping.len(),
+                    "unmapped_bones_sample": left,
                     "active_stack": self.active_stack,
-                }))
+                    "clips": self.clip_list(),
+                });
+                if heels > 12.0 && !cfg.flat_feet {
+                    out["warning"] = json!(format!(
+                        "원본이 발뒤꿈치를 {heels:.0}도 든 채(굽 높은 신발처럼) 서 있어 이 캐릭터도 까치발로 섭니다. 발바닥을 붙이려면 이 클립을 delete_clip으로 지우고 flat_feet:true로 다시 부르세요."
+                    ));
+                }
+                Ok(out)
             }
             "stitch_clips" => {
                 let skel = self
@@ -1438,6 +1617,23 @@ impl AnimSession {
                 self.sync_working_pose();
                 Ok(json!({ "active_stack": i, "name": self.stacks[i].base.name, "duration": self.stacks[i].duration() }))
             }
+            "delete_clip" => {
+                let i = params["index"].as_u64().ok_or("index가 필요합니다.")? as usize;
+                if i >= self.stacks.len() {
+                    return Err(format!("클립 인덱스 범위 초과: {i}"));
+                }
+                let name = self.stacks.remove(i).base.name;
+                self.active_stack = match self.active_stack {
+                    _ if self.stacks.is_empty() => None,
+                    Some(a) if a > i => Some(a - 1),
+                    Some(a) => Some(a.min(self.stacks.len() - 1)),
+                    None => None,
+                };
+                self.play_time = 0.0;
+                self.history.clear();
+                self.sync_working_pose();
+                Ok(json!({ "deleted": name, "active_stack": self.active_stack, "clips": self.clip_list() }))
+            }
             "duplicate_clip" => {
                 let i = match params["index"].as_u64() {
                     Some(v) => v as usize,
@@ -1499,7 +1695,16 @@ impl AnimSession {
                     .as_f64()
                     .unwrap_or(1.0 / st.fps().max(1.0) as f64)
                     .max(1.0 / 240.0);
-                let count = (((end - start) / step).floor() as usize + 1).min(5000);
+                // A clip of 2.3 s is stored a hair short of it, which must not cost the last frame.
+                let count = (((end - start) / step + 1e-3).floor() as usize + 1).min(5000);
+                const PARTS: [&str; 3] = ["world_position", "world_rotation_quat", "local_rotation_deg"];
+                let include: Vec<&str> = match params["include"].as_array() {
+                    Some(a) => a.iter().filter_map(Value::as_str).collect(),
+                    None => PARTS.to_vec(),
+                };
+                if let Some(x) = include.iter().find(|x| !PARTS.contains(x)) {
+                    return Err(format!("include에 모르는 값이 있습니다: {x}. 쓸 수 있는 값: {}", PARTS.join(", ")));
+                }
                 let skel = &model.skeleton;
                 let mut times = Vec::with_capacity(count);
                 let mut pos: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(count); bones.len()];
@@ -1530,14 +1735,15 @@ impl AnimSession {
                     .iter()
                     .enumerate()
                     .map(|(j, &bi)| {
-                        (
-                            skel.bones[bi].name.clone(),
-                            json!({
-                                "world_position": pos[j],
-                                "world_rotation_quat": wrot[j],
-                                "local_rotation_deg": rot[j],
-                            }),
-                        )
+                        let mut one = json!({
+                            "world_position": pos[j],
+                            "world_rotation_quat": wrot[j],
+                            "local_rotation_deg": rot[j],
+                        });
+                        if let Some(o) = one.as_object_mut() {
+                            o.retain(|k, _| include.contains(&k.as_str()));
+                        }
+                        (skel.bones[bi].name.clone(), one)
                     })
                     .collect();
                 let mut out = json!({ "times": times, "character_forward": fwd, "bones": per_bone });
@@ -1547,12 +1753,7 @@ impl AnimSession {
                 Ok(out)
             }
             "copy_range" => {
-                let s = params["start_time"]
-                    .as_f64()
-                    .ok_or_else(|| "start_time이 필요합니다.".to_string())?;
-                let e = params["end_time"]
-                    .as_f64()
-                    .ok_or_else(|| "end_time이 필요합니다.".to_string())?;
+                let (s, e) = time_span(params)?;
                 let at = params["insert_at"]
                     .as_f64()
                     .ok_or_else(|| "insert_at이 필요합니다.".to_string())?;
@@ -1570,7 +1771,7 @@ impl AnimSession {
                     Some(i) => i as usize,
                     None => self.active_stack.ok_or_else(|| "활성 클립이 없습니다.".to_string())?,
                 };
-                let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let weapon = self.weapon()?;
                 let solids = self.read_solids(params)?;
                 let model = self
                     .model
@@ -1584,12 +1785,8 @@ impl AnimSession {
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
                 let (clip, report) = compose(&model.skeleton, &start, weapon, &solids, plan)?;
                 let (idx, duration) = self.place_composed(base, clip);
-                let quality = self.score_active(&json!({ "weapon_end": plan["weapon_end"] })).ok();
-                // A plan that says where the enemy is gets read back against it at once.
-                let intent = match &plan["target"] {
-                    Value::Null => None,
-                    target => self.execute_rpc("review_intent", &json!({ "target": target, "weapon_end": plan["weapon_end"] })).ok(),
-                };
+                let quality = self.score_active(&json!({ "weapon_end": plan["weapon_end"] })).ok().map(to_work_on);
+                let intent = self.read_back(plan);
                 Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report, "quality": quality, "intent": intent }))
             }
             "refine_motion" => {
@@ -1597,7 +1794,7 @@ impl AnimSession {
                     Some(i) => i as usize,
                     None => self.active_stack.ok_or_else(|| "활성 클립이 없습니다.".to_string())?,
                 };
-                let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let weapon = self.weapon()?;
                 let solids = self.read_solids(params)?;
                 let mut goals = self.read_goals(params)?;
                 if goals.hits.is_empty() {
@@ -1629,17 +1826,19 @@ impl AnimSession {
                 )?;
                 let (idx, duration) = self.place_composed(base, r.clip);
                 let round = |x: f64| (x * 10.0).round() / 10.0;
+                let quality = serde_json::to_value(r.quality).ok().filter(|q| !q.is_null()).map(to_work_on);
+                let intent = self.read_back(&r.plan);
                 Ok(json!({
                     "clip_index": idx, "base_clip": base, "duration": duration, "tries": r.tries,
                     "cost_before": round(r.cost_before), "cost": round(r.cost),
                     "hit_coverage": r.coverage, "guard_gap": r.guard_gap,
-                    "report": r.report, "quality": r.quality, "plan": r.plan,
+                    "report": r.report, "quality": quality, "intent": intent, "plan": r.plan,
                 }))
             }
             "score_motion" => self.score_active(params),
             "review_intent" => {
                 let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
-                let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let weapon = self.weapon()?;
                 let (times, poses) = sample_stack(&model.skeleton, st, None);
                 let target = crate::overlay::Target::read(&params["target"])?;
                 crate::intent::review(&model.skeleton, &times, &poses, weapon, params["weapon_end"] == "butt", target)
@@ -1647,7 +1846,7 @@ impl AnimSession {
             "read_pose_as_plan" => {
                 let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
                 let skel = &model.skeleton;
-                let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let weapon = self.weapon()?;
                 let at = params["time"].as_f64().unwrap_or(self.play_time).clamp(0.0, st.duration());
                 // Turns are counted on from the start of the clip, frame by frame, so 190 stays 190.
                 let read = |st: &LayerStack, last: Option<&[Transform]>| -> Result<crate::intent::Reading, String> {
@@ -1716,6 +1915,34 @@ impl AnimSession {
                 self.sync_working_pose();
                 Ok(json!({ "baked": baked, "report": self.check_body_active(params)? }))
             }
+            "curl_fingers" => {
+                let skel = &self.model.as_ref().ok_or_else(|| "로드된 모델이 없습니다.".to_string())?.skeleton;
+                let sides: &[&str] = match params["hand"].as_str().unwrap_or("right") {
+                    "left" => &["Hand_L"],
+                    "both" => &["Hand_L", "Hand_R"],
+                    _ => &["Hand_R"],
+                };
+                let amount = params["amount"].as_f64().unwrap_or(1.0).clamp(0.0, 1.2) as f32;
+                let curl: Vec<(usize, glam::Quat)> = sides
+                    .iter()
+                    .filter_map(|s| crate::motion_ops::bone_for_role(skel, s))
+                    .flat_map(|hand| crate::motion_ops::finger_curl(skel, hand, amount))
+                    .collect();
+                if curl.is_empty() {
+                    return Err("손가락 본을 찾지 못했습니다.".to_string());
+                }
+                self.record_history("MCP Curl Fingers");
+                // On the base clip, so that it holds for the whole clip and for what is composed from it.
+                let clip = &mut self.current_stack_mut().ok_or_else(|| "활성 클립이 없습니다.".to_string())?.base;
+                for &(bone, rotation) in &curl {
+                    match clip.tracks.iter_mut().find(|t| t.bone_index == bone) {
+                        Some(tr) => tr.rotations = vec![(0.0, rotation)],
+                        None => clip.set_bone_key_channels(bone, 0.0, None, Some(rotation), None, 1e-6),
+                    }
+                }
+                self.sync_working_pose();
+                Ok(json!({ "bones": curl.len(), "amount": amount }))
+            }
             "attach_prop" => {
                 let bone = self.resolve_bone(&params["bone"])?;
                 let source = if let Some(p) = params["path"].as_str() {
@@ -1731,10 +1958,16 @@ impl AnimSession {
                         other => return Err(format!("builtin은 sword, greatsword, staff, shield, gun 중 하나입니다: {other}")),
                     }
                 };
+                // Without a place of its own, a built-in goes into the fist the way it is held.
+                let placed = ["offset_translation", "offset_rotation_deg", "offset_scale"].iter().any(|k| !params[*k].is_null());
+                let grip = match (&source, placed, &self.model) {
+                    (PropSource::Builtin(kind), false, Some(m)) => crate::motion_ops::fist_grip(&m.skeleton, bone, *kind),
+                    _ => None,
+                };
                 let saved = crate::project::SavedProp {
                     source,
                     socket_bone: bone,
-                    local_offset: prop_offset(params),
+                    local_offset: grip.unwrap_or_else(|| prop_offset(params)),
                     grip_local_pos: Vec3::new(0.0, -0.15, 0.0),
                     visible: params["visible"].as_bool().unwrap_or(true),
                 };
@@ -1765,24 +1998,35 @@ impl AnimSession {
     }
 }
 
-/// `(socket bone, tip, butt)` of a prop, the points in the socket bone's space.
-fn saved_prop_ends(saved: &SavedProp) -> Result<(usize, Vec3, Vec3), String> {
+/// `start_time` and `end_time` of a call that works on a stretch of the clip.
+fn time_span(params: &Value) -> Result<(f64, f64), String> {
+    let at = |k: &str| params[k].as_f64().ok_or_else(|| format!("{k}(초)이 필요합니다."));
+    let (start, end) = (at("start_time")?, at("end_time")?);
+    if end <= start {
+        return Err(format!("end_time({end})은 start_time({start})보다 커야 합니다."));
+    }
+    Ok((start, end))
+}
+
+/// A prop as a weapon, its points in the socket bone's space.
+fn saved_prop_weapon(saved: &SavedProp) -> Result<Weapon, String> {
     // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
-    static KNOWN: std::sync::Mutex<BTreeMap<String, (Vec3, Vec3)>> = std::sync::Mutex::new(BTreeMap::new());
+    static KNOWN: std::sync::Mutex<BTreeMap<String, (Vec3, Vec3, Option<Vec3>)>> = std::sync::Mutex::new(BTreeMap::new());
     let changed = match &saved.source {
         PropSource::File(p) => std::fs::metadata(p).and_then(|m| m.modified()).ok(),
         _ => None,
     };
     let key = format!("{:?} {:?} {changed:?}", saved.source, saved.local_offset);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let (tip, butt) = match known.get(&key) {
+    let (tip, butt, edge) = match known.get(&key) {
         Some(ends) => *ends,
         None => {
             let prop = saved.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?;
-            *known.entry(key).or_insert(crate::motion_ops::prop_ends(&prop))
+            let (tip, butt) = crate::motion_ops::prop_ends(&prop);
+            *known.entry(key).or_insert((tip, butt, crate::motion_ops::blade_edge(&prop)))
         }
     };
-    Ok((saved.socket_bone, tip, butt))
+    Ok(Weapon { bone: saved.socket_bone, tip, butt, edge })
 }
 
 /// Where a prop sits on its bone: `offset_translation`, `offset_rotation_deg` and `offset_scale`.
@@ -1885,6 +2129,84 @@ mod tests {
     }
 
     #[test]
+    fn clips_layers_and_keys_can_be_deleted() {
+        let mut s = session();
+        s.execute_rpc("duplicate_clip", &json!({ "name": "B" })).unwrap();
+        s.execute_rpc("duplicate_clip", &json!({ "name": "C" })).unwrap();
+        // The active clip stays the active one when an earlier clip goes.
+        let r = s.execute_rpc("delete_clip", &json!({ "index": 0 })).unwrap();
+        assert_eq!((r["deleted"].as_str(), r["clips"][1]["name"].as_str(), s.active_stack), (Some("Take"), Some("C"), Some(1)));
+        s.execute_rpc("delete_clip", &json!({ "index": 1 })).unwrap();
+        assert_eq!(s.stacks[s.active_stack.unwrap()].base.name, "B");
+        assert!(s.execute_rpc("delete_clip", &json!({ "index": 1 })).is_err());
+
+        assert_eq!(s.execute_rpc("delete_keys", &json!({ "bones": ["head"], "start_time": 0.0, "end_time": 2.0 })).unwrap()["removed_keys"], 0);
+        assert!(s.execute_rpc("delete_keys", &json!({ "time": 2.0 })).unwrap()["removed_keys"].as_u64().unwrap() > 0);
+        assert!(s.stacks[0].base.all_key_times().iter().all(|&t| t < 1.0));
+
+        s.execute_rpc("add_layer", &json!({ "name": "L" })).unwrap();
+        assert!(s.execute_rpc("delete_layer", &json!({ "layer_index": 1 })).is_err());
+        s.execute_rpc("delete_layer", &json!({ "layer_index": 0 })).unwrap();
+        assert!(s.stacks[0].layers.is_empty());
+        s.execute_rpc("undo", &json!({})).unwrap();
+        assert_eq!(s.stacks[0].layers.len(), 1);
+
+        s.execute_rpc("delete_clip", &json!({ "index": 0 })).unwrap();
+        assert!(s.active_stack.is_none() && s.stacks.is_empty());
+    }
+
+    #[test]
+    fn backwards_ranges_are_refused_and_a_key_past_the_end_is_told() {
+        let mut s = session();
+        assert!(s.execute_rpc("trim_clip", &json!({ "start_time": 1.0, "end_time": 0.5 })).is_err());
+        assert!(s.execute_rpc("copy_range", &json!({ "start_time": 1.0, "end_time": 0.5, "insert_at": 0.0 })).is_err());
+        assert!(s.execute_rpc("retime_segments", &json!({ "segments": [{ "start": 0.0, "end": 1.0, "speed": 0.0 }] })).is_err());
+        assert_eq!(s.stacks[0].duration(), 2.0);
+        let inside = s.execute_rpc("set_bone_pose", &json!({ "bone": "head", "time": 1.0, "rotate_by_deg": [5, 0, 0] })).unwrap();
+        assert!(inside["clip_extended"].is_null());
+        let past = s.execute_rpc("set_bone_pose", &json!({ "bone": "head", "time": 9.0, "rotate_by_deg": [5, 0, 0] })).unwrap();
+        assert!(past["clip_extended"].as_str().unwrap().contains("9.00"), "{past}");
+    }
+
+    #[test]
+    fn an_export_takes_the_clips_it_is_asked_for() {
+        let mut s = session();
+        s.execute_rpc("duplicate_clip", &json!({ "name": "B" })).unwrap();
+        let (all, _) = s.clips_to_export(&json!({})).unwrap();
+        assert_eq!(all.len(), 2);
+        let (some, told) = s.clips_to_export(&json!({ "clips": ["B", 0] })).unwrap();
+        assert_eq!(some.iter().map(|c| c.base.name.as_str()).collect::<Vec<_>>(), ["B", "Take"]);
+        assert_eq!(told[0]["name"], "B");
+        assert!(s.clips_to_export(&json!({ "clips": ["nope"] })).is_err());
+        assert!(s.clips_to_export(&json!({ "clips": [] })).is_err());
+    }
+
+    /// The same swing with a round staff and with a sword: only the sword has an edge to lead with.
+    #[test]
+    fn a_composed_swing_cuts_with_the_edge_of_the_blade() {
+        let plan = json!({
+            "name": "cut", "duration": 2.0, "life": 0.0,
+            "hips": [[0.0, 0, 0, 0], [0.7, 30, 0, 0], [1.0, -30, 0, 0], [2.0, 0, 0, 0]],
+            "chest": [[0.0, 0, 0, 0], [0.7, 70, 0, 0], [1.0, -60, 0, 0], [2.0, 0, 0, 0]]
+        });
+        let mut s = session();
+        steady(&mut s);
+        s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "staff" })).unwrap();
+        assert!(s.execute_rpc("compose_motion", &json!({ "plan": plan })).unwrap()["report"]["edge_off_deg"].is_null());
+        s.execute_rpc("detach_prop", &json!({})).unwrap();
+        // However the sword is turned in the fist, the wrist rolls the edge into the swing.
+        for turn in [0.0, 90.0] {
+            let grip = json!({ "bone": "hand_r", "builtin": "sword", "offset_rotation_deg": [0.0, turn, 0.0] });
+            s.execute_rpc("attach_prop", &grip).unwrap();
+            let r = s.execute_rpc("compose_motion", &json!({ "base_clip": 0, "plan": plan })).unwrap();
+            let off = r["report"]["edge_off_deg"].as_f64().unwrap();
+            assert!(off <= 30.0, "{turn}: {off}");
+            let seen = s.execute_rpc("review_intent", &json!({})).unwrap();
+            assert!(seen["checks"].as_array().unwrap().iter().any(|c| c["about"] == "칼날" && c["verdict"] == "좋음"), "{seen}");
+        }
+    }
+
+    #[test]
     fn bone_curve_samples_world_positions_over_a_range() {
         let mut s = session();
         let r = s
@@ -1900,6 +2222,9 @@ mod tests {
         assert!((z[2] - 0.5).abs() < 1e-3 && (z[4] - 1.0).abs() < 1e-3, "{z:?}");
         // Forward of this rig is +Z.
         assert!((r["character_forward"][0][2].as_f64().unwrap() - 1.0).abs() < 1e-3);
+        let only = s.execute_rpc("sample_bone_curve", &json!({ "bone": "pelvis", "include": ["world_position"] })).unwrap();
+        assert_eq!(only["bones"]["pelvis"].as_object().unwrap().len(), 1);
+        assert!(s.execute_rpc("sample_bone_curve", &json!({ "bone": "pelvis", "include": ["pos"] })).is_err());
     }
 
     #[test]

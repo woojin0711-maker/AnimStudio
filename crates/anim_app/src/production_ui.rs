@@ -110,6 +110,8 @@ pub fn draw_retarget_settings(
         t("대상 뼈 길이 지키기", "Preserve Target Bone Lengths"),
     )
     .on_hover_text("루트 외 본의 타겟 뼈 길이를 유지해 체형 왜곡을 방지합니다.");
+    ui.checkbox(&mut state.retarget_cfg.flat_feet, t("발바닥 바닥에 붙이기", "Flat Feet"))
+        .on_hover_text("굽 높은 신발로 만든 원본처럼 발뒤꿈치를 든 채 서 있는 동작을, 발바닥이 바닥에 붙게 옮깁니다.");
 
     ui.horizontal(|ui| {
         let mut manual_scale = state.retarget_cfg.root_scale_override.is_some();

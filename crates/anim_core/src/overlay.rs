@@ -82,6 +82,32 @@ impl Target {
             .fold(f32::MAX, f32::min)
     }
 
+    /// What brings a weapon that missed onto the target, seen from the character at `from`.
+    /// "Reach further" is wrong half the time: the weapon may already pass behind the enemy.
+    pub fn miss_advice(&self, foot: Vec3, from: Vec3, end: Vec3, other: Vec3, part: f32) -> &'static str {
+        let p = (0..=8)
+            .map(|k| end.lerp(other, part * k as f32 / 8.0))
+            .min_by(|a, b| self.gap(foot, *a, *a, 0.0).total_cmp(&self.gap(foot, *b, *b, 0.0)))
+            .unwrap_or(end);
+        let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+        let (to_enemy, to_weapon) = (flat(foot - from), flat(p - from));
+        let height = (foot.y + self.height[0] - p.y, p.y - foot.y - self.height[1]);
+        let aside = to_enemy.length() * to_enemy.angle_between(to_weapon).sin().abs();
+        let depth = to_weapon.length() - to_enemy.length();
+        let across = (flat(p - foot).length() - self.radius).max(0.0);
+        if height.0 > across {
+            "무기가 적보다 낮게 지나니 그 시각의 hand를 올리거나 weapon의 올림각을 키우세요."
+        } else if height.1 > across {
+            "무기가 적보다 높게 지나니 그 시각의 hand를 내리거나 weapon의 올림각을 줄이세요."
+        } else if aside > depth.abs() {
+            "무기가 적이 있는 쪽까지 돌아가지 않았으니 그 시각의 chest·hips 회전이나 weapon 방향을 적 쪽으로 돌리세요."
+        } else if depth > 0.0 {
+            "무기가 적 너머를 지나니 그 시각의 hand를 몸 쪽으로 당기거나 steps·pelvis로 덜 다가가세요."
+        } else {
+            "무기가 적 앞에서 지나가니 그 시각의 hand를 더 내밀거나 steps·pelvis로 몸을 더 보내세요."
+        }
+    }
+
     /// The point a strike is meant for: the middle of the height range, on the axis.
     pub fn point(&self, skel: &Skeleton, start_pelvis: Vec3) -> Vec3 {
         self.foot(skel, start_pelvis) + Vec3::Y * (0.5 * (self.height[0] + self.height[1]))

@@ -214,9 +214,10 @@ pub struct JointLimit {
 pub fn infer_joint_limit(bone_name: &str) -> Option<JointLimit> {
     let n = bone_name.to_ascii_lowercase();
     if n.contains("knee") || n.contains("calf") || n.contains("shin") {
+        // Both cross axes, as for the elbow: UE-style legs fold about the bone's Z, not its X.
         Some(JointLimit {
-            min_deg: Vec3::new(-150.0, -15.0, -15.0),
-            max_deg: Vec3::new(150.0, 15.0, 15.0),
+            min_deg: Vec3::new(-150.0, -15.0, -150.0),
+            max_deg: Vec3::new(150.0, 15.0, 150.0),
         })
     } else if n.contains("elbow") || n.contains("lowerarm") || n.contains("forearm") {
         Some(JointLimit {
@@ -1718,6 +1719,30 @@ pub(crate) mod tests {
                     inverse_bind: Mat4::IDENTITY,
                 },
             ],
+        }
+    }
+
+    /// A UE-style knee folds about the bone's Z. With the limits on, a foot sent to where it already
+    /// is must stay there.
+    #[test]
+    fn joint_limits_let_a_knee_fold_about_either_cross_axis() {
+        for turn in [0.0, std::f32::consts::FRAC_PI_2] {
+            let bone = |name: &str, parent, y: f32, rotation| crate::Bone {
+                name: name.to_string(),
+                parent,
+                rest_local: Transform::new(Vec3::new(0.0, y, 0.0), rotation, Vec3::ONE),
+                inverse_bind: glam::Mat4::IDENTITY,
+            };
+            let rest = Quat::from_rotation_y(turn);
+            let skel = Skeleton {
+                bones: vec![bone("thigh_l", None, 1.0, Quat::IDENTITY), bone("calf_l", Some(0), -0.45, rest), bone("foot_l", Some(1), -0.45, Quat::IDENTITY)],
+            };
+            let mut pose = skel.rest_pose();
+            pose[1].rotation = Quat::from_rotation_x(1.0) * rest;
+            let foot = |p: &[Transform]| skel.compute_world_matrices(p)[2].transform_point3(Vec3::ZERO);
+            let at = foot(&pose);
+            let solved = solve_two_bone_ik(&skel, &pose, 0, 1, 2, at, None, true);
+            assert!(foot(&solved).distance(at) < 1e-3, "{turn}: {} {at}", foot(&solved));
         }
     }
 

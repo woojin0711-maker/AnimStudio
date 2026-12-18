@@ -1058,7 +1058,7 @@ mod tests {
         let free = check(&skel, &[pose.clone()], &lim, None);
         assert!((free.peaks["오른 손목"].lean[0] - 70.0).abs() < 2.0, "{:?}", free.peaks["오른 손목"]);
         assert!(free.findings.is_empty(), "{:?}", free.findings);
-        let weapon = Some(Weapon { bone: hand, tip: Vec3::Y, butt: -Vec3::Y });
+        let weapon = Some(Weapon { bone: hand, tip: Vec3::Y, butt: -Vec3::Y, edge: None });
         let held = check(&skel, &[pose.clone()], &lim, weapon);
         assert!(said(&held, "오른 손목", "손바닥 쪽으로 굽힘"), "{:?}", held.findings);
 
@@ -1137,7 +1137,7 @@ mod tests {
         assert!(said(&snap, "왼 팔꿈치", "꺾는 속도"), "{:?}", snap.findings);
 
         let hand = skel.find_bone_by_name("hand_r").unwrap();
-        let weapon = Some(Weapon { bone: hand, tip: Vec3::Y, butt: -Vec3::Y });
+        let weapon = Some(Weapon { bone: hand, tip: Vec3::Y, butt: -Vec3::Y, edge: None });
         let still = vec![skel.rest_pose(); 8];
         let light = check(&skel, &still, &lim, weapon);
         assert!(!light.findings.iter().any(|f| f.kind == "strength"), "{:?}", light.findings);

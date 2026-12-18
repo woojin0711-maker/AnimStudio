@@ -21,12 +21,14 @@ enum GuiForward {
     /// Nothing listens on the port: work headless.
     NotRunning,
     Replied(RpcResponse),
+    /// A window opened while work was going on without one. The request was not sent.
+    Appeared,
     /// The app took the request but gave no answer. Running it headless as well would act on an
     /// empty session (or export twice), so this is reported instead.
     Failed(String),
 }
 
-fn try_forward_to_gui(req: &RpcRequest) -> GuiForward {
+fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
     let Ok(addr) = format!("127.0.0.1:{}", rpc_port()).parse::<SocketAddr>() else {
         return GuiForward::NotRunning;
     };
@@ -43,6 +45,9 @@ fn try_forward_to_gui(req: &RpcRequest) -> GuiForward {
     };
     *last_miss = None;
     drop(last_miss);
+    if working_without {
+        return GuiForward::Appeared;
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let failed = |why: &str| {
@@ -116,6 +121,9 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
     if let Some(v) = params["view"].as_str() {
         cmd.arg("--view").arg(v);
     }
+    if params["fixed_view"].as_bool().unwrap_or(false) {
+        cmd.arg("--fixed-view");
+    }
     if params["bones"].as_bool().unwrap_or(true) {
         cmd.arg("--bones");
     }
@@ -130,6 +138,12 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
     }
     if let (Some(w), Some(h)) = (params["width"].as_u64(), params["height"].as_u64()) {
         cmd.arg("--size").arg(format!("{w}x{h}"));
+    }
+    if !params["focus"].is_null() {
+        cmd.arg("--focus").arg(session.resolve_bone(&params["focus"])?.to_string());
+        if let Some(r) = params["focus_radius"].as_f64() {
+            cmd.arg("--focus-radius").arg(format!("{r}"));
+        }
     }
     let overlay = session.capture_overlay(params)?;
     let tmp_overlay = std::env::temp_dir().join(format!("animstudio_mcp_{}.overlay.json", std::process::id()));
@@ -154,13 +168,21 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
 
 /// How to make an attack from its intent, for any client to read before it plans one.
 const GUIDE: &str = include_str!("../../../docs/공격동작_제작_가이드.md");
+/// The same for a motion that is not an attack: walking, idling, a gesture, or fixing a clip.
+const GENERAL_GUIDE: &str = include_str!("../../../docs/일반동작_제작_가이드.md");
+
+/// What a client that knows nothing of the program needs before its first call.
+const INSTRUCTIONS: &str = "AnimStudio는 게임 캐릭터 애니메이션을 만들고 고치는 프로그램입니다. 좌표는 m, Y가 위, 시간은 초입니다.\n\
+순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 나머지는 general) → 편집 → capture_viewport로 눈 확인 → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
+아끼는 법: 앞의 답이 필요 없는 호출은 batch로 묶고, get_scene_info는 두 번째부터 bones:false, 그림은 times로 한 장에, sample_bone_curve는 include와 step으로 필요한 만큼만 받으세요. 공격은 직접 수치를 찾아 헤매지 말고 compose_motion 한두 번 뒤에 refine_motion에 맡기세요.\n\
+내보내기 답의 clips로 파일에 시킨 클립만 들었는지 확인하고 끝내세요.";
 
 fn tool_definitions() -> Value {
     json!([
         {
             "name": "get_scene_info",
-            "description": "현재 열린 모델, 본 목록, 클립/레이어 상태, 재생 시간, 붙은 소품(props)을 조회합니다.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "현재 열린 모델, 본 목록, 클립/레이어 상태, 재생 시간, 붙은 소품(props)을 조회합니다. 본 목록은 길고 바뀌지 않으니 처음 한 번만 받고, 그 뒤에는 bones:false로 부르세요.",
+            "inputSchema": { "type": "object", "properties": { "bones": { "type": "boolean" } } }
         },
         {
             "name": "load_model",
@@ -173,7 +195,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "load_anim",
-            "description": "현재 모델 스켈레톤에 외부 FBX/GLB 애니메이션 클립을 추가합니다. 본은 이름으로만 맞추므로 결과의 matched_bones와 warning을 확인하고, 적게 맞았으면 retarget_anim을 쓰세요.",
+            "description": "현재 모델 스켈레톤에 외부 FBX/GLB 애니메이션 클립을 추가합니다. 본은 이름으로만 맞추므로 결과의 matched_bones와 warning을 확인하세요. 이름 체계가 다른 파일(Mixamo 등)은 retarget_anim을 쓰세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -232,13 +254,13 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "bone": {},
                     "time": { "type": "number" },
-                    "translation": { "type": "array", "items": { "type": "number" } },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" } },
-                    "rotation_quat": { "type": "array", "items": { "type": "number" } },
-                    "rotate_by_deg": { "type": "array", "items": { "type": "number" } },
+                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_quat": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                    "rotate_by_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "space": { "type": "string", "enum": ["local", "world", "character"] },
-                    "move_by_world": { "type": "array", "items": { "type": "number" } },
-                    "scale": { "type": "array", "items": { "type": "number" } }
+                    "move_by_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                 },
                 "required": ["bone"]
             }
@@ -250,12 +272,14 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "end_bone": {},
-                    "target_world": { "type": "array", "items": { "type": "number" } },
-                    "pole_world": { "type": "array", "items": { "type": "number" } },
-                    "aim_prop_dir": { "type": "array", "items": { "type": "number" } },
+                    "target_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "pole_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "aim_prop_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "keep_rotation": { "type": "boolean" },
-                    "world_rotation_quat": { "type": "array", "items": { "type": "number" } },
+                    "world_rotation_quat": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                     "apply_limits": { "type": "boolean" },
+                    "full_body_pull": { "type": "boolean" },
+                    "body_pull_strength": { "type": "number" },
                     "time": { "type": "number" }
                 },
                 "required": ["end_bone", "target_world"]
@@ -284,6 +308,45 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["layer_index"]
             }
+        },
+        {
+            "name": "delete_layer",
+            "description": "활성 클립의 레이어 하나를 지웁니다. undo로 되돌릴 수 있습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "layer_index": { "type": "integer" } },
+                "required": ["layer_index"]
+            }
+        },
+        {
+            "name": "delete_keys",
+            "description": "활성 레이어(없으면 기본 클립)에서 start_time~end_time 구간의 키, 또는 time 한 시각의 키를 지웁니다. bones를 안 주면 모든 본입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bones": { "type": "array" },
+                    "time": { "type": "number" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "reduce_keys",
+            "description": "빼도 움직임이 허용 오차 안에서 같은 키를 지워 활성 레이어(없으면 기본 클립)를 손보기 쉽게 만듭니다. 오차 기본값은 0.001m, 0.5도입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bones": { "type": "array" },
+                    "position_tolerance": { "type": "number" },
+                    "rotation_tolerance_deg": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "extract_root_motion",
+            "description": "골반의 수평 이동을 루트 본(이름이 root인 본, 없으면 맨 위 본)으로 옮깁니다(보이는 자세는 그대로). Unreal의 Enable Root Motion처럼 게임이 루트로 캐릭터를 옮길 때 씁니다.",
+            "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "bake_layers",
@@ -387,7 +450,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "check_loop",
-            "description": "클립 시작과 끝 포즈의 연속성(위치/회전 오차)을 검사합니다.",
+            "description": "클립 시작과 끝 포즈의 연속성(위치/회전 오차)을 검사합니다(레이어를 모두 합친 결과).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -402,11 +465,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "make_in_place",
-            "description": "골반/루트의 수평 이동(X/Z, 선택 시 Y)을 첫 프레임 위치로 고정해 제자리 모션으로 만듭니다.",
+            "description": "골반/루트의 수평 이동(X/Z, 선택 시 Y)을 첫 프레임 위치로 고정해 제자리 모션으로 만듭니다. keep_sway:true면 앞으로 나아간 만큼만 빼고 걸을 때 골반이 좌우·앞뒤로 흔들리는 움직임은 남깁니다(걷기·달리기에 자연스러움). 결과의 removed_speed_m_s가 게임에서 캐릭터를 움직일 속도입니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "lock_y": { "type": "boolean" }
+                    "lock_y": { "type": "boolean" },
+                    "keep_sway": { "type": "boolean" }
                 }
             }
         },
@@ -422,43 +486,48 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture_viewport",
-            "description": "현재 포즈와 뷰포트를 PNG 스크린샷으로 저장합니다. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍습니다. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다. 정지 그림 한 장으로 움직임을 읽으려면: trail에 본 이름이나 \"tip\"·\"butt\"(쥔 무기의 양 끝)를 주면 그 점이 지나는 길이 그려지고 프레임마다 눈금이 찍힙니다(눈금 간격이 넓으면 빠른 구간, 긴 눈금은 5프레임마다, 흐린 쪽이 시작). trail_range [시작, 끝]으로 구간을 좁힙니다. ghosts에 시각들을 주면 그 순간의 뼈대와 무기가 옅게 겹쳐 그려집니다. target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리를 빨간 기둥으로 세웁니다(시작 위치에서 m, 오른쪽 +도, 뒤는 180). 결과의 legend가 색의 뜻입니다.",
+            "description": "현재 포즈를 PNG로 찍습니다. path를 주면 파일로 저장하고, 안 주면 그림을 답에 바로 담습니다. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍으니 여러 번 부르지 말고 한 번에 찍으세요. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다(top은 위에서, 그림 위쪽이 캐릭터 앞). view는 프레임마다 캐릭터를 따라 돌므로, 돌아서는 동작은 fixed_view:true로 0초 방향에 카메라를 고정해야 도는 것이 보입니다. 직접 정하려면 yaw_deg(0은 +Z쪽에서, 90은 +X쪽에서 봄)와 pitch_deg(위에서 내려다보는 각, 90이 바로 위)를 쓰세요. yaw, pitch는 같은 값의 라디안입니다. 손이나 발을 자세히 보려면 focus에 본 이름을 주세요(focus_radius는 보일 반경 m, 기본 0.3). width, height는 시트 한 칸의 크기입니다. 정지 그림 한 장으로 움직임을 읽으려면: trail에 본 이름이나 \"tip\"·\"butt\"(쥔 무기의 양 끝)를 주면 그 점이 지나는 길이 그려지고 프레임마다 눈금이 찍힙니다(눈금 간격이 넓으면 빠른 구간, 긴 눈금은 5프레임마다, 흐린 쪽이 시작). trail_range [시작, 끝]으로 구간을 좁힙니다. ghosts에 시각들을 주면 그 순간의 뼈대와 무기가 옅게 겹쳐 그려집니다. target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리를 빨간 기둥으로 세웁니다(시작 위치에서 m, 오른쪽 +도, 뒤는 180). 결과의 legend가 색의 뜻입니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "times": { "type": "array", "items": { "type": "number" } },
-                    "view": { "type": "string", "enum": ["front", "back", "left", "right", "three_quarter"] },
+                    "view": { "type": "string", "enum": ["front", "back", "left", "right", "three_quarter", "top"] },
+                    "fixed_view": { "type": "boolean" },
+                    "yaw_deg": { "type": "number" },
+                    "pitch_deg": { "type": "number" },
                     "yaw": { "type": "number" },
                     "pitch": { "type": "number" },
+                    "focus": {},
+                    "focus_radius": { "type": "number" },
                     "bones": { "type": "boolean" },
                     "silhouette": { "type": "boolean" },
                     "trail": { "type": "array", "items": { "type": "string" } },
-                    "trail_range": { "type": "array", "items": { "type": "number" } },
+                    "trail_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
                     "ghosts": { "type": "array", "items": { "type": "number" } },
                     "target": { "type": "object" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" }
-                },
-                "required": ["path"]
+                }
             }
         },
         {
             "name": "export_glb",
-            "description": "현재 모델과 베이크된 애니메이션을 GLB 파일로 내보냅니다.",
+            "description": "현재 모델과 애니메이션(레이어를 합친 결과)을 GLB 파일로 내보냅니다. clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립입니다.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "path": { "type": "string" } },
+                "properties": { "path": { "type": "string" }, "clips": { "type": "array" } },
                 "required": ["path"]
             }
         },
         {
             "name": "export_fbx",
-            "description": "Blender 5.2 CLI를 통해 UE/Unity 프리셋 FBX 파일로 내보냅니다.",
+            "description": "설치된 Blender를 거쳐 UE/Unity 프리셋 FBX 파일로 내보냅니다(5~15초). clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립이니, 시킨 것만 들었는지 확인하세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "clips": { "type": "array" },
                     "preset": { "type": "string", "enum": ["unreal", "unity"] }
                 },
                 "required": ["path"]
@@ -493,6 +562,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "id": { "type": "string" },
                     "stitch": { "type": "boolean" },
+                    "stitch_at_time": { "type": "number" },
                     "crossfade_sec": { "type": "number" },
                     "align_root_xz": { "type": "boolean" },
                     "align_root_yaw": { "type": "boolean" }
@@ -516,14 +586,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "retarget_anim",
-            "description": "외부 FBX/GLB 애니메이션을 불러와 현재 캐릭터 스켈레톤에 자동 매핑·리타게팅합니다.",
+            "description": "외부 FBX/GLB 애니메이션을 불러와 현재 캐릭터 스켈레톤에 자동 매핑·리타게팅합니다. flat_feet:true는 굽 높은 신발로 만든 원본처럼 뒤꿈치를 든 채 선 동작을 발바닥이 붙게 옮깁니다(필요하면 결과의 warning이 알려 줌).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "scale_root_translation": { "type": "boolean" },
                     "preserve_target_bone_lengths": { "type": "boolean" },
-                    "root_scale_override": { "type": "number" }
+                    "root_scale_override": { "type": "number" },
+                    "flat_feet": { "type": "boolean" }
                 },
                 "required": ["path"]
             }
@@ -531,6 +602,15 @@ fn tool_definitions() -> Value {
         {
             "name": "select_clip",
             "description": "활성 클립을 인덱스로 바꿉니다. 편집·내보내기 대상이 바뀝니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "index": { "type": "integer" } },
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "delete_clip",
+            "description": "클립 하나를 목록에서 지웁니다. 뒤 번호가 하나씩 당겨지며, undo로는 못 되돌립니다. 잘못 불러온 클립이나 시험 삼아 만든 클립을 치울 때 씁니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "index": { "type": "integer" } },
@@ -556,7 +636,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sample_bone_curve",
-            "description": "활성 클립에서 본(들)의 월드 위치와 로컬 회전을 구간 동안 한 번에 뽑습니다. step 기본값은 1프레임입니다. 소품이 붙어 있으면 그중 무기(attach_prop 설명 참고)의 끝(tip)과 자루 끝(butt)의 월드 궤적도 prop에 담습니다.",
+            "description": "활성 클립에서 본(들)의 월드 위치와 로컬 회전을 구간 동안 한 번에 뽑습니다. step 기본값은 1프레임입니다. 답이 길어지니 include로 필요한 값만 받고(world_position, world_rotation_quat(x,y,z,w), local_rotation_deg 중), 흐름만 볼 때는 step을 0.1쯤으로 키우세요. 소품이 붙어 있으면 그중 무기(attach_prop 설명 참고)의 끝(tip)과 자루 끝(butt)의 월드 궤적도 prop에 담습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -564,7 +644,8 @@ fn tool_definitions() -> Value {
                     "bones": { "type": "array" },
                     "start_time": { "type": "number" },
                     "end_time": { "type": "number" },
-                    "step": { "type": "number" }
+                    "step": { "type": "number" },
+                    "include": { "type": "array", "items": { "type": "string", "enum": ["world_position", "world_rotation_quat", "local_rotation_deg"] } }
                 }
             }
         },
@@ -584,7 +665,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "compose_motion",
-            "description": "계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. 활성 클립의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] 추가 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 골반이 확 튀어 옮겨 가는 구간은 완만하게 펴지고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, too_sudden(확 튀는 구간 수, 0이 정상), sideways_drive_g로 돌아옵니다. 근력과 가속은 사람 기준이 아니라 넉넉한 기준(strength 8, friction 4)으로 봅니다), target(적이 서 있는 자리 {distance(시작 위치에서 m), angle(오른쪽 +도, 뒤는 180), height:[최저,최고], radius}. 주면 look에 [시간, \"target\"] 키를 쓸 수 있어 고개가 그쪽을 보고(그 시각에 가슴이 향한 쪽에서 가까운 어깨 너머로 돌아봄. 목이 도는 만큼만 돌므로 뒤쪽이면 chest·hips도 돌려야 보이고, 처음에 고개와 가슴이 보는 방향은 report.start_pose의 head_facing·chest_facing), 결과의 intent로 review_intent의 의도 되읽기가 함께 오고, report.strike로 무기의 때리는 끝이 빠르게 지나며 적에게 가장 가까웠던 시각 time, 모자란 거리 gap(0이면 닿음), 그때 속도 end_speed와 높이 height가 돌아옵니다), strike(맞히려는 시각(초) 또는 {time, window}. 그 시각 ±window(기본 0.1초) 안에 닿지 않으면 경고하고, refine_motion이 hits 없이도 이것을 판정으로 씁니다). 처음이면 animation_guide를 먼저 읽고, 만든 뒤에는 review_intent로 의도가 보이는지 확인하세요. 결과의 report.warnings와 quality.metrics의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
+            "description": "계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. base_clip(기본 활성 클립)의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] weight와 발이 정한 자리에 더하는 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 골반이 확 튀어 옮겨 가는 구간은 완만하게 펴지고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, too_sudden(확 튀는 구간 수, 0이 정상), sideways_drive_g로 돌아옵니다. 근력과 가속은 사람 기준이 아니라 넉넉한 기준(strength 8, friction 4)으로 봅니다), target(적이 서 있는 자리 {distance(시작 위치에서 m), angle(오른쪽 +도, 뒤는 180), height:[최저,최고], radius}. 주면 look에 [시간, \"target\"] 키를 쓸 수 있어 고개가 그쪽을 보고(그 시각에 가슴이 향한 쪽에서 가까운 어깨 너머로 돌아봄. 목이 도는 만큼만 돌므로 뒤쪽이면 chest·hips도 돌려야 보이고, 처음에 고개와 가슴이 보는 방향은 report.start_pose의 head_facing·chest_facing), 결과의 intent로 review_intent의 의도 되읽기가 함께 오고, report.strike로 무기의 때리는 끝이 빠르게 지나며 적에게 가장 가까웠던 시각 time, 빗나간 거리 gap(0이면 닿음), 그때 속도 end_speed와 높이 height가 돌아옵니다), strike(맞히려는 시각(초) 또는 {time, window}. 그 시각 ±window(기본 0.1초) 안에 닿지 않으면 경고하고, refine_motion이 hits 없이도 이것을 판정으로 씁니다). 처음이면 animation_guide를 먼저 읽고, 만든 뒤에는 review_intent로 의도가 보이는지 확인하세요. 결과의 report.warnings와 quality.metrics(90점 미만만)의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -597,7 +678,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "refine_motion",
-            "description": "compose_motion의 계획 수치를 조금씩 바꿔 보며 자동으로 다듬습니다(키 개수와 순서는 그대로, 원래 값에서 멀어지면 감점). 품질 점수와 경고에 더해 목표를 줄 수 있습니다. hits: 판정마다 {from, until(초), distances(시작 위치에서 m), angles(오른쪽 +도, 기본 0), part(때리는 끝에서부터 무기의 몇 할이 판정인지), radius, thrust(찌르기면 true), height:[최저,최고]}. keep_clear: 무기가 닿으면 안 되는 물건 {bone, path, offset_translation, offset_rotation_deg, offset_scale}(예: 방패). seconds(기본 12, 최대 20), keep(의도 유지 강도, 기본 1), seed. hits를 주지 않았고 plan에 target과 strike가 있으면 그것이 판정이 됩니다. hits를 직접 줄 때는 시간과 거리를 compose_motion의 report.strike나 무기 궤적(sample_bone_curve의 prop)에서 읽어 맞추세요. 틀린 목표를 주면 점수는 올라도 동작이 망가집니다. 다듬은 plan과 hit_coverage, guard_gap을 돌려주니, 포즈를 capture_viewport로 확인하고 이상하면 계획을 고쳐 다시 부르세요.",
+            "description": "compose_motion의 계획 수치를 조금씩 바꿔 보며 자동으로 다듬습니다(키 개수와 순서는 그대로, 원래 값에서 멀어지면 감점, 의도 되읽기(intent)가 나빠지는 변화는 버림). 같은 name의 클립을 덮어쓰니 seed끼리 견주려면 plan.name을 바꾸세요. 품질 점수와 경고에 더해 목표를 줄 수 있습니다. hits: 판정마다 {from, until(초), distances(시작 위치에서 m), angles(오른쪽 +도, 기본 0), part(때리는 끝에서부터 무기의 몇 할이 판정인지), radius, thrust(찌르기면 true), height:[최저,최고]}. keep_clear: 무기가 닿으면 안 되는 물건 {bone, path, offset_translation, offset_rotation_deg, offset_scale}(예: 방패). seconds(기본 12, 최대 20), keep(의도 유지 강도, 기본 1), seed. hits를 주지 않았고 plan에 target과 strike가 있으면 그것이 판정이 됩니다. hits를 직접 줄 때는 시간과 거리를 compose_motion의 report.strike나 무기 궤적(sample_bone_curve의 prop)에서 읽어 맞추세요. 틀린 목표를 주면 점수는 올라도 동작이 망가집니다. 다듬은 plan과 hit_coverage, guard_gap을 돌려주니, 포즈를 capture_viewport로 확인하고 이상하면 계획을 고쳐 다시 부르세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -626,12 +707,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "animation_guide",
-            "description": "공격 동작을 만들기 전에 먼저 읽는 안내서입니다. 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 처음 동작을 만들 때, 그리고 review_intent가 약하다고 한 항목을 고칠 때 읽으세요.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "동작을 만들기 전에 먼저 읽는 안내서입니다. topic이 general이면 공격이 아닌 동작(걷기, 대기, 인사, 손짓, 클립 고치기), attack(기본)이면 공격 동작입니다. 공격 안내서는 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 처음 동작을 만들 때, 그리고 review_intent가 약하다고 한 항목을 고칠 때 읽으세요.",
+            "inputSchema": { "type": "object", "properties": { "topic": { "type": "string", "enum": ["attack", "general"] } } }
         },
         {
             "name": "review_intent",
-            "description": "활성 클립을 공격으로 읽어, 의도가 보이는지 항목별로 돌려줍니다(읽기 전용). target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리(시작 위치에서 m, 오른쪽 +도, 뒤는 180)이고, 없으면 무기 끝이 가장 빠른 곳을 적의 자리로 봅니다. 보는 것: 시선(치기 전에 고개가 적을 찾는가), 함께 움직임(고개만 먼저 돌고 몸이 멈춰 있지 않은가, 준비 동안 팔·가슴·골반이 겹쳐 움직이는가), 준비와 타격의 박자(준비는 길고 느리게, 타격은 짧고 빠르게, 반대로 감았다가 치는가), 무게 싣기(무게중심이 적 쪽으로 넘어가며 치는가), 힘의 순서(골반 → 가슴 → 손 → 무기 끝), 뻗기와 닿기(맞는 순간 팔이 펴지고 무기가 적에게 닿는가), 타격 뒤(지나쳐 흐르는가, 친 뒤에도 보는가), 끝 자세. 결과: summary, checks[{about, verdict(좋음·약함·없음·참고), found(잰 값), fix(plan에서 고칠 곳)}], beats[{time, name}](준비 시작, 가장 깊이 감김, 타격 시작, 타격, 회복 끝 등. add_marker의 markers에 그대로 넘기면 타임라인에 찍힘), numbers. 기준값은 경험칙이라, 약함이 나오면 capture_viewport(trail·ghosts·target)로 그 시각을 직접 보고 판단하세요. weapon_end는 때리는 쪽(tip 또는 butt).",
+            "description": "활성 클립을 공격으로 읽어, 의도가 보이는지 항목별로 돌려줍니다(읽기 전용). target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리(시작 위치에서 m, 오른쪽 +도, 뒤는 180)이고, 없으면 무기 끝이 가장 빠른 곳을 적의 자리로 봅니다. 보는 것: 시선(치기 전에 고개가 적을 찾는가), 함께 움직임(고개만 먼저 돌고 몸이 멈춰 있지 않은가, 준비 동안 팔·가슴·골반이 겹쳐 움직이는가), 준비와 타격의 박자(준비는 길고 느리게, 타격은 짧고 빠르게, 반대로 감았다가 치는가), 무게 싣기(무게중심이 적 쪽으로 넘어가며 치는가), 힘의 순서(골반 → 가슴 → 손 → 무기 끝), 뻗기와 닿기(맞는 순간 팔이 펴지고 무기가 적에게 닿는가), 타격 뒤(지나쳐 흐르는가, 친 뒤에도 보는가), 끝 자세, 칼날(날이 있는 무기면 옆면이 아니라 날로 치는가). 결과: summary, checks[{about, verdict(좋음·약함·없음·참고), found(잰 값), fix(plan에서 고칠 곳)}], beats[{time, name}](준비 시작, 가장 깊이 감김, 타격 시작, 타격, 회복 끝 등. add_marker의 markers에 그대로 넘기면 타임라인에 찍힘), numbers. 기준값은 경험칙이라, 약함이 나오면 capture_viewport(trail·ghosts·target)로 그 시각을 직접 보고 판단하세요. weapon_end는 때리는 쪽(tip 또는 butt).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -671,12 +752,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "check_body_limits",
-            "description": "활성 클립이 사람 몸으로 할 수 있는 동작인지 검사합니다. 관절 가동범위(굽힘·벌림·비틀림, 무릎이 펴지면 고관절이 덜 올라가는 것처럼 근육으로 묶인 범위 포함), 관절 속도, 필요한 근력(팔·허리, 무기 무게 포함), 몸 전체 가속(발 마찰), 뼈 길이를 봅니다. findings는 심한 순서이고(kind: range 가동범위, speed, strength, body, bone, 그리고 rig), peaks는 관절별 최댓값입니다(lean: 앞·바깥·뒤·안쪽 도, twist: 안·바깥 도, speed: 꺾기·비틀기 도/초, torque: 굽히기·비틀기 N·m). kind가 rig인 항목(쇄골, 팔꿈치·무릎이 꺾이는 방향, 팔·다리 뼈 자체의 비틀림, 발끝 안팎)은 리그가 뼈를 어떻게 굴리느냐에 달려 실제 모션 캡처도 넘는 참고값이니, 그 부위 메시가 꼬여 보일 때만 보세요. 붙어 있는 소품(여러 개면 attach_prop 설명의 무기 하나)은 그 손이 쥔 무기로 봅니다. limits로 기본값을 일부만 바꿀 수 있고(예: {\"wrist_grip\":[30,20,30,27], \"strength\":1, \"weapon_kg\":3, \"body_kg\":90, \"slack_deg\":5, \"knee\":{\"swing\":[0,10,150,10]}}), show_limits로 쓰인 값 전체를 봅니다. 가동범위 기본값은 건강한 젊은 성인입니다. 힘 쪽은 일부러 넉넉합니다: strength 기본 8(관절 속도·근력 한계를 사람의 8배로), friction 기본 4(발이 바닥을 미는 힘을 4배로). 게임 공격은 사람보다 몇 배 세게 만드는 것이 보통이라, 확 튀는 구간만 speed·strength·body로 잡습니다. 사람 기준으로 보려면 limits에 {\"strength\":1, \"friction\":1}을 주세요.",
+            "description": "활성 클립이 사람 몸으로 할 수 있는 동작인지 검사합니다. 관절 가동범위(굽힘·벌림·비틀림, 무릎이 펴지면 고관절이 덜 올라가는 것처럼 근육으로 묶인 범위 포함), 관절 속도, 필요한 근력(팔·허리, 무기 무게 포함), 몸 전체 가속(발 마찰), 뼈 길이를 봅니다. findings는 심한 순서이고(kind: range 가동범위, speed, strength, body, bone, 그리고 rig), peaks는 관절별 최댓값입니다(lean: 앞·바깥·뒤·안쪽 도, twist: 안·바깥 도, speed: 꺾기·비틀기 도/초, torque: 굽히기·비틀기 N·m). kind가 rig인 항목(쇄골, 팔꿈치·무릎이 꺾이는 방향, 팔·다리 뼈 자체의 비틀림, 발끝 안팎)은 리그가 뼈를 어떻게 굴리느냐에 달려 실제 모션 캡처도 넘는 참고값이니, 그 부위 메시가 꼬여 보일 때만 show_rig:true로 보세요(평소에는 counts의 개수만). 붙어 있는 소품(여러 개면 attach_prop 설명의 무기 하나)은 그 손이 쥔 무기로 봅니다. limits로 기본값을 일부만 바꿀 수 있고(예: {\"wrist_grip\":[30,20,30,27], \"strength\":1, \"weapon_kg\":3, \"body_kg\":90, \"slack_deg\":5, \"knee\":{\"swing\":[0,10,150,10]}}), show_limits로 쓰인 값 전체를 봅니다. 가동범위 기본값은 건강한 젊은 성인입니다. 힘 쪽은 일부러 넉넉합니다: strength 기본 8(관절 속도·근력 한계를 사람의 8배로), friction 기본 4(발이 바닥을 미는 힘을 4배로). 게임 공격은 사람보다 몇 배 세게 만드는 것이 보통이라, 확 튀는 구간만 speed·strength·body로 잡습니다. 사람 기준으로 보려면 limits에 {\"strength\":1, \"friction\":1}을 주세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "limits": { "type": "object" },
                     "show_limits": { "type": "boolean" },
+                    "show_rig": { "type": "boolean" },
                     "start_time": { "type": "number" },
                     "end_time": { "type": "number" }
                 }
@@ -696,18 +778,30 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "attach_prop",
-            "description": "무기·소품을 본에 붙입니다. path(GLB/FBX) 또는 builtin(sword, greatsword, staff, shield, gun). 부를 때마다 하나씩 더 붙으므로 칼과 방패, 총을 함께 둘 수 있습니다. 같은 물건을 같은 본에 다시 붙이면 늘어나지 않고 위치만 바뀝니다. 다른 무기로 바꿀 때는 먼저 detach_prop으로 떼세요. 여러 개면 보이는 것 중 오른손에 있는 것(없으면 먼저 붙인 것)이 합성·채점·궤적에서 쓰는 무기입니다. 무기가 피해야 할 방패는 compose_motion의 keep_clear로 따로 주세요. 캡처에 보이고 프로젝트에 저장됩니다.",
+            "description": "무기·소품을 본에 붙입니다. path(GLB/FBX) 또는 builtin(sword, greatsword, staff, shield, gun). builtin을 offset 없이 손에 붙이면 주먹에 쥔 자리(자루는 손바닥을 가로지르고 칼날은 손가락 쪽)에 놓입니다. 손가락은 curl_fingers로 오므립니다. 부를 때마다 하나씩 더 붙으므로 칼과 방패, 총을 함께 둘 수 있습니다. 같은 물건을 같은 본에 다시 붙이면 늘어나지 않고 위치만 바뀝니다. 다른 무기로 바꿀 때는 먼저 detach_prop으로 떼세요. 여러 개면 보이는 것 중 오른손에 있는 것(없으면 먼저 붙인 것)이 합성·채점·궤적에서 쓰는 무기입니다. 무기가 피해야 할 방패는 compose_motion의 keep_clear로 따로 주세요. 캡처에 보이고 프로젝트에 저장됩니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bone": {},
                     "path": { "type": "string" },
                     "builtin": { "type": "string", "enum": ["sword", "greatsword", "staff", "shield", "gun"] },
-                    "offset_translation": { "type": "array", "items": { "type": "number" } },
-                    "offset_rotation_deg": { "type": "array", "items": { "type": "number" } },
-                    "offset_scale": { "type": "array", "items": { "type": "number" } }
+                    "visible": { "type": "boolean" },
+                    "offset_translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "offset_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "offset_scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                 },
                 "required": ["bone"]
+            }
+        },
+        {
+            "name": "curl_fingers",
+            "description": "무기를 쥔 것처럼 손가락을 오므립니다. 활성 클립 전체에 걸리고, 그 클립을 base_clip으로 compose_motion한 결과에도 남으니 합성하기 전에 대기 클립에 한 번만 하세요. amount는 0(편 손)~1(주먹), 자루가 굵으면 0.8쯤입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hand": { "type": "string", "enum": ["right", "left", "both"] },
+                    "amount": { "type": "number" }
+                }
             }
         },
         {
@@ -746,102 +840,254 @@ fn tool_definitions() -> Value {
                     "blend_sec": { "type": "number" }
                 }
             }
+        },
+        {
+            "name": "batch",
+            "description": "여러 도구를 차례로 한 번에 부릅니다. calls: [{name, arguments}]. 다음 호출이 앞의 답을 봐야 정해지는 것이 아니면 하나씩 부르지 말고 묶으세요(예: solve_ik 키 여러 개, 불러오기와 붙이기와 확인). 하나가 실패하면 거기서 멈춥니다. quiet:true면 마지막 결과와 실패만 돌려줍니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "calls": { "type": "array", "items": { "type": "object" }, "minItems": 1 },
+                    "quiet": { "type": "boolean" }
+                },
+                "required": ["calls"]
+            }
         }
     ])
 }
 
-fn handle_jsonrpc_message(session: &mut AnimSession, msg: &Value, next_rpc_id: &mut u64) -> Option<Value> {
-    let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+/// The first thing wrong with `args` against a tool's schema. A misspelt or misshapen argument would
+/// otherwise be dropped without a word, and the call would report success for something else.
+fn check_args(schema: &Value, args: &Value) -> Result<(), String> {
+    let given = args.as_object().ok_or("arguments는 객체여야 합니다.")?;
+    for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if given.get(k).is_none_or(Value::is_null) {
+            return Err(format!("{k} 인자가 필요합니다."));
+        }
+    }
+    for (k, v) in given.iter().filter(|(_, v)| !v.is_null()) {
+        let Some(want) = schema["properties"].get(k) else {
+            let names: Vec<&str> = schema["properties"].as_object().into_iter().flatten().map(|(n, _)| n.as_str()).collect();
+            return Err(format!("모르는 인자입니다: {k}. 쓸 수 있는 인자: {}", if names.is_empty() { "없음".to_string() } else { names.join(", ") }));
+        };
+        check_value(k, want, v)?;
+    }
+    Ok(())
+}
 
-    // Notifications without `id` do not expect a JSON-RPC response
-    let id = id?;
+fn check_value(name: &str, want: &Value, v: &Value) -> Result<(), String> {
+    let kind = want["type"].as_str().unwrap_or("");
+    let fits = match kind {
+        "string" => v.is_string(),
+        "number" => v.is_number(),
+        "integer" => v.is_u64(),
+        "boolean" => v.is_boolean(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        _ => true,
+    };
+    if !fits {
+        return Err(format!("{name}: {kind} 형식이어야 합니다(받은 값 {v})."));
+    }
+    if let Some(choices) = want["enum"].as_array().filter(|c| !c.contains(v)) {
+        let names: Vec<&str> = choices.iter().filter_map(Value::as_str).collect();
+        return Err(format!("{name}에 쓸 수 없는 값입니다: {v}. 쓸 수 있는 값: {}", names.join(", ")));
+    }
+    for (i, x) in v.as_array().into_iter().flatten().enumerate() {
+        check_value(&format!("{name}[{i}]"), &want["items"], x)?;
+    }
+    let len = v.as_array().map_or(0, Vec::len) as u64;
+    match (want["minItems"].as_u64(), want["maxItems"].as_u64()) {
+        (Some(a), Some(b)) if len < a || len > b => Err(format!("{name}에는 값이 {a}개 있어야 하는데 {len}개입니다.")),
+        (Some(a), None) if len < a => Err(format!("{name}에는 값이 {a}개 이상 있어야 합니다.")),
+        _ => Ok(()),
+    }
+}
 
-    match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
+/// Numbers to four decimals: a tenth of a millimetre. The digits beyond are noise from 32-bit floats,
+/// and made up more than half of what an AI had to read. Quaternions keep six: at four, the angle
+/// between two equal ones comes out as much as 2 degrees.
+fn round_numbers(v: &mut Value) {
+    round_to(v, 1e4);
+}
+
+fn round_to(v: &mut Value, unit: f64) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|x| round_to(x, unit)),
+        Value::Object(o) => o.iter_mut().for_each(|(k, x)| round_to(x, if k.contains("quat") { 1e6 } else { unit })),
+        Value::Number(n) if n.is_f64() => {
+            if let Some(x) = n.as_f64() {
+                *v = json!((x * unit).round() / unit + 0.0);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The server's side of one client's work.
+#[derive(Default)]
+struct Server {
+    session: AnimSession,
+    next_rpc_id: u64,
+    /// Whether the last call ran in a window; `None` before the first.
+    in_window: Option<bool>,
+}
+
+impl Server {
+    /// Runs one tool in the window if one is open, else here.
+    fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        let tools = tool_definitions();
+        let tool = tools.as_array().into_iter().flatten().find(|t| t["name"] == name).ok_or_else(|| format!("없는 도구입니다: {name}"))?;
+        check_args(&tool["inputSchema"], args).map_err(|e| format!("{name}: {e}"))?;
+        match name {
+            "animation_guide" => {
+                // What follows this heading is for people who work on the program.
+                let attack = GUIDE.split("## 기준표 다시 만들기").next().unwrap_or(GUIDE);
+                return Ok(json!(if args["topic"] == "general" { GENERAL_GUIDE } else { attack }));
+            }
+            "batch" => return self.batch(args),
+            _ => {}
+        }
+        let mut args = args.clone();
+        for (deg, rad) in [("yaw_deg", "yaw"), ("pitch_deg", "pitch")] {
+            if let Some(d) = args[deg].as_f64() {
+                args[rad] = json!(d.to_radians());
+            }
+        }
+        // Looking straight down the camera has no up side left, so stop just short of it.
+        if let Some(p) = args["pitch"].as_f64() {
+            args["pitch"] = json!(p.clamp(-1.55, 1.55));
+        }
+        self.next_rpc_id += 1;
+        let req = RpcRequest { id: self.next_rpc_id, method: name.to_string(), params: args.clone() };
+        let was = self.in_window;
+        let forwarded = try_forward_to_gui(&req, was == Some(false) && self.session.model.is_some());
+        self.in_window = Some(!matches!(forwarded, GuiForward::NotRunning));
+        match forwarded {
+            GuiForward::Replied(r) if r.ok => Ok(r.result),
+            GuiForward::Replied(r) => Err(r.error.unwrap_or_else(|| "GUI RPC 오류".to_string())),
+            GuiForward::Failed(e) => Err(e),
+            // The two sides know nothing of each other's work, so a switch is told instead of made quietly.
+            GuiForward::Appeared => {
+                let kept = std::env::temp_dir().join(format!("animstudio_mcp_kept_{}.animproj.json", std::process::id()));
+                let now = "AnimStudio 창이 열려서 이제부터 명령은 그 창에서 실행됩니다. 이 명령은 실행하지 않았습니다.";
+                Err(match self.session.save_project_path(&kept) {
+                    Ok(()) => {
+                        // Left here, it would come back as the current work once the window closes.
+                        self.session = AnimSession::default();
+                        format!("{now} 창 없이 하던 작업은 {}에 저장해 두었으니, 이어서 하려면 open_project로 여세요.", kept.display())
+                    }
+                    Err(e) => format!("{now} 창 없이 하던 작업은 저장하지 못했습니다: {e}"),
+                })
+            }
+            GuiForward::NotRunning if was == Some(true) => Err(
+                "AnimStudio 창이 닫혀서 이제부터 명령은 창 없이 실행됩니다. 이 명령은 실행하지 않았습니다. 창에서 하던 작업은 여기 없으니, 저장해 둔 프로젝트를 open_project로 열거나 load_model부터 다시 하세요.".to_string(),
+            ),
+            GuiForward::NotRunning if name == "capture_viewport" => capture_headless(&self.session, &args),
+            GuiForward::NotRunning => self.session.execute_rpc(name, &args),
+        }
+    }
+
+    fn batch(&mut self, args: &Value) -> Result<Value, String> {
+        let calls = args["calls"].as_array().cloned().unwrap_or_default();
+        let quiet = args["quiet"] == true;
+        let mut results = Vec::new();
+        for (i, c) in calls.iter().enumerate() {
+            let name = c["name"].as_str().unwrap_or("");
+            let given = if c["arguments"].is_null() { json!({}) } else { c["arguments"].clone() };
+            let done = if name == "batch" { Err("batch 안에 batch는 넣을 수 없습니다.".to_string()) } else { self.call_tool(name, &given) };
+            match done {
+                Ok(r) if !quiet || i + 1 == calls.len() => results.push(json!({ "name": name, "result": r })),
+                Ok(_) => {}
+                Err(e) => {
+                    let mut before = json!(results);
+                    round_numbers(&mut before);
+                    return Err(format!("{}번째 호출({name})에서 멈췄습니다. 앞의 {i}개는 실행됐습니다. {e}\n앞의 결과: {before}", i + 1));
+                }
+            }
+        }
+        Ok(json!({ "ran": calls.len(), "results": results }))
+    }
+
+    fn handle(&mut self, msg: &Value) -> Option<Value> {
+        // Notifications without `id` do not expect a JSON-RPC response
+        let id = msg.get("id").cloned()?;
+        let params = &msg["params"];
+        let result = match msg["method"].as_str().unwrap_or("") {
+            "initialize" => json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "animstudio-mcp", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "animstudio-mcp", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": INSTRUCTIONS
+            }),
+            "ping" => json!({}),
+            "tools/list" => json!({ "tools": tool_definitions() }),
+            "tools/call" => {
+                let args = if params["arguments"].is_null() { json!({}) } else { params["arguments"].clone() };
+                self.answer(params["name"].as_str().unwrap_or(""), args)
             }
-        })),
-        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "tools": tool_definitions() }
-        })),
-        "tools/call" => {
-            let tool_name = params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-
-            *next_rpc_id += 1;
-            let rpc_req = RpcRequest {
-                id: *next_rpc_id,
-                method: tool_name.clone(),
-                params: args.clone(),
-            };
-
-            if tool_name == "animation_guide" {
+            other => {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": { "content": [{ "type": "text", "text": GUIDE }], "isError": false }
-                }));
+                    "error": { "code": -32601, "message": format!("Method not found: {other}") }
+                }))
             }
-            let call_res = match try_forward_to_gui(&rpc_req) {
-                GuiForward::Replied(gui_resp) if gui_resp.ok => Ok(gui_resp.result),
-                GuiForward::Replied(gui_resp) => {
-                    Err(gui_resp.error.unwrap_or_else(|| "GUI RPC 오류".to_string()))
-                }
-                GuiForward::Failed(e) => Err(e),
-                GuiForward::NotRunning if tool_name == "capture_viewport" => {
-                    capture_headless(session, &args)
-                }
-                GuiForward::NotRunning => session.execute_rpc(&tool_name, &args),
-            };
-
-            let payload = match call_res {
-                Ok(val) => json!({
-                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
-                    "isError": false
-                }),
-                Err(err) => json!({
-                    "content": [{ "type": "text", "text": err }],
-                    "isError": true
-                }),
-            };
-
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": payload
-            }))
-        }
-        _ => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        })),
+        };
+        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
+
+    /// A tool call's answer as MCP content.
+    fn answer(&mut self, name: &str, mut args: Value) -> Value {
+        // Without a path the picture itself is the answer, which saves the client opening a file.
+        let inline = (name == "capture_viewport" && args.is_object() && args["path"].is_null())
+            .then(|| std::env::temp_dir().join(format!("animstudio_mcp_view_{}.png", std::process::id())));
+        if let Some(p) = &inline {
+            args["path"] = json!(p.display().to_string());
+        }
+        let mut done = self.call_tool(name, &args);
+        let mut picture = None;
+        if let (Some(p), true) = (&inline, done.is_ok()) {
+            match std::fs::read(p) {
+                Ok(png) => picture = Some(json!({ "type": "image", "mimeType": "image/png", "data": base64(&png) })),
+                Err(e) => done = Err(format!("찍은 그림을 읽지 못했습니다: {e}")),
+            }
+            if let Some(o) = done.as_mut().ok().and_then(Value::as_object_mut) {
+                o.remove("path");
+            }
+            let _ = std::fs::remove_file(p);
+        }
+        let failed = done.is_err();
+        let text = match done {
+            Ok(Value::String(s)) | Err(s) => s,
+            Ok(mut val) => {
+                round_numbers(&mut val);
+                val.to_string()
+            }
+        };
+        let content: Vec<Value> = std::iter::once(json!({ "type": "text", "text": text })).chain(picture).collect();
+        json!({ "content": content, "isError": failed })
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let at = |i: usize| u32::from(*c.get(i).unwrap_or(&0));
+        let n = at(0) << 16 | at(1) << 8 | at(2);
+        for i in 0..4 {
+            out.push(if i <= c.len() { ABC[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
 }
 
 fn main() {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut session = AnimSession::default();
-    let mut next_rpc_id = 0_u64;
+    let mut server = Server::default();
 
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
@@ -852,7 +1098,7 @@ fn main() {
             continue;
         }
         if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(resp) = handle_jsonrpc_message(&mut session, &msg, &mut next_rpc_id) {
+            if let Some(resp) = server.handle(&msg) {
                 if let Ok(s) = serde_json::to_string(&resp) {
                     let _ = writeln!(out, "{s}");
                     let _ = out.flush();
@@ -877,72 +1123,79 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn numbers_are_shortened_and_pictures_encoded() {
+        let mut v = json!({ "a": [0.30000001192092896, -0.00001, 3], "b": { "c": 1.0 }, "world_rotation_quat": [[0.12345678]] });
+        round_numbers(&mut v);
+        assert_eq!(v.to_string(), r#"{"a":[0.3,0.0,3],"b":{"c":1.0},"world_rotation_quat":[[0.123457]]}"#);
+        assert_eq!(["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+    }
+
+    #[test]
     fn mcp_jsonrpc_workflow_headless() {
         // Never reach a real AnimStudio window: it would load the test model over the user's work.
         std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
-        let mut session = AnimSession::default();
-        let mut next_id = 0;
+        let mut server = Server::default();
 
-        let init = handle_jsonrpc_message(
-            &mut session,
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
-            &mut next_id,
-        )
+        let init = server.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
         .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "animstudio-mcp");
         assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
 
-        let tools = handle_jsonrpc_message(
-            &mut session,
-            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-            &mut next_id,
-        )
+        let tools = server.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
         .unwrap();
         assert!(tools["result"]["tools"].as_array().unwrap().len() >= 20);
 
         // The guide is answered here, with no model loaded and no app running.
-        let guide = handle_jsonrpc_message(
-            &mut session,
-            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "animation_guide", "arguments": {} } }),
-            &mut next_id,
-        )
+        let guide = server.handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "animation_guide", "arguments": {} } }))
         .unwrap();
         assert!(guide["result"]["content"][0]["text"].as_str().unwrap().contains("review_intent"));
+
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("batch"));
+
+        // A misspelt argument, a wrong shape and an unknown choice are refused instead of ignored.
+        let mut call = |name: &str, args: Value| {
+            let r = server.handle(&json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": name, "arguments": args } })).unwrap();
+            (r["result"]["isError"] == false, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+        };
+        for (name, args, says) in [
+            ("set_time", json!({ "tme": 1 }), "time"),
+            ("set_time", json!({ "time": 1, "sec": 1 }), "sec"),
+            ("set_bone_pose", json!({ "bone": "head", "rotate_by_deg": [1, 2] }), "3개"),
+            ("export_fbx", json!({ "path": "x.fbx", "preset": "godot" }), "unity"),
+            ("select_clip", json!({ "index": -1 }), "integer"),
+            ("batch", json!({ "calls": [{ "name": "set_time", "arguments": { "time": 0.5 } }, { "name": "nope" }] }), "2번째"),
+        ] {
+            let (ok, text) = call(name, args);
+            assert!(!ok && text.contains(says), "{name}: {text}");
+        }
+        assert!(call("animation_guide", json!({ "topic": "general" })).1.contains("retarget_anim"));
+        let two = json!({ "quiet": true, "calls": [{ "name": "set_time", "arguments": { "time": 0.5 } }, { "name": "get_scene_info" }] });
+        assert!(call("batch", two).1.contains("\"ran\":2"));
 
         let glb = Path::new(r"D:\3dmaking\outputs\heavenly_demon_motion\HeavenlyDemon_motions.glb");
         if !glb.exists() {
             return;
         }
 
-        let load_res = handle_jsonrpc_message(
-            &mut session,
-            &json!({
+        let load_res = server.handle(&json!({
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
                 "params": { "name": "load_model", "arguments": { "path": glb.to_string_lossy() } }
-            }),
-            &mut next_id,
-        )
+            }))
         .unwrap();
         assert_eq!(load_res["result"]["isError"], false);
 
-        let layer_res = handle_jsonrpc_message(
-            &mut session,
-            &json!({
+        let layer_res = server.handle(&json!({
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
                 "params": { "name": "add_layer", "arguments": { "name": "mcp_fix", "mode": "additive" } }
-            }),
-            &mut next_id,
-        )
+            }))
         .unwrap();
         assert_eq!(layer_res["result"]["isError"], false);
 
-        let ik_res = handle_jsonrpc_message(
-            &mut session,
-            &json!({
+        let ik_res = server.handle(&json!({
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "tools/call",
@@ -950,22 +1203,16 @@ mod tests {
                     "name": "solve_ik",
                     "arguments": { "end_bone": "hand_l", "target_world": [0.35, 1.35, 0.25] }
                 }
-            }),
-            &mut next_id,
-        )
+            }))
         .unwrap();
         assert_eq!(ik_res["result"]["isError"], false);
 
-        let undo_res = handle_jsonrpc_message(
-            &mut session,
-            &json!({
+        let undo_res = server.handle(&json!({
                 "jsonrpc": "2.0",
                 "id": 6,
                 "method": "tools/call",
                 "params": { "name": "undo", "arguments": {} }
-            }),
-            &mut next_id,
-        )
+            }))
         .unwrap();
         assert_eq!(undo_res["result"]["isError"], false);
     }

@@ -27,6 +27,9 @@ pub struct RetargetConfig {
     pub scale_root_translation: bool,
     pub preserve_target_bone_lengths: bool,
     pub root_scale_override: Option<f32>,
+    /// Puts the feet down flat when the source was made standing on raised heels.
+    #[serde(default)]
+    pub flat_feet: bool,
 }
 
 impl Default for RetargetConfig {
@@ -35,6 +38,7 @@ impl Default for RetargetConfig {
             scale_root_translation: true,
             preserve_target_bone_lengths: true,
             root_scale_override: None,
+            flat_feet: false,
         }
     }
 }
@@ -483,9 +487,110 @@ fn is_root_translation_bone(skeleton: &Skeleton, bone_idx: usize, pelvis_idx: Op
     classify_canonical_role(&bone.name) == Some("Hips")
 }
 
+/// The role of the joint an arm bone points at; `None` outside the arm and at fingertips.
+fn next_arm_role(role: &str) -> Option<String> {
+    let (part, side) = role.rsplit_once('_')?;
+    let next = match part {
+        "UpperArm" => "LowerArm".to_string(),
+        "LowerArm" => "Hand".to_string(),
+        "Hand" => "Middle1".to_string(),
+        _ => match (part.strip_suffix('1'), part.strip_suffix('2')) {
+            (Some(finger), _) => format!("{finger}2"),
+            (_, Some(finger)) => format!("{finger}3"),
+            _ => return None,
+        },
+    };
+    Some(format!("{next}_{side}"))
+}
+
+/// World turn per target bone that brings its rest direction onto the source's, for the arms only.
+/// A T-pose and an A-pose hold the arms about 50 degrees apart; a plain rest-relative delta keeps
+/// that gap, so a hand hanging at the hip in the source went through the torso on the target.
+/// Legs, spine and head keep their own rest shape: that is how the character is built.
+fn arm_rest_alignment(
+    src_rest_world: &[Mat4],
+    dst_skel: &Skeleton,
+    dst_rest_world: &[Mat4],
+    dst_to_src: &HashMap<usize, usize>,
+) -> Vec<Quat> {
+    let roles: Vec<Option<&'static str>> =
+        dst_skel.bones.iter().map(|b| classify_canonical_role(&b.name)).collect();
+    let by_role: HashMap<&str, usize> = roles
+        .iter()
+        .enumerate()
+        .filter_map(|(d, r)| r.filter(|_| dst_to_src.contains_key(&d)).map(|r| (r, d)))
+        .collect();
+    let pos = |world: &[Mat4], i: usize| world[i].w_axis.truncate();
+    let mut align = vec![Quat::IDENTITY; dst_skel.bones.len()];
+    for d in 0..align.len() {
+        let own = dst_to_src.get(&d).zip(roles[d].and_then(next_arm_role)).and_then(|(&s, next)| {
+            let child = *by_role.get(next.as_str())?;
+            let from = (pos(dst_rest_world, child) - pos(dst_rest_world, d)).try_normalize()?;
+            let to = (pos(src_rest_world, dst_to_src[&child]) - pos(src_rest_world, s)).try_normalize()?;
+            // Further apart than any rest pose: the rigs face different ways, and a turn would only add to it.
+            (from.dot(to) > -0.5).then(|| Quat::from_rotation_arc(from, to))
+        });
+        align[d] = own
+            .or_else(|| dst_skel.bones[d].parent.filter(|&p| p < d).map(|p| align[p]))
+            .unwrap_or(Quat::IDENTITY);
+    }
+    align
+}
+
+/// Foot and toe of each side, where the rig has both.
+fn feet(skel: &Skeleton) -> Vec<(usize, usize)> {
+    ["L", "R"].iter().filter_map(|s| Some((bone_for_role(skel, &format!("Foot_{s}"))?, bone_for_role(skel, &format!("Toe_{s}"))?))).collect()
+}
+
+/// How much further down a clip's feet point while standing than in the rest pose, in degrees.
+/// Clips made on high heels stand like that all through, though the skeleton itself rests flat.
+pub fn standing_heel_lift(skel: &Skeleton, clip: &Clip) -> f32 {
+    let feet = feet(skel);
+    let down = |world: &[Mat4], (foot, toe): (usize, usize)| {
+        let d = (world[toe].w_axis - world[foot].w_axis).truncate().normalize_or_zero();
+        (-d.y).clamp(-1.0, 1.0).asin().to_degrees()
+    };
+    let rest = skel.compute_world_matrices(&skel.rest_pose());
+    let poses: Vec<Vec<Mat4>> = clip.all_key_times().iter().map(|&t| skel.compute_world_matrices(&sample_pose(skel, clip, t))).collect();
+    // The flattest a foot ever gets near the ground is where its ankle is lowest.
+    feet.iter()
+        .filter_map(|&f| {
+            let stand = poses.iter().min_by(|a, b| a[f.0].w_axis.y.total_cmp(&b[f.0].w_axis.y))?;
+            Some(down(stand, f) - down(&rest, f))
+        })
+        .reduce(f32::min)
+        .unwrap_or(0.0)
+}
+
+/// Moves the pelvis so that the lowest toe comes as near the ground as it does in the source.
+fn settle_on_ground(src: (&Skeleton, &Clip), dst_skel: &Skeleton, out: &mut Clip, scale: f32) {
+    let clearance = |skel: &Skeleton, clip: &Clip| {
+        let toes = feet(skel);
+        let lowest = |pose: &[Transform]| {
+            let w = skel.compute_world_matrices(pose);
+            toes.iter().map(|&(_, t)| w[t].w_axis.y).reduce(f32::min)
+        };
+        let moving = clip.all_key_times().iter().filter_map(|&t| lowest(&sample_pose(skel, clip, t))).reduce(f32::min)?;
+        Some(moving - lowest(&skel.rest_pose())?)
+    };
+    let pelvis = bone_for_role(dst_skel, "Hips");
+    let (Some(want), Some(have), Some(pelvis)) = (clearance(src.0, src.1), clearance(dst_skel, out), pelvis) else { return };
+    let Some(i) = out.tracks.iter().position(|t| t.bone_index == pelvis) else { return };
+    let moved = out.tracks[i]
+        .translations
+        .iter()
+        .map(|&(t, v)| {
+            let world = dst_skel.compute_world_matrices(&sample_pose(dst_skel, out, t));
+            let parent = dst_skel.bones[pelvis].parent.map_or(Mat4::IDENTITY, |p| world[p]);
+            (t, v + parent.inverse().transform_vector3(Vec3::Y * (want * scale - have)))
+        })
+        .collect();
+    out.tracks[i].translations = moved;
+}
+
 /// Retargets `src_clip` from `src_skel` onto `dst_skel` using bind-pose world rotation deltas
-/// (so T-pose <-> A-pose rigs retarget cleanly), root/pelvis height-ratio translation scaling,
-/// and target bone-length preservation on non-root bones.
+/// (with the arms' rest directions aligned, so T-pose <-> A-pose rigs retarget cleanly), root/pelvis
+/// height-ratio translation scaling, and target bone-length preservation on non-root bones.
 pub fn retarget_clip(
     src_skel: &Skeleton,
     src_clip: &Clip,
@@ -517,7 +622,19 @@ pub fn retarget_clip(
     let src_rest_world = src_skel.compute_world_matrices(&src_rest);
     let dst_rest_world = dst_skel.compute_world_matrices(&dst_rest);
     let src_rest_world_rots: Vec<Quat> = src_rest_world.iter().map(|&m| mat4_rot_quat(m)).collect();
-    let dst_rest_world_rots: Vec<Quat> = dst_rest_world.iter().map(|&m| mat4_rot_quat(m)).collect();
+    let mut align = arm_rest_alignment(&src_rest_world, dst_skel, &dst_rest_world, &dst_to_src);
+    let heels = if cfg.flat_feet { standing_heel_lift(src_skel, src_clip).max(0.0) } else { 0.0 };
+    if heels > 0.0 {
+        for (foot, toe) in feet(dst_skel) {
+            let along = (dst_rest_world[toe].w_axis - dst_rest_world[foot].w_axis).truncate();
+            align[foot] = along.cross(Vec3::Y).try_normalize().map_or(Quat::IDENTITY, |across| Quat::from_axis_angle(across, heels.to_radians()));
+        }
+    }
+    let dst_rest_world_rots: Vec<Quat> = dst_rest_world
+        .iter()
+        .zip(&align)
+        .map(|(&m, &a)| (a * mat4_rot_quat(m)).normalize())
+        .collect();
 
     let root_scale = if let Some(override_s) = cfg.root_scale_override {
         override_s.max(1e-4)
@@ -576,7 +693,7 @@ pub fn retarget_clip(
 
             // Bind-pose world rotation delta conversion:
             // delta_w = R_src_world * R_src_rest_world^-1
-            // R_dst_world = delta_w * R_dst_rest_world
+            // R_dst_world = delta_w * R_dst_rest_world (arms already aligned to the source's rest)
             let src_rot_w = mat4_rot_quat(src_world[s]);
             let delta_w = (src_rot_w * src_rest_world_rots[s].inverse()).normalize();
             let target_dst_rot_w = (delta_w * dst_rest_world_rots[d]).normalize();
@@ -622,15 +739,19 @@ pub fn retarget_clip(
     }
 
     enforce_quaternion_continuity(&mut out);
+    if heels > 0.0 {
+        settle_on_ground((src_skel, src_clip), dst_skel, &mut out, root_scale);
+    }
     out
 }
 
 /// Loads a source model and its clips from `path`, auto-maps skeletons to `dst_skel`, and retargets all clips.
+/// The last value is the largest [`standing_heel_lift`] among the source clips.
 pub fn load_and_retarget_clips(
     path: &Path,
     dst_skel: &Skeleton,
     cfg: &RetargetConfig,
-) -> Result<(Vec<Clip>, Vec<BoneMapEntry>), String> {
+) -> Result<(Vec<Clip>, Vec<BoneMapEntry>, f32), String> {
     let src_model = crate::io::load_model(path).map_err(|e| e.to_string())?;
     let mapping = auto_map_skeletons(&src_model.skeleton, dst_skel);
     if mapping.is_empty() {
@@ -644,7 +765,8 @@ pub fn load_and_retarget_clips(
         .iter()
         .map(|clip| retarget_clip(&src_model.skeleton, clip, dst_skel, &mapping, cfg))
         .collect();
-    Ok((clips, mapping))
+    let heels = src_model.clips.iter().map(|c| standing_heel_lift(&src_model.skeleton, c)).fold(0.0, f32::max);
+    Ok((clips, mapping, heels))
 }
 
 // ============================================================================
@@ -1065,6 +1187,97 @@ pub fn prop_ends(prop: &AttachedProp) -> (Vec3, Vec3) {
     (m.transform_point3(flat + axis * tip), m.transform_point3(flat + axis * butt))
 }
 
+/// Which way a blade's edge faces, in the socket bone's space. `None` for a round weapon, and for one
+/// that is flat over only a small part of its reach, like a spear with its head.
+// shortcut: the blade's flat side must lie along the mesh's own axes, as `prop_ends` also assumes.
+pub fn blade_edge(prop: &AttachedProp) -> Option<Vec3> {
+    let (lo, hi) = prop.model.compute_bounds();
+    let long = (hi - lo).max_position();
+    let (u, v) = ((long + 1) % 3, (long + 2) % 3);
+    let tip = if hi[long].abs() >= lo[long].abs() { hi[long] } else { lo[long] };
+    // Widths of the mesh cut across at four places between the grip and the tip.
+    let widths = [0.4, 0.55, 0.7, 0.85].map(|part| {
+        let at = tip * part;
+        let (mut a, mut b) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for prim in &prop.model.primitives {
+            for tri in prim.indices.chunks_exact(3) {
+                let p = [0, 1, 2].map(|i| Vec3::from_array(prim.vertices[tri[i] as usize].position));
+                for (p, q) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
+                    if (p[long] - at) * (q[long] - at) < 0.0 {
+                        let c = p.lerp(q, (at - p[long]) / (q[long] - p[long]));
+                        (a, b) = (a.min(c), b.max(c));
+                    }
+                }
+            }
+        }
+        (b[u] - a[u], b[v] - a[v])
+    });
+    let flat = |wide: fn(&(f32, f32)) -> (f32, f32)| widths.iter().map(wide).filter(|(w, t)| *w > 0.0 && *w >= 2.0 * t).count() >= 3;
+    let mut edge = Vec3::ZERO;
+    edge[if flat(|w| (w.0, w.1)) { u } else if flat(|w| (w.1, w.0)) { v } else { return None }] = 1.0;
+    Some(prop.local_offset.to_mat4().transform_vector3(edge).normalize_or(edge))
+}
+
+/// Where a built-in prop sits in a closed fist: its handle across the palm with the far end on the
+/// thumb's side, and a blade's edge (or a gun's muzzle, a shield's face) the way the knuckles point.
+/// `None` when the bone is not a hand with fingers to read that from.
+pub fn fist_grip(skel: &Skeleton, hand: usize, kind: BuiltinPropKind) -> Option<Transform> {
+    let side = classify_canonical_role(&skel.bones.get(hand)?.name)?.strip_prefix("Hand_")?;
+    let world = skel.compute_world_matrices(&skel.rest_pose());
+    let from_hand = world[hand].inverse();
+    let knuckle = |finger: &str| Some(from_hand.transform_point3(world[bone_for_role(skel, &format!("{finger}1_{side}"))?].w_axis.truncate()));
+    let (index, pinky) = (knuckle("Index")?, knuckle("Pinky")?);
+    let mid = (index + pinky) * 0.5;
+    let fingers = mid.try_normalize()?;
+    let thumb_side = (index - pinky).reject_from_normalized(fingers).try_normalize()?;
+    let palm = if side == "R" { thumb_side.cross(fingers) } else { fingers.cross(thumb_side) };
+    let axes = match kind {
+        BuiltinPropKind::Gun | BuiltinPropKind::Shield => Mat3::from_cols(thumb_side.cross(fingers), thumb_side, fingers),
+        _ => Mat3::from_cols(fingers, thumb_side, fingers.cross(thumb_side)),
+    };
+    // Curled fingers close around a handle a little in front of the knuckles, on the palm's side.
+    Some(Transform::new(mid + palm * 0.3 * mid.length(), Quat::from_mat3(&axes).normalize(), Vec3::ONE))
+}
+
+/// Local rotations that close the fingers of `hand` around a handle: 0 is the rest pose, 1 a fist.
+/// Empty when the bone is not a hand with fingers.
+pub fn finger_curl(skel: &Skeleton, hand: usize, amount: f32) -> Vec<(usize, Quat)> {
+    let read = || {
+        let side = classify_canonical_role(&skel.bones.get(hand)?.name)?.strip_prefix("Hand_")?;
+        let world = skel.compute_world_matrices(&skel.rest_pose());
+        let joint = |finger: &str, n: usize| bone_for_role(skel, &format!("{finger}{n}_{side}"));
+        let pos = |b: usize| world[b].w_axis.truncate();
+        let (index, pinky) = (pos(joint("Index", 1)?), pos(joint("Pinky", 1)?));
+        let reach = (index + pinky) * 0.5 - pos(hand);
+        let fingers = reach.try_normalize()?;
+        let thumb_side = (index - pinky).reject_from_normalized(fingers).try_normalize()?;
+        let palm = if side == "R" { thumb_side.cross(fingers) } else { fingers.cross(thumb_side) };
+        let mut out = Vec::new();
+        let mut bend = |bone: Option<usize>, axis: Vec3, degrees: f32| {
+            let Some(b) = bone else { return };
+            let parent = skel.bones[b].parent.map_or(Quat::IDENTITY, |p| mat4_rot_quat(world[p]));
+            let turn = Quat::from_axis_angle(axis, (degrees * amount).to_radians());
+            out.push((b, (parent.inverse() * turn * parent * skel.bones[b].rest_local.rotation).normalize()));
+        };
+        for finger in ["Index", "Middle", "Ring", "Pinky"] {
+            for (n, degrees) in [(1, 65.0), (2, 80.0), (3, 45.0)] {
+                bend(joint(finger, n), fingers.cross(palm), degrees);
+            }
+        }
+        // The thumb comes round the front of the handle, over the index finger.
+        if let (Some(base), Some(next)) = (joint("Thumb", 1), joint("Thumb", 2)) {
+            let over = index + palm * 0.5 * reach.length() - pos(base);
+            if let Some(axis) = (pos(next) - pos(base)).cross(over).try_normalize() {
+                for (n, degrees) in [(1, 20.0), (2, 30.0), (3, 35.0)] {
+                    bend(joint("Thumb", n), axis, degrees);
+                }
+            }
+        }
+        Some(out)
+    };
+    read().unwrap_or_default()
+}
+
 /// Finds `(hand_r, hand_l)` in `skeleton` using canonical role classification with name fallback.
 pub fn find_hand_pair(skeleton: &Skeleton) -> Option<(usize, usize)> {
     let mut hand_r: Option<usize> = None;
@@ -1257,8 +1470,8 @@ fn find_foot_bones(skeleton: &Skeleton) -> Vec<usize> {
     feet
 }
 
-/// Detects foot-plant intervals where a foot bone stays near `floor_y` within `height_threshold`
-/// and moves slower than `speed_threshold` for at least `min_duration`.
+/// Detects foot-plant intervals where a foot bone stays within `height_threshold` of the height it
+/// has when standing on `floor_y` (the joint is the ankle, not the sole) and moves slower than `speed_threshold` for at least `min_duration`.
 pub fn detect_foot_plants(
     skeleton: &Skeleton,
     stack: &LayerStack,
@@ -1295,13 +1508,15 @@ pub fn detect_foot_plants(
         }
     }
 
-    let max_y = cfg.floor_y + cfg.height_threshold.max(0.0);
+    let rest_y: Vec<f32> = skeleton.compute_world_matrices(&skeleton.rest_pose()).iter().map(|m| m.w_axis.y).collect();
+    let lowest = rest_y.iter().copied().fold(f32::INFINITY, f32::min);
     let max_speed = cfg.speed_threshold.max(0.0);
     let min_dur = cfg.min_duration.max(0.0);
     let mut detected = Vec::new();
 
     for (fi, &bone_idx) in feet.iter().enumerate() {
         let pts = &foot_positions[fi];
+        let max_y = cfg.floor_y + (rest_y[bone_idx] - lowest) + cfg.height_threshold.max(0.0);
         let mut planted_flags = vec![false; sample_count];
 
         for i in 0..sample_count {
@@ -1728,7 +1943,7 @@ mod tests {
     }
 
     #[test]
-    fn retarget_tpose_to_apose_preserves_rest_and_transfers_world_delta() {
+    fn retarget_tpose_to_apose_matches_arm_directions_and_transfers_world_delta() {
         let src = make_tpose_mixamo_skeleton();
         let dst = make_apose_ue_skeleton();
 
@@ -1754,19 +1969,19 @@ mod tests {
         let cfg = RetargetConfig::default();
         let retargeted = retarget_clip(&src, &clip, &dst, &mapping, &cfg);
 
-        // At t = 0, target must stay in its own A-pose rest orientation
+        // At t = 0 the source stands in its T-pose, so the target's arms must point the same way.
         let pose0 = sample_pose(&dst, &retargeted, 0.0);
-        assert!(
-            pose0[2]
-                .rotation
-                .dot(dst.bones[2].rest_local.rotation)
-                .abs()
-                > 0.9999
-        );
+        let arm = |skel: &Skeleton, pose: &[Transform], a: usize, b: usize| {
+            let w = skel.compute_world_matrices(pose);
+            (w[b].w_axis - w[a].w_axis).truncate().normalize()
+        };
+        let src_dir = arm(&src, &src.rest_pose(), 2, 3);
+        assert!(arm(&dst, &dst.rest_pose(), 2, 3).dot(src_dir) < 0.95, "the rests must differ");
+        assert!(arm(&dst, &pose0, 2, 3).dot(src_dir) > 0.9999);
 
-        // At t = 1, target left arm world rotation equals delta_x * dst_rest_world_rot
+        // At t = 1, target left arm world rotation equals delta_x * aligned dst_rest_world_rot
         let pose1 = sample_pose(&dst, &retargeted, 1.0);
-        let dst_rest_w = dst.compute_world_matrices(&dst.rest_pose());
+        let dst_rest_w = dst.compute_world_matrices(&pose0);
         let dst_pose1_w = dst.compute_world_matrices(&pose1);
         let expected_w_rot = (delta_x * mat4_rot_quat(dst_rest_w[2])).normalize();
         let actual_w_rot = mat4_rot_quat(dst_pose1_w[2]);
@@ -1779,6 +1994,111 @@ mod tests {
         assert!((pose1[0].translation.y - (1.2 + 0.6)).abs() < 1e-3);
         // Non-root bone length preserved
         assert!((pose1[3].translation - dst.bones[3].rest_local.translation).length() < 1e-5);
+    }
+
+    #[test]
+    fn a_sword_has_an_edge_and_sits_across_the_fist() {
+        let edge = |kind| blade_edge(&create_builtin_weapon_prop(kind, 0));
+        assert_eq!(edge(BuiltinPropKind::Sword), Some(Vec3::X));
+        assert_eq!(edge(BuiltinPropKind::GreatSword), Some(Vec3::X));
+        assert_eq!(edge(BuiltinPropKind::Staff), None);
+
+        // Right hand palm down, fingers along -X (the arm hangs out to the side), thumb forward.
+        let mut skel = make_apose_ue_skeleton();
+        for (name, z) in [("index_01_r", 0.03), ("pinky_01_r", -0.03)] {
+            skel.bones.push(make_bone(name, Some(7), Transform::new(Vec3::new(-0.09, 0.0, z), Quat::IDENTITY, Vec3::ONE)));
+        }
+        let grip = fist_grip(&skel, 7, BuiltinPropKind::Sword).unwrap();
+        assert!((grip.rotation * Vec3::Y).distance(Vec3::Z) < 1e-4, "the blade leaves the fist on the thumb's side");
+        assert!((grip.rotation * Vec3::X).distance(Vec3::NEG_X) < 1e-4, "the edge points along the knuckles");
+        assert!(grip.translation.y < -0.01, "the handle lies on the palm's side: {}", grip.translation);
+        assert!(fist_grip(&skel, 4, BuiltinPropKind::Sword).is_none(), "a hand without fingers tells nothing");
+    }
+
+    /// The hands that hang at the hips in a T-pose rig's idle must hang at the same side of an
+    /// A-pose rig, not cross in front of the belly.
+    #[test]
+    fn retarget_keeps_hanging_hands_on_their_own_side() {
+        let src = make_tpose_mixamo_skeleton();
+        let dst = make_apose_ue_skeleton();
+        let mapping = auto_map_skeletons(&src, &dst);
+        let mut clip = Clip::new_empty("idle", 1.0, 30.0);
+        for (bone, sign) in [(2, -1.0_f32), (5, 1.0)] {
+            let mut tf = src.bones[bone].rest_local;
+            tf.rotation = Quat::from_rotation_z(sign * 80.0_f32.to_radians()) * tf.rotation;
+            clip.set_bone_key(bone, 0.0, tf, 1e-5);
+        }
+        let out = retarget_clip(&src, &clip, &dst, &mapping, &RetargetConfig::default());
+        let x = |skel: &Skeleton, pose: &[Transform], b: usize| skel.compute_world_matrices(pose)[b].w_axis.x;
+        let (sp, dp) = (sample_pose(&src, &clip, 0.0), sample_pose(&dst, &out, 0.0));
+        for (shoulder, hand) in [(2, 4), (5, 7)] {
+            let (s, d) = (x(&src, &sp, hand) - x(&src, &sp, shoulder), x(&dst, &dp, hand) - x(&dst, &dp, shoulder));
+            assert!(s.signum() == d.signum(), "hand {hand}: source {s}, target {d}");
+        }
+    }
+
+    /// A source that stands on high heels must not leave a flat-footed character on tiptoe.
+    #[test]
+    fn retarget_puts_a_heeled_source_down_flat_when_asked() {
+        let rig = |names: [&str; 4]| Skeleton {
+            bones: vec![
+                make_bone(names[0], None, Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE)),
+                make_bone(names[1], Some(0), Transform::IDENTITY),
+                make_bone(names[2], Some(1), Transform::new(Vec3::new(0.0, -0.9, 0.0), Quat::IDENTITY, Vec3::ONE)),
+                make_bone(names[3], Some(2), Transform::new(Vec3::new(0.0, -0.07, 0.14), Quat::IDENTITY, Vec3::ONE)),
+            ],
+        };
+        let src = rig(["mixamorig:Hips", "mixamorig:LeftUpLeg", "mixamorig:LeftFoot", "mixamorig:LeftToeBase"]);
+        let dst = rig(["pelvis", "thigh_l", "foot_l", "ball_l"]);
+        let mapping = auto_map_skeletons(&src, &dst);
+        assert_eq!(mapping.len(), 4);
+        // The heel comes up 25 degrees and the hips rise so that the ball stays where it was.
+        let mut clip = Clip::new_empty("idle", 1.0, 30.0);
+        let up = Quat::from_rotation_x(25.0_f32.to_radians());
+        let ball = Vec3::new(0.0, -0.07, 0.14);
+        clip.set_bone_key(2, 0.0, Transform::new(Vec3::new(0.0, -0.9, 0.0), up, Vec3::ONE), 1e-6);
+        clip.set_bone_key(0, 0.0, Transform::new(Vec3::new(0.0, 1.0 + (ball - up * ball).y, 0.0), Quat::IDENTITY, Vec3::ONE), 1e-6);
+        assert!((standing_heel_lift(&src, &clip) - 25.0).abs() < 0.1, "{}", standing_heel_lift(&src, &clip));
+
+        let heights = |flat_feet: bool| {
+            let out = retarget_clip(&src, &clip, &dst, &mapping, &RetargetConfig { flat_feet, ..Default::default() });
+            let w = dst.compute_world_matrices(&sample_pose(&dst, &out, 0.0));
+            (w[2].w_axis.y, w[3].w_axis.y)
+        };
+        let (ankle, toe) = heights(false);
+        assert!(ankle > 0.14 && (toe - 0.03).abs() < 1e-3, "as the source stands: {ankle} {toe}");
+        let (ankle, toe) = heights(true);
+        assert!((ankle - 0.1).abs() < 1e-3 && (toe - 0.03).abs() < 1e-3, "flat: {ankle} {toe}");
+    }
+
+    #[test]
+    fn fingers_curl_to_the_palm_side() {
+        // Right hand palm down, fingers along -X, thumb forward.
+        let mut skel = make_apose_ue_skeleton();
+        let mut last = Vec::new();
+        for (finger, z) in [("index", 0.03), ("pinky", -0.03)] {
+            let mut parent = 7;
+            for (n, x) in [(1, -0.09), (2, -0.04), (3, -0.03)] {
+                skel.bones.push(make_bone(&format!("{finger}_0{n}_r"), Some(parent), Transform::new(Vec3::new(x, 0.0, if n == 1 { z } else { 0.0 }), Quat::IDENTITY, Vec3::ONE)));
+                parent = skel.bones.len() - 1;
+            }
+            last.push(parent);
+        }
+        let mut pose = skel.rest_pose();
+        let flat = skel.compute_world_matrices(&pose);
+        let curl = finger_curl(&skel, 7, 1.0);
+        assert_eq!(curl.len(), 6);
+        for (b, r) in curl {
+            pose[b].rotation = r;
+        }
+        let fist = skel.compute_world_matrices(&pose);
+        for tip in last {
+            // In the hand's own frame, whose -Y is the palm.
+            let at = |w: &[Mat4]| w[7].inverse().transform_point3(w[tip].w_axis.truncate());
+            let (a, b) = (at(&flat), at(&fist));
+            assert!(a.y.abs() < 1e-4 && b.y < -0.04, "{} must go to the palm's side: {a} -> {b}", skel.bones[tip].name);
+        }
+        assert!(finger_curl(&skel, 4, 1.0).is_empty(), "a hand without fingers has none to close");
     }
 
     #[test]

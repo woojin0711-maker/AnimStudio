@@ -91,7 +91,19 @@ pub fn export_fbx(
     let tmp_glb = std::env::temp_dir().join(format!("animstudio_fbx_bridge_{id}.glb"));
     let tmp_tex_dir = std::env::temp_dir().join(format!("animstudio_fbx_tex_{id}"));
     std::fs::create_dir_all(&tmp_tex_dir)?;
-    export_glb(&tmp_glb, model, stacks)?;
+    let wrappers = match preset {
+        FbxPreset::Unreal => unreal_wrapper_bones(model, stacks),
+        FbxPreset::Unity => Vec::new(),
+    };
+    // The wrapper bones are deleted below. A curve left on one no longer resolves, and Blender's FBX
+    // exporter then skips that whole action without a word as soon as the file has two or more.
+    let mut bridged = stacks.to_vec();
+    for st in &mut bridged {
+        for clip in std::iter::once(&mut st.base).chain(st.layers.iter_mut().map(|l| &mut l.clip)) {
+            clip.tracks.retain(|t| !wrappers.contains(&t.bone_index));
+        }
+    }
+    export_glb(&tmp_glb, model, &bridged)?;
     // Unreal only converts a file's units when an import option is on, so a file in metres can come
     // in 100 times too small. Blender's glTF importer scales to this unit; no data is touched here.
     let unit_metres = match preset {
@@ -107,10 +119,6 @@ pub fn export_fbx(
     // Blender samples on its scene rate (24 by default), which would thin out a 30 or 60 fps clip.
     let fps = stacks.iter().map(|s| s.fps()).fold(0.0_f32, f32::max);
     let fps = if fps >= 1.0 { fps.round() as u32 } else { 30 };
-    let wrappers = match preset {
-        FbxPreset::Unreal => unreal_wrapper_bones(model, stacks),
-        FbxPreset::Unity => Vec::new(),
-    };
     let wrapper_names = wrappers
         .iter()
         .map(|&i| serde_json::to_string(&model.skeleton.bones[i].name).unwrap_or_default())
@@ -136,6 +144,13 @@ for obj in bpy.data.objects:
     if obj.type == 'ARMATURE' and obj.pose:
         for pb in obj.pose.bones:
             pb.custom_shape = None
+        # The exporter writes the pose it finds as the file's default pose, which would be the first
+        # frame of a clip. Every clip is still baked from its own action.
+        if obj.animation_data:
+            obj.animation_data.action = None
+        for pb in obj.pose.bones:
+            pb.matrix_basis.identity()
+bpy.context.view_layer.update()
 wrappers = [{wrapper_names}]
 if wrappers:
     arm = next(o for o in bpy.data.objects if o.type == 'ARMATURE')
@@ -205,6 +220,17 @@ bpy.ops.export_scene.fbx(
             "Blender 실행 후 출력 FBX 파일이 생성되지 않았습니다.".to_string(),
         ));
     }
+    // Blender reports success even when it left a clip out, so count what is really in the file.
+    let written = ufbx::load_file(&path.to_string_lossy(), ufbx::LoadOpts::default())
+        .map_err(|e| LoadError::Fbx(format!("내보낸 FBX를 다시 읽지 못했습니다: {}", e.description)))?
+        .anim_stacks
+        .len();
+    if written < stacks.len() {
+        return Err(LoadError::Fbx(format!(
+            "FBX에 클립 {}개 중 {written}개만 들어갔습니다. 클립을 하나씩 내보내거나 GLB로 내보내세요.",
+            stacks.len()
+        )));
+    }
     Ok(())
 }
 
@@ -228,6 +254,14 @@ mod tests {
         let reloaded = load_model(&out_fbx).expect("reload exported fbx");
         let _ = std::fs::remove_file(&out_fbx);
 
+        // The file opens in the character's own rest pose, not in the clip's first frame.
+        let rest = |m: &Model| m.skeleton.compute_world_matrices(&m.skeleton.rest_pose());
+        let (before, after) = (rest(&model), rest(&reloaded));
+        for (i, b) in model.skeleton.bones.iter().enumerate() {
+            let Some(j) = reloaded.skeleton.bones.iter().position(|r| r.name == b.name) else { continue };
+            let off = before[i].w_axis.truncate().distance(after[j].w_axis.truncate());
+            assert!(off < 2e-3, "{} rests {off} m away", b.name);
+        }
         assert!(!reloaded.skeleton.bones.is_empty());
         assert!(!reloaded.clips.is_empty());
         assert_eq!(reloaded.total_triangles(), model.total_triangles());
@@ -270,7 +304,11 @@ mod tests {
         // A key that just holds the wrapper at rest must not keep it in the file.
         clip.set_bone_key(0, 0.0, model.skeleton.bones[0].rest_local, 1e-4);
         let out = std::env::temp_dir().join("animstudio_unreal_layout.fbx");
-        export_fbx(&out, &model, &[LayerStack::from_base(clip)], FbxPreset::Unreal).expect("export");
+        // Two clips, because the exporter only drops actions once there is more than one.
+        let mut still = Clip::new_empty("still", 1.0, 30.0);
+        still.set_bone_key(pelvis, 0.0, model.skeleton.bones[pelvis].rest_local, 1e-4);
+        let stacks = [LayerStack::from_base(clip), LayerStack::from_base(still)];
+        export_fbx(&out, &model, &stacks, FbxPreset::Unreal).expect("export");
         let scene = ufbx::load_file(out.to_str().unwrap(), ufbx::LoadOpts::default()).expect("read back");
         let _ = std::fs::remove_file(&out);
 
@@ -279,7 +317,9 @@ mod tests {
         let root = scene.nodes.iter().find(|n| n.element.name.as_ref() == "root").unwrap();
         assert!(root.parent.as_ref().unwrap().bone.is_none(), "root must be the top bone");
         let p = scene.nodes.iter().find(|n| n.element.name.as_ref() == "pelvis").unwrap();
-        let z = |t: f64| p.evaluate_transform(&scene.anim_stacks[0].anim, t).translation.z;
+        assert_eq!(scene.anim_stacks.len(), 2);
+        let moved = scene.anim_stacks.iter().find(|a| !a.element.name.contains("still")).unwrap();
+        let z = |t: f64| p.evaluate_transform(&moved.anim, t).translation.z;
         assert!((z(0.0) - z(1.0) - 20.0).abs() < 0.01, "{} {}", z(0.0), z(1.0));
     }
 }

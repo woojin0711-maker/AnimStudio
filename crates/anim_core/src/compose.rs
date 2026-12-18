@@ -27,6 +27,22 @@ pub struct Weapon {
     pub bone: usize,
     pub tip: Vec3,
     pub butt: Vec3,
+    /// The way a blade's edge faces; `None` for a weapon that is round or only pointed.
+    pub edge: Option<Vec3>,
+}
+
+impl Weapon {
+    /// Degrees between the blade's edge and the way its tip travels: 0 cuts, 90 slaps with the flat.
+    /// `None` without a blade, and when the tip runs along the shaft as in a thrust.
+    pub fn edge_off(&self, bone_rotation: Quat, tip_velocity: Vec3) -> Option<f32> {
+        let shaft = bone_rotation * (self.tip - self.butt).normalize_or(Vec3::Y);
+        let across = tip_velocity.reject_from_normalized(shaft);
+        if across.length() < 0.5 * tip_velocity.length() {
+            return None;
+        }
+        let off = (bone_rotation * self.edge?).angle_between(across.try_normalize()?).to_degrees();
+        Some(off.min(180.0 - off))
+    }
 }
 
 /// A box fixed to a bone: a shield, or the armour around a limb.
@@ -117,6 +133,9 @@ pub struct ComposeReport {
     /// Largest angle between hand and forearm, compared with the start pose.
     pub wrist_bend_deg: f32,
     pub lowest_weapon_point: f32,
+    /// With a blade: how far its edge is off the way it travels while it is fast. 0 cuts, 90 slaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_off_deg: Option<f32>,
     /// The same problems as one number, for an automatic search. 0 is clean.
     #[serde(skip)]
     pub penalty: f32,
@@ -1216,7 +1235,15 @@ pub fn compose(
             .collect();
         if let (Some(_), Some(b)) = (weapon.filter(|w| w.bone == a.hand), blade) {
             let held: Vec<Quat> = poses.iter().zip(&fore).map(|(p, f)| f.0 * p[a.hand].rotation).collect();
-            let rolled = roll_grip(&held, b, fingers, &fore, &skel.bones[a.hand].rest_local);
+            // Per frame: the way the edge has to face to cut, and how much that matters (its speed).
+            let cut: Option<(Vec3, Vec<Vec3>)> = weapon.filter(|_| !use_butt).and_then(|w| Some((w.edge?, w.tip))).map(|(edge, tip)| {
+                let tips: Vec<Vec3> = poses.iter().map(|p| skel.compute_world_matrices(p)[a.hand].transform_point3(tip)).collect();
+                let moved: Vec<Vec3> = (0..frames).map(|i| tips[(i + 1).min(frames - 1)] - tips[i.saturating_sub(1)]).collect();
+                let most = moved.iter().map(|v| v.length()).fold(1e-6, f32::max);
+                let across = moved.iter().zip(&held).map(|(v, q)| v.reject_from_normalized((*q * b).normalize()));
+                (edge, across.map(|v| v.normalize_or_zero() * smoothstep((v.length() / most - 0.3) / 0.3)).collect())
+            });
+            let rolled = roll_grip(&held, b, fingers, &fore, &skel.bones[a.hand].rest_local, cut.as_ref().map(|(e, c)| (*e, &c[..])));
             for ((p, r), f) in poses.iter_mut().zip(rolled).zip(&fore) {
                 p[a.hand].rotation = (f.0.inverse() * r).normalize();
             }
@@ -1231,6 +1258,22 @@ pub fn compose(
         }
         for p in &mut poses {
             spread_roll(a, p, start);
+        }
+    }
+    if let Some(w) = weapon.filter(|w| w.edge.is_some() && !use_butt) {
+        let hands: Vec<Mat4> = poses.iter().map(|p| skel.compute_world_matrices(p)[w.bone]).collect();
+        let moved = |i: usize| hands[(i + 1).min(frames - 1)].transform_point3(w.tip) - hands[i.saturating_sub(1)].transform_point3(w.tip);
+        let most = (0..frames).map(|i| moved(i).length()).fold(0.0, f32::max);
+        let fast: Vec<f32> = (0..frames).filter(|&i| moved(i).length() >= 0.6 * most).filter_map(|i| w.edge_off(rotation(&hands[i]), moved(i))).collect();
+        if !fast.is_empty() {
+            let off = fast.iter().sum::<f32>() / fast.len() as f32;
+            report.edge_off_deg = Some(off.round());
+            report.penalty += (off - 25.0).max(0.0) * 0.5;
+            if off > 35.0 {
+                report.warnings.push(format!(
+                    "칼날이 아니라 옆면으로 칩니다(휘두르는 동안 날이 지나가는 방향에서 평균 {off:.0}도 돌아가 있음). hand가 지나는 길을 날이 향한 쪽으로 바꾸거나, attach_prop의 offset_rotation_deg로 칼을 자루 축으로 돌려 쥐게 하세요."
+                ));
+            }
         }
     }
     // A joint that jumps between frames reads as a glitch even when every single pose looks right.
@@ -1291,12 +1334,12 @@ pub fn compose(
         // How near the striking end came to the enemy, so the plan need not be measured by hand.
         let foot = t.foot(skel, p0(pelvis));
         let (end, other) = if use_butt { (w.butt, w.tip) } else { (w.tip, w.butt) };
-        let reach: Vec<(Vec3, f32)> = poses
+        let reach: Vec<(Vec3, f32, &str)> = poses
             .iter()
             .map(|p| {
-                let m = skel.compute_world_matrices(p)[w.bone];
-                let (e, o) = (m.transform_point3(end), m.transform_point3(other));
-                (e, t.gap(foot, e, o, 0.35))
+                let m = skel.compute_world_matrices(p);
+                let (e, o) = (m[w.bone].transform_point3(end), m[w.bone].transform_point3(other));
+                (e, t.gap(foot, e, o, 0.35), t.miss_advice(foot, m[pelvis].w_axis.truncate(), e, o, 0.35))
             })
             .collect();
         let pace = |i: usize| reach[(i + 1).min(frames - 1)].0.distance(reach[i.saturating_sub(1)].0) * fps / ((i + 1).min(frames - 1) - i.saturating_sub(1)).max(1) as f32;
@@ -1322,16 +1365,18 @@ pub fn compose(
                     said["gap_when_planned"] = if hit.is_some() { serde_json::json!(round2(short)) } else { Value::Null };
                     if short > 0.02 {
                         report.warnings.push(format!(
-                            "strike 시각({at:.2}초 ±{window:.2}) 안에 무기 {name}이 target에 닿지 않습니다. 빠르게 지나며 가장 가까운 때는 {:.2}초이고 그때 {:.0}cm 모자랍니다. 타격 키의 시각을 맞추거나, 그 시각의 hand를 적 쪽으로 더 내밀거나, steps·pelvis로 몸을 보내세요.",
+                            "strike 시각({at:.2}초 ±{window:.2}) 안에 무기 {name}이 target에 닿지 않습니다. 빠르게 지나며 가장 가까운 때는 {:.2}초이고 그때 {:.0}cm 빗나갑니다. 타격 키의 시각이 다르면 시각부터 맞추세요. {}",
                             time(i),
-                            100.0 * reach[i].1
+                            100.0 * reach[i].1,
+                            reach[i].2
                         ));
                     }
                 }
                 None if reach[i].1 > 0.02 => report.warnings.push(format!(
-                    "무기 {name}이 target에 닿지 않습니다. 가장 가까운 때({:.2}초)에 {:.0}cm 모자랍니다. 그 시각의 hand를 적 쪽으로 더 내밀거나, steps·pelvis로 몸을 그만큼 보내세요.",
+                    "무기 {name}이 target에 닿지 않습니다. 가장 가까운 때({:.2}초)에 {:.0}cm 빗나갑니다. {}",
                     time(i),
-                    100.0 * reach[i].1
+                    100.0 * reach[i].1,
+                    reach[i].2
                 )),
                 None => {}
             }
@@ -1455,9 +1500,9 @@ fn turn_about(q: Quat, axis: Vec3) -> f32 {
 
 /// A shaft may roll in the fist without changing where it points. Out of all rolls this picks the
 /// smooth run that keeps the wrist straight and the forearm within its natural twist; the first and
-/// last frames stay as they are.
-// shortcut: treats the weapon as round, so a sword's edge may turn; add an edge direction when a blade needs one.
-fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], rest: &Transform) -> Vec<Quat> {
+/// last frames stay as they are. `cut` is a blade's edge in the hand's space and, per frame, the way
+/// it travels, as long as that matters (0 to 1): the edge then leads the swing.
+fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], rest: &Transform, cut: Option<(Vec3, &[Vec3])>) -> Vec<Quat> {
     const N: usize = 36;
     let step = 360.0 / N as f32;
     let axis = rest.translation.normalize_or(Vec3::X);
@@ -1474,7 +1519,11 @@ fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], r
         let q = rolled(i, k as f32 * step);
         let bend = (q * fingers).angle_between(fore[i].1).to_degrees();
         let twist = turn_about(fore[i].0.inverse() * q * rest.rotation.inverse(), axis).abs();
-        (bend / 35.0).powi(2) + ((twist - 60.0).max(0.0) / 30.0).powi(2)
+        let slap = cut.filter(|(_, way)| way[i] != Vec3::ZERO).map_or(0.0, |(edge, way)| {
+            let off = (q * edge).angle_between(way[i]).to_degrees();
+            (off.min(180.0 - off) / 20.0).powi(2) * way[i].length()
+        });
+        (bend / 35.0).powi(2) + ((twist - 60.0).max(0.0) / 30.0).powi(2) + slap
     };
     let apart = |a: usize, b: usize| {
         let d = (b + N - a) % N;

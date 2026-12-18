@@ -539,16 +539,31 @@ pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: 
     let mut found = format!("맞는 순간 팔이 {:.0}% 펴져 있고, 무기 끝은 높이 {end_height:.2}m를 {:.1}m/s로 지납니다.", 100.0 * stretch, v_end[hit]);
     let miss = gap(nearest);
     if target.is_some() {
-        found += &if miss <= 0.01 { " 적에게 닿습니다.".to_string() } else { format!(" 적까지 {:.0}cm 모자랍니다.", 100.0 * miss) };
+        found += &if miss <= 0.01 { " 적에게 닿습니다.".to_string() } else { format!(" 적에게서 {:.0}cm 빗나갑니다.", 100.0 * miss) };
     }
     if miss > 0.01 {
-        add("뻗기와 닿기", if miss > 0.3 { "없음" } else { "약함" }, found, "무기가 적에게 닿지 않습니다. 타격 시각의 hand를 적 쪽으로 더 내밀거나, steps·pelvis로 몸을 그만큼 보내세요. 높이가 틀리면 weapon의 올림각과 hand의 높이를 고치세요.");
+        let fix = target.zip(foot).map_or("", |(tg, f)| {
+            let (e, o) = ends(&worlds[nearest]);
+            tg.miss_advice(f, pelvis_p[nearest], e, o, 0.35)
+        });
+        add("뻗기와 닿기", if miss > 0.3 { "없음" } else { "약함" }, found, fix);
     } else if stretch < 0.8 {
         add("뻗기와 닿기", "약함", found, "맞는 순간 팔이 접혀 있어 힘이 없어 보입니다. 준비 때 접고, 맞는 순간 hand를 어깨에서 팔 길이만큼 내밀고, 지난 뒤 다시 접으세요.");
     } else if v_end[hit] < 0.6 * peak {
         add("뻗기와 닿기", "약함", found, "닿는 순간이 가장 빠른 순간이 아닙니다. 무기 끝이 가장 빠를 때 적을 지나도록 타격 키 시각이나 target을 맞추세요.");
     } else {
         add("뻗기와 닿기", "좋음", found, "");
+    }
+
+    // ---- edge: a blade cuts with its edge, not with its flat side
+    let edge_off = weapon.filter(|_| !use_butt).and_then(|w| w.edge_off(rot(&worlds[hit][w.bone]), end_p[(hit + 1).min(n - 1)] - end_p[hit.saturating_sub(1)]));
+    if let Some(off) = edge_off {
+        add(
+            "칼날",
+            if off <= 30.0 { "좋음" } else if off <= 50.0 { "약함" } else { "없음" },
+            format!("맞는 순간 칼날이 지나가는 방향에서 {off:.0}도 돌아가 있습니다(0도면 날로 베고 90도면 옆면으로 때림)."),
+            "날이 아니라 옆면으로 칩니다. compose_motion은 손목이 허락하는 만큼 날을 알아서 맞추니, 남은 차이는 hand가 지나는 길을 날이 향한 쪽으로 바꾸거나 attach_prop의 offset_rotation_deg로 칼을 자루 축으로 돌려 쥐어 줄이세요.",
+        );
     }
 
     // ---- after: the weapon carries through, the eyes stay, and the body ends somewhere meant
@@ -608,7 +623,7 @@ pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: 
             "weight_toward_target_m": r2(carried), "weight_on_near_foot": r2(on_near), "pelvis_drop_m": r2(drop),
             "arm_stretch_at_hit": r2(stretch), "gap_to_target_m": r2(miss), "moving_together": r2(together),
             "head_alone_seconds": r2(alone.1 as f32 * dt),
-            "body_speed_at_hit": r2(v_com[hit]),
+            "body_speed_at_hit": r2(v_com[hit]), "edge_off_deg": edge_off.map(r2),
         },
     }))
 }

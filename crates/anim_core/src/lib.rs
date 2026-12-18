@@ -28,7 +28,7 @@ pub use anatomy::{bake_body_limits_to_layer, check_body, sample_stack, BodyLimit
 pub use overlay::{capture_overlay, CaptureOverlay, Target};
 pub use bone_edit::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
 pub use camera::{
-    pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, view_yaw, CameraNavMode, OrbitCamera,
+    pick_bone_2d, pick_bones_in_rect_2d, project_point, screen_ray, view_yaw, CameraNavMode, OrbitCamera, TOP_PITCH,
 };
 pub use cleanup::{
     check_loop_continuity, extract_root_motion, fix_rotation_flips, insert_clip_range, make_in_place,

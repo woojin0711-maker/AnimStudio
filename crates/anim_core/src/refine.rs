@@ -106,7 +106,8 @@ fn jitter(plan: &Value, rng: &mut Rng, rate: f64, size: f64) -> Value {
     let mut p = plan.clone();
     let duration = plan["duration"].as_f64().unwrap_or(1.0);
     for (field, spread) in SPREAD {
-        let Some(keys) = p[*field].as_array_mut() else { continue };
+        // Indexing would write a null into a plan that does not have the field.
+        let Some(keys) = p.get_mut(*field).and_then(Value::as_array_mut) else { continue };
         let n = keys.len();
         // The first and last keys tie the clip to its start pose.
         for i in 1..n.saturating_sub(1) {
@@ -129,7 +130,7 @@ fn jitter(plan: &Value, rng: &mut Rng, rate: f64, size: f64) -> Value {
             }
         }
     }
-    if let Some(steps) = p["steps"].as_array_mut() {
+    if let Some(steps) = p.get_mut("steps").and_then(Value::as_array_mut) {
         let last = |foot: &str, steps: &[Value]| steps.iter().rposition(|s| s["foot"].as_str().is_some_and(|f| f.starts_with(foot)));
         let ends = [last("l", steps), last("r", steps)];
         for (i, s) in steps.iter_mut().enumerate() {
@@ -189,6 +190,16 @@ struct Judge<'a> {
 }
 
 impl Judge<'_> {
+    /// How much of the attack's intent no longer reads: 1 for each check that is weak, 2 for each
+    /// that is missing. The score knows nothing of it, so a search could trade it away for points.
+    fn unread(&self, clip: &Clip) -> Option<u32> {
+        let target = crate::overlay::Target::read(&self.original["target"]).ok().flatten()?;
+        let (times, poses) = crate::anatomy::sample_stack(self.skel, &LayerStack::from_base(clip.clone()), None);
+        let butt = self.original["weapon_end"] == "butt";
+        let said = crate::intent::review(self.skel, &times, &poses, self.weapon, butt, Some(target)).ok()?;
+        Some(said["checks"].as_array()?.iter().map(|c| if c["verdict"] == "없음" { 2 } else { u32::from(c["verdict"] == "약함") }).sum())
+    }
+
     fn judge(&self, plan: &Value) -> Result<Judged, String> {
         let (clip, report) = compose(self.skel, self.start, self.weapon, self.solids, plan)?;
         let stack = LayerStack::from_base(clip);
@@ -332,6 +343,7 @@ pub fn refine(
     let mut best = judge.judge(plan)?;
     let mut best_plan = plan.clone();
     let cost_before = best.cost;
+    let mut unread = judge.unread(&best.clip);
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let clock = Instant::now();
     let mut tries = 0;
@@ -342,6 +354,11 @@ pub fn refine(
         tries += 1;
         if let Ok(j) = judge.judge(&next) {
             if j.cost < best.cost {
+                let now = judge.unread(&j.clip);
+                if now.unwrap_or(u32::MAX) > unread.unwrap_or(u32::MAX) {
+                    continue;
+                }
+                unread = now;
                 best = j;
                 best_plan = next;
             }

@@ -2863,7 +2863,7 @@ impl AnimApp {
                     .pick_file()
                 {
                     match load_and_retarget_clips(&path, &skel, &self.production_ui.retarget_cfg) {
-                        Ok((clips, mapping)) => {
+                        Ok((clips, mapping, _)) => {
                             self.abandon_clip_edits(self.active_stack);
                             let first_new = self.stacks.len();
                             let count = clips.len();
@@ -2896,7 +2896,11 @@ impl AnimApp {
                 let Some(rs) = render_state else {
                     return;
                 };
-                self.add_prop(create_builtin_weapon_prop(kind, self.new_prop_socket()), rs);
+                let mut prop = create_builtin_weapon_prop(kind, self.new_prop_socket());
+                if let Some(grip) = self.model.as_ref().and_then(|m| anim_core::motion_ops::fist_grip(&m.skeleton, prop.socket_bone, kind)) {
+                    prop.local_offset = grip;
+                }
+                self.add_prop(prop, rs);
             }
             ProductionUiAction::LoadExternalProp => {
                 let Some(rs) = render_state else {
@@ -4464,7 +4468,13 @@ impl AnimApp {
                     bone_edits: std::mem::take(&mut self.bone_edits),
                 };
 
+                let doomed = req.params["index"].as_u64().filter(|_| req.method == "delete_clip").map(|i| i as usize);
+                let doomed = doomed.and_then(|i| Some((i, sess.stacks.get(i)?.clone())));
                 let rpc_res = sess.execute_rpc(&req.method, &req.params);
+                if rpc_res.is_ok() {
+                    // Undo in the app brings it back, as after deleting it there.
+                    self.deleted_clips.extend(doomed);
+                }
                 let new_props = sess.props.clone();
                 let reload_gpu = rpc_res.is_ok()
                     && matches!(req.method.as_str(), "load_model" | "open_project");
@@ -4617,6 +4627,15 @@ impl AnimApp {
             }
         }
         let aspect = (w as f32) / (h as f32).max(1.0);
+        let wanted = &params["focus"];
+        let focus = self.model.as_ref().and_then(|m| match wanted.as_str() {
+            Some(name) => m.skeleton.find_bone_by_name(name),
+            None => wanted.as_u64().map(|i| i as usize).filter(|&i| i < m.skeleton.bones.len()),
+        });
+        if focus.is_none() && !wanted.is_null() {
+            return RpcResponse { id, ok: false, result: serde_json::Value::Null, error: Some(format!("본을 찾을 수 없습니다: {wanted}")) };
+        }
+        let focus_radius = params["focus_radius"].as_f64().unwrap_or(0.3) as f32;
         let mut frames = Vec::with_capacity(times.len());
         for &t in &times {
             // Only a sheet re-poses; a single shot keeps exactly what the viewport shows.
@@ -4637,15 +4656,21 @@ impl AnimApp {
             let mut cam = self.camera.clone();
             let view_y = params["view"].as_str().and_then(|v| {
                 let m = self.model.as_ref()?;
+                let first = self.current_stack().filter(|_| params["fixed_view"] == true).map(|st| st.evaluate(&m.skeleton, 0.0));
+                let pose = first.as_ref().unwrap_or(&pose);
                 (pose.len() == m.skeleton.bones.len())
-                    .then(|| view_yaw(v, character_forward(&m.skeleton, &pose)))
+                    .then(|| view_yaw(v, character_forward(&m.skeleton, pose)))
                     .flatten()
             });
             if let Some(y) = view_y.or(params["yaw"].as_f64().map(|y| y as f32)) {
                 cam.yaw = y;
             }
-            if let Some(p) = params["pitch"].as_f64() {
-                cam.pitch = p as f32;
+            let top = (params["view"] == "top").then_some(anim_core::TOP_PITCH);
+            if let Some(p) = params["pitch"].as_f64().map(|p| p as f32).or(top) {
+                cam.pitch = p;
+            }
+            if let Some(m) = focus.and_then(|b| world_mats.get(b)) {
+                cam.look_closely(m.w_axis.truncate(), focus_radius);
             }
             opts.prop_world_matrices = compute_prop_world_matrices(&world_mats, &self.attached_props);
             temp_renderer.render(
@@ -4705,8 +4730,12 @@ impl eframe::App for AnimApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    /// Also runs while the window is minimized, when `ui` does not: an agent's call must not wait.
+    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_rpc_requests(frame.wgpu_render_state());
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.tick_autosave(&ctx);
         self.poll_updater(&ctx);
@@ -6673,7 +6702,7 @@ impl AnimApp {
                         let lock_y = self.in_place_lock_y;
                         let locked = self
                             .current_stack_mut()
-                            .and_then(|st| make_in_place(&skel, st.active_clip_mut(), lock_y));
+                            .and_then(|st| make_in_place(&skel, st.active_clip_mut(), lock_y, false));
                         self.sync_working_pose();
                         self.status_msg = match locked {
                             Some(bi) => format!("제자리 고정 완료: {}", skel.bones[bi].name),

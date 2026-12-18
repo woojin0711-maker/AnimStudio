@@ -34,14 +34,18 @@ impl Default for OrbitCamera {
     }
 }
 
+/// Pitch of the `top` view: just short of straight down, where the camera would lose its up side.
+pub const TOP_PITCH: f32 = 1.55;
+
 /// Orbit yaw that looks at a character facing `forward` from `view`
-/// (front, back, left, right, three_quarter). The character's right is `forward x up`.
+/// (front, back, left, right, three_quarter, top). The character's right is `forward x up`.
+/// `top` also needs [`TOP_PITCH`]; the character then faces the top of the picture.
 pub fn view_yaw(view: &str, forward: Vec3) -> Option<f32> {
     let f = Vec3::new(forward.x, 0.0, forward.z).normalize_or(Vec3::Z);
     let right = f.cross(Vec3::Y);
     let dir = match view {
         "front" => f,
-        "back" => -f,
+        "back" | "top" => -f,
         "right" => right,
         "left" => -right,
         "three_quarter" => (f + right).normalize(),
@@ -89,6 +93,13 @@ impl OrbitCamera {
         self.distance = (radius / half_fov.sin()) * 1.15;
         self.near = (self.distance * 0.005).clamp(0.005, 0.1);
         self.far = (self.distance * 50.0).max(100.0);
+    }
+
+    /// Keeps the direction and goes close enough to `at` to fill the picture with `radius` metres.
+    pub fn look_closely(&mut self, at: Vec3, radius: f32) {
+        self.target = at;
+        self.distance = radius.max(0.02) / (self.fov_y_rad * 0.5).max(0.1).sin();
+        self.update_clip_planes();
     }
 
     pub fn update_clip_planes(&mut self) {

@@ -441,7 +441,8 @@ pub fn make_seamless_loop(skeleton: &Skeleton, clip: &mut Clip, blend_time: f64)
 
 /// Locks horizontal world-space locomotion (X/Z, and optionally Y) of the hips/root bone to frame 0,
 /// preserving vertical bounce and working accurately regardless of FBX/glTF root axis rotation.
-pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool) -> Option<usize> {
+/// `keep_sway` takes away only the steady travel and leaves the hips moving side to side.
+pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool, keep_sway: bool) -> Option<usize> {
     if clip.duration <= 0.0 || skeleton.bones.is_empty() {
         return None;
     }
@@ -454,6 +455,14 @@ pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool) -> Opti
     let p0 = sample_pose(skeleton, clip, 0.0);
     let w0 = skeleton.compute_world_matrices(&p0);
     let anchor_w = w0.get(hip_idx)?.transform_point3(Vec3::ZERO);
+    // Read before anything is locked: where the hips were on the way, less the steady travel.
+    let hip_at = |t: f64| skeleton.compute_world_matrices(&sample_pose(skeleton, clip, t))[hip_idx].w_axis.truncate();
+    let travel = hip_at(dur) - anchor_w;
+    let swayed: Vec<Vec3> = if keep_sway {
+        (0..=steps).map(|i| (i as f64 / fps).min(dur)).map(|t| hip_at(t) - travel * (t / dur) as f32).collect()
+    } else {
+        Vec::new()
+    };
 
     // Collect ancestors of hip_idx that have translation animation
     let mut ancestors = Vec::new();
@@ -494,10 +503,11 @@ pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool) -> Opti
         let pt = sample_pose(skeleton, clip, t);
         let wt = skeleton.compute_world_matrices(&pt);
         let cur_w = wt[hip_idx].transform_point3(Vec3::ZERO);
+        let on_the_spot = swayed.get(i).copied().unwrap_or(anchor_w);
         let desired_w = Vec3::new(
-            anchor_w.x,
+            on_the_spot.x,
             if lock_y { anchor_w.y } else { cur_w.y },
-            anchor_w.z,
+            on_the_spot.z,
         );
         let parent_w = skeleton.bones[hip_idx]
             .parent
@@ -690,6 +700,10 @@ pub fn extract_root_motion(skeleton: &Skeleton, clip: &mut Clip) -> Result<(usiz
     let mut root = hip;
     while let Some(p) = skeleton.bones[root].parent {
         root = p;
+        // Anything above a bone named `root` only wraps the file's skeleton; the engine starts at `root`.
+        if skeleton.bones[root].name.eq_ignore_ascii_case("root") {
+            break;
+        }
     }
     if root == hip {
         return Err(format!(
@@ -712,14 +726,15 @@ pub fn extract_root_motion(skeleton: &Skeleton, clip: &mut Clip) -> Result<(usiz
         .collect();
     let hip0 = orig_world[0][hip].transform_point3(Vec3::ZERO);
 
-    // Pass 1: the root (no parent, so local == world translation) takes the hips' travel since frame 0.
+    // Pass 1: the root takes the hips' travel since frame 0.
     let root_keys: Vec<(f64, Vec3)> = times
         .iter()
         .enumerate()
         .map(|(i, &t)| {
             let hip_w = orig_world[i][hip].transform_point3(Vec3::ZERO);
             let delta = Vec3::new(hip_w.x - hip0.x, 0.0, hip_w.z - hip0.z);
-            (t, orig_world[i][root].transform_point3(Vec3::ZERO) + delta)
+            let world = orig_world[i][root].transform_point3(Vec3::ZERO) + delta;
+            (t, skeleton.bones[root].parent.map_or(world, |p| orig_world[i][p].inverse().transform_point3(world)))
         })
         .collect();
     set_translation_keys(clip, root, root_keys);
@@ -923,8 +938,16 @@ mod tests {
         clip.set_bone_key(1, 0.5, Transform::new(Vec3::new(0.2, -1.0, 1.05), Quat::IDENTITY, Vec3::ONE), 1e-4);
         clip.set_bone_key(1, 1.0, Transform::new(Vec3::new(0.4, -2.0, 0.9), Quat::IDENTITY, Vec3::ONE), 1e-4);
 
-        let locked = make_in_place(&skel, &mut clip, false);
+        let mut swaying = clip.clone();
+        let locked = make_in_place(&skel, &mut clip, false, false);
         assert_eq!(locked, Some(1));
+
+        // Half way it was 0.2 of 0.4 m along x and 1 of 2 m along z: all steady travel. Make it sway.
+        swaying.set_bone_key(1, 0.5, Transform::new(Vec3::new(0.25, -1.0, 1.05), Quat::IDENTITY, Vec3::ONE), 1e-4);
+        make_in_place(&skel, &mut swaying, false, true);
+        let at = |t: f64| skel.compute_world_matrices(&sample_pose(&skel, &swaying, t))[1].w_axis.truncate();
+        assert!((at(0.5).x - 0.05).abs() < 2e-3 && at(0.5).z.abs() < 2e-3, "sway lost: {}", at(0.5));
+        assert!(at(1.0).distance(at(0.0)) < 1e-3, "it must end where it began: {}", at(1.0));
 
         let mid = sample_pose(&skel, &clip, 0.5);
         let wm = skel.compute_world_matrices(&mid);
@@ -1082,6 +1105,19 @@ mod tests {
                 assert!(p0.distance(p1) < 1e-4, "bone {b} moved at t={t}: {p0} -> {p1}");
             }
         }
+
+        // A file's wrapper above `root` is left alone, whatever its own scale and place.
+        let mut wrapped = Skeleton {
+            bones: vec![bone("Armature", None, Vec3::X), bone("root", Some(0), Vec3::ZERO), bone("pelvis", Some(1), Vec3::Y)],
+        };
+        wrapped.bones[0].rest_local.scale = Vec3::splat(0.5);
+        let mut clip = Clip::new_empty("walk", 1.0, 30.0);
+        clip.set_bone_key_channels(2, 1.0, Some(Vec3::new(4.0, 1.0, 0.0)), None, None, 1e-5);
+        clip.set_bone_key_channels(2, 0.0, Some(Vec3::Y), None, None, 1e-5);
+        assert_eq!(extract_root_motion(&wrapped, &mut clip), Ok((1, 2)));
+        let end = wrapped.compute_world_matrices(&sample_pose(&wrapped, &clip, 1.0));
+        assert!(end[1].transform_point3(Vec3::ZERO).distance(Vec3::new(3.0, 0.0, 0.0)) < 1e-4, "{end:?}");
+        assert!(end[2].transform_point3(Vec3::ZERO).distance(Vec3::new(3.0, 0.5, 0.0)) < 1e-4, "{end:?}");
 
         let no_root = Skeleton {
             bones: vec![bone("Hips", None, Vec3::ZERO)],
