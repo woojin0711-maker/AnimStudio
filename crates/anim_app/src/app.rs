@@ -544,6 +544,7 @@ pub struct AnimApp {
     timeline_hovered: bool,
     timeline_scrubbing: bool,
     timeline_pan_accum_y: f32,
+    timeline_wheel_accum_y: f32,
     tl_vscroll_dragging: bool,
     tl_hscroll_dragging: bool,
     selected_keys: Vec<(usize, f64)>,
@@ -711,6 +712,7 @@ impl AnimApp {
             timeline_hovered: false,
             timeline_scrubbing: false,
             timeline_pan_accum_y: 0.0,
+            timeline_wheel_accum_y: 0.0,
             tl_vscroll_dragging: false,
             tl_hscroll_dragging: false,
             selected_keys: Vec::new(),
@@ -8214,10 +8216,11 @@ impl AnimApp {
                         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 7),
                     );
                 }
-                painter.text(
+                let name_col = egui::Rect::from_min_max(rect.min, egui::pos2(track_area_left - 2.0, rect.max.y));
+                painter.with_clip_rect(name_col.intersect(painter.clip_rect())).text(
                     egui::pos2(rect.min.x + if is_group { 4.0 } else { 14.0 }, cy),
                     egui::Align2::LEFT_CENTER,
-                    bname,
+                    crate::lang::name_tail(bname, 22),
                     egui::FontId::proportional(11.0),
                     if is_sel {
                         egui::Color32::from_rgb(255, 200, 95)
@@ -8537,8 +8540,10 @@ impl AnimApp {
 
         // 1. Mouse Wheel: Horizontal Time Zoom (over tracks) or Vertical Bone Scroll (over channel list or Shift+Wheel)
         if resp.hovered() {
-            let wheel_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if wheel_y.abs() > 0.5 {
+            // egui hands Shift+wheel over as sideways scrolling.
+            let wheel = ui.ctx().input(|i| i.smooth_scroll_delta);
+            let wheel_y = if shift_down { wheel.x + wheel.y } else { wheel.y };
+            if wheel_y != 0.0 {
                 let hover_x = ui
                     .ctx()
                     .input(|i| i.pointer.hover_pos())
@@ -8546,7 +8551,10 @@ impl AnimApp {
                     .unwrap_or(track_left);
                 if show_dopesheet && (hover_x < track_area_left || shift_down) {
                     if max_scroll > 0 {
-                        let step = if wheel_y > 0.0 { -2_isize } else { 2_isize };
+                        // One notch arrives spread over many frames, so count points, not frames.
+                        self.timeline_wheel_accum_y -= wheel_y;
+                        let step = (self.timeline_wheel_accum_y / row_h).trunc() as isize;
+                        self.timeline_wheel_accum_y -= step as f32 * row_h;
                         self.dopesheet_scroll_row =
                             (self.dopesheet_scroll_row as isize + step).clamp(0, max_scroll as isize) as usize;
                     }
