@@ -518,6 +518,8 @@ pub struct AnimApp {
     curve_channel: CurveChannel,
     curve_clamp_overshoot: bool,
     curve_drag_key: Option<usize>,
+    /// The value range shown, held still while a curve key is dragged.
+    curve_drag_range: Option<(f32, f32)>,
 
     cleanup_speed: f64,
     cleanup_smooth_radius: usize,
@@ -525,6 +527,8 @@ pub struct AnimApp {
     loop_blend_time: f64,
     in_place_lock_y: bool,
     loop_report_text: String,
+    /// The active clip and the clip count `loop_report_text` and the detected foot plants belong to.
+    measured_clip: (Option<usize>, usize),
 
     pose_library: PoseLibrary,
     pose_clipboard: Option<PoseClipboard>,
@@ -550,6 +554,7 @@ pub struct AnimApp {
     timeline_hovered: bool,
     timeline_scrubbing: bool,
     timeline_pan_accum_y: f32,
+    timeline_wheel_accum_y: f32,
     tl_vscroll_dragging: bool,
     tl_hscroll_dragging: bool,
     selected_keys: Vec<(usize, f64)>,
@@ -606,6 +611,9 @@ pub struct AnimApp {
     new_bone_name: String,
     /// Name of the bone waiting for a delete confirmation.
     bone_remove_confirm: Option<String>,
+    /// The question asked when closing over unsaved work is on screen.
+    close_prompt: bool,
+    close_confirmed: bool,
     rig_ui: RigUiState,
 
     update_check: Option<Receiver<Result<Option<updater::Release>, String>>>,
@@ -691,12 +699,14 @@ impl AnimApp {
             curve_channel: CurveChannel::Rz,
             curve_clamp_overshoot: true,
             curve_drag_key: None,
+            curve_drag_range: None,
             cleanup_speed: 2.0,
             cleanup_smooth_radius: 2,
             cleanup_smooth_strength: 0.7,
             loop_blend_time: 0.15,
             in_place_lock_y: false,
             loop_report_text: String::new(),
+            measured_clip: (None, 0),
             pose_library: PoseLibrary::default(),
             pose_clipboard: None,
             new_pose_name: "Pose_1".to_string(),
@@ -719,6 +729,7 @@ impl AnimApp {
             timeline_hovered: false,
             timeline_scrubbing: false,
             timeline_pan_accum_y: 0.0,
+            timeline_wheel_accum_y: 0.0,
             tl_vscroll_dragging: false,
             tl_hscroll_dragging: false,
             selected_keys: Vec::new(),
@@ -758,6 +769,8 @@ impl AnimApp {
             bone_edits: Vec::new(),
             new_bone_name: String::new(),
             bone_remove_confirm: None,
+            close_prompt: false,
+            close_confirmed: false,
             rig_ui: RigUiState::default(),
             update_check: prefs
                 .check_updates_on_start
@@ -1226,6 +1239,36 @@ impl AnimApp {
         }
     }
 
+    /// Asked when the window is closed over unsaved work.
+    fn draw_close_prompt(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::unique("close_prompt")).show(ctx, |ui| {
+            ui.strong(t("저장하지 않은 작업이 있습니다. 저장하고 닫을까요?", "There is unsaved work. Save before closing?"));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let save = ui.button(t("저장", "Save")).clicked();
+                let discard = ui
+                    .button(t("저장 안 함", "Don't Save"))
+                    .on_hover_text("프로젝트 파일은 그대로 두고 닫습니다. 지금 작업은 자동 저장본으로 남아 다음에 켤 때 복구할 수 있습니다.")
+                    .clicked();
+                let cancel = ui.button(t("취소", "Cancel")).clicked();
+                (save, discard, cancel)
+            })
+            .inner
+        });
+        let (save, discard, cancel) = modal.inner;
+        if save {
+            self.quick_save_project();
+        }
+        // A save that failed or was cancelled in the file dialog leaves the app open.
+        self.close_confirmed = discard || (save && !self.has_unsaved_work());
+        if self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if save || discard || cancel || modal.should_close() {
+            self.close_prompt = false;
+        }
+    }
+
     /// Shortcuts that act on the keys under the mouse. `false` lets the normal shortcut run instead.
     fn run_timeline_action(&mut self, action: Action, ctx: &egui::Context) -> bool {
         let busy = self.timeline_key_action.is_some();
@@ -1353,10 +1396,16 @@ impl AnimApp {
                 {
                     return;
                 }
+                if self.box_select_start.take().is_some() {
+                    self.box_select_cur = None;
+                    return;
+                }
+                // The viewport reads the key itself and drops its own box.
+                if self.vp_box_select_start.is_some() {
+                    return;
+                }
                 let had_any = self.has_any_bone_selected() || !self.selected_keys.is_empty();
                 self.select_single_bone(None);
-                self.vp_box_select_start = None;
-                self.vp_box_select_cur = None;
                 self.selected_keys.clear();
                 if had_any {
                     self.status_msg = "선택 해제".to_string();
@@ -1371,11 +1420,11 @@ impl AnimApp {
             Action::ToggleIk => {
                 if self.kinematics.any_ik_enabled() {
                     self.kinematics.set_all(KinematicMode::Fk);
-                    self.status_msg = "전신 키네마틱스 전환: All FK".to_string();
+                    self.status_msg = "전신을 FK로 바꿨습니다.".to_string();
                 } else {
                     self.kinematics.set_all(KinematicMode::Ik);
                     self.gizmo.mode = GizmoMode::Translate;
-                    self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
+                    self.status_msg = "전신을 IK로 바꿨습니다.".to_string();
                 }
             }
             Action::ToggleIkPart => {
@@ -1416,6 +1465,8 @@ impl AnimApp {
                     self.key_all_bones_at_current_time();
                 } else if self.has_any_bone_selected() {
                     self.key_selected_bones_at_current_time();
+                } else {
+                    self.status_msg = "키를 찍을 본을 먼저 선택하세요.".to_string();
                 }
             }
             Action::KeyAll => self.key_all_bones_at_current_time(),
@@ -1427,6 +1478,11 @@ impl AnimApp {
             Action::PlayPause => {
                 if self.active_stack.is_some() {
                     self.playing = !self.playing;
+                    // Without repeat the playhead rests on the last frame, where playing on would stop at once.
+                    let (start, end) = self.tool_range();
+                    if self.playing && !self.looping && self.play_time >= end - 1e-6 {
+                        self.play_time = start;
+                    }
                 }
             }
             Action::PrevFrame => self.step_frame(-1),
@@ -1444,14 +1500,28 @@ impl AnimApp {
                 }
             }
             Action::RangeIn => {
+                let Some(dur) = self.current_stack().map(|s| s.duration()) else {
+                    return;
+                };
+                if self.play_time > dur - 2e-3 {
+                    self.status_msg = "클립의 끝에서는 작업 구간을 시작할 수 없습니다.".to_string();
+                    return;
+                }
                 self.work_start = self.play_time;
                 if self.work_end <= self.work_start {
-                    self.work_end = self.current_stack().map(|s| s.duration()).unwrap_or(self.work_start + 0.5);
+                    self.work_end = dur;
                 }
                 self.use_work_range = true;
                 self.status_msg = format!("작업 구간 시작: {}", frames_txt(self.work_start, self.clip_fps()));
             }
             Action::RangeOut => {
+                if self.active_stack.is_none() {
+                    return;
+                }
+                if self.play_time < 2e-3 {
+                    self.status_msg = "클립의 처음에서는 작업 구간을 끝낼 수 없습니다.".to_string();
+                    return;
+                }
                 self.work_end = self.play_time;
                 if self.work_end <= self.work_start {
                     self.work_start = 0.0;
@@ -1555,7 +1625,7 @@ impl AnimApp {
         let all_fk = !free && self.kinematics.all_fk_enabled();
         let all_ik = !free && self.kinematics.all_ik_enabled();
         // Clicking the lit FK or IK again turns both off: Move(G) then drags the bone itself.
-        const OFF_TIP: &str = "켜져 있을 때 다시 누르면 FK·IK가 모두 꺼집니다. 그때 Move(G)로 끌면 본 자체가 그 위치로 옮겨집니다(관절이 떨어질 수 있으니 얼굴 본·무기 본·늘어나는 표현에 씁니다).";
+        const OFF_TIP: &str = "켜져 있을 때 다시 누르면 FK·IK가 모두 꺼집니다. 그때 이동(G)으로 끌면 본 자체가 그 위치로 옮겨집니다(관절이 떨어질 수 있으니 얼굴 본·무기 본·늘어나는 표현에 씁니다).";
         if ui
             .selectable_label(all_fk, "FK")
             .on_hover_text(format!("전신 FK 모드: 관절을 직접 회전·스윙합니다 (Move 드래그 시 탈구 없이 스윙).\n{OFF_TIP}"))
@@ -1568,7 +1638,7 @@ impl AnimApp {
             } else {
                 self.kinematics.set_all(KinematicMode::Fk);
                 self.gizmo.mode = GizmoMode::Rotate;
-                self.status_msg = "전신 키네마틱스 전환: All FK".to_string();
+                self.status_msg = "전신을 FK로 바꿨습니다.".to_string();
             }
         }
         if ui
@@ -1585,7 +1655,7 @@ impl AnimApp {
                 self.status_msg = "FK·IK 끔: 이동(G)으로 본 자체를 옮깁니다".to_string();
             } else {
                 self.kinematics.set_all(KinematicMode::Ik);
-                self.status_msg = "전신 키네마틱스 전환: All IK".to_string();
+                self.status_msg = "전신을 IK로 바꿨습니다.".to_string();
             }
             self.gizmo.mode = GizmoMode::Translate;
         }
@@ -1600,7 +1670,7 @@ impl AnimApp {
                 };
                 format!("{} ({}:{m})", t("부위별 IK/FK", "Part IK/FK"), part_name(g))
             } else {
-                "Part IK/FK".to_string()
+                t("부위별 IK/FK", "Part IK/FK").to_string()
             };
             if ui
                 .selectable_label(true, badge_txt)
@@ -1669,7 +1739,7 @@ impl AnimApp {
             .on_hover_text("이전·이후 프레임 잔상(Onion Skin) 표시 켜기/끄기");
         if ui
             .small_button(t("잔상 설정", "Ghost Settings"))
-            .on_hover_text("잔상(Onion Skin) 세부 설정 창 열기 (개수·간격·메쉬/본·투명도·색상)")
+            .on_hover_text("잔상(Onion Skin) 세부 설정 창 열기 (개수·간격·메쉬/본·진하기·색상)")
             .clicked()
         {
             self.show_ghost_settings = !self.show_ghost_settings;
@@ -1691,12 +1761,12 @@ impl AnimApp {
         for (mode, label, tip) in [
             (
                 CameraNavMode::BlenderCursorZoom,
-                "Blender (마우스 줌)",
+                t("Blender (마우스 줌)", "Blender (zoom to mouse)"),
                 "휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 커서 위치 기준 확대/축소",
             ),
             (
                 CameraNavMode::BlenderClassic,
-                "Blender (기본)",
+                t("Blender (기본)", "Blender (default)"),
                 "휠클릭 드래그(또는 Alt+좌클릭): 회전\nShift+휠클릭: 이동 | Ctrl+휠클릭: 줌\n마우스 휠: 화면 중앙(피벗) 기준 확대/축소",
             ),
             (
@@ -1712,7 +1782,7 @@ impl AnimApp {
         }
         ui.add_enabled_ui(self.camera_nav_mode == CameraNavMode::Unreal, |ui| {
             changed |= ui
-                .add(egui::Slider::new(&mut self.fly_speed, 0.3..=20.0).text("비행 속도 (m/s)"))
+                .add(egui::Slider::new(&mut self.fly_speed, 0.3..=20.0).text(t("비행 속도 (m/s)", "Fly speed (m/s)")))
                 .changed();
         });
         changed
@@ -1908,7 +1978,7 @@ impl AnimApp {
                 ui.separator();
                 if ui
                     .button(t("끝내기", "Quit"))
-                    .on_hover_text("앱을 닫습니다. 저장하지 않은 작업은 자동 저장본으로 남습니다.")
+                    .on_hover_text("앱을 닫습니다. 저장하지 않은 작업이 있으면 저장할지 묻습니다.")
                     .clicked()
                 {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1995,7 +2065,7 @@ impl AnimApp {
 
     fn recent_files_menu(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
         if self.prefs.recent_files.is_empty() {
-            ui.weak("최근 파일 없음");
+            ui.weak(t("최근 파일 없음", "No recent files"));
             return;
         }
         let mut open = None;
@@ -2030,7 +2100,7 @@ impl AnimApp {
     fn autosaves_menu(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
         let saves = existing_autosaves();
         if saves.is_empty() {
-            ui.weak("자동 저장본 없음");
+            ui.weak(t("자동 저장본 없음", "No autosaves"));
             return;
         }
         let mut pick = None;
@@ -2065,24 +2135,28 @@ impl AnimApp {
                 }
             }
         });
-        ui.menu_button("자동 저장", |ui| {
+        ui.menu_button(t("자동 저장", "Auto Save"), |ui| {
             changed |= ui
-                .checkbox(&mut self.prefs.autosave_enabled, "자동 저장")
+                .checkbox(&mut self.prefs.autosave_enabled, t("자동 저장", "Auto Save"))
                 .on_hover_text("저장하지 않은 작업을 정한 간격마다 저장합니다. 꺼 두어도 저장하지 않고 닫을 때는 복구용으로 한 번 저장합니다.")
                 .changed();
             ui.add_enabled_ui(self.prefs.autosave_enabled, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("간격");
+                    ui.label(t("간격", "Every"));
                     for m in [1, 2, 5, 10] {
                         changed |= ui
-                            .radio_value(&mut self.prefs.autosave_minutes, m, format!("{m}분"))
+                            .radio_value(&mut self.prefs.autosave_minutes, m, format!("{m}{}", t("분", " min")))
                             .changed();
                     }
                 });
             });
-            ui.weak(format!("최근 {AUTOSAVE_SLOTS}개를 압축해 보관하고, 저장하면 지웁니다."));
+            ui.weak(if crate::lang::is_english() {
+                format!("Keeps the last {AUTOSAVE_SLOTS}, compressed, until you save.")
+            } else {
+                format!("최근 {AUTOSAVE_SLOTS}개를 압축해 보관하고, 저장하면 지웁니다.")
+            });
         });
-        ui.menu_button("화면 크기", |ui| {
+        ui.menu_button(t("화면 크기", "UI Scale"), |ui| {
             for s in [0.8_f32, 0.9, 1.0, 1.1, 1.25, 1.5] {
                 if ui
                     .radio_value(&mut self.prefs.ui_scale, s, format!("{:.0}%", s * 100.0))
@@ -2093,25 +2167,25 @@ impl AnimApp {
                 }
             }
         });
-        ui.menu_button("카메라", |ui| changed |= self.camera_settings(ui));
-        ui.menu_button("편집", |ui| {
-            ui.strong("바닥 굳히기 뒤 키 정리");
+        ui.menu_button(t("카메라", "Camera"), |ui| changed |= self.camera_settings(ui));
+        ui.menu_button(t("편집", "Editing"), |ui| {
+            ui.strong(t("바닥 굳히기 뒤 키 정리", "Key cleanup after Bake Floor"));
             changed |= ui
-                .radio_value(&mut self.prefs.floor_bake_auto_reduce, true, "자동")
+                .radio_value(&mut self.prefs.floor_bake_auto_reduce, true, t("자동", "Automatic"))
                 .on_hover_text("바닥에 맞춰 보정한 본의 키를 바로 줄입니다. 다듬기 탭 클립 정리의 위치 오차, 회전 오차만큼 어긋날 수 있습니다.")
                 .changed();
             changed |= ui
-                .radio_value(&mut self.prefs.floor_bake_auto_reduce, false, "수동")
+                .radio_value(&mut self.prefs.floor_bake_auto_reduce, false, t("수동", "Manual"))
                 .on_hover_text("모든 프레임에 키를 남깁니다. 필요할 때 다듬기 탭 클립 정리의 '키 줄이기'로 직접 줄입니다.")
                 .changed();
         });
-        ui.menu_button("업데이트", |ui| {
+        ui.menu_button(t("업데이트", "Updates"), |ui| {
             changed |= ui
-                .checkbox(&mut self.prefs.check_updates_on_start, "시작할 때 업데이트 확인")
+                .checkbox(&mut self.prefs.check_updates_on_start, t("시작할 때 업데이트 확인", "Check at startup"))
                 .on_hover_text("켜면 앱을 시작할 때 GitHub에서 새 버전을 확인합니다.")
                 .changed();
             if ui
-                .add_enabled(self.update_check.is_none(), egui::Button::new("지금 확인"))
+                .add_enabled(self.update_check.is_none(), egui::Button::new(t("지금 확인", "Check Now")))
                 .clicked()
             {
                 self.update_check = Some(updater::spawn_check(ui.ctx().clone()));
@@ -2120,7 +2194,7 @@ impl AnimApp {
             }
         });
         ui.separator();
-        if ui.button("단축키...").clicked() {
+        if ui.button(t("단축키...", "Shortcuts...")).clicked() {
             ui.close();
             self.show_shortcut_editor = true;
         }
@@ -2132,7 +2206,7 @@ impl AnimApp {
     /// Which parts of the editor are on screen.
     fn window_menu(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        ui.strong("패널");
+        ui.strong(t("패널", "Panels"));
         changed |= ui
             .checkbox(&mut self.prefs.show_outliner, t("본 목록 · 본 정보 (왼쪽)", "Skeleton · Bone Inspector (left)"))
             .changed();
@@ -2147,7 +2221,7 @@ impl AnimApp {
             self.preset_drawer.set_expanded(presets);
         }
         ui.separator();
-        ui.strong("도구 줄");
+        ui.strong(t("도구 줄", "Toolbars"));
         changed |= ui
             .checkbox(&mut self.prefs.show_edit_tools, t("편집 도구 (되돌리기 · 회전/이동/크기 · FK/IK)", "Edit tools (Undo · Rotate/Move/Scale · FK/IK)"))
             .changed();
@@ -2158,7 +2232,7 @@ impl AnimApp {
             .checkbox(&mut self.prefs.show_camera_tools, t("보는 방향 (앞 · 옆 · 위 …)", "Views (Front · Side · Top …)"))
             .changed();
         ui.separator();
-        ui.menu_button("기능 고르기", |ui| {
+        ui.menu_button(t("기능 고르기", "Choose Features"), |ui| {
             // Placed joints exist only in the Rig tab; hiding it would leave them stuck on screen.
             let locked = self
                 .rig_ui
@@ -2195,9 +2269,9 @@ impl AnimApp {
 
     fn help_menu(&mut self, ui: &mut egui::Ui) {
         for (label, topic) in [
-            ("사용 예시", HelpTopic::Example(0)),
-            ("설명서", HelpTopic::Manual(0)),
-            ("단축키", HelpTopic::Shortcuts),
+            (t("사용 예시", "Examples"), HelpTopic::Example(0)),
+            (t("설명서", "Manual"), HelpTopic::Manual(0)),
+            (t("단축키", "Shortcuts"), HelpTopic::Shortcuts),
         ] {
             if ui.button(label).clicked() {
                 ui.close();
@@ -2633,6 +2707,10 @@ impl AnimApp {
                     let prev_model = self.model.clone();
                     let prev_stacks = self.stacks.clone();
                     let prev_active = self.active_stack;
+                    let old_bones: Vec<String> = prev_model
+                        .iter()
+                        .flat_map(|m| m.skeleton.bones.iter().map(|b| b.name.clone()))
+                        .collect();
 
                     let mut new_stacks = Vec::new();
                     if let Some(old_m) = prev_model {
@@ -2683,6 +2761,15 @@ impl AnimApp {
                     self.select_single_bone(None);
                     self.selected_keys.clear();
                     self.init_model_helpers();
+                    // As when a rig is applied: each prop stays on the bone of the same name.
+                    let model = self.model.as_ref();
+                    for prop in &mut self.attached_props {
+                        prop.socket_bone = old_bones
+                            .get(prop.socket_bone)
+                            .and_then(|name| model?.skeleton.find_bone_by_name(name))
+                            .or(self.production_ui.prop_socket_bone)
+                            .unwrap_or(0);
+                    }
                     self.side_seen = None;
                     if let Some(dur) = self.current_stack().map(|s| s.duration()) {
                         self.work_start = 0.0;
@@ -2740,21 +2827,26 @@ impl AnimApp {
                 if stitch_at_time.is_some() && self.current_stack().is_some() {
                     self.record_history("프리셋 이어 붙이기");
                     let mut cur = self.current_stack().unwrap().clone();
+                    let interpolation = cur.base.interpolation;
                     cur.bake_to_base(&skel);
                     let cf = self.production_ui.crossfade_cfg.crossfade_sec;
                     cut_clip_for_stitch(&mut cur.base, stitch_at_time, cf);
-                    let stitched = stitch_clips_crossfade(
+                    let mut stitched = stitch_clips_crossfade(
                         &skel,
                         &cur.base,
                         &clip,
                         &self.production_ui.crossfade_cfg,
                     );
+                    stitched.interpolation = interpolation;
                     let dur = stitched.duration;
+                    // What came after the drop point is cut away, and its markers with it.
+                    let mut markers = cur.markers;
+                    markers.retain(|m| m.time <= cur.base.duration + KEY_EPS);
                     if let Some(st) = self.current_stack_mut() {
                         *st = LayerStack::from_base(stitched);
+                        st.markers = markers;
                     }
-                    self.work_end = dur;
-                    self.tl_view_end = dur.max(0.2);
+                    self.reset_clip_view();
                     self.sync_working_pose();
                     self.status_msg = format!(
                         "애니메이션 프리셋 이어붙이기 완료: {} (총 {:.2}s)",
@@ -3127,9 +3219,9 @@ impl AnimApp {
             return;
         };
         let dur = st.duration();
-        let dt_f = 1.0 / st.fps().max(1.0) as f64;
+        let fps = st.fps().max(1.0) as f64;
         self.playing = false;
-        self.play_time = (self.play_time + delta_frames as f64 * dt_f).clamp(0.0, dur);
+        self.play_time = step_time(self.play_time, fps, delta_frames, self.timeline_snap_frames).clamp(0.0, dur);
         self.sync_working_pose();
     }
 
@@ -3321,6 +3413,7 @@ impl AnimApp {
         } else {
             let sel = self.effective_selected_bones();
             if sel.is_empty() {
+                self.status_msg = "키를 지울 본이나 키를 먼저 선택하세요.".to_string();
                 return;
             }
             self.record_history("키 지우기");
@@ -3340,6 +3433,8 @@ impl AnimApp {
                 } else {
                     format!("선택 본 키 {removed}개 삭제 ({t:.2}s)")
                 };
+            } else {
+                self.status_msg = format!("지울 키가 이 시간에 없습니다 ({t:.2}s)");
             }
         }
     }
@@ -3710,6 +3805,12 @@ impl AnimApp {
         // Both name bones by index, so they mean other bones on a different model.
         self.physics_ui.self_col_cfg.ignore_pairs.clear();
         self.physics_preview = None;
+        self.measured_clip = (None, 0);
+        self.loop_report_text.clear();
+        self.review.compare = None;
+        self.review.intent = None;
+        self.review.score = None;
+        self.review.read_from.clear();
     }
 
     fn snap_time_if_enabled(&self, t: f64, alt_bypass: bool) -> f64 {
@@ -4929,7 +5030,7 @@ impl eframe::App for AnimApp {
     fn on_exit(&mut self) {
         // Unsaved work stays in the autosave and is offered back on the next start.
         if !self.recovery_prompt {
-            // Kept even with Auto Save off: closing never asks to save, so this is the only copy.
+            // Kept even with Auto Save off and after "don't save": this is the only copy.
             if self.has_unsaved_work() {
                 self.write_autosave(None);
             } else {
@@ -4942,8 +5043,21 @@ impl eframe::App for AnimApp {
     }
 
     /// Also runs while the window is minimized, when `ui` does not: an agent's call must not wait.
-    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_rpc_requests(frame.wgpu_render_state());
+        // A restart after an update does not ask: it offers the autosave back by itself.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.close_confirmed
+            && !self.restart_after_exit
+            && !self.recovery_prompt
+            && self.has_unsaved_work()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            self.close_prompt = true;
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -4984,6 +5098,22 @@ impl eframe::App for AnimApp {
                 for path in dropped {
                     self.handle_dropped_file(&path, shift_drop, render_state);
                 }
+            }
+        }
+
+        // What was measured on one clip means nothing on another.
+        let clip_now = (self.active_stack, self.stacks.len());
+        if clip_now != self.measured_clip {
+            self.measured_clip = clip_now;
+            self.loop_report_text.clear();
+            self.production_ui.detected_plants.clear();
+        }
+
+        // An undo or a retime can leave the clip shorter than where the playhead stands.
+        if let Some(dur) = self.current_stack().map(|s| s.duration()) {
+            if self.play_time > dur {
+                self.play_time = dur;
+                self.sync_working_pose();
             }
         }
 
@@ -5033,7 +5163,7 @@ impl eframe::App for AnimApp {
                 // The key was an answer, not a command: nothing else may react to it.
                 ctx.input_mut(|i| i.events.clear());
             }
-        } else if !ctx.egui_wants_keyboard_input() {
+        } else if !ctx.egui_wants_keyboard_input() && !self.close_prompt {
             let in_tl = self.timeline_hovered && self.bottom_tab == BottomTab::Timeline;
             let chord = ctx
                 .input(pressed_chords)
@@ -5077,12 +5207,15 @@ impl eframe::App for AnimApp {
         if self.show_update_window {
             self.draw_update_window(&ctx);
         }
+        if self.close_prompt {
+            self.draw_close_prompt(&ctx);
+        }
 
         self.help_ui.show(&ctx, &self.prefs.shortcuts);
 
         if self.show_shortcut_editor {
             let mut open = true;
-            egui::Window::new("단축키 설정")
+            egui::Window::new(t("단축키 설정", "Shortcuts"))
                 .open(&mut open)
                 .default_size([460.0, 520.0])
                 .show(&ctx, |ui| {
@@ -5108,12 +5241,12 @@ impl eframe::App for AnimApp {
                 .collapsible(false)
                 .show(&ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("기준:");
+                        ui.label(t("기준:", "Step by:"));
                         prefs_dirty |= ui
                             .selectable_value(
                                 &mut self.ghost_settings.mode,
                                 GhostStepMode::Frames,
-                                "프레임 간격",
+                                t("프레임 간격", "Frames"),
                             )
                             .on_hover_text("현재 시간 앞뒤로 지정한 프레임 간격마다 잔상을 표시합니다.")
                             .changed();
@@ -5121,7 +5254,7 @@ impl eframe::App for AnimApp {
                             .selectable_value(
                                 &mut self.ghost_settings.mode,
                                 GhostStepMode::Keys,
-                                "키프레임",
+                                t("키프레임", "Keys"),
                             )
                             .on_hover_text("실제 키프레임이 찍힌 위치의 포즈만 잔상으로 표시합니다.")
                             .changed();
@@ -5130,14 +5263,14 @@ impl eframe::App for AnimApp {
                     prefs_dirty |= ui
                         .add(
                             egui::Slider::new(&mut self.ghost_settings.before_count, 0..=8)
-                                .text("이전 잔상 수"),
+                                .text(t("이전 잔상 수", "Before")),
                         )
                         .on_hover_text("현재 프레임보다 이전 포즈를 몇 개까지 표시할지 설정합니다.")
                         .changed();
                     prefs_dirty |= ui
                         .add(
                             egui::Slider::new(&mut self.ghost_settings.after_count, 0..=8)
-                                .text("이후 잔상 수"),
+                                .text(t("이후 잔상 수", "After")),
                         )
                         .on_hover_text("현재 프레임보다 이후 포즈를 몇 개까지 표시할지 설정합니다.")
                         .changed();
@@ -5145,7 +5278,7 @@ impl eframe::App for AnimApp {
                         prefs_dirty |= ui
                             .add(
                                 egui::Slider::new(&mut self.ghost_settings.frame_step, 1..=15)
-                                    .text("프레임 간격"),
+                                    .text(t("프레임 간격", "Frame step")),
                             )
                             .on_hover_text("잔상 사이의 프레임 간격입니다(예: 2 = 2프레임마다 표시).")
                             .changed();
@@ -5154,33 +5287,33 @@ impl eframe::App for AnimApp {
                         .add(
                             egui::Slider::new(&mut self.ghost_settings.opacity, 0.10..=0.85)
                                 .fixed_decimals(2)
-                                .text("투명도"),
+                                .text(t("진하기", "Opacity")),
                         )
-                        .on_hover_text("잔상의 기본 불투명도입니다. 멀어질수록 자동으로 더 투명해집니다.")
+                        .on_hover_text("클수록 잔상이 진하게 보입니다. 멀어질수록 자동으로 더 옅어집니다.")
                         .changed();
                     ui.separator();
                     prefs_dirty |= ui
-                        .checkbox(&mut self.ghost_settings.show_mesh, "반투명 메쉬 잔상")
+                        .checkbox(&mut self.ghost_settings.show_mesh, t("반투명 메쉬 잔상", "Mesh ghosts"))
                         .on_hover_text("캐릭터 3D 메쉬 자체를 반투명 색조로 잔상 표시합니다.")
                         .changed();
                     prefs_dirty |= ui
-                        .checkbox(&mut self.ghost_settings.show_bones, "본 라인 잔상")
+                        .checkbox(&mut self.ghost_settings.show_bones, t("본 라인 잔상", "Bone line ghosts"))
                         .on_hover_text("스켈레톤 본 선을 잔상으로 표시합니다.")
                         .changed();
                     prefs_dirty |= ui
                         .checkbox(
                             &mut self.ghost_settings.selected_subtree_only,
-                            "선택 본 하위만 (본 잔상)",
+                            t("선택 본 하위만 (본 잔상)", "Selected bones and below only (bone lines)"),
                         )
                         .on_hover_text("켜면 본 라인 잔상을 현재 선택한 본과 자식 본에만 표시합니다.")
                         .changed();
                     ui.horizontal(|ui| {
-                        ui.label("이전 색:");
+                        ui.label(t("이전 색:", "Before:"));
                         prefs_dirty |= ui
                             .color_edit_button_rgb(&mut self.ghost_settings.before_color)
                             .on_hover_text("이전 프레임 잔상 색상")
                             .changed();
-                        ui.label("이후 색:");
+                        ui.label(t("이후 색:", "After:"));
                         prefs_dirty |= ui
                             .color_edit_button_rgb(&mut self.ghost_settings.after_color)
                             .on_hover_text("이후 프레임 잔상 색상")
@@ -5206,12 +5339,14 @@ impl eframe::App for AnimApp {
         } else {
             120.0
         };
+        // The viewport and the side panels above always keep some height, also in a low window.
+        let middle_min = 200.0;
         if self.prefs.show_timeline {
             egui::Panel::bottom("timeline_bar")
                 .resizable(true)
                 .default_size(190.0)
                 .min_size(bottom_min)
-                .max_size(640.0)
+                .max_size((ui.available_height() - middle_min).clamp(bottom_min, 640.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.bottom_tab, BottomTab::Timeline, t("타임라인", "Timeline"))
@@ -5243,7 +5378,7 @@ impl eframe::App for AnimApp {
                 .resizable(true)
                 .default_size(210.0)
                 .min_size(135.0)
-                .max_size(380.0)
+                .max_size((ui.available_height() - middle_min).clamp(135.0, 380.0))
                 .show(ui, |ui| {
                     if let Some(act) = self.preset_drawer.draw_drawer(
                         ui,
@@ -5831,6 +5966,22 @@ impl AnimApp {
 
     fn draw_outliner_and_inspector(&mut self, ui: &mut egui::Ui) -> Option<BoneEdit> {
         let mut bone_edit = None;
+        // The inspector takes its area first and scrolls inside it, so a long tree can neither push
+        // it off the panel nor make the panel taller than its place. It keeps one height for when
+        // the preset drawer squeezes the panel and one for when it does not.
+        let inspector_max = (ui.available_height() - 170.0).max(90.0);
+        egui::Panel::bottom(("bone_inspector", self.preset_drawer.expanded))
+            .resizable(true)
+            .default_size(235.0)
+            .min_size(90.0)
+            .max_size(inspector_max)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin { top: 4, ..Default::default() }))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("bone_inspector_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.draw_bone_inspector(ui));
+            });
         ui.horizontal_wrapped(|ui| {
             ui.heading(t("본 목록", "Skeleton"));
             if let Some(model) = &self.model {
@@ -5877,12 +6028,12 @@ impl AnimApp {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_bone_name)
-                        .hint_text("새 본 이름")
+                        .hint_text(t("새 본 이름", "New bone name"))
                         .desired_width(110.0),
                 )
                 .on_hover_text("새 본의 이름을 입력합니다.");
                 let add = ui
-                    .add_enabled(sel.is_some(), egui::Button::new("+ 본").small())
+                    .add_enabled(sel.is_some(), egui::Button::new(t("+ 본", "+ Bone")).small())
                     .on_hover_text("선택한 본의 자식으로 새 본을 만듭니다. 메시는 따라 움직이지 않습니다. 키를 찍어 움직이거나 무기 소켓으로 쓰고, 내보내기에도 포함됩니다.")
                     .on_disabled_hover_text("부모가 될 본을 하나 선택하세요.");
                 if add.clicked() {
@@ -5899,7 +6050,7 @@ impl AnimApp {
                     }
                 }
                 let del = ui
-                    .add_enabled(sel.is_some(), egui::Button::new("- 본").small())
+                    .add_enabled(sel.is_some(), egui::Button::new(t("- 본", "- Bone")).small())
                     .on_hover_text("선택한 본을 지웁니다. 자식 본과 스킨 가중치는 부모 본으로 옮기고, 자식의 애니메이션은 그대로 유지됩니다.")
                     .on_disabled_hover_text("지울 본을 하나 선택하세요.");
                 if del.clicked() {
@@ -5912,10 +6063,10 @@ impl AnimApp {
                     format!("'{name}'을 지울까요? 이 본의 키는 사라집니다."),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("삭제").clicked() {
+                    if ui.button(t("삭제", "Delete")).clicked() {
                         bone_edit = Some(BoneEdit::Remove { name });
                     }
-                    if ui.button("취소").clicked() {
+                    if ui.button(t("취소", "Cancel")).clicked() {
                         self.bone_remove_confirm = None;
                     }
                 });
@@ -5923,7 +6074,6 @@ impl AnimApp {
         }
         ui.separator();
 
-        let avail_h = (ui.available_height() - 215.0).max(110.0);
         let (outliner_shift, outliner_ctrl) = ui.ctx().input(|i| {
             (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command)
         });
@@ -5950,9 +6100,14 @@ impl AnimApp {
             }
         }
         self.revealed_bone = self.render_opts.selected_bone;
-        egui::ScrollArea::vertical()
-            .max_height(avail_h)
+        // Both ways: a deep row with a long name scrolls sideways instead of widening the panel.
+        egui::ScrollArea::both()
+            .id_salt("bone_tree_scroll")
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
             .show(ui, |ui| {
+                // A deep bone's name stays on one line and scrolls sideways.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 if let Some(model) = &self.model {
                     let filter = self.bone_filter.trim().to_ascii_lowercase();
                     let active_bone = self.render_opts.selected_bone;
@@ -5999,7 +6154,7 @@ impl AnimApp {
                         }
                     }
                 } else {
-                    ui.label("로드된 모델이 없습니다.");
+                    ui.label(t("로드된 모델이 없습니다.", "No model loaded."));
                 }
             });
 
@@ -6038,8 +6193,11 @@ impl AnimApp {
                 self.select_single_bone(Some(clicked));
             }
         }
+        bone_edit
+    }
 
-        ui.separator();
+    /// The selected bone's buttons, its numbers and its joint limit.
+    fn draw_bone_inspector(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading(t("본 정보", "Bone Inspector"));
             if self.has_any_bone_selected() {
@@ -6101,7 +6259,7 @@ impl AnimApp {
 
         let inspect_bone = self.effective_gizmo_bone();
         if self.all_bones_selected {
-            ui.small("★ 전체 본 선택됨 (루트/골반 기준 전체 이동 · 타임라인 전체 키 편집)");
+            ui.small(t("★ 전체 본 선택됨 (루트/골반 기준 전체 이동 · 타임라인 전체 키 편집)", "★ All bones selected (moves the whole body, edits every key)"));
         } else if self.render_opts.selected_bones.len() > 1 {
             ui.small(format!(
                 "★ {}개 본 선택됨 (기즈모 동시 조작 · 수치 입력은 활성 본 기준)",
@@ -6226,12 +6384,11 @@ impl AnimApp {
                 }
             }
         } else {
-            ui.label("본을 클릭하면 위치·회전·크기를 고칠 수 있습니다.");
+            ui.label(t("본을 클릭하면 위치·회전·크기를 고칠 수 있습니다.", "Click a bone to edit its position, rotation and scale."));
         }
         if let Some(bi) = inspect_bone {
             self.draw_joint_limit_editor(ui, bi);
         }
-        bone_edit
     }
 
     /// Lets the user replace the name-based joint limit of one bone (used by IK and ragdoll).
@@ -6263,8 +6420,8 @@ impl AnimApp {
                 let mut changed = false;
                 egui::Grid::new(("joint_limit_grid", bi)).num_columns(3).show(ui, |ui| {
                     ui.label("");
-                    ui.label("최소°");
-                    ui.label("최대°");
+                    ui.label(t("최소°", "Min°"));
+                    ui.label(t("최대°", "Max°"));
                     ui.end_row();
                     for (axis, label) in [(0usize, "X"), (1, "Y"), (2, "Z")] {
                         ui.label(label);
@@ -6296,32 +6453,34 @@ impl AnimApp {
                 ui.horizontal_wrapped(|ui| {
                     if custom.is_some()
                         && ui
-                            .small_button("기본값으로")
+                            .small_button(t("기본값으로", "Reset"))
                             .on_hover_text("직접 설정한 값을 지우고 본 이름으로 추정한 값으로 되돌립니다.")
                             .clicked()
                     {
                         anim_core::set_joint_limit_override(&name, None);
                     }
                     if ui
-                        .small_button("제한 없음")
+                        .small_button(t("제한 없음", "No Limit"))
                         .on_hover_text("이 본은 각도 제한 없이 움직이게 합니다.")
                         .clicked()
                     {
                         anim_core::set_joint_limit_override(&name, Some(free));
                     }
                 });
-                ui.small("각도는 기본(Rest) 포즈 기준 오일러 XYZ입니다. 프로젝트 파일에 함께 저장됩니다.");
+                ui.small(t("각도는 기본(Rest) 포즈 기준 오일러 XYZ입니다. 프로젝트 파일에 함께 저장됩니다.", "Angles are Euler XYZ from the rest pose, saved with the project."));
             });
     }
 
     fn draw_layers_panel(&mut self, ui: &mut egui::Ui) {
+        let edited = |app: &Self| app.current_stack().map(|s| (s.active_layer, s.layers.len()));
+        let before = edited(self);
         egui::ScrollArea::vertical()
             .id_salt("right_panel_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.heading(t("애니메이션 레이어", "Animation Layers"));
                 let has_stack = self.active_stack.is_some();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(self.model.is_some(), egui::Button::new(t("+ 더하기 레이어", "+ Additive")))
                         .on_hover_text("기존 애니메이션 위에 보정량(델타)을 덧붙이는 비파괴 레이어를 추가합니다.")
@@ -6379,8 +6538,8 @@ impl AnimApp {
                 ui.separator();
 
                 if !has_stack {
-                    ui.label("활성 클립이 없습니다.");
-                    ui.label("새 클립을 만들거나 본을 움직이면 자동으로 생성됩니다.");
+                    ui.label(t("활성 클립이 없습니다.", "No active clip."));
+                    ui.label(t("새 클립을 만들거나 본을 움직이면 자동으로 생성됩니다.", "Add a clip, or move a bone and one is made."));
                 } else {
                     let mut layer_changed = false;
                     let mut remove_idx: Option<usize> = None;
@@ -6402,7 +6561,7 @@ impl AnimApp {
                         let num_layers = self.stacks[idx].layers.len();
                         egui::ScrollArea::vertical()
                             .id_salt("layers_list_scroll")
-                            .max_height(160.0)
+                            .max_height(f32::INFINITY)
                             .show(ui, |ui| {
                                 for li in (0..num_layers).rev() {
                                     let is_active = self.stacks[idx].active_layer == Some(li);
@@ -6638,6 +6797,10 @@ impl AnimApp {
                 }
 
             });
+        if edited(self) != before {
+            // The selected keys were keys of the layer edited until now.
+            self.selected_keys.clear();
+        }
     }
 
     fn draw_humanize_section(&mut self, ui: &mut egui::Ui) {
@@ -6736,7 +6899,7 @@ impl AnimApp {
 
             self.range_note(ui);
             let ranged = self.work_range_on();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(t("배속", "Speed"));
                 num_box(
                     ui,
@@ -6748,7 +6911,7 @@ impl AnimApp {
                 )
                 .on_hover_text("속도 바꾸기에 쓸 배속 (2.0 = 2배 빠르게, 0.5 = 2배 느리게)");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(has_stack && ranged, egui::Button::new(t("구간만 남기기", "Trim")))
                     .on_hover_text("활성 클립에서 작업 구간만 남기고 잘라냅니다.")
@@ -6761,6 +6924,7 @@ impl AnimApp {
                         trim_clip(st.active_clip_mut(), s, e);
                     }
                     self.play_time = 0.0;
+                    self.reset_clip_view();
                     self.sync_working_pose();
                     self.status_msg = "클립 구간 자르기 완료".to_string();
                 }
@@ -6775,6 +6939,10 @@ impl AnimApp {
                     let seg = RetimeSegment { start, end, speed: self.cleanup_speed };
                     if let Some(st) = self.current_stack_mut() {
                         retime_clip_segments(st.active_clip_mut(), &[seg]);
+                    }
+                    self.reset_clip_view();
+                    if ranged {
+                        (self.work_start, self.work_end) = (start, start + (end - start) / self.cleanup_speed);
                     }
                     self.sync_working_pose();
                     self.status_msg = format!("구간 배속 적용 ({:.1}x)", self.cleanup_speed);
@@ -6795,7 +6963,7 @@ impl AnimApp {
                 }
             });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 num_box(ui, t("부드럽게: 앞뒤", "Smooth: ±"), egui::DragValue::new(&mut self.cleanup_smooth_radius).range(1..=10), t("프레임", "f"))
                     .on_hover_text("스무딩 반경(앞뒤 프레임 수)");
                 ui.add(
@@ -6805,7 +6973,7 @@ impl AnimApp {
                 )
                 .on_hover_text("스무딩 강도 (0.1~1.0)");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let any_sel_bone = self.has_any_bone_selected();
                 if ui
                     .add_enabled(has_stack && any_sel_bone, egui::Button::new(t("구간 부드럽게", "Smooth Range")))
@@ -6851,7 +7019,7 @@ impl AnimApp {
             });
 
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 num_box(
                     ui,
                     t("이어 붙일 길이", "Blend"),
@@ -6888,7 +7056,7 @@ impl AnimApp {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(has_stack, egui::Button::new(t("제자리 만들기", "In-Place")))
                     .on_hover_text("전진하는 걷기·달리기 모션의 루트/골반 수평 이동(X/Z)을 제자리로 고정합니다.")
@@ -6941,7 +7109,7 @@ impl AnimApp {
             });
 
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 num_box(
                     ui,
                     t("위치 오차", "Pos tol"),
@@ -7074,7 +7242,7 @@ impl AnimApp {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(has_model, egui::Button::new(t("발 붙이기", "Plant Foot")))
-                .on_hover_text("선택한 발(또는 골반/미선택 시 양발)을 바닥 높이(Floor Y)에 평평하게 접지합니다. 공중에 뜬 캐릭터는 골반까지 자동으로 내려줍니다.")
+                .on_hover_text("선택한 발(또는 골반/미선택 시 양발)을 바닥 높이에 평평하게 접지합니다. 공중에 뜬 캐릭터는 골반까지 자동으로 내려줍니다.")
                 .on_disabled_hover_text("먼저 모델을 불러오세요.")
                 .clicked()
             {
@@ -7096,12 +7264,12 @@ impl AnimApp {
                     );
                     self.apply_pose_diff_to_working_and_key(&skel, &next);
                     self.status_msg =
-                        format!("발 바닥 접지 완료 (Floor Y = {:.2}m)", self.floor_y);
+                        format!("발 바닥 접지 완료 (바닥 높이 {:.2}m)", self.floor_y);
                 }
             }
             if ui
                 .add_enabled(has_model, egui::Button::new(t("몸 내리기", "Drop Body")))
-                .on_hover_text("포즈 회전은 유지한 채 캐릭터 최하단(발바닥 등)이 Floor Y에 정확히 닿도록 전신을 이동합니다.")
+                .on_hover_text("포즈 회전은 유지한 채 캐릭터 최하단(발바닥 등)이 바닥 높이에 정확히 닿도록 전신을 이동합니다.")
                 .on_disabled_hover_text("먼저 모델을 불러오세요.")
                 .clicked()
             {
@@ -7115,7 +7283,7 @@ impl AnimApp {
                         drop_body_to_floor(&skel, &self.working_pose, hulls, self.floor_y);
                     self.apply_pose_diff_to_working_and_key(&skel, &next);
                     self.status_msg =
-                        format!("전신 바닥 착지 완료 (Floor Y = {:.2}m)", self.floor_y);
+                        format!("전신 바닥 착지 완료 (바닥 높이 {:.2}m)", self.floor_y);
                 }
             }
             if ui
@@ -7311,10 +7479,11 @@ impl AnimApp {
         let tween_resp = ui
             .add_enabled(
                 has_model && self.active_stack.is_some(),
-                egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25).fixed_decimals(2),
+                egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25).fixed_decimals(2).update_while_editing(false),
             )
             .on_hover_text("이전 키와 다음 키 사이를 비율(0~1) 또는 오버슈트(-0.25~1.25)로 보간해 브레이크다운 포즈를 만듭니다.");
         if tween_resp.changed() && self.record_run("tween", "앞뒤 키 섞기") {
+            self.playing = false;
             if let (Some(skel), Some(st)) =
                 (self.model.as_ref().map(|m| &m.skeleton), self.current_stack())
             {
@@ -7393,13 +7562,14 @@ impl AnimApp {
         for pi in 0..self.pose_library.poses.len() {
             let pname = self.pose_library.poses[pi].name.clone();
             ui.horizontal(|ui| {
-                ui.label(&pname);
+                ui.label(crate::lang::name_tail(&pname, 16)).on_hover_text(&pname);
                 if ui
                     .small_button(t("전신에", "All"))
                     .on_hover_text("저장된 포즈를 전신에 적용합니다.")
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        self.playing = false;
                         self.ensure_active_stack();
                         self.record_history("보관한 포즈 적용");
                         let next =
@@ -7415,6 +7585,7 @@ impl AnimApp {
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        self.playing = false;
                         self.ensure_active_stack();
                         self.record_history("보관한 포즈 일부 적용");
                         let next = self.pose_library.apply_pose(
@@ -7554,6 +7725,7 @@ impl AnimApp {
                 if let Some((mut name, mut dur, mut fps)) =
                     self.current_stack().map(|st| (st.base.name.clone(), st.base.duration, st.base.fps))
                 {
+                    let old_dur = self.current_stack().map_or(dur, |st| st.duration());
                     ui.horizontal(|ui| {
                         ui.label(t("이름", "Name"));
                         if ui.add(egui::TextEdit::singleline(&mut name).desired_width(150.0)).changed() {
@@ -7583,6 +7755,13 @@ impl AnimApp {
                                     let last_key = l.clip.all_key_times().last().copied().unwrap_or(0.0);
                                     l.clip.duration = dur.max(last_key);
                                 }
+                            }
+                            // A range up to the end of the clip stays up to the end.
+                            let new_dur = self.current_stack().map_or(dur, |st| st.duration());
+                            let to_end = (self.work_end - old_dur).abs() < 1e-3;
+                            self.work_end = if to_end { new_dur } else { self.work_end.min(new_dur) };
+                            if self.work_start >= self.work_end {
+                                self.work_start = 0.0;
                             }
                         }
                         if num_box(
@@ -7685,7 +7864,7 @@ impl AnimApp {
                 .on_disabled_hover_text("재생할 활성 클립이 없습니다.")
                 .clicked()
             {
-                self.playing = !self.playing;
+                self.run_action(Action::PlayPause, &ctx);
             }
             if ui
                 .add_enabled(has_stack, egui::Button::new("1F ▶"))
@@ -8171,6 +8350,7 @@ impl AnimApp {
             self.tl_top_bones = if self.all_bones_selected { Vec::new() } else { self.render_opts.selected_bones.clone() };
         }
         let mut part_keys: Vec<Vec<f64>> = vec![Vec::new(); TL_PARTS.len()];
+        let mut part_bones: Vec<Vec<usize>> = vec![Vec::new(); TL_PARTS.len()];
         let track_rows = match &self.model {
             Some(m) if show_dopesheet && !self.dopesheet_only_selected => {
                 let (mut rows, rest): (Vec<_>, Vec<_>) =
@@ -8187,6 +8367,7 @@ impl AnimApp {
                     keys.sort_by(|a, b| a.total_cmp(b));
                     keys.dedup_by(|a, b| (*a - *b).abs() <= KEY_EPS);
                     part_keys[pi] = keys;
+                    part_bones[pi] = members.iter().map(|r| r.0).collect();
                     let arrow = if open { "▼" } else { "▶" };
                     rows.push((GROUP_ROW + pi, format!("{arrow} {} ({})", part_name(*part), members.len()), Vec::new(), Vec::new()));
                     if open {
@@ -8312,7 +8493,7 @@ impl AnimApp {
                 if sel_bone_set.contains(bi) {
                     max_selected_vis_y = max_selected_vis_y.max((y0 + row_h).min(body_bottom - 1.0));
                 }
-                // A header row shows every key of its folded bones, only to look at.
+                // A header row shows every key of its bones; a box over it selects them.
                 let is_group = *bi >= GROUP_ROW;
                 let bkeys = if is_group { &part_keys[*bi - GROUP_ROW] } else { bkeys };
                 let is_sel = !is_group && self.is_bone_selected(*bi);
@@ -8344,10 +8525,11 @@ impl AnimApp {
                         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 7),
                     );
                 }
-                painter.text(
+                let name_col = egui::Rect::from_min_max(rect.min, egui::pos2(track_area_left - 2.0, rect.max.y));
+                painter.with_clip_rect(name_col.intersect(painter.clip_rect())).text(
                     egui::pos2(rect.min.x + if is_group { 4.0 } else { 14.0 }, cy),
                     egui::Align2::LEFT_CENTER,
-                    bname,
+                    crate::lang::name_tail(bname, 22),
                     egui::FontId::proportional(11.0),
                     if is_sel {
                         egui::Color32::from_rgb(255, 200, 95)
@@ -8377,7 +8559,11 @@ impl AnimApp {
                     if x < track_area_left || x > track_area_right {
                         continue;
                     }
-                    let key_sel = self.has_key_selected(*bi, *t);
+                    let key_sel = if is_group {
+                        part_bones[*bi - GROUP_ROW].iter().any(|&b| self.has_key_selected(b, *t))
+                    } else {
+                        self.has_key_selected(*bi, *t)
+                    };
                     let kind = kind_of(Some(*bi), *t);
                     if key_sel {
                         let r = key_kind_radius(kind, 5.3);
@@ -8667,8 +8853,10 @@ impl AnimApp {
 
         // 1. Mouse Wheel: Horizontal Time Zoom (over tracks) or Vertical Bone Scroll (over channel list or Shift+Wheel)
         if resp.hovered() {
-            let wheel_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-            if wheel_y.abs() > 0.5 {
+            // egui hands Shift+wheel over as sideways scrolling.
+            let wheel = ui.ctx().input(|i| i.smooth_scroll_delta);
+            let wheel_y = if shift_down { wheel.x + wheel.y } else { wheel.y };
+            if wheel_y != 0.0 {
                 let hover_x = ui
                     .ctx()
                     .input(|i| i.pointer.hover_pos())
@@ -8676,7 +8864,10 @@ impl AnimApp {
                     .unwrap_or(track_left);
                 if show_dopesheet && (hover_x < track_area_left || shift_down) {
                     if max_scroll > 0 {
-                        let step = if wheel_y > 0.0 { -2_isize } else { 2_isize };
+                        // One notch arrives spread over many frames, so count points, not frames.
+                        self.timeline_wheel_accum_y -= wheel_y;
+                        let step = (self.timeline_wheel_accum_y / row_h).trunc() as isize;
+                        self.timeline_wheel_accum_y -= step as f32 * row_h;
                         self.dopesheet_scroll_row =
                             (self.dopesheet_scroll_row as isize + step).clamp(0, max_scroll as isize) as usize;
                     }
@@ -8790,14 +8981,15 @@ impl AnimApp {
                     {
                         pick = Some(Pick::KeyHere);
                     }
-                    if ui.button(t("여기에 마커", "Marker Here")).clicked() {
+                    let has_clip = self.active_stack.is_some();
+                    if ui.add_enabled(has_clip, egui::Button::new(t("여기에 마커", "Marker Here"))).clicked() {
                         pick = Some(Pick::MarkerHere);
                     }
                     ui.separator();
-                    if ui.button(t("여기를 작업 구간 시작으로", "Work Range Starts Here")).clicked() {
+                    if ui.add_enabled(has_clip, egui::Button::new(t("여기를 작업 구간 시작으로", "Work Range Starts Here"))).clicked() {
                         pick = Some(Pick::RangeIn);
                     }
-                    if ui.button(t("여기를 작업 구간 끝으로", "Work Range Ends Here")).clicked() {
+                    if ui.add_enabled(has_clip, egui::Button::new(t("여기를 작업 구간 끝으로", "Work Range Ends Here"))).clicked() {
                         pick = Some(Pick::RangeOut);
                     }
                     if ui.button(t("전체 구간 보기", "Fit Whole Clip")).clicked() {
@@ -9392,7 +9584,7 @@ impl AnimApp {
                                     let diff_f = new_f - orig_f;
                                     self.status_msg = format!(
                                         "구간 조절 중: {orig_f}F → {new_f}F ({ratio:.2}x, {diff_f:+}F){}",
-                                        if ripple { " [Ripple ON]" } else { " [Ripple OFF]" }
+                                        if ripple { " · 뒤 키도 함께 밉니다" } else { "" }
                                     );
                                 }
                             }
@@ -9484,14 +9676,24 @@ impl AnimApp {
                                 .enumerate()
                             {
                                 let cy = summary_y0 + row_h * (vis_ri as f32 + 1.5);
-                                if cy >= r.min.y && cy <= r.max.y {
-                                    for &kt in bkeys {
-                                        if kt >= t_min - KEY_EPS && kt <= t_max + KEY_EPS {
-                                            picked.push((*bi, kt));
+                                if cy < r.min.y || cy > r.max.y {
+                                    continue;
+                                }
+                                let in_box = |kt: f64| kt >= t_min - KEY_EPS && kt <= t_max + KEY_EPS;
+                                if *bi >= GROUP_ROW {
+                                    let bones = &part_bones[*bi - GROUP_ROW];
+                                    if let Some(st) = self.current_stack() {
+                                        for tr in st.active_clip().tracks.iter().filter(|tr| bones.contains(&tr.bone_index)) {
+                                            picked.extend(tr.key_times().into_iter().filter(|&kt| in_box(kt)).map(|kt| (tr.bone_index, kt)));
                                         }
                                     }
+                                } else {
+                                    picked.extend(bkeys.iter().filter(|&&kt| in_box(kt)).map(|&kt| (*bi, kt)));
                                 }
                             }
+                            // An open part is in the box twice: its header and its bones.
+                            picked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                            picked.dedup();
                         }
 
                         if ctrl_down {
@@ -9521,7 +9723,7 @@ impl AnimApp {
     /// Clip-wide interpolation: what playback, export and the curve above all use between keys.
     fn draw_interpolation_picker(&mut self, ui: &mut egui::Ui) {
         let current = self.current_stack().map(|s| s.active_clip().interpolation);
-        ui.label("보간:")
+        ui.label(t("보간:", "Interpolation:"))
             .on_hover_text("키 사이를 어떻게 채울지 정합니다. 재생과 내보내기(glTF/FBX)에 그대로 반영되고, 클립마다 프로젝트에 저장됩니다.");
         for mode in Interpolation::ALL {
             let hover = match mode {
@@ -9571,7 +9773,7 @@ impl AnimApp {
     }
 
     fn draw_graph_editor_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for ch in [
                 CurveChannel::Tx,
                 CurveChannel::Ty,
@@ -9591,7 +9793,7 @@ impl AnimApp {
         });
 
         let (Some(bi), Some(st)) = (self.render_opts.selected_bone, self.current_stack()) else {
-            ui.label("본과 활성 클립을 선택하면 커브가 표시됩니다.");
+            ui.label(t("본과 활성 클립을 선택하면 커브가 표시됩니다.", "Select a bone and a clip to see its curves."));
             return;
         };
         let dur = st.duration().max(0.1);
@@ -9675,22 +9877,11 @@ impl AnimApp {
             egui::Stroke::new(1.0, egui::Color32::from_rgb(68, 76, 94)),
         );
 
-        let (mut vmin, mut vmax) = if curve_keys.is_empty() {
-            (-1.0_f32, 1.0_f32)
-        } else {
-            let mut mn = f32::INFINITY;
-            let mut mx = f32::NEG_INFINITY;
-            for k in &curve_keys {
-                mn = mn.min(k.value);
-                mx = mx.max(k.value);
-            }
-            let pad = ((mx - mn) * 0.25).max(1.0);
-            (mn - pad, mx + pad)
-        };
-        if (vmax - vmin).abs() < 1e-4 {
-            vmin -= 1.0;
-            vmax += 1.0;
-        }
+        // Fitted once per drag: refitting to the key being dragged would move the scale under the mouse.
+        let (vmin, vmax) = self.curve_drag_range.unwrap_or_else(|| {
+            let rotation = matches!(self.curve_channel, CurveChannel::Rx | CurveChannel::Ry | CurveChannel::Rz);
+            curve_view_range(curve_keys.iter().map(|k| k.value), if rotation { 1.0 } else { 0.02 })
+        });
 
         let x_for_t = |t: f64| -> f32 {
             rect.min.x + 12.0 + ((t / dur).clamp(0.0, 1.0) as f32) * (rect.width() - 24.0).max(1.0)
@@ -9704,8 +9895,8 @@ impl AnimApp {
         let v_for_y = |y: f32| -> f32 {
             let top = rect.min.y + g_ruler_h + 6.0;
             let bot = rect.max.y - 8.0;
-            let frac = ((bot - y) / (bot - top).max(1.0)).clamp(0.0, 1.0);
-            vmin + frac * (vmax - vmin)
+            // Not clamped, so a key can be dragged past the values now in view.
+            vmin + (bot - y) / (bot - top).max(1.0) * (vmax - vmin)
         };
 
         // Zero line
@@ -9714,6 +9905,16 @@ impl AnimApp {
             painter.line_segment(
                 [egui::pos2(rect.min.x, y0), egui::pos2(rect.max.x, y0)],
                 egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 62, 75)),
+            );
+        }
+
+        if curve_keys.is_empty() {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                t("지금 편집하는 레이어에는 이 본의 이 채널 키가 없습니다.", "This bone has no keys on this channel in the layer being edited."),
+                egui::FontId::proportional(12.0),
+                egui::Color32::from_rgb(150, 158, 175),
             );
         }
 
@@ -9781,6 +9982,7 @@ impl AnimApp {
                         if let Some(st) = self.current_stack_mut() {
                             st.active_clip_mut().remove_bone_key(bi, kt, KEY_EPS);
                         }
+                        self.selected_keys.retain(|&(b, st)| b != bi || (st - kt).abs() > KEY_EPS);
                         self.sync_working_pose();
                         self.status_msg = format!("커브 키 삭제 ({kt:.2}s)");
                         return;
@@ -9800,7 +10002,9 @@ impl AnimApp {
                     let d = egui::pos2(x_for_t(curve_keys[ki].time), y_for_v(curve_keys[ki].value))
                         .distance(mpos);
                     if d <= 10.0 {
+                        self.playing = false;
                         self.curve_drag_key = Some(ki);
+                        self.curve_drag_range = Some((vmin, vmax));
                     }
                 }
             }
@@ -9818,6 +10022,7 @@ impl AnimApp {
                 }
             } else {
                 self.curve_drag_key = None;
+                self.curve_drag_range = None;
             }
         } else if resp.clicked_by(egui::PointerButton::Primary)
             || resp.dragged_by(egui::PointerButton::Primary)
@@ -10665,6 +10870,27 @@ impl AnimApp {
     }
 }
 
+/// The values the curve editor shows: the keys' own span with a quarter of it above and below.
+fn curve_view_range(values: impl Iterator<Item = f32>, min_pad: f32) -> (f32, f32) {
+    let (lo, hi) = values.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    if lo > hi {
+        return (-1.0, 1.0);
+    }
+    let pad = ((hi - lo) * 0.25).max(min_pad);
+    (lo - pad, hi + pad)
+}
+
+/// `t` moved by `delta` frames. Playback stops between frames; with `snap` the step lands on a whole one.
+fn step_time(t: f64, fps: f64, delta: i32, snap: bool) -> f64 {
+    let f = t * fps;
+    let from = match (snap, delta > 0) {
+        (false, _) => f,
+        (true, true) => (f + 1e-3).floor(),
+        (true, false) => (f - 1e-3).ceil(),
+    };
+    (from + f64::from(delta)) / fps
+}
+
 /// A toolbar menu that stays open while its checkboxes and number fields are used.
 fn sticky_menu<'a, R>(ui: &mut egui::Ui, label: impl egui::IntoAtoms<'a>, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::Response {
     let config = egui::containers::menu::MenuConfig::default().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
@@ -10866,6 +11092,29 @@ fn install_korean_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_step_from_between_frames_lands_on_the_next_whole_frame() {
+        let frame = |f: f64, delta, snap| step_time(f / 30.0, 30.0, delta, snap) * 30.0;
+        for (from, delta, snap, to) in [
+            (10.0, 1, true, 11.0),
+            (10.0, -1, true, 9.0),
+            (10.6, 1, true, 11.0),
+            (10.6, -1, true, 10.0),
+            (10.6, 1, false, 11.6),
+        ] {
+            assert!((frame(from, delta, snap) - to).abs() < 1e-6, "{from} {delta} {snap}");
+        }
+    }
+
+    #[test]
+    fn small_position_curves_fill_the_curve_editor() {
+        let (lo, hi) = curve_view_range([0.95, 1.05].into_iter(), 0.02);
+        assert!(hi - lo < 0.2 && lo < 0.95 && hi > 1.05);
+        let (lo, hi) = curve_view_range([1.0].into_iter(), 0.02);
+        assert!(lo < 1.0 && hi > 1.0);
+        assert_eq!(curve_view_range(std::iter::empty(), 1.0), (-1.0, 1.0));
+    }
 
     #[test]
     fn rig_glb_sits_beside_the_project_and_keeps_dotted_names_apart() {
