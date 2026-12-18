@@ -75,7 +75,7 @@ pub use pose_tools::{
     align_bone_with_parent, apply_world_pin_to_range, bake_floor_collision_to_stack, character_forward,
     collect_subtree_bones, compute_com_and_support, drop_body_to_floor, enforce_floor_collision,
     filter_leaf_selected_bones, filter_top_selected_bones, find_mirror_bone,
-    find_pelvis_or_root_bone, mirror_pose, paste_copied_pose, plant_feet_to_floor,
+    find_pelvis_or_root_bone, mirror_edit, mirror_pose, paste_copied_pose, plant_feet_to_floor,
     plant_foot_to_floor, snap_bone_to_floor, tween_pose, ComInfo, PoseAsset, PoseLibrary,
 };
 pub use presets::{

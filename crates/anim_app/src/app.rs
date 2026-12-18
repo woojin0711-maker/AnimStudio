@@ -15,7 +15,7 @@ use anim_core::{
     extract_root_motion, filter_leaf_selected_bones, find_hand_pair, find_mirror_bone,
     find_pelvis_or_root_bone, fix_rotation_flips, load_and_retarget_clips,
     load_clips_for_skeleton, load_model, load_project, make_in_place, make_seamless_loop,
-    mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
+    mirror_edit, mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
     project_point, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_clip_segments,
     save_project, save_project_compressed, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
     trim_clip, tween_pose, AnimProject, AnimSession, AttachedProp, BodyCollider, BodyPartGroup,
@@ -536,6 +536,8 @@ pub struct AnimApp {
     gizmo_drag_snapshot: Option<LayerStack>,
     ik_drag_start_pose: Option<Vec<Transform>>,
     gizmo_drag_start_world: Option<Vec<Mat4>>,
+    /// Moving or turning a bone does the same, mirrored, to its left/right partner.
+    symmetry: bool,
     all_bones_selected: bool,
     vp_box_select_start: Option<egui::Pos2>,
     vp_box_select_cur: Option<egui::Pos2>,
@@ -704,6 +706,7 @@ impl AnimApp {
             gizmo_drag_snapshot: None,
             ik_drag_start_pose: None,
             gizmo_drag_start_world: None,
+            symmetry: false,
             all_bones_selected: false,
             vp_box_select_start: None,
             vp_box_select_cur: None,
@@ -1633,6 +1636,10 @@ impl AnimApp {
         {
             self.kinematics.full_body_pull = !self.kinematics.full_body_pull;
         }
+        ui.toggle_value(&mut self.symmetry, t("좌우 대칭", "Symmetry")).on_hover_text(
+            "켜 두면 본을 움직이거나 돌릴 때 반대쪽 본이 거울처럼 함께 움직입니다. \
+             반대쪽 짝이 없는 본(척추, 머리)은 그 본만 움직이고, 고정한 손발은 따라오지 않습니다.",
+        );
         let space_lbl = match self.gizmo.space {
             GizmoSpace::Local => t("본 축", "Local"),
             GizmoSpace::World => t("월드 축", "World"),
@@ -3221,7 +3228,13 @@ impl AnimApp {
         let targets: Vec<usize> = if all_bones || !self.has_any_bone_selected() {
             (0..skel.bones.len()).collect()
         } else {
-            self.effective_selected_bones()
+            let mut picked = self.effective_selected_bones();
+            if self.symmetry {
+                picked.extend(picked.clone().into_iter().filter_map(|b| find_mirror_bone(&skel, b)));
+                picked.sort_unstable();
+                picked.dedup();
+            }
+            picked
         };
         if targets.is_empty() {
             return;
@@ -6203,11 +6216,11 @@ impl AnimApp {
                     self.ensure_active_stack();
                     self.record_run(("bone trs", bi), "본 위치·회전·크기");
                     self.playing = false;
-                    if let Some(slot) = self.working_pose.get_mut(bi) {
-                        *slot = tf;
-                    }
-                    if self.auto_key {
-                        self.key_bone_at_current_time(bi, tf);
+                    if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        let mut next = self.working_pose.clone();
+                        next[bi] = tf;
+                        let next = self.with_symmetry(&skel, &self.working_pose, next, &[bi], bi);
+                        self.apply_pose_diff_to_working_and_key(&skel, &next);
                     }
                     self.apply_floor_to_working_pose(Some(bi));
                 }
@@ -7426,6 +7439,36 @@ impl AnimApp {
         if let Some(ri) = remove_pose_idx {
             self.pose_library.poses.remove(ri);
         }
+    }
+
+    /// With 좌우 대칭 on, the edit `before` -> `next` also moves the partners of the dragged bones,
+    /// except in a limb the user pinned.
+    fn with_symmetry(
+        &self,
+        skel: &anim_core::Skeleton,
+        before: &[Transform],
+        next: Vec<Transform>,
+        dragged: &[usize],
+        active: usize,
+    ) -> Vec<Transform> {
+        if !self.symmetry {
+            return next;
+        }
+        let mut out = mirror_edit(skel, before, &next, dragged, active);
+        let k = &self.kinematics;
+        for (bi, slot) in out.iter_mut().enumerate() {
+            let pinned = match classify_bone_part(skel, bi) {
+                BodyPartGroup::LeftArm => k.pin_left_hand,
+                BodyPartGroup::RightArm => k.pin_right_hand,
+                BodyPartGroup::LeftLeg => k.pin_left_foot,
+                BodyPartGroup::RightLeg => k.pin_right_foot,
+                _ => false,
+            };
+            if pinned {
+                *slot = next[bi];
+            }
+        }
+        out
     }
 
     fn apply_pose_diff_to_working_and_key(&mut self, skel: &anim_core::Skeleton, next: &[Transform]) {
@@ -10248,6 +10291,7 @@ impl AnimApp {
                                     &self.kinematics,
                                     self.floor_collision_enabled.then_some(self.floor_y),
                                 );
+                                let solved = self.with_symmetry(&skel_clone, &base_pose, solved, &targets, bone_index);
                                 self.apply_pose_diff_to_working_and_key(&skel_clone, &solved);
                                 self.apply_floor_to_working_pose(Some(bone_index));
                             } else {
@@ -10272,6 +10316,8 @@ impl AnimApp {
                                         &self.kinematics,
                                     );
                                 }
+                                let next_pose =
+                                    self.with_symmetry(&skel_clone, &base_pose, next_pose, &targets, bone_index);
                                 self.apply_pose_diff_to_working_and_key(&skel_clone, &next_pose);
                                 self.apply_floor_to_working_pose(Some(bone_index));
                             }

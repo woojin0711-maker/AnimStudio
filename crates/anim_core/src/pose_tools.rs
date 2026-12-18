@@ -1075,6 +1075,61 @@ pub fn mirror_pose(skeleton: &Skeleton, local_pose: &[Transform]) -> Vec<Transfo
     out
 }
 
+/// Symmetric editing: carries the edit `before` -> `after` of the `dragged` bones over to the bones on
+/// the other side. Only the change is mirrored, so a pose that already differs left to right keeps the
+/// difference, and an even pose stays even. When both sides were edited, the side of `active` wins.
+/// Bones without a partner and bones the edit moved elsewhere (a braced leg) are left as they are.
+pub fn mirror_edit(
+    skeleton: &Skeleton,
+    before: &[Transform],
+    after: &[Transform],
+    dragged: &[usize],
+    active: usize,
+) -> Vec<Transform> {
+    let mut out = after.to_vec();
+    let n = skeleton.bones.len().min(before.len()).min(after.len());
+    let partner = |b: usize| find_mirror_bone(skeleton, b).filter(|&m| m < n);
+    let handles: Vec<usize> = dragged.iter().copied().filter(|&d| d < n && partner(d).is_some()).collect();
+    if handles.is_empty() {
+        return out;
+    }
+    let edited = |b: usize| {
+        let (p, q) = (&before[b], &after[b]);
+        !(p.translation.abs_diff_eq(q.translation, 1e-6)
+            && p.rotation.abs_diff_eq(q.rotation, 1e-6)
+            && p.scale.abs_diff_eq(q.scale, 1e-6))
+            && handles.iter().any(|&d| is_in_subtree(skeleton, b, d) || is_in_subtree(skeleton, d, b))
+    };
+
+    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let normal = detect_symmetry_normal(skeleton, &rest_world);
+    let m3 = Mat3::from_diagonal(Vec3::ONE - 2.0 * normal);
+    let side = |b: usize, m: usize| {
+        (rest_world[b].transform_point3(Vec3::ZERO) - rest_world[m].transform_point3(Vec3::ZERO)).dot(normal) > 0.0
+    };
+    let active_side = partner(active).map(|m| side(active, m));
+    let parent_rot = |b: usize| {
+        skeleton.bones[b].parent.map_or(Mat3::IDENTITY, |p| mat4_orthonormal_rot(rest_world[p]))
+    };
+
+    for b in 0..n {
+        let Some(m) = partner(b).filter(|_| edited(b)) else { continue };
+        if edited(m) && active_side != Some(side(b, m)) {
+            continue;
+        }
+        // Parent space of `b` -> rest world -> mirrored -> parent space of `m`.
+        let map = parent_rot(m).transpose() * m3 * parent_rot(b);
+        let turn = Mat3::from_quat((after[b].rotation * before[b].rotation.inverse()).normalize());
+        let turn = Quat::from_mat3(&(map * turn * map.transpose()));
+        out[m] = Transform::new(
+            before[m].translation + map * (after[b].translation - before[b].translation),
+            (turn * before[m].rotation).normalize(),
+            before[m].scale * after[b].scale / before[b].scale.max(Vec3::splat(1e-6)),
+        );
+    }
+    out
+}
+
 pub fn collect_subtree_bones(skeleton: &Skeleton, root: usize) -> Vec<usize> {
     (0..skeleton.bones.len())
         .filter(|&i| is_in_subtree(skeleton, i, root))
@@ -1657,10 +1712,9 @@ mod tests {
         assert!(mirrored[4].rotation.dot(pose[1].rotation).abs() > 0.999);
     }
 
-    #[test]
-    fn mirror_pose_preserves_rotated_bind_rigs_and_is_involution() {
-        // FBX-like root (-90 deg X), rolled spine (+90 deg Z), and 180-deg flipped right arm
-        let skel = Skeleton {
+    /// FBX-like root (-90 deg X), rolled spine (+90 deg Z), and 180-deg flipped right arm
+    fn rolled_arms() -> Skeleton {
+        Skeleton {
             bones: vec![
                 Bone {
                     name: "Armature".into(),
@@ -1713,7 +1767,12 @@ mod tests {
                     inverse_bind: Mat4::IDENTITY,
                 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn mirror_pose_preserves_rotated_bind_rigs_and_is_involution() {
+        let skel = rolled_arms();
 
         assert_eq!(find_mirror_bone(&skel, 3), Some(4));
         assert_eq!(find_mirror_bone(&skel, 4), Some(3));
@@ -1738,6 +1797,38 @@ mod tests {
             assert!((a.translation - b.translation).length() < 1e-4);
             assert!(a.rotation.dot(b.rotation).abs() > 0.9995);
         }
+    }
+
+    #[test]
+    fn mirror_edit_moves_the_other_side_by_the_same_amount() {
+        let skel = rolled_arms();
+        let even = |p: &[Transform]| {
+            p.iter().zip(mirror_pose(&skel, p)).all(|(a, b)| {
+                a.translation.abs_diff_eq(b.translation, 1e-4) && a.rotation.dot(b.rotation).abs() > 0.9999
+            })
+        };
+        let rest = skel.rest_pose();
+        let edit = |p: &[Transform], b: usize| {
+            let mut q = p.to_vec();
+            q[b].rotation = (Quat::from_rotation_x(0.6) * Quat::from_rotation_z(0.3) * q[b].rotation).normalize();
+            q[b].translation += Vec3::new(0.02, 0.01, -0.03);
+            q
+        };
+        // An even pose stays even, whichever side is dragged and however often.
+        let once = mirror_edit(&skel, &rest, &edit(&rest, 3), &[3], 3);
+        assert!(!once[4].rotation.abs_diff_eq(rest[4].rotation, 0.1) && even(&once));
+        assert!(even(&mirror_edit(&skel, &once, &edit(&once, 4), &[4], 4)));
+        // With both arms dragged the same way, the active one leads.
+        let both = edit(&edit(&rest, 3), 4);
+        let led = mirror_edit(&skel, &rest, &both, &[3, 4], 4);
+        assert!(even(&led) && led[4] == both[4]);
+        // A pose that differs left to right keeps its difference: the change alone is carried over.
+        let uneven = edit(&rest, 4);
+        let back = mirror_edit(&skel, &uneven, &edit(&uneven, 3), &[3], 3);
+        assert!(!even(&back) && !back[4].rotation.abs_diff_eq(uneven[4].rotation, 0.1));
+        // No partner, or a partner that only moved along with another bone: nothing is carried over.
+        assert_eq!(mirror_edit(&skel, &rest, &edit(&rest, 2), &[2], 2), edit(&rest, 2));
+        assert_eq!(mirror_edit(&skel, &rest, &edit(&rest, 3), &[2], 2), edit(&rest, 3));
     }
 
     #[test]
