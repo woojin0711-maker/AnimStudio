@@ -11,6 +11,7 @@ use crate::ik::{
 use crate::layer::{LayerMode, LayerStack};
 use crate::pose_tools::{
     collect_subtree_bones, filter_leaf_selected_bones, find_pelvis_or_root_bone,
+    set_world_rotation,
 };
 use crate::skeleton::{Skeleton, Transform};
 
@@ -1061,6 +1062,7 @@ pub fn bake_ballistic_impact_to_layer(
 
             if cfg.lock_feet_on_land && !foot_chains.is_empty() {
                 for &(root_b, mid_b, end_b, foot_target) in &foot_chains {
+                    let foot_rot = world_rot_of(world[end_b]);
                     pose = solve_two_bone_ik(
                         skeleton,
                         &pose,
@@ -1071,6 +1073,8 @@ pub fn bake_ballistic_impact_to_layer(
                         None,
                         ik_limits,
                     );
+                    // The bending knee must not tip the sole into the floor.
+                    set_world_rotation(skeleton, &mut pose, end_b, foot_rot);
                 }
             }
         }
@@ -2912,5 +2916,19 @@ mod tests {
         assert!(gap(&fixed) > gap(&pose) + 0.02, "knee was not pushed: {} -> {}", gap(&pose), gap(&fixed));
         let turn = turned_deg(fixed[pelvis].rotation, pose[pelvis].rotation);
         assert!(turn < 0.1, "hips turned {turn} deg to move a knee");
+    }
+
+    #[test]
+    fn ballistic_foot_lock_keeps_the_soles_flat() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let (pelvis, foot) = (2, 18);
+        let mut base = Clip::new_empty("jump", 1.2, 30.0);
+        base.set_bone_key(pelvis, 0.0, skel.bones[pelvis].rest_local, 1e-4);
+        let mut stack = LayerStack::from_base(base);
+        let cfg = BallisticConfig { impact_depth_m: 0.2, ..BallisticConfig::default() };
+        bake_ballistic_impact_to_layer(&skel, &mut stack, &cfg, 0.2, 0.7, 0.0, true).expect("ballistic bake");
+        let pose = stack.evaluate(&skel, 0.7 + cfg.impact_duration / 3.0);
+        let tilt = turned_deg(world_rot_of(skel.compute_world_matrices(&pose)[foot]), Quat::IDENTITY);
+        assert!(tilt < 1.0, "the locked foot tips {tilt} deg with the shin");
     }
 }
