@@ -1,10 +1,12 @@
-# Push a tag like v0.2.0 to publish a release. The tag must match `version` in Cargo.toml,
-# otherwise installed apps would keep offering the same update forever.
+# The spare way to publish. Releases are normally built and uploaded from a developer machine
+# by scripts/release.ps1, which takes a minute or two; this builds everything from nothing.
+# Run it by hand on a tag whose release is missing:  gh workflow run release.yml --ref v0.2.0
+# The tag must match `version` in Cargo.toml, otherwise installed apps would keep offering the
+# same update forever.
 name: release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write

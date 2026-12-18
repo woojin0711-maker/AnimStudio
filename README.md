@@ -496,11 +496,22 @@ cargo run --release -p anim_app
 **새 버전 배포**
 
 1. `Cargo.toml`의 `[workspace.package] version`을 올립니다 (예: `0.2.0`).
-2. 커밋하고 같은 이름의 태그를 푸시합니다.
+2. 커밋해서 main에 올립니다.
+3. 릴리스 스크립트를 돌립니다.
 
 ```powershell
-git tag v0.2.0
-git push origin main v0.2.0
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1
 ```
 
-GitHub Actions가 테스트와 빌드를 거쳐 릴리스를 만들고 `AnimStudio.exe`, `anim_mcp.exe`를 올립니다. 태그와 `Cargo.toml` 버전이 다르면 릴리스가 실패합니다. 릴리스가 올라가면 기존 사용자 앱에 업데이트 버튼이 나타납니다.
+스크립트가 이 컴퓨터에서 release 테스트와 빌드를 하고, 그 커밋의 CI가 통과했는지 확인한 뒤, 태그를 올리고 `AnimStudio.exe`, `anim_mcp.exe`를 릴리스로 올립니다. 한 번 빌드해 둔 뒤로는 1~2분이면 끝납니다. `gh`(GitHub CLI)에 로그인되어 있어야 합니다.
+
+- 끝에 `-WhatIf`를 붙이면 올리는 것만 빼고 전부 해 봅니다.
+- 커밋 안 된 변경이 있거나, 지금 커밋이 main에 올라가 있지 않거나, 같은 태그가 이미 있으면 멈춥니다.
+- 빌드는 `target\dist`에서 합니다. AnimStudio를 켜 둔 채로도 됩니다.
+- 이 컴퓨터에서 못 돌릴 때는 태그를 직접 올린 뒤 GitHub Actions의 release 작업을 손으로 실행합니다. 처음부터 빌드해서 6~10분 걸립니다.
+
+```powershell
+gh workflow run release.yml --ref v0.2.0
+```
+
+릴리스가 올라가면 기존 사용자 앱에 업데이트 버튼이 나타납니다.

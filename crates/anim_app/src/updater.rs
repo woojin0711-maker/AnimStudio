@@ -1,8 +1,8 @@
 //! In-app updates from GitHub Releases.
 //!
-//! Publishing: bump `version` in the workspace Cargo.toml, push a matching `vX.Y.Z` tag, and the
-//! release workflow uploads `AnimStudio.exe` and `anim_mcp.exe`. Running apps see the new tag on
-//! their next start and offer an update button.
+//! Publishing: bump `version` in the workspace Cargo.toml, push it to main, and run
+//! `scripts/release.ps1`, which pushes the matching `vX.Y.Z` tag and uploads `AnimStudio.exe` and
+//! `anim_mcp.exe`. Running apps see the new tag on their next start and offer an update button.
 //!
 //! Uses the system `curl` (built into Windows 10+) so the app needs no HTTP/TLS dependency.
 
