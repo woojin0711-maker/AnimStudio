@@ -3,10 +3,10 @@ use anim_core::motion_ops::{
     DetectedFootPlant, RetargetConfig,
 };
 use eframe::egui;
-use glam::{EulerRot, Quat, Vec3};
+use glam::Vec3;
 
 use crate::features::Feature;
-use crate::lang::{num_box, t};
+use crate::lang::{euler_deg, keep_euler, num_box, t};
 
 pub struct ProductionUiState {
     pub retarget_cfg: RetargetConfig,
@@ -271,8 +271,8 @@ pub fn draw_production_panel(
                                 "",
                             );
                         });
-                        let (rx, ry, rz) = prop.local_offset.rotation.to_euler(EulerRot::XYZ);
-                        let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+                        let rot_id = egui::Id::unique(("prop rotation", i));
+                        let mut deg = euler_deg(ui, rot_id, prop.local_offset.rotation);
                         let mut rot_changed = false;
                         ui.horizontal(|ui| {
                             ui.label(t("회전", "Rot"));
@@ -302,13 +302,7 @@ pub fn draw_production_panel(
                             .changed();
                         });
                         if rot_changed {
-                            prop.local_offset.rotation = Quat::from_euler(
-                                EulerRot::XYZ,
-                                deg[0].to_radians(),
-                                deg[1].to_radians(),
-                                deg[2].to_radians(),
-                            )
-                            .normalize();
+                            prop.local_offset.rotation = keep_euler(ui, rot_id, deg);
                         }
                         let mut uni_scale = prop.local_offset.scale.x;
                         ui.horizontal(|ui| {

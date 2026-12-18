@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::skeleton::{Skeleton, Transform};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub bone_index: usize,
     pub translations: Vec<(f64, Vec3)>,
@@ -305,7 +305,7 @@ impl Interpolation {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub name: String,
     pub duration: f64,

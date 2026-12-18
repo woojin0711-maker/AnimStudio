@@ -12,7 +12,7 @@ pub enum LayerMode {
     Additive,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimLayer {
     pub name: String,
     pub mode: LayerMode,
@@ -75,13 +75,13 @@ fn weight_curve_at(keys: &[(f64, f32)], t: f64) -> f32 {
 }
 
 /// A named point in time on the timeline ("foot down", "hit"), kept sorted by time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
     pub time: f64,
     pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerStack {
     pub base: Clip,
     pub layers: Vec<AnimLayer>,

@@ -71,6 +71,11 @@ impl<T> EditHistory<T> {
         self.undo_stack
     }
 
+    /// The step Undo would take next.
+    pub fn last(&self) -> Option<&T> {
+        self.undo_stack.last().map(|(_, step)| step)
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }

@@ -35,7 +35,7 @@ use anim_core::{
 };
 use eframe::egui;
 use eframe::egui_wgpu;
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use image::{ExtendedColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +45,7 @@ use crate::gizmo::{
     draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSpace, GizmoState,
 };
 use crate::help::{HelpTopic, HelpUi};
-use crate::lang::{frames as frames_txt, num_box, t};
+use crate::lang::{euler_deg, keep_euler, frames as frames_txt, num_box, t};
 use crate::physics_ui::{
     collider_handles, draw_colliders_3d_overlay, draw_physics_panel, physics_view_toggles, PhysicsUiAction,
     PhysicsUiState,
@@ -542,6 +542,8 @@ pub struct AnimApp {
     gizmo_drag_start_world: Option<Vec<Mat4>>,
     /// Moving or turning a bone does the same, mirrored, to its left/right partner.
     symmetry: bool,
+    /// The history revision `drop_empty_step` last looked at.
+    history_checked: u64,
     all_bones_selected: bool,
     vp_box_select_start: Option<egui::Pos2>,
     vp_box_select_cur: Option<egui::Pos2>,
@@ -717,6 +719,7 @@ impl AnimApp {
             ik_drag_start_pose: None,
             gizmo_drag_start_world: None,
             symmetry: false,
+            history_checked: 0,
             all_bones_selected: false,
             vp_box_select_start: None,
             vp_box_select_cur: None,
@@ -2952,7 +2955,7 @@ impl AnimApp {
                         self.physics_ui.live_preview = false;
                         self.sync_working_pose();
                         self.status_msg = format!(
-                            "물리 베이크 완료: 레이어 #{layer_idx} ({frames}프레임)"
+                            "물리 베이크 완료: 레이어 #{layer_idx} ({frames}프레임). 다른 본을 고치려면 레이어 탭에서 바탕을 고르세요."
                         );
                     }
                     Err(e) => {
@@ -4077,6 +4080,7 @@ impl AnimApp {
 
     /// Records a change of `side()` since the last step. One mouse press or typing run is one step.
     fn track_side_edits(&mut self) {
+        self.drop_empty_step();
         let now = self.side();
         let Some(seen) = self.side_seen.as_ref() else {
             self.side_seen = Some(now);
@@ -4090,6 +4094,32 @@ impl AnimApp {
         if self.edit_run != Some((id, self.history.revision())) {
             self.history.record(label, UndoStep::Side(Box::new(seen.expect("checked above"))));
             self.edit_run = Some((id, self.history.revision()));
+        }
+    }
+
+    /// An edit that changed nothing (no key there to delete, nothing to fix) leaves no step behind.
+    fn drop_empty_step(&mut self) {
+        if std::mem::replace(&mut self.history_checked, self.history.revision()) == self.history.revision() {
+            return;
+        }
+        if let Some(UndoStep::Clips { at, remove, insert, .. }) = self.history.last() {
+            if self.stacks.get(*at..at + remove).is_some_and(|now| now == insert.as_slice()) {
+                self.drop_last_record();
+                self.edit_run = None;
+            }
+        }
+    }
+
+    /// Clips at `at` were swapped for others: whatever points at a later clip follows it.
+    fn clips_moved(&mut self, at: usize, removed: usize, added: usize) {
+        let new_index = |i: usize| match i {
+            _ if i < at => Some(i),
+            _ if i >= at + removed => Some(i - removed + added),
+            _ => (removed == added).then_some(i),
+        };
+        self.review.compare = self.review.compare.and_then(new_index);
+        for i in [&mut self.production_ui.stitch_clip_a, &mut self.production_ui.stitch_clip_b] {
+            *i = new_index(*i).unwrap_or(0);
         }
     }
 
@@ -4138,6 +4168,7 @@ impl AnimApp {
                 let end = (at + remove).min(self.stacks.len());
                 let out: Vec<LayerStack> = self.stacks.splice(at..end, insert).collect();
                 self.active_stack = active.filter(|&i| i < self.stacks.len());
+                self.clips_moved(at, out.len(), put);
                 // Going back shows the clips it brings back, whichever clip is open by then.
                 let active = if out.is_empty() { was_active } else { Some(at) };
                 UndoStep::Clips { at, remove: put, insert: out, active }
@@ -4794,6 +4825,7 @@ impl AnimApp {
                     let at = res["clip_index"].as_u64().or(req.params["index"].as_u64()).map(|i| i as usize);
                     if let Some((at, clip)) = before.zip(at).and_then(|(b, at)| Some((at, b.into_iter().nth(at)?))) {
                         let remove = usize::from(method != "delete_clip");
+                        self.clips_moved(at, 1, remove);
                         self.history.record(format!("MCP {method}"), UndoStep::Clips { at, remove, insert: vec![clip], active: Some(at) });
                     }
                     if self.stacks.len() > prev_count {
@@ -6324,8 +6356,8 @@ impl AnimApp {
                     }
                 });
                 let mut tf = cur_tf;
-                let (rx, ry, rz) = tf.rotation.to_euler(EulerRot::XYZ);
-                let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+                let rot_id = egui::Id::unique(("bone rotation", bi));
+                let mut deg = euler_deg(ui, rot_id, tf.rotation);
                 let mut any_changed = false;
                 let mut rot_changed = false;
 
@@ -6361,13 +6393,7 @@ impl AnimApp {
                 });
 
                 if rot_changed {
-                    tf.rotation = Quat::from_euler(
-                        EulerRot::XYZ,
-                        deg[0].to_radians(),
-                        deg[1].to_radians(),
-                        deg[2].to_radians(),
-                    )
-                    .normalize();
+                    tf.rotation = keep_euler(ui, rot_id, deg);
                 }
 
                 if any_changed {
@@ -7822,6 +7848,7 @@ impl AnimApp {
                         if idx < self.stacks.len() {
                             self.abandon_clip_edits(Some(idx));
                             let gone = self.stacks.remove(idx);
+                            self.clips_moved(idx, 1, 0);
                             self.history.record("클립 삭제", UndoStep::Clips { at: idx, remove: 0, insert: vec![gone], active: Some(idx) });
                             self.active_stack = if self.stacks.is_empty() {
                                 None
@@ -9459,6 +9486,10 @@ impl AnimApp {
                                 if let Some(sf) = snap_fps {
                                     let f = sf as f64;
                                     dt = (dt * f).round() / f;
+                                    // Rounded past the start, the first keys would pile up at 0 and merge.
+                                    if dt < -min_orig - 1e-9 {
+                                        dt += 1.0 / f;
+                                    }
                                 }
                                 if dt.abs() > 1e-5 {
                                     *changed = true;
