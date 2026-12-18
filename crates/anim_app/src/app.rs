@@ -1429,6 +1429,11 @@ impl AnimApp {
             Action::PlayPause => {
                 if self.active_stack.is_some() {
                     self.playing = !self.playing;
+                    // Without repeat the playhead rests on the last frame, where playing on would stop at once.
+                    let (start, end) = self.tool_range();
+                    if self.playing && !self.looping && self.play_time >= end - 1e-6 {
+                        self.play_time = start;
+                    }
                 }
             }
             Action::PrevFrame => self.step_frame(-1),
@@ -3154,9 +3159,9 @@ impl AnimApp {
             return;
         };
         let dur = st.duration();
-        let dt_f = 1.0 / st.fps().max(1.0) as f64;
+        let fps = st.fps().max(1.0) as f64;
         self.playing = false;
-        self.play_time = (self.play_time + delta_frames as f64 * dt_f).clamp(0.0, dur);
+        self.play_time = step_time(self.play_time, fps, delta_frames, self.timeline_snap_frames).clamp(0.0, dur);
         self.sync_working_pose();
     }
 
@@ -4801,6 +4806,14 @@ impl eframe::App for AnimApp {
                 for path in dropped {
                     self.handle_dropped_file(&path, shift_drop, render_state);
                 }
+            }
+        }
+
+        // An undo or a retime can leave the clip shorter than where the playhead stands.
+        if let Some(dur) = self.current_stack().map(|s| s.duration()) {
+            if self.play_time > dur {
+                self.play_time = dur;
+                self.sync_working_pose();
             }
         }
 
@@ -6631,6 +6644,7 @@ impl AnimApp {
                         trim_clip(st.active_clip_mut(), s, e);
                     }
                     self.play_time = 0.0;
+                    self.reset_clip_view();
                     self.sync_working_pose();
                     self.status_msg = "클립 구간 자르기 완료".to_string();
                 }
@@ -6645,6 +6659,10 @@ impl AnimApp {
                     let seg = RetimeSegment { start, end, speed: self.cleanup_speed };
                     if let Some(st) = self.current_stack_mut() {
                         retime_clip_segments(st.active_clip_mut(), &[seg]);
+                    }
+                    self.reset_clip_view();
+                    if ranged {
+                        (self.work_start, self.work_end) = (start, start + (end - start) / self.cleanup_speed);
                     }
                     self.sync_working_pose();
                     self.status_msg = format!("구간 배속 적용 ({:.1}x)", self.cleanup_speed);
@@ -7531,7 +7549,7 @@ impl AnimApp {
                 .on_disabled_hover_text("재생할 활성 클립이 없습니다.")
                 .clicked()
             {
-                self.playing = !self.playing;
+                self.run_action(Action::PlayPause, &ctx);
             }
             if ui
                 .add_enabled(has_stack, egui::Button::new("1F ▶"))
@@ -10487,6 +10505,17 @@ impl AnimApp {
     }
 }
 
+/// `t` moved by `delta` frames. Playback stops between frames; with `snap` the step lands on a whole one.
+fn step_time(t: f64, fps: f64, delta: i32, snap: bool) -> f64 {
+    let f = t * fps;
+    let from = match (snap, delta > 0) {
+        (false, _) => f,
+        (true, true) => (f + 1e-3).floor(),
+        (true, false) => (f - 1e-3).ceil(),
+    };
+    (from + f64::from(delta)) / fps
+}
+
 /// A toolbar menu that stays open while its checkboxes and number fields are used.
 fn sticky_menu<'a, R>(ui: &mut egui::Ui, label: impl egui::IntoAtoms<'a>, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::Response {
     let config = egui::containers::menu::MenuConfig::default().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
@@ -10688,6 +10717,20 @@ fn install_korean_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_step_from_between_frames_lands_on_the_next_whole_frame() {
+        let frame = |f: f64, delta, snap| step_time(f / 30.0, 30.0, delta, snap) * 30.0;
+        for (from, delta, snap, to) in [
+            (10.0, 1, true, 11.0),
+            (10.0, -1, true, 9.0),
+            (10.6, 1, true, 11.0),
+            (10.6, -1, true, 10.0),
+            (10.6, 1, false, 11.6),
+        ] {
+            assert!((frame(from, delta, snap) - to).abs() < 1e-6, "{from} {delta} {snap}");
+        }
+    }
 
     #[test]
     fn rig_glb_sits_beside_the_project_and_keeps_dotted_names_apart() {
