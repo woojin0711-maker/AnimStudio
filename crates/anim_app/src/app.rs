@@ -5420,6 +5420,8 @@ impl eframe::App for AnimApp {
                     ) {
                         pending_preset_action = Some(act);
                     }
+                    // Otherwise the panel shrinks to its content and cuts the cards off.
+                    ui.expand_to_include_rect(ui.max_rect());
                 });
         }
 
@@ -6576,7 +6578,7 @@ impl AnimApp {
                         let base_sel = self.stacks[idx].active_layer.is_none();
                         let base_name = self.stacks[idx].base.name.clone();
                         if ui
-                            .selectable_label(base_sel, format!("{}: {base_name}", t("바탕", "Base")))
+                            .selectable_label(base_sel, format!("{}: {}", t("바탕", "Base"), crate::lang::name_tail(&base_name, 28)))
                             .on_hover_text("원본 Base 클립을 직접 편집 대상으로 선택합니다.")
                             .clicked()
                         {
@@ -6992,13 +6994,14 @@ impl AnimApp {
             ui.horizontal_wrapped(|ui| {
                 num_box(ui, t("부드럽게: 앞뒤", "Smooth: ±"), egui::DragValue::new(&mut self.cleanup_smooth_radius).range(1..=10), t("프레임", "f"))
                     .on_hover_text("스무딩 반경(앞뒤 프레임 수)");
-                ui.add(
-                    egui::Slider::new(&mut self.cleanup_smooth_strength, 0.1..=1.0)
-                        .text(t("세기", "Strength"))
-                        .fixed_decimals(2),
-                )
-                .on_hover_text("스무딩 강도 (0.1~1.0)");
             });
+            // On its own line: a slider does not wrap, so after the box above it widened the whole panel.
+            ui.add(
+                egui::Slider::new(&mut self.cleanup_smooth_strength, 0.1..=1.0)
+                    .text(t("세기", "Strength"))
+                    .fixed_decimals(2),
+            )
+            .on_hover_text("스무딩 강도 (0.1~1.0)");
             ui.horizontal_wrapped(|ui| {
                 let any_sel_bone = self.has_any_bone_selected();
                 if ui
@@ -9952,9 +9955,12 @@ impl AnimApp {
         // Sampled curve
         if !curve_keys.is_empty() {
             let samples = 96;
-            let sample_times: Vec<f64> = (0..=samples)
+            // The keys' own times too, so the line goes through every key and a step stays upright.
+            let mut sample_times: Vec<f64> = (0..=samples)
                 .map(|s| dur * (s as f64 / samples as f64))
+                .chain(curve_keys.iter().flat_map(|k| [(k.time - 2e-3).max(0.0), k.time]))
                 .collect();
+            sample_times.sort_by(f64::total_cmp);
             let rot_axis = match self.curve_channel {
                 CurveChannel::Rx => Some(0),
                 CurveChannel::Ry => Some(1),
@@ -9970,7 +9976,7 @@ impl AnimApp {
                 _ => Vec::new(),
             };
             let pairs: Vec<(f64, f32)> = curve_keys.iter().map(|k| (k.time, k.value)).collect();
-            let mut pts = Vec::with_capacity(samples + 1);
+            let mut pts = Vec::with_capacity(sample_times.len());
             for (s, &t) in sample_times.iter().enumerate() {
                 let v = if let Some(a) = rot_axis {
                     rot_samples.get(s).map(|deg| deg[a])

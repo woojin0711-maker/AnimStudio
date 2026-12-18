@@ -148,7 +148,7 @@ impl PresetDrawerState {
             }
 
             if ui
-                .small_button("↻")
+                .small_button(crate::lang::t("새로 고침", "Refresh"))
                 .on_hover_text("프리셋 인덱스를 다시 불러옵니다.")
                 .clicked()
             {
@@ -206,7 +206,7 @@ impl PresetDrawerState {
                         for row in filtered.chunks(cols) {
                             ui.horizontal(|ui| {
                                 for item in row {
-                                    ui.push_id(&item.id, |ui| {
+                                    ui.push_id(&item.id, |ui| ui.vertical(|ui| {
                                         if let Some(act) = self.draw_anim_card(
                                             ui,
                                             ctx,
@@ -217,7 +217,7 @@ impl PresetDrawerState {
                                         ) {
                                             action = Some(act);
                                         }
-                                    });
+                                    }));
                                 }
                             });
                             ui.add_space(4.0);
@@ -244,7 +244,7 @@ impl PresetDrawerState {
                         for row in filtered.chunks(cols) {
                             ui.horizontal(|ui| {
                                 for item in row {
-                                    ui.push_id(&item.id, |ui| {
+                                    ui.push_id(&item.id, |ui| ui.vertical(|ui| {
                                         if let Some(act) = self.draw_mesh_card(
                                             ui,
                                             ctx,
@@ -256,7 +256,7 @@ impl PresetDrawerState {
                                         ) {
                                             action = Some(act);
                                         }
-                                    });
+                                    }));
                                 }
                             });
                             ui.add_space(4.0);
@@ -406,7 +406,7 @@ impl PresetDrawerState {
                         });
                     }
                     if ui
-                        .small_button("✎")
+                        .small_button(crate::lang::t("이름", "Name"))
                         .on_hover_text("프리셋 이름 변경")
                         .clicked()
                     {
@@ -545,7 +545,7 @@ impl PresetDrawerState {
                         });
                     }
                     if ui
-                        .small_button("✎")
+                        .small_button(crate::lang::t("이름", "Name"))
                         .on_hover_text("프리셋 이름 변경")
                         .clicked()
                     {

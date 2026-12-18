@@ -71,7 +71,7 @@ fn bone_selector_combo(
     ui.horizontal(|ui| {
         ui.label(label);
         egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(current_text)
+            .selected_text(crate::lang::name_tail(&current_text, 22))
             .width(150.0)
             .show_ui(ui, |ui| {
                 if ui.selectable_label(selected.is_none(), "(선택 없음)").clicked() {
@@ -398,7 +398,7 @@ pub fn draw_production_panel(
             .id_salt("prod_foot_lock")
             .default_open(true)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(t("바닥 높이", "Floor Y"));
                     num_box(
                         ui,
@@ -418,7 +418,7 @@ pub fn draw_production_panel(
                     )
                     .on_hover_text("지면 접촉으로 판정할 발 높이 임계값");
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(t("멈췄다고 볼 속도", "Speed"));
                     num_box(
                         ui,
@@ -525,7 +525,7 @@ pub fn draw_production_panel(
                 ui.horizontal(|ui| {
                     ui.label(t("앞 클립", "Clip A"));
                     egui::ComboBox::from_id_salt("prod_stitch_clip_a")
-                        .selected_text(label_a)
+                        .selected_text(crate::lang::name_tail(&label_a, 22))
                         .width(160.0)
                         .show_ui(ui, |ui| {
                             for (i, name) in clip_names.iter().enumerate() {
@@ -536,7 +536,7 @@ pub fn draw_production_panel(
                 ui.horizontal(|ui| {
                     ui.label(t("뒤 클립", "Clip B"));
                     egui::ComboBox::from_id_salt("prod_stitch_clip_b")
-                        .selected_text(label_b)
+                        .selected_text(crate::lang::name_tail(&label_b, 22))
                         .width(160.0)
                         .show_ui(ui, |ui| {
                             for (i, name) in clip_names.iter().enumerate() {
