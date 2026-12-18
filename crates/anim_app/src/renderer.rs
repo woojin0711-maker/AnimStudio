@@ -1,4 +1,4 @@
-use anim_core::{Model, SkinnedVertex};
+use anim_core::{AttachedProp, Model, SkinnedVertex};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::wgpu;
 use eframe::egui_wgpu::wgpu::util::DeviceExt;
@@ -59,7 +59,8 @@ pub struct RenderOptions {
     pub motion_trail: Vec<Vec<Vec3>>,
     /// Lines a capture asked for: paths, the weapon at other moments, the enemy's place.
     pub overlay_lines: Vec<LineVertex>,
-    pub prop_world_matrix: Option<Mat4>,
+    /// One per uploaded prop, in upload order; `None` hides it.
+    pub prop_world_matrices: Vec<Option<Mat4>>,
     /// Weight painting: colour the mesh by this bone's skin weight instead of its material.
     pub weight_bone: Option<usize>,
 }
@@ -79,7 +80,7 @@ impl Default for RenderOptions {
             ghost_bone_filter: None,
             motion_trail: Vec::new(),
             overlay_lines: Vec::new(),
-            prop_world_matrix: None,
+            prop_world_matrices: Vec::new(),
             weight_bone: None,
         }
     }
@@ -131,7 +132,7 @@ pub struct ViewportRenderer {
     grid_vertex_count: u32,
 
     gpu_model: Option<GpuModel>,
-    prop_gpu: Option<GpuModel>,
+    prop_gpus: Vec<GpuModel>,
 }
 
 impl ViewportRenderer {
@@ -481,7 +482,7 @@ impl ViewportRenderer {
             grid_vb,
             grid_vertex_count,
             gpu_model: None,
-            prop_gpu: None,
+            prop_gpus: Vec::new(),
         }
     }
 
@@ -619,13 +620,9 @@ impl ViewportRenderer {
         }
     }
 
-    pub fn upload_prop(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        prop_model: Option<&Model>,
-    ) {
-        self.prop_gpu = prop_model.map(|m| self.build_gpu_model(device, queue, m));
+    /// Replaces every uploaded prop.
+    pub fn upload_props(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, props: &[AttachedProp]) {
+        self.prop_gpus = props.iter().map(|p| self.build_gpu_model(device, queue, &p.model)).collect();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -672,7 +669,8 @@ impl ViewportRenderer {
         }
 
         if opts.show_mesh {
-            if let (Some(prop_gpu), Some(prop_m)) = (&self.prop_gpu, opts.prop_world_matrix) {
+            for (prop_gpu, prop_m) in self.prop_gpus.iter().zip(&opts.prop_world_matrices) {
+                let Some(prop_m) = prop_m else { continue };
                 let prop_mats = vec![prop_m.to_cols_array_2d(); prop_gpu.bone_count];
                 queue.write_buffer(&prop_gpu.skin_buffer, 0, bytemuck::cast_slice(&prop_mats));
             }
@@ -858,10 +856,9 @@ impl ViewportRenderer {
                     }
                 }
 
-                // The prop shares the scene uniform, so it would show weight colours too.
-                if let (Some(prop_gpu), Some(_), None) =
-                    (&self.prop_gpu, opts.prop_world_matrix, opts.weight_bone)
-                {
+                // Props share the scene uniform, so they would show weight colours too.
+                let shown = self.prop_gpus.iter().zip(&opts.prop_world_matrices);
+                for (prop_gpu, _) in shown.filter(|(_, m)| m.is_some() && opts.weight_bone.is_none()) {
                     pass.set_pipeline(&self.mesh_pipeline);
                     pass.set_bind_group(0, &prop_gpu.mesh_bind_group, &[]);
                     for prim in &prop_gpu.primitives {

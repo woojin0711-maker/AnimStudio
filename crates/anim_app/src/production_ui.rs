@@ -48,7 +48,7 @@ pub enum ProductionUiAction {
     LoadAndRetargetExternal,
     AttachBuiltinProp(BuiltinPropKind),
     LoadExternalProp,
-    RemoveProp,
+    RemoveProp(usize),
     BakeTwoHandGrip,
     DetectFootPlants,
     BakeFootPlants,
@@ -180,7 +180,7 @@ pub fn draw_retarget_settings(
 pub fn draw_production_panel(
     ui: &mut egui::Ui,
     state: &mut ProductionUiState,
-    attached_prop: &mut Option<AttachedProp>,
+    attached_props: &mut [AttachedProp],
     hidden: &[Feature],
     has_model: bool,
     has_stack: bool,
@@ -198,159 +198,144 @@ pub fn draw_production_panel(
             .id_salt("prod_prop_grip")
             .default_open(true)
             .show(ui, |ui| {
-                if bone_selector_combo(
+                bone_selector_combo(
                     ui,
                     "prod_prop_socket_bone",
-                    "Socket Bone:",
+                    "Attach To:",
                     &mut state.prop_socket_bone,
                     bone_names,
-                ) {
-                    if let (Some(prop), Some(sb)) = (attached_prop.as_mut(), state.prop_socket_bone) {
-                        prop.socket_bone = sb;
-                    }
-                }
+                );
 
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(has_model, egui::Button::new("Sword"))
-                        .on_hover_text("기본 한손검 소품을 소켓 본에 부착합니다.")
-                        .clicked()
-                    {
-                        action = Some(ProductionUiAction::AttachBuiltinProp(
-                            BuiltinPropKind::Sword,
-                        ));
-                    }
-                    if ui
-                        .add_enabled(has_model, egui::Button::new("GreatSword"))
-                        .on_hover_text("기본 대검 소품을 소켓 본에 부착합니다.")
-                        .clicked()
-                    {
-                        action = Some(ProductionUiAction::AttachBuiltinProp(
-                            BuiltinPropKind::GreatSword,
-                        ));
-                    }
-                    if ui
-                        .add_enabled(has_model, egui::Button::new("Staff"))
-                        .on_hover_text("기본 지팡이/창 소품을 소켓 본에 부착합니다.")
-                        .clicked()
-                    {
-                        action = Some(ProductionUiAction::AttachBuiltinProp(
-                            BuiltinPropKind::Staff,
-                        ));
+                    for (kind, name, hint) in [
+                        (BuiltinPropKind::Sword, "Sword", "기본 한손검을 Attach To 본에 추가합니다."),
+                        (BuiltinPropKind::GreatSword, "GreatSword", "기본 대검을 Attach To 본에 추가합니다."),
+                        (BuiltinPropKind::Staff, "Staff", "기본 지팡이/창을 Attach To 본에 추가합니다."),
+                        (BuiltinPropKind::Shield, "Shield", "기본 방패를 Attach To 본에 추가합니다."),
+                        (BuiltinPropKind::Gun, "Gun", "기본 소총을 Attach To 본에 추가합니다."),
+                    ] {
+                        if ui
+                            .add_enabled(has_model, egui::Button::new(name))
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            action = Some(ProductionUiAction::AttachBuiltinProp(kind));
+                        }
                     }
                     if ui
                         .add_enabled(has_model, egui::Button::new("Load Prop..."))
-                        .on_hover_text("외부 GLB/FBX 파일을 무기·소품으로 부착합니다.")
+                        .on_hover_text("외부 GLB/FBX 파일을 무기·소품으로 추가합니다.")
                         .clicked()
                     {
                         action = Some(ProductionUiAction::LoadExternalProp);
                     }
-                    if ui
-                        .add_enabled(attached_prop.is_some(), egui::Button::new("Remove"))
-                        .on_hover_text("부착된 소품을 제거합니다.")
-                        .clicked()
-                    {
-                        action = Some(ProductionUiAction::RemoveProp);
-                    }
                 });
 
-                if let Some(prop) = attached_prop.as_mut() {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.strong(&prop.name);
-                        ui.checkbox(&mut prop.visible, "Visible");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Pos:");
-                        ui.add(
-                            egui::DragValue::new(&mut prop.local_offset.translation.x)
-                                .speed(0.005)
-                                .prefix("X:"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut prop.local_offset.translation.y)
-                                .speed(0.005)
-                                .prefix("Y:"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut prop.local_offset.translation.z)
-                                .speed(0.005)
-                                .prefix("Z:"),
-                        );
-                    });
-                    let (rx, ry, rz) = prop.local_offset.rotation.to_euler(EulerRot::XYZ);
-                    let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
-                    let mut rot_changed = false;
-                    ui.horizontal(|ui| {
-                        ui.label("Rot:");
-                        rot_changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut deg[0])
-                                    .speed(1.0)
-                                    .prefix("X:")
-                                    .suffix("°"),
+                for (i, prop) in attached_props.iter_mut().enumerate() {
+                    ui.separator();
+                    ui.push_id(("prod_prop", i), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("{}. {}", i + 1, prop.name));
+                            ui.checkbox(&mut prop.visible, "Visible");
+                            if ui.small_button("Remove").on_hover_text("이 소품만 제거합니다.").clicked() {
+                                action = Some(ProductionUiAction::RemoveProp(i));
+                            }
+                        });
+                        let mut socket = Some(prop.socket_bone);
+                        bone_selector_combo(ui, "prod_prop_bone", "Bone:", &mut socket, bone_names);
+                        prop.socket_bone = socket.unwrap_or(prop.socket_bone);
+                        ui.horizontal(|ui| {
+                            ui.label("Pos:");
+                            ui.add(
+                                egui::DragValue::new(&mut prop.local_offset.translation.x)
+                                    .speed(0.005)
+                                    .prefix("X:"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut prop.local_offset.translation.y)
+                                    .speed(0.005)
+                                    .prefix("Y:"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut prop.local_offset.translation.z)
+                                    .speed(0.005)
+                                    .prefix("Z:"),
+                            );
+                        });
+                        let (rx, ry, rz) = prop.local_offset.rotation.to_euler(EulerRot::XYZ);
+                        let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+                        let mut rot_changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label("Rot:");
+                            rot_changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut deg[0])
+                                        .speed(1.0)
+                                        .prefix("X:")
+                                        .suffix("°"),
+                                )
+                                .changed();
+                            rot_changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut deg[1])
+                                        .speed(1.0)
+                                        .prefix("Y:")
+                                        .suffix("°"),
+                                )
+                                .changed();
+                            rot_changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut deg[2])
+                                        .speed(1.0)
+                                        .prefix("Z:")
+                                        .suffix("°"),
+                                )
+                                .changed();
+                        });
+                        if rot_changed {
+                            prop.local_offset.rotation = Quat::from_euler(
+                                EulerRot::XYZ,
+                                deg[0].to_radians(),
+                                deg[1].to_radians(),
+                                deg[2].to_radians(),
                             )
-                            .changed();
-                        rot_changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut deg[1])
-                                    .speed(1.0)
-                                    .prefix("Y:")
-                                    .suffix("°"),
-                            )
-                            .changed();
-                        rot_changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut deg[2])
-                                    .speed(1.0)
-                                    .prefix("Z:")
-                                    .suffix("°"),
-                            )
-                            .changed();
-                    });
-                    if rot_changed {
-                        prop.local_offset.rotation = Quat::from_euler(
-                            EulerRot::XYZ,
-                            deg[0].to_radians(),
-                            deg[1].to_radians(),
-                            deg[2].to_radians(),
-                        )
-                        .normalize();
-                    }
-                    let mut uni_scale = prop.local_offset.scale.x;
-                    ui.horizontal(|ui| {
-                        ui.label("Scale:");
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut uni_scale)
-                                    .speed(0.01)
-                                    .range(0.05..=5.0),
-                            )
-                            .changed()
-                        {
-                            prop.local_offset.scale = Vec3::splat(uni_scale);
+                            .normalize();
                         }
+                        let mut uni_scale = prop.local_offset.scale.x;
+                        ui.horizontal(|ui| {
+                            ui.label("Scale:");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut uni_scale)
+                                        .speed(0.01)
+                                        .range(0.05..=5.0),
+                                )
+                                .changed()
+                            {
+                                prop.local_offset.scale = Vec3::splat(uni_scale);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Grip:");
+                            ui.add(
+                                egui::DragValue::new(&mut prop.grip_local_pos.x)
+                                    .speed(0.005)
+                                    .prefix("X:"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut prop.grip_local_pos.y)
+                                    .speed(0.005)
+                                    .prefix("Y:"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut prop.grip_local_pos.z)
+                                    .speed(0.005)
+                                    .prefix("Z:"),
+                            );
+                        })
+                        .response
+                        .on_hover_text("보조 손이 잡을 소품 로컬 그립 좌표");
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Grip:");
-                        ui.add(
-                            egui::DragValue::new(&mut prop.grip_local_pos.x)
-                                .speed(0.005)
-                                .prefix("X:"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut prop.grip_local_pos.y)
-                                .speed(0.005)
-                                .prefix("Y:"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut prop.grip_local_pos.z)
-                                .speed(0.005)
-                                .prefix("Z:"),
-                        );
-                    })
-                    .response
-                    .on_hover_text("보조 손이 잡을 소품 로컬 그립 좌표");
                 }
 
                 ui.add_space(6.0);

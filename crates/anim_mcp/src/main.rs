@@ -159,7 +159,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "get_scene_info",
-            "description": "현재 열린 모델, 본 목록, 클립/레이어 상태, 재생 시간을 조회합니다.",
+            "description": "현재 열린 모델, 본 목록, 클립/레이어 상태, 재생 시간, 붙은 소품(props)을 조회합니다.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -556,7 +556,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sample_bone_curve",
-            "description": "활성 클립에서 본(들)의 월드 위치와 로컬 회전을 구간 동안 한 번에 뽑습니다. step 기본값은 1프레임입니다. 소품이 붙어 있으면 무기 끝(tip)과 자루 끝(butt)의 월드 궤적도 prop에 담습니다.",
+            "description": "활성 클립에서 본(들)의 월드 위치와 로컬 회전을 구간 동안 한 번에 뽑습니다. step 기본값은 1프레임입니다. 소품이 붙어 있으면 그중 무기(attach_prop 설명 참고)의 끝(tip)과 자루 끝(butt)의 월드 궤적도 prop에 담습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -671,7 +671,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "check_body_limits",
-            "description": "활성 클립이 사람 몸으로 할 수 있는 동작인지 검사합니다. 관절 가동범위(굽힘·벌림·비틀림, 무릎이 펴지면 고관절이 덜 올라가는 것처럼 근육으로 묶인 범위 포함), 관절 속도, 필요한 근력(팔·허리, 무기 무게 포함), 몸 전체 가속(발 마찰), 뼈 길이를 봅니다. findings는 심한 순서이고(kind: range 가동범위, speed, strength, body, bone, 그리고 rig), peaks는 관절별 최댓값입니다(lean: 앞·바깥·뒤·안쪽 도, twist: 안·바깥 도, speed: 꺾기·비틀기 도/초, torque: 굽히기·비틀기 N·m). kind가 rig인 항목(쇄골, 팔꿈치·무릎이 꺾이는 방향, 팔·다리 뼈 자체의 비틀림, 발끝 안팎)은 리그가 뼈를 어떻게 굴리느냐에 달려 실제 모션 캡처도 넘는 참고값이니, 그 부위 메시가 꼬여 보일 때만 보세요. 붙어 있는 소품은 그 손이 쥔 무기로 봅니다. limits로 기본값을 일부만 바꿀 수 있고(예: {\"wrist_grip\":[30,20,30,27], \"strength\":1, \"weapon_kg\":3, \"body_kg\":90, \"slack_deg\":5, \"knee\":{\"swing\":[0,10,150,10]}}), show_limits로 쓰인 값 전체를 봅니다. 가동범위 기본값은 건강한 젊은 성인입니다. 힘 쪽은 일부러 넉넉합니다: strength 기본 8(관절 속도·근력 한계를 사람의 8배로), friction 기본 4(발이 바닥을 미는 힘을 4배로). 게임 공격은 사람보다 몇 배 세게 만드는 것이 보통이라, 확 튀는 구간만 speed·strength·body로 잡습니다. 사람 기준으로 보려면 limits에 {\"strength\":1, \"friction\":1}을 주세요.",
+            "description": "활성 클립이 사람 몸으로 할 수 있는 동작인지 검사합니다. 관절 가동범위(굽힘·벌림·비틀림, 무릎이 펴지면 고관절이 덜 올라가는 것처럼 근육으로 묶인 범위 포함), 관절 속도, 필요한 근력(팔·허리, 무기 무게 포함), 몸 전체 가속(발 마찰), 뼈 길이를 봅니다. findings는 심한 순서이고(kind: range 가동범위, speed, strength, body, bone, 그리고 rig), peaks는 관절별 최댓값입니다(lean: 앞·바깥·뒤·안쪽 도, twist: 안·바깥 도, speed: 꺾기·비틀기 도/초, torque: 굽히기·비틀기 N·m). kind가 rig인 항목(쇄골, 팔꿈치·무릎이 꺾이는 방향, 팔·다리 뼈 자체의 비틀림, 발끝 안팎)은 리그가 뼈를 어떻게 굴리느냐에 달려 실제 모션 캡처도 넘는 참고값이니, 그 부위 메시가 꼬여 보일 때만 보세요. 붙어 있는 소품(여러 개면 attach_prop 설명의 무기 하나)은 그 손이 쥔 무기로 봅니다. limits로 기본값을 일부만 바꿀 수 있고(예: {\"wrist_grip\":[30,20,30,27], \"strength\":1, \"weapon_kg\":3, \"body_kg\":90, \"slack_deg\":5, \"knee\":{\"swing\":[0,10,150,10]}}), show_limits로 쓰인 값 전체를 봅니다. 가동범위 기본값은 건강한 젊은 성인입니다. 힘 쪽은 일부러 넉넉합니다: strength 기본 8(관절 속도·근력 한계를 사람의 8배로), friction 기본 4(발이 바닥을 미는 힘을 4배로). 게임 공격은 사람보다 몇 배 세게 만드는 것이 보통이라, 확 튀는 구간만 speed·strength·body로 잡습니다. 사람 기준으로 보려면 limits에 {\"strength\":1, \"friction\":1}을 주세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -696,13 +696,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "attach_prop",
-            "description": "무기·소품을 본에 붙입니다. path(GLB/FBX) 또는 builtin(sword, greatsword, staff). 캡처에 보이고 프로젝트에 저장됩니다.",
+            "description": "무기·소품을 본에 붙입니다. path(GLB/FBX) 또는 builtin(sword, greatsword, staff, shield, gun). 부를 때마다 하나씩 더 붙으므로 칼과 방패, 총을 함께 둘 수 있습니다. 같은 물건을 같은 본에 다시 붙이면 늘어나지 않고 위치만 바뀝니다. 다른 무기로 바꿀 때는 먼저 detach_prop으로 떼세요. 여러 개면 보이는 것 중 오른손에 있는 것(없으면 먼저 붙인 것)이 합성·채점·궤적에서 쓰는 무기입니다. 무기가 피해야 할 방패는 compose_motion의 keep_clear로 따로 주세요. 캡처에 보이고 프로젝트에 저장됩니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bone": {},
                     "path": { "type": "string" },
-                    "builtin": { "type": "string", "enum": ["sword", "greatsword", "staff"] },
+                    "builtin": { "type": "string", "enum": ["sword", "greatsword", "staff", "shield", "gun"] },
                     "offset_translation": { "type": "array", "items": { "type": "number" } },
                     "offset_rotation_deg": { "type": "array", "items": { "type": "number" } },
                     "offset_scale": { "type": "array", "items": { "type": "number" } }
@@ -712,8 +712,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "detach_prop",
-            "description": "붙어 있는 소품을 뗍니다.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "붙어 있는 소품을 뗍니다. index(attach_prop이나 get_scene_info의 props 번호)를 주면 그것만, 안 주면 모두 뗍니다. 하나를 떼면 뒤 번호가 하나씩 당겨집니다.",
+            "inputSchema": { "type": "object", "properties": { "index": { "type": "integer" } } }
         },
         {
             "name": "stitch_clips",

@@ -9,7 +9,7 @@ use anim_core::{
     bake_ballistic_impact_to_layer, bake_detected_foot_plants, bake_floor_collision_to_stack,
     bake_partial_ragdoll_to_layer, bake_self_collision_to_layer, bake_spring_chains_to_layer,
     bake_two_hand_grip_lock, bake_weapon_inertia_to_layer, check_loop_continuity,
-    classify_bone_part, collect_subtree_bones, compute_com_and_support, compute_prop_world_matrix,
+    classify_bone_part, collect_subtree_bones, compute_com_and_support, compute_prop_world_matrices,
     create_builtin_weapon_prop, detect_foot_plants, detect_humanoid_chains, drop_body_to_floor,
     enforce_floor_collision, eval_curve, export_fbx, export_glb, extract_euler_curves,
     extract_root_motion, filter_leaf_selected_bones, find_hand_pair, find_mirror_bone,
@@ -456,7 +456,7 @@ pub struct AnimApp {
     right_tab: RightPanelTab,
     physics_ui: PhysicsUiState,
     production_ui: ProductionUiState,
-    attached_prop: Option<AttachedProp>,
+    attached_props: Vec<AttachedProp>,
     preset_drawer: PresetDrawerState,
     last_viewport_rect: Option<egui::Rect>,
     last_timeline_rect: Option<egui::Rect>,
@@ -608,7 +608,7 @@ impl AnimApp {
             right_tab: RightPanelTab::LayersAndPose,
             physics_ui: PhysicsUiState::default(),
             production_ui: ProductionUiState::default(),
-            attached_prop: None,
+            attached_props: Vec::new(),
             preset_drawer: PresetDrawerState::new(),
             last_viewport_rect: None,
             last_timeline_rect: None,
@@ -672,10 +672,9 @@ impl AnimApp {
                 self.rig_ui.reset_for_new_model();
                 self.abandon_clip_edits(None);
                 self.reset_bone_indexed_state();
-                // The prop hung off a bone of the old skeleton.
-                self.attached_prop = None;
-                self.render_opts.prop_world_matrix = None;
-                self.renderer.upload_prop(&render_state.device, &render_state.queue, None);
+                // The props hung off bones of the old skeleton.
+                self.attached_props.clear();
+                self.renderer.upload_props(&render_state.device, &render_state.queue, &[]);
                 self.model_path = Some(path.to_path_buf());
                 self.project_path = None;
                 // Hand-set joint limits belonged to the previous model's project.
@@ -789,7 +788,7 @@ impl AnimApp {
                             self.production_ui.two_hand_end = dur;
                         }
                         let prop_warning =
-                            self.restore_prop_and_colliders(proj.colliders, proj.prop, render_state);
+                            self.restore_props_and_colliders(proj.colliders, proj.props, render_state);
                         self.sync_working_pose();
                         self.mark_saved();
                         self.add_recent(path);
@@ -831,14 +830,36 @@ impl AnimApp {
         self.persist_ui_prefs();
     }
 
-    fn saved_prop(&self) -> Option<SavedProp> {
-        self.attached_prop.as_ref().map(|p| SavedProp {
-            source: p.source.clone(),
-            socket_bone: p.socket_bone,
-            local_offset: p.local_offset,
-            grip_local_pos: p.grip_local_pos,
-            visible: p.visible,
-        })
+    fn saved_props(&self) -> Vec<SavedProp> {
+        self.attached_props
+            .iter()
+            .map(|p| SavedProp {
+                source: p.source.clone(),
+                socket_bone: p.socket_bone,
+                local_offset: p.local_offset,
+                grip_local_pos: p.grip_local_pos,
+                visible: p.visible,
+            })
+            .collect()
+    }
+
+    /// The bone a newly attached prop hangs on.
+    fn new_prop_socket(&self) -> usize {
+        self.production_ui
+            .prop_socket_bone
+            .or(self.render_opts.selected_bone)
+            .or_else(|| {
+                self.model
+                    .as_ref()
+                    .and_then(|m| find_hand_pair(&m.skeleton).map(|(r, _)| r))
+            })
+            .unwrap_or(0)
+    }
+
+    fn add_prop(&mut self, prop: AttachedProp, rs: &egui_wgpu::RenderState) {
+        self.status_msg = format!("소품 부착: {} (모두 {}개)", prop.name, self.attached_props.len() + 1);
+        self.attached_props.push(prop);
+        self.renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
     }
 
     fn build_project(&self) -> Option<AnimProject> {
@@ -850,53 +871,33 @@ impl AnimApp {
             stacks: self.stacks.clone(),
             pose_library: self.pose_library.clone(),
             colliders: Some(self.physics_ui.colliders.clone()),
-            prop: self.saved_prop(),
+            props: self.saved_props(),
             source_project: None,
             bone_edits: self.bone_edits.clone(),
             joint_limits: anim_core::joint_limit_overrides(),
         })
     }
 
-    /// Rebuilds the saved prop from where it came from; returns a warning if that failed.
-    fn restore_prop_and_colliders(
+    /// Rebuilds the saved props from where they came from; returns a warning naming any that failed.
+    fn restore_props_and_colliders(
         &mut self,
         colliders: Option<Vec<BodyCollider>>,
-        saved: Option<SavedProp>,
+        saved: Vec<SavedProp>,
         rs: &egui_wgpu::RenderState,
     ) -> Option<String> {
         if let Some(cols) = colliders {
             self.physics_ui.colliders = cols;
         }
-        self.attached_prop = None;
-        self.render_opts.prop_world_matrix = None;
-        self.renderer.upload_prop(&rs.device, &rs.queue, None);
-        let sp = saved?;
-        let as_prop = |m: Model| attach_model_as_prop(m, sp.source.clone(), sp.socket_bone);
-        let rebuilt: Result<AttachedProp, String> = match &sp.source {
-            PropSource::Builtin(kind) => Ok(create_builtin_weapon_prop(*kind, sp.socket_bone)),
-            PropSource::File(path) => load_model(Path::new(path))
-                .map(as_prop)
-                .map_err(|e| e.to_string()),
-            PropSource::MeshPreset(id) => self
-                .preset_drawer
-                .store
-                .load_mesh_preset(id)
-                .map(as_prop)
-                .map_err(|e| e.to_string()),
-        };
-        match rebuilt {
-            Ok(mut prop) => {
-                prop.socket_bone = sp.socket_bone;
-                prop.local_offset = sp.local_offset;
-                prop.grip_local_pos = sp.grip_local_pos;
-                prop.visible = sp.visible;
-                self.renderer.upload_prop(&rs.device, &rs.queue, Some(&prop.model));
-                self.production_ui.prop_socket_bone = Some(sp.socket_bone);
-                self.attached_prop = Some(prop);
-                None
+        self.attached_props.clear();
+        let mut failed = Vec::new();
+        for sp in saved {
+            match sp.rebuild(&self.preset_drawer.store) {
+                Ok(prop) => self.attached_props.push(prop),
+                Err(e) => failed.push(e),
             }
-            Err(e) => Some(format!("소품을 다시 불러오지 못했습니다: {e}")),
         }
+        self.renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
+        (!failed.is_empty()).then(|| format!("소품을 다시 불러오지 못했습니다: {}", failed.join(", ")))
     }
 
     /// A rig made in the app exists only in memory until it is written out as a GLB.
@@ -971,7 +972,7 @@ impl AnimApp {
             &self.stacks,
             &self.pose_library,
             &self.physics_ui.colliders,
-            self.saved_prop(),
+            self.saved_props(),
             &self.bone_edits,
             self.rig_ui.rev,
             anim_core::joint_limit_overrides(),
@@ -986,7 +987,7 @@ impl AnimApp {
             stack_names(&self.stacks),
             &self.pose_library,
             &self.physics_ui.colliders,
-            self.saved_prop(),
+            self.saved_props(),
             &self.bone_edits,
             self.rig_ui.rev,
             anim_core::joint_limit_overrides(),
@@ -2405,23 +2406,9 @@ impl AnimApp {
                     }
                 };
                 if as_prop {
-                    let socket_bone = self
-                        .production_ui
-                        .prop_socket_bone
-                        .or(self.render_opts.selected_bone)
-                        .or_else(|| {
-                            self.model
-                                .as_ref()
-                                .and_then(|m| find_hand_pair(&m.skeleton).map(|(r, _)| r))
-                        })
-                        .unwrap_or(0);
                     let prop =
-                        attach_model_as_prop(loaded, PropSource::MeshPreset(id.clone()), socket_bone);
-                    self.renderer
-                        .upload_prop(&rs.device, &rs.queue, Some(&prop.model));
-                    self.production_ui.prop_socket_bone = Some(socket_bone);
-                    self.status_msg = format!("소품 프리셋 부착 완료: {}", prop.name);
-                    self.attached_prop = Some(prop);
+                        attach_model_as_prop(loaded, PropSource::MeshPreset(id.clone()), self.new_prop_socket());
+                    self.add_prop(prop, rs);
                 } else {
                     self.abandon_clip_edits(self.active_stack);
                     self.reset_bone_indexed_state();
@@ -2742,22 +2729,7 @@ impl AnimApp {
                 let Some(rs) = render_state else {
                     return;
                 };
-                let socket_bone = self
-                    .production_ui
-                    .prop_socket_bone
-                    .or(self.render_opts.selected_bone)
-                    .or_else(|| {
-                        self.model
-                            .as_ref()
-                            .and_then(|m| find_hand_pair(&m.skeleton).map(|(r, _)| r))
-                    })
-                    .unwrap_or(0);
-                let prop = create_builtin_weapon_prop(kind, socket_bone);
-                self.renderer
-                    .upload_prop(&rs.device, &rs.queue, Some(&prop.model));
-                self.production_ui.prop_socket_bone = Some(socket_bone);
-                self.status_msg = format!("무기 소품 부착: {}", prop.name);
-                self.attached_prop = Some(prop);
+                self.add_prop(create_builtin_weapon_prop(kind, self.new_prop_socket()), rs);
             }
             ProductionUiAction::LoadExternalProp => {
                 let Some(rs) = render_state else {
@@ -2769,26 +2741,12 @@ impl AnimApp {
                 {
                     match load_model(&path) {
                         Ok(prop_model) => {
-                            let socket_bone = self
-                                .production_ui
-                                .prop_socket_bone
-                                .or(self.render_opts.selected_bone)
-                                .or_else(|| {
-                                    self.model
-                                        .as_ref()
-                                        .and_then(|m| find_hand_pair(&m.skeleton).map(|(r, _)| r))
-                                })
-                                .unwrap_or(0);
                             let prop = attach_model_as_prop(
                                 prop_model,
                                 PropSource::File(path.display().to_string()),
-                                socket_bone,
+                                self.new_prop_socket(),
                             );
-                            self.renderer
-                                .upload_prop(&rs.device, &rs.queue, Some(&prop.model));
-                            self.production_ui.prop_socket_bone = Some(socket_bone);
-                            self.status_msg = format!("외부 소품 부착: {}", prop.name);
-                            self.attached_prop = Some(prop);
+                            self.add_prop(prop, rs);
                         }
                         Err(e) => {
                             self.status_msg = format!("소품 로드 실패: {e}");
@@ -2796,13 +2754,12 @@ impl AnimApp {
                     }
                 }
             }
-            ProductionUiAction::RemoveProp => {
-                self.attached_prop = None;
-                self.render_opts.prop_world_matrix = None;
+            ProductionUiAction::RemoveProp(index) => {
+                let prop = self.attached_props.remove(index);
                 if let Some(rs) = render_state {
-                    self.renderer.upload_prop(&rs.device, &rs.queue, None);
+                    self.renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
                 }
-                self.status_msg = "부착된 소품을 제거했습니다.".to_string();
+                self.status_msg = format!("소품을 제거했습니다: {}", prop.name);
             }
             ProductionUiAction::BakeTwoHandGrip => {
                 let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) else {
@@ -2820,9 +2777,10 @@ impl AnimApp {
                     return;
                 }
                 let grip_offset = self
-                    .attached_prop
-                    .as_ref()
+                    .attached_props
+                    .iter()
                     .filter(|p| p.socket_bone == primary)
+                    .min_by_key(|p| !p.visible)
                     .map(|p| p.local_offset.to_mat4().transform_point3(p.grip_local_pos));
                 let s = self.production_ui.two_hand_start;
                 let e = self.production_ui.two_hand_end;
@@ -3883,12 +3841,12 @@ impl AnimApp {
                     history: std::mem::replace(&mut self.history, EditHistory::new(64)),
                     pose_library: std::mem::take(&mut self.pose_library),
                     colliders: Some(self.physics_ui.colliders.clone()),
-                    prop: self.saved_prop(),
+                    props: self.saved_props(),
                     bone_edits: std::mem::take(&mut self.bone_edits),
                 };
 
                 let rpc_res = sess.execute_rpc(&req.method, &req.params);
-                let new_prop = sess.prop.clone();
+                let new_props = sess.props.clone();
                 let reload_gpu = rpc_res.is_ok()
                     && matches!(req.method.as_str(), "load_model" | "open_project");
                 let sel_changed = sess.selected_bone != self.render_opts.selected_bone
@@ -3919,15 +3877,14 @@ impl AnimApp {
                     self.rig_ui.reset_for_new_model();
                     self.reset_bone_indexed_state();
                     if req.method == "load_model" {
-                        self.attached_prop = None;
-                        self.render_opts.prop_world_matrix = None;
+                        self.attached_props.clear();
                         if let Some(rs) = render_state {
-                            self.renderer.upload_prop(&rs.device, &rs.queue, None);
+                            self.renderer.upload_props(&rs.device, &rs.queue, &[]);
                         }
                     }
                     if req.method == "open_project" {
                         if let Some(rs) = render_state {
-                            if let Some(w) = self.restore_prop_and_colliders(sess.colliders, sess.prop, rs) {
+                            if let Some(w) = self.restore_props_and_colliders(sess.colliders, sess.props, rs) {
                                 self.status_msg = w;
                             }
                         }
@@ -3935,7 +3892,7 @@ impl AnimApp {
                 }
                 if rpc_res.is_ok() && matches!(req.method.as_str(), "attach_prop" | "detach_prop") {
                     if let Some(rs) = render_state {
-                        if let Some(w) = self.restore_prop_and_colliders(None, new_prop, rs) {
+                        if let Some(w) = self.restore_props_and_colliders(None, new_props, rs) {
                             self.status_msg = w;
                         }
                     }
@@ -4007,9 +3964,7 @@ impl AnimApp {
         if let Some(model) = &self.model {
             temp_renderer.upload_model(&rs.device, &rs.queue, model);
         }
-        if let Some(prop) = self.attached_prop.as_ref().filter(|p| p.visible) {
-            temp_renderer.upload_prop(&rs.device, &rs.queue, Some(&prop.model));
-        }
+        temp_renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
         let times: Vec<f64> = params["times"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
@@ -4029,12 +3984,14 @@ impl AnimApp {
             ghost_bone_filter: self.render_opts.ghost_bone_filter.clone(),
             motion_trail: self.render_opts.motion_trail.clone(),
             overlay_lines: Vec::new(),
-            prop_world_matrix: self.render_opts.prop_world_matrix,
+            prop_world_matrices: Vec::new(),
             weight_bone: self.render_opts.weight_bone,
         };
         let mut legend = Vec::new();
         if let (Some(m), Some(st)) = (&self.model, self.current_stack()) {
-            let weapon = self.attached_prop.as_ref().map(|p| {
+            let props = self.attached_props.iter().map(|p| (p.socket_bone, p.visible));
+            let weapon = anim_core::pick_weapon(&m.skeleton, props).map(|i| {
+                let p = &self.attached_props[i];
                 let (tip, butt) = anim_core::motion_ops::prop_ends(p);
                 (p.socket_bone, tip, butt)
             });
@@ -4077,13 +4034,7 @@ impl AnimApp {
             if let Some(p) = params["pitch"].as_f64() {
                 cam.pitch = p as f32;
             }
-            if params["times"].is_array() {
-                opts.prop_world_matrix = self
-                    .attached_prop
-                    .as_ref()
-                    .filter(|p| p.visible)
-                    .map(|p| compute_prop_world_matrix(&world_mats, p));
-            }
+            opts.prop_world_matrices = compute_prop_world_matrices(&world_mats, &self.attached_props);
             temp_renderer.render(
                 &rs.device,
                 &rs.queue,
@@ -4536,7 +4487,7 @@ impl eframe::App for AnimApp {
                                     pending_prod_action = draw_production_panel(
                                         ui,
                                         &mut self.production_ui,
-                                        &mut self.attached_prop,
+                                        &mut self.attached_props,
                                         &self.prefs.hidden_features,
                                         has_model_now,
                                         has_stack_now,
@@ -4696,7 +4647,7 @@ impl AnimApp {
                 for slot in [&mut pu.prop_socket_bone, &mut pu.two_hand_primary, &mut pu.two_hand_secondary] {
                     *slot = slot.and_then(re);
                 }
-                if let Some(prop) = &mut self.attached_prop {
+                for prop in &mut self.attached_props {
                     if prop.socket_bone == i {
                         prop.local_offset =
                             Transform::from_mat4_or_identity(rest.to_mat4() * prop.local_offset.to_mat4());
@@ -4776,6 +4727,7 @@ impl AnimApp {
         let (Some(draft), Some(model)) = (self.rig_ui.draft.clone(), self.model.as_mut()) else {
             return;
         };
+        let old_bones: Vec<String> = model.skeleton.bones.iter().map(|b| b.name.clone()).collect();
         if let Err(e) = apply_rig(model, &draft) {
             self.status_msg = format!("리그 적용 실패: {e}");
             return;
@@ -4807,8 +4759,14 @@ impl AnimApp {
         self.history.clear();
         self.deleted_clips.clear();
         self.init_model_helpers();
-        if let Some(prop) = &mut self.attached_prop {
-            prop.socket_bone = self.production_ui.prop_socket_bone.unwrap_or(0);
+        // Each prop stays on the bone of the same name, so a shield does not end up in the sword hand.
+        let model = self.model.as_ref();
+        for prop in &mut self.attached_props {
+            prop.socket_bone = old_bones
+                .get(prop.socket_bone)
+                .and_then(|name| model?.skeleton.find_bone_by_name(name))
+                .or(self.production_ui.prop_socket_bone)
+                .unwrap_or(0);
         }
         self.select_single_bone(None);
         self.sync_working_pose();
@@ -9080,11 +9038,7 @@ impl AnimApp {
             self.render_opts.ghost_meshes = ghost_meshes;
             self.render_opts.ghost_bone_filter = ghost_bone_filter;
             self.render_opts.motion_trail = trail;
-            self.render_opts.prop_world_matrix = self
-                .attached_prop
-                .as_ref()
-                .filter(|p| p.visible)
-                .map(|p| compute_prop_world_matrix(&world_mats, p));
+            self.render_opts.prop_world_matrices = compute_prop_world_matrices(&world_mats, &self.attached_props);
             let aspect = (px_w as f32) / (px_h as f32).max(1.0);
             let view_proj = self.camera.view_proj(aspect);
 

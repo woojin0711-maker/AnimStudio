@@ -656,6 +656,8 @@ pub enum BuiltinPropKind {
     Sword,
     GreatSword,
     Staff,
+    Shield,
+    Gun,
 }
 
 /// Where a prop's mesh came from, so a saved project can rebuild it.
@@ -772,6 +774,15 @@ impl RigidMeshBuilder {
         }
     }
 
+    /// Turns then shifts everything added so far; the boxes above only grow along +Y.
+    fn moved(mut self, rotation: Quat, shift: Vec3) -> Self {
+        for v in &mut self.vertices {
+            v.position = (rotation * Vec3::from(v.position) + shift).to_array();
+            v.normal = (rotation * Vec3::from(v.normal)).to_array();
+        }
+        self
+    }
+
     fn into_primitive(self, name: &str, material_index: usize) -> MeshPrimitive {
         MeshPrimitive {
             name: name.to_string(),
@@ -886,6 +897,68 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
                 ],
             )
         }
+        BuiltinPropKind::Shield => {
+            // Grip along Y in the fist; the 0.92 m plate stands 7 cm in front of it (+Z).
+            handle.add_tapered_box(-0.09, 0.09, 0.014, 0.014, 0.014, 0.014);
+            guard.add_octahedron(0.06, 0.085, 0.085, 0.055);
+            guard = guard.moved(Quat::IDENTITY, Vec3::Z * 0.085);
+            blade.add_tapered_box(-0.50, -0.12, 0.05, 0.012, 0.29, 0.014);
+            blade.add_tapered_box(-0.12, 0.42, 0.29, 0.014, 0.29, 0.014);
+            blade = blade.moved(Quat::IDENTITY, Vec3::Z * 0.07);
+            (
+                "Shield".to_string(),
+                Vec3::ZERO,
+                vec![
+                    Material {
+                        name: "ShieldGrip".to_string(),
+                        base_color: [0.24, 0.16, 0.11, 1.0],
+                        base_color_texture: None,
+                    },
+                    Material {
+                        name: "ShieldBoss".to_string(),
+                        base_color: [0.76, 0.62, 0.30, 1.0],
+                        base_color_texture: None,
+                    },
+                    Material {
+                        name: "ShieldPlate".to_string(),
+                        base_color: [0.42, 0.50, 0.62, 1.0],
+                        base_color_texture: None,
+                    },
+                ],
+            )
+        }
+        BuiltinPropKind::Gun => {
+            // Pistol grip along Y in the fist, stock back to -Z, muzzle out at +Z 0.58.
+            let along_z = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            handle.add_tapered_box(-0.10, 0.05, 0.016, 0.024, 0.016, 0.022);
+            guard.add_tapered_box(-0.30, -0.10, 0.018, 0.055, 0.018, 0.030);
+            guard.add_tapered_box(0.14, 0.36, 0.022, 0.024, 0.020, 0.022);
+            guard = guard.moved(along_z, Vec3::Y * 0.075);
+            blade.add_tapered_box(-0.10, 0.14, 0.022, 0.036, 0.022, 0.036);
+            blade.add_tapered_box(0.36, 0.58, 0.011, 0.011, 0.011, 0.011);
+            blade = blade.moved(along_z, Vec3::Y * 0.085);
+            (
+                "Gun".to_string(),
+                Vec3::new(0.0, 0.05, 0.25),
+                vec![
+                    Material {
+                        name: "GunGrip".to_string(),
+                        base_color: [0.14, 0.14, 0.15, 1.0],
+                        base_color_texture: None,
+                    },
+                    Material {
+                        name: "GunStock".to_string(),
+                        base_color: [0.36, 0.24, 0.14, 1.0],
+                        base_color_texture: None,
+                    },
+                    Material {
+                        name: "GunMetal".to_string(),
+                        base_color: [0.34, 0.36, 0.40, 1.0],
+                        base_color_texture: None,
+                    },
+                ],
+            )
+        }
     };
 
     let primitives = vec![
@@ -957,6 +1030,19 @@ pub fn compute_prop_world_matrix(bone_world_mats: &[Mat4], prop: &AttachedProp) 
         .copied()
         .unwrap_or(Mat4::IDENTITY);
     socket_w * prop.local_offset.to_mat4()
+}
+
+/// One matrix per prop, `None` for a hidden one.
+pub fn compute_prop_world_matrices(bone_world_mats: &[Mat4], props: &[AttachedProp]) -> Vec<Option<Mat4>> {
+    props.iter().map(|p| p.visible.then(|| compute_prop_world_matrix(bone_world_mats, p))).collect()
+}
+
+/// Which of several props counts as the weapon, from each one's `(socket bone, visible)`:
+/// a shown one before a hidden one, then one in the right hand, then the first attached.
+pub fn pick_weapon(skel: &Skeleton, props: impl Iterator<Item = (usize, bool)>) -> Option<usize> {
+    let right = find_hand_pair(skel).map(|(r, _)| r);
+    let in_right = |b: usize| b < skel.bones.len() && right.is_some_and(|r| crate::anatomy::under(skel, b, r));
+    props.enumerate().min_by_key(|&(_, (bone, visible))| (!visible, !in_right(bone))).map(|(i, _)| i)
 }
 
 /// The two ends of a prop along its longest axis, in the socket bone's space. The end farther
@@ -1747,6 +1833,26 @@ mod tests {
 
         let prop_mat = compute_prop_world_matrix(&world_mid, &prop);
         assert!(prop_mat.is_finite());
+    }
+
+    #[test]
+    fn the_weapon_is_the_shown_prop_in_the_right_hand() {
+        let skel = make_apose_ue_skeleton();
+        let (right, left) = find_hand_pair(&skel).unwrap();
+        let pick = |props: &[(usize, bool)]| pick_weapon(&skel, props.iter().copied());
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&[(left, true)]), Some(0), "a lone prop is the weapon wherever it hangs");
+        assert_eq!(pick(&[(left, true), (right, true)]), Some(1), "shield first, sword second");
+        assert_eq!(pick(&[(right, false), (right, true)]), Some(1), "the sword put away does not count");
+        assert_eq!(pick(&[(usize::MAX, true), (right, true)]), Some(1));
+    }
+
+    #[test]
+    fn a_builtin_gun_points_its_muzzle_forward_and_a_shield_stands_in_front() {
+        let (muzzle, stock) = prop_ends(&create_builtin_weapon_prop(BuiltinPropKind::Gun, 0));
+        assert!(muzzle.z > 0.5 && stock.z < -0.2, "{muzzle} {stock}");
+        let shield = create_builtin_weapon_prop(BuiltinPropKind::Shield, 0).model;
+        assert!(shield.bounds_max.y - shield.bounds_min.y > 0.9 && shield.bounds_max.z > 0.08);
     }
 
     #[test]

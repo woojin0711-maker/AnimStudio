@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use glam::{EulerRot, Quat, Vec3};
@@ -24,7 +25,7 @@ use crate::mesh::Model;
 use crate::motion_ops::{
     BuiltinPropKind, PropSource,
     auto_map_skeletons, bake_detected_foot_plants, cut_clip_for_stitch, detect_foot_plants,
-    load_and_retarget_clips, retarget_clip, stitch_clips_crossfade, AutoFootLockConfig,
+    load_and_retarget_clips, pick_weapon, retarget_clip, stitch_clips_crossfade, AutoFootLockConfig,
     CrossfadeConfig, RetargetConfig,
 };
 use crate::physics::{
@@ -74,7 +75,7 @@ pub struct AnimSession {
     pub pose_library: PoseLibrary,
     /// Carried through untouched so saving a project from the MCP session keeps them.
     pub colliders: Option<Vec<BodyCollider>>,
-    pub prop: Option<SavedProp>,
+    pub props: Vec<SavedProp>,
     pub bone_edits: Vec<BoneEdit>,
 }
 
@@ -94,7 +95,7 @@ impl Default for AnimSession {
             history: EditHistory::new(64),
             pose_library: PoseLibrary::default(),
             colliders: None,
-            prop: None,
+            props: Vec::new(),
             bone_edits: Vec::new(),
         }
     }
@@ -194,7 +195,7 @@ impl AnimSession {
         self.model_path = Some(path.to_path_buf());
         self.project_path = None;
         self.colliders = None;
-        self.prop = None;
+        self.props.clear();
         self.bone_edits.clear();
         self.model = Some(model);
         self.sync_working_pose();
@@ -251,7 +252,7 @@ impl AnimSession {
         self.project_path = Some(path.to_path_buf());
         self.pose_library = proj.pose_library;
         self.colliders = proj.colliders;
-        self.prop = proj.prop;
+        self.props = proj.props;
         crate::ik::set_joint_limit_overrides(proj.joint_limits);
         self.model = Some(model);
         self.sync_working_pose();
@@ -270,7 +271,7 @@ impl AnimSession {
             stacks: self.stacks.clone(),
             pose_library: self.pose_library.clone(),
             colliders: self.colliders.clone(),
-            prop: self.prop.clone(),
+            props: self.props.clone(),
             source_project: None,
             bone_edits: self.bone_edits.clone(),
             joint_limits: crate::ik::joint_limit_overrides(),
@@ -324,28 +325,22 @@ impl AnimSession {
             .ok_or_else(|| "본 이름/인덱스가 없고 선택된 본도 없습니다.".to_string())
     }
 
-    /// `(socket bone, tip, butt)` of the attached prop, the points in the socket bone's space.
-    fn attached_prop_ends(&self) -> Result<Option<(usize, Vec3, Vec3)>, String> {
-        let Some(saved) = &self.prop else {
-            return Ok(None);
-        };
-        // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
-        static LAST: std::sync::Mutex<Option<(String, (Vec3, Vec3))>> = std::sync::Mutex::new(None);
-        let changed = match &saved.source {
-            PropSource::File(p) => std::fs::metadata(p).and_then(|m| m.modified()).ok(),
-            _ => None,
-        };
-        let key = format!("{:?} {:?} {changed:?}", saved.source, saved.local_offset);
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((k, (tip, butt))) = &*last {
-            if *k == key {
-                return Ok(Some((saved.socket_bone, *tip, *butt)));
-            }
-        }
-        let prop = saved.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?;
-        let (tip, butt) = crate::motion_ops::prop_ends(&prop);
-        *last = Some((key, (tip, butt)));
-        Ok(Some((saved.socket_bone, tip, butt)))
+    /// `(socket bone, tip, butt)` of the prop that counts as the weapon (see `pick_weapon`).
+    fn weapon_ends(&self) -> Result<Option<(usize, Vec3, Vec3)>, String> {
+        let pick = self
+            .model
+            .as_ref()
+            .and_then(|m| pick_weapon(&m.skeleton, self.props.iter().map(|p| (p.socket_bone, p.visible))));
+        pick.map(|i| saved_prop_ends(&self.props[i])).transpose()
+    }
+
+    fn props_info(&self) -> Vec<Value> {
+        let name = |b: usize| self.model.as_ref().and_then(|m| m.skeleton.bones.get(b)).map(|b| b.name.as_str());
+        self.props
+            .iter()
+            .enumerate()
+            .map(|(i, p)| json!({ "index": i, "source": p.source, "bone": name(p.socket_bone), "visible": p.visible }))
+            .collect()
     }
 
     /// Makes a composed clip the active one. The same name again replaces the last attempt.
@@ -398,7 +393,7 @@ impl AnimSession {
         let (Some(model), Some(stack)) = (self.model.as_ref(), self.current_stack()) else {
             return Ok(Default::default());
         };
-        crate::overlay::capture_overlay(&model.skeleton, stack, self.attached_prop_ends()?, params)
+        crate::overlay::capture_overlay(&model.skeleton, stack, self.weapon_ends()?, params)
     }
 
     /// The character's own thickness and whatever `keep_clear` lists, for the overlap check.
@@ -422,7 +417,7 @@ impl AnimSession {
             .current_stack()
             .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
         let butt = params["weapon_end"].as_str() == Some("butt");
-        let weapon = self.attached_prop_ends()?.map(|(b, tip, end)| (b, if butt { end } else { tip }));
+        let weapon = self.weapon_ends()?.map(|(b, tip, end)| (b, if butt { end } else { tip }));
         let motion = motion_from_stack(&model.skeleton, stack, weapon)?;
         let frame = |k: &str| params[k].as_f64().map(|t| (t * crate::quality::FPS).round() as usize);
         let hit = frame("hit_start").zip(frame("hit_end"));
@@ -434,7 +429,7 @@ impl AnimSession {
 
     /// `limits`, the attached weapon and `start_time`/`end_time` as the body-limit calls take them.
     fn body_limit_params(&self, params: &Value) -> Result<(BodyLimits, Option<Weapon>, Option<(f64, f64)>), String> {
-        let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+        let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
         let dur = self.current_stack().map_or(0.0, |s| s.duration());
         let range = (params["start_time"].is_number() || params["end_time"].is_number())
             .then(|| (params["start_time"].as_f64().unwrap_or(0.0), params["end_time"].as_f64().unwrap_or(dur)));
@@ -516,6 +511,7 @@ impl AnimSession {
                     "selected_bones": self.selected_bones,
                     "character_forward": self.model.as_ref().map(|m| character_forward(&m.skeleton, &self.working_pose).to_array()),
                     "clips": clips,
+                    "props": self.props_info(),
                 }))
             }
             "load_model" => {
@@ -776,12 +772,13 @@ impl AnimSession {
                         let dir = Vec3::new(d(0), d(1), d(2))
                             .try_normalize()
                             .ok_or_else(|| "aim_prop_dir의 길이가 0입니다.".to_string())?;
-                        let (prop, tip, butt) = self
-                            .attached_prop_ends()?
-                            .ok_or_else(|| "aim_prop_dir에는 붙은 소품이 필요합니다. attach_prop을 먼저 쓰세요.".to_string())?;
-                        if prop != bi {
-                            return Err("소품이 end_bone에 붙어 있지 않습니다.".to_string());
-                        }
+                        let held = self
+                            .props
+                            .iter()
+                            .filter(|p| p.socket_bone == bi)
+                            .min_by_key(|p| !p.visible)
+                            .ok_or_else(|| "aim_prop_dir에는 end_bone에 붙은 소품이 필요합니다. attach_prop을 먼저 쓰세요.".to_string())?;
+                        let (_, tip, butt) = saved_prop_ends(held)?;
                         Some((dir, (tip - butt).normalize_or(Vec3::Y)))
                     }
                     _ => None,
@@ -1509,7 +1506,7 @@ impl AnimSession {
                 let mut rot: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(count); bones.len()];
                 let mut wrot: Vec<Vec<[f32; 4]>> = vec![Vec::with_capacity(count); bones.len()];
                 let mut fwd = Vec::with_capacity(count);
-                let prop = self.attached_prop_ends()?;
+                let prop = self.weapon_ends()?;
                 let mut tips: Vec<[f32; 3]> = Vec::new();
                 let mut butts: Vec<[f32; 3]> = Vec::new();
                 for k in 0..count {
@@ -1573,7 +1570,7 @@ impl AnimSession {
                     Some(i) => i as usize,
                     None => self.active_stack.ok_or_else(|| "활성 클립이 없습니다.".to_string())?,
                 };
-                let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
                 let solids = self.read_solids(params)?;
                 let model = self
                     .model
@@ -1600,7 +1597,7 @@ impl AnimSession {
                     Some(i) => i as usize,
                     None => self.active_stack.ok_or_else(|| "활성 클립이 없습니다.".to_string())?,
                 };
-                let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
                 let solids = self.read_solids(params)?;
                 let mut goals = self.read_goals(params)?;
                 if goals.hits.is_empty() {
@@ -1642,7 +1639,7 @@ impl AnimSession {
             "score_motion" => self.score_active(params),
             "review_intent" => {
                 let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
-                let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
                 let (times, poses) = sample_stack(&model.skeleton, st, None);
                 let target = crate::overlay::Target::read(&params["target"])?;
                 crate::intent::review(&model.skeleton, &times, &poses, weapon, params["weapon_end"] == "butt", target)
@@ -1650,7 +1647,7 @@ impl AnimSession {
             "read_pose_as_plan" => {
                 let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
                 let skel = &model.skeleton;
-                let weapon = self.attached_prop_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
+                let weapon = self.weapon_ends()?.map(|(bone, tip, butt)| Weapon { bone, tip, butt });
                 let at = params["time"].as_f64().unwrap_or(self.play_time).clamp(0.0, st.duration());
                 // Turns are counted on from the start of the clip, frame by frame, so 190 stays 190.
                 let read = |st: &LayerStack, last: Option<&[Transform]>| -> Result<crate::intent::Reading, String> {
@@ -1729,7 +1726,9 @@ impl AnimSession {
                         "greatsword" => PropSource::Builtin(BuiltinPropKind::GreatSword),
                         "staff" => PropSource::Builtin(BuiltinPropKind::Staff),
                         "sword" => PropSource::Builtin(BuiltinPropKind::Sword),
-                        other => return Err(format!("builtin은 sword, greatsword, staff 중 하나입니다: {other}")),
+                        "shield" => PropSource::Builtin(BuiltinPropKind::Shield),
+                        "gun" => PropSource::Builtin(BuiltinPropKind::Gun),
+                        other => return Err(format!("builtin은 sword, greatsword, staff, shield, gun 중 하나입니다: {other}")),
                     }
                 };
                 let saved = crate::project::SavedProp {
@@ -1741,16 +1740,49 @@ impl AnimSession {
                 };
                 // Fail now rather than at the next capture or project load.
                 let prop = saved.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?;
-                self.prop = Some(saved);
-                Ok(json!({ "attached": prop.name, "socket_bone": bone }))
+                // The same thing on the same bone again only moves it, so its offset can be tried out.
+                let same = self.props.iter().position(|p| p.source == saved.source && p.socket_bone == bone);
+                let index = same.unwrap_or(self.props.len());
+                match same {
+                    Some(i) => self.props[i] = saved,
+                    None => self.props.push(saved),
+                }
+                Ok(json!({ "attached": prop.name, "socket_bone": bone, "index": index, "props": self.props_info() }))
             }
             "detach_prop" => {
-                let had = self.prop.take().is_some();
-                Ok(json!({ "detached": had }))
+                let before = self.props.len();
+                match &params["index"] {
+                    Value::Null => self.props.clear(),
+                    i => {
+                        let i = i.as_u64().map(|i| i as usize).filter(|&i| i < before);
+                        self.props.remove(i.ok_or_else(|| format!("index는 붙어 있는 소품의 번호여야 합니다(소품 {before}개)."))?);
+                    }
+                }
+                Ok(json!({ "detached": self.props.len() < before, "props": self.props_info() }))
             }
             _ => Err(format!("알 수 없는 RPC 메서드입니다: {method}")),
         }
     }
+}
+
+/// `(socket bone, tip, butt)` of a prop, the points in the socket bone's space.
+fn saved_prop_ends(saved: &SavedProp) -> Result<(usize, Vec3, Vec3), String> {
+    // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
+    static KNOWN: std::sync::Mutex<BTreeMap<String, (Vec3, Vec3)>> = std::sync::Mutex::new(BTreeMap::new());
+    let changed = match &saved.source {
+        PropSource::File(p) => std::fs::metadata(p).and_then(|m| m.modified()).ok(),
+        _ => None,
+    };
+    let key = format!("{:?} {:?} {changed:?}", saved.source, saved.local_offset);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let (tip, butt) = match known.get(&key) {
+        Some(ends) => *ends,
+        None => {
+            let prop = saved.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?;
+            *known.entry(key).or_insert(crate::motion_ops::prop_ends(&prop))
+        }
+    };
+    Ok((saved.socket_bone, tip, butt))
 }
 
 /// Where a prop sits on its bone: `offset_translation`, `offset_rotation_deg` and `offset_scale`.
@@ -2321,10 +2353,39 @@ mod tests {
     fn builtin_prop_attaches_and_detaches() {
         let mut s = session();
         s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "staff" })).unwrap();
-        assert_eq!(s.prop.as_ref().unwrap().socket_bone, 15);
-        assert_eq!(s.to_project().unwrap().prop.unwrap().socket_bone, 15);
+        assert_eq!(s.props[0].socket_bone, 15);
+        assert_eq!(s.to_project().unwrap().props[0].socket_bone, 15);
         assert!(s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "axe" })).is_err());
         s.execute_rpc("detach_prop", &json!({})).unwrap();
-        assert!(s.prop.is_none());
+        assert!(s.props.is_empty());
+    }
+
+    #[test]
+    fn several_props_hang_together_and_the_right_hand_holds_the_weapon() {
+        let mut s = session();
+        let left = s.resolve_bone(&json!("hand_l")).unwrap();
+        s.execute_rpc("attach_prop", &json!({ "bone": "hand_l", "builtin": "shield" })).unwrap();
+        s.execute_rpc("attach_prop", &json!({ "bone": "pelvis", "builtin": "gun" })).unwrap();
+        s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "sword" })).unwrap();
+        assert_eq!(s.props.iter().map(|p| p.socket_bone).collect::<Vec<_>>(), [left, 2, 15]);
+        assert_eq!(s.weapon_ends().unwrap().unwrap().0, 15);
+
+        // Again with another offset: moved, not doubled.
+        let r = s
+            .execute_rpc("attach_prop", &json!({ "bone": "hand_l", "builtin": "shield", "offset_translation": [0.0, 0.0, 0.1] }))
+            .unwrap();
+        assert_eq!((r["index"].as_u64(), s.props.len()), (Some(0), 3));
+        assert_eq!(s.props[0].local_offset.translation.z, 0.1);
+        assert_eq!(s.execute_rpc("get_scene_info", &json!({})).unwrap()["props"][2]["bone"], "hand_r");
+
+        // Each hand aims what it holds itself.
+        let aim = json!({ "end_bone": "hand_l", "target_world": [0.3, 1.2, 0.3], "aim_prop_dir": [0.0, 1.0, 0.0] });
+        s.execute_rpc("solve_ik", &aim).unwrap();
+
+        assert!(s.execute_rpc("detach_prop", &json!({ "index": 3 })).is_err());
+        s.execute_rpc("detach_prop", &json!({ "index": 1 })).unwrap();
+        assert_eq!(s.props.iter().map(|p| p.socket_bone).collect::<Vec<_>>(), [left, 15]);
+        s.execute_rpc("detach_prop", &json!({})).unwrap();
+        assert!(s.props.is_empty());
     }
 }

@@ -18,7 +18,7 @@ mod updater;
 use std::path::PathBuf;
 
 use anim_core::{
-    apply_bone_edits, character_forward, compute_prop_world_matrix, load_clips_for_skeleton,
+    apply_bone_edits, character_forward, compute_prop_world_matrices, load_clips_for_skeleton,
     load_model, load_project, sample_pose, view_yaw, OrbitCamera, PresetStore, Transform,
 };
 use eframe::egui;
@@ -107,7 +107,7 @@ fn parse_args() -> CliArgs {
 
 fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String> {
     let times = if cli.times.is_empty() { vec![cli.time] } else { cli.times.clone() };
-    let mut prop = None;
+    let mut props = Vec::new();
     let overlay: anim_core::CaptureOverlay = match &cli.overlay {
         Some(p) => serde_json::from_slice(&std::fs::read(p).map_err(|e| format!("오버레이 읽기 실패: {e}"))?)
             .map_err(|e| format!("오버레이 형식 오류: {e}"))?,
@@ -126,8 +126,8 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         // The saved clips use the edited bone indices, as the app and MCP session do.
         apply_bone_edits(&mut model, &proj.bone_edits)
             .map_err(|e| format!("본 편집 적용 실패: {e}"))?;
-        if let Some(sp) = proj.prop.as_ref().filter(|p| p.visible) {
-            prop = Some(sp.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?);
+        for sp in proj.props.iter().filter(|p| p.visible) {
+            props.push(sp.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?);
         }
         let stack = proj
             .active_stack
@@ -224,7 +224,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
 
     let mut renderer = ViewportRenderer::new(&device, &queue, cli.width, cli.height);
     renderer.upload_model(&device, &queue, &model);
-    renderer.upload_prop(&device, &queue, prop.as_ref().map(|p| &p.model));
+    renderer.upload_props(&device, &queue, &props);
 
     let aspect = (cli.width as f32) / (cli.height as f32).max(1.0);
     let mut frames = Vec::with_capacity(poses.len());
@@ -244,7 +244,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             show_grid: true,
             silhouette: cli.silhouette,
             selected_bone: None,
-            prop_world_matrix: prop.as_ref().map(|p| compute_prop_world_matrix(world_mats, p)),
+            prop_world_matrices: compute_prop_world_matrices(world_mats, &props),
             ghost_poses: extra.ghost_poses.clone(),
             overlay_lines: extra.overlay_lines.clone(),
             ..Default::default()

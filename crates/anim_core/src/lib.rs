@@ -57,8 +57,8 @@ pub use layer::{AnimLayer, LayerMode, LayerStack, Marker};
 pub use mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
 pub use motion_ops::{
     attach_model_as_prop, auto_map_skeletons, bake_detected_foot_plants, bake_two_hand_grip_lock,
-    compute_prop_world_matrix, create_builtin_weapon_prop, cut_clip_for_stitch, detect_foot_plants,
-    find_hand_pair, prop_ends,
+    compute_prop_world_matrices, compute_prop_world_matrix, create_builtin_weapon_prop, cut_clip_for_stitch, detect_foot_plants,
+    find_hand_pair, pick_weapon, prop_ends,
     load_and_retarget_clips, retarget_clip, stitch_clips_crossfade, AttachedProp,
     AutoFootLockConfig, BoneMapEntry, BuiltinPropKind, CrossfadeConfig, DetectedFootPlant,
     PropSource, RetargetConfig,

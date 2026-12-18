@@ -433,7 +433,7 @@ pub struct Body {
     unit: f32,
 }
 
-fn under(skel: &Skeleton, mut bone: usize, top: usize) -> bool {
+pub(crate) fn under(skel: &Skeleton, mut bone: usize, top: usize) -> bool {
     loop {
         if bone == top {
             return true;

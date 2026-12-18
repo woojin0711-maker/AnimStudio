@@ -51,8 +51,8 @@
 
 ## 양손으로 무기 쥐기
 
-1. **Studio Tools** 탭에서 **Socket Bone**을 오른손 본으로 정합니다.
-2. **GreatSword** 같은 기본 무기나 **Load Prop...**으로 무기를 붙입니다.
+1. **Studio Tools** 탭에서 **Attach To**를 오른손 본으로 정합니다.
+2. **GreatSword** 같은 기본 무기나 **Load Prop...**으로 무기를 붙입니다. 방패처럼 물건을 더 붙이려면 **Attach To**를 왼손 본으로 바꾸고 **Shield**를 누릅니다.
 3. 주 손과 보조 손을 고르고 시작·끝 시간을 정합니다.
 4. **Bake 2-Hand Grip**을 누르면 왼손이 손잡이를 따라갑니다.
 

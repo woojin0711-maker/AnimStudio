@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use glam::Vec3;
 
@@ -49,6 +49,20 @@ impl SavedProp {
     }
 }
 
+/// Files from before 0.4 hold one `prop` object where there is now a list.
+fn one_or_many_props<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SavedProp>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Props {
+        Many(Vec<SavedProp>),
+        One(SavedProp),
+    }
+    Ok(match Props::deserialize(d)? {
+        Props::Many(v) => v,
+        Props::One(p) => vec![p],
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnimProject {
     pub version: u32,
@@ -60,8 +74,8 @@ pub struct AnimProject {
     /// `None` in older files: the app keeps its auto-generated colliders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colliders: Option<Vec<BodyCollider>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prop: Option<SavedProp>,
+    #[serde(default, alias = "prop", deserialize_with = "one_or_many_props", skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<SavedProp>,
     /// Only set in autosave files: the project the user was editing, so recovery saves back there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_project: Option<String>,
@@ -130,6 +144,7 @@ mod tests {
     use super::*;
     use crate::clip::Clip;
     use crate::layer::LayerMode;
+    use crate::motion_ops::BuiltinPropKind;
     use crate::skeleton::Transform;
     use glam::{Quat, Vec3};
 
@@ -152,7 +167,7 @@ mod tests {
             pose_library: PoseLibrary::default(),
             colliders: None,
             joint_limits: BTreeMap::new(),
-            prop: None,
+            props: Vec::new(),
             source_project: Some("work.animproj.json".to_string()),
             bone_edits: Vec::new(),
         };
@@ -193,13 +208,22 @@ mod tests {
                 radius: 0.1,
                 enabled: true,
             }]),
-            prop: Some(SavedProp {
-                source: PropSource::File("sword.glb".to_string()),
-                socket_bone: 5,
-                local_offset: Transform::IDENTITY,
-                grip_local_pos: Vec3::new(0.0, -0.1, 0.0),
-                visible: false,
-            }),
+            props: vec![
+                SavedProp {
+                    source: PropSource::File("sword.glb".to_string()),
+                    socket_bone: 5,
+                    local_offset: Transform::IDENTITY,
+                    grip_local_pos: Vec3::new(0.0, -0.1, 0.0),
+                    visible: false,
+                },
+                SavedProp {
+                    source: PropSource::Builtin(BuiltinPropKind::Shield),
+                    socket_bone: 3,
+                    local_offset: Transform::IDENTITY,
+                    grip_local_pos: Vec3::ZERO,
+                    visible: true,
+                },
+            ],
             source_project: None,
             bone_edits: vec![BoneEdit::Remove { name: "twist".into() }],
         };
@@ -212,10 +236,11 @@ mod tests {
         let cols = loaded.colliders.expect("colliders saved");
         assert_eq!(cols.len(), 1);
         assert_eq!(cols[0].bone_index, 2);
-        let prop = loaded.prop.expect("prop saved");
-        assert_eq!(prop.source, PropSource::File("sword.glb".to_string()));
-        assert_eq!(prop.socket_bone, 5);
-        assert!(!prop.visible);
+        assert_eq!(loaded.props.len(), 2);
+        assert_eq!(loaded.props[0].source, PropSource::File("sword.glb".to_string()));
+        assert_eq!(loaded.props[0].socket_bone, 5);
+        assert!(!loaded.props[0].visible);
+        assert_eq!(loaded.props[1].source, PropSource::Builtin(BuiltinPropKind::Shield));
         assert_eq!(loaded.bone_edits, vec![BoneEdit::Remove { name: "twist".into() }]);
         assert_eq!(loaded.version, PROJECT_VERSION);
         assert_eq!(loaded.model_path, "test_model.fbx");
@@ -229,7 +254,15 @@ mod tests {
         let legacy: AnimProject = serde_json::from_str(legacy_json).expect("legacy json loads");
         assert!(legacy.pose_library.poses.is_empty());
         assert!(legacy.stacks[0].layers[0].bone_mask.is_empty());
-        assert!(legacy.colliders.is_none() && legacy.prop.is_none() && legacy.bone_edits.is_empty());
+        assert!(legacy.colliders.is_none() && legacy.props.is_empty() && legacy.bone_edits.is_empty());
         assert!(legacy.stacks[0].markers.is_empty());
+
+        // Up to 0.3.1 a project held a single prop object.
+        let mut old = serde_json::to_value(&proj).unwrap();
+        let one = old.as_object_mut().unwrap().remove("props").unwrap()[0].clone();
+        old["prop"] = one;
+        let old: AnimProject = serde_json::from_value(old).expect("single-prop project loads");
+        assert_eq!(old.props.len(), 1);
+        assert_eq!(old.props[0].socket_bone, 5);
     }
 }
