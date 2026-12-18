@@ -1577,7 +1577,10 @@ mod tests {
     fn a_new_key_does_not_pick_up_a_stale_mark() {
         let mut clip = kinds_clip();
         // A rewrite that dropped the key at 1.0 but left its mark behind.
-        clip.tracks[0].translations.retain(|(t, _)| (*t - 1.0).abs() > 1e-6);
+        let tr = &mut clip.tracks[0];
+        tr.translations.retain(|(t, _)| (*t - 1.0).abs() > 1e-6);
+        tr.rotations.retain(|(t, _)| (*t - 1.0).abs() > 1e-6);
+        tr.scales.retain(|(t, _)| (*t - 1.0).abs() > 1e-6);
         assert_eq!(clip.key_kind(0, 1.0, 1e-6), None);
         clip.set_bone_key(0, 1.0, Transform::IDENTITY, 1e-6);
         assert_eq!(clip.key_kind(0, 1.0, 1e-6), Some(KeyKind::Key), "a new key starts plain");
