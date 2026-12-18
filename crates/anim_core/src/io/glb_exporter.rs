@@ -521,7 +521,7 @@ mod tests {
         );
 
         let expected_pose = stack.evaluate(&model.skeleton, 0.25);
-        let out_path = std::env::temp_dir().join("animstudio_m6_roundtrip.glb");
+        let out_path = std::env::temp_dir().join(format!("animstudio_m6_roundtrip_{}.glb", std::process::id()));
         export_glb(&out_path, &model, &[stack.clone()]).expect("export glb");
 
         let reloaded = load_model(&out_path).expect("reload exported glb");

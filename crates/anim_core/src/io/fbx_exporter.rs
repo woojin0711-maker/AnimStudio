@@ -222,7 +222,7 @@ mod tests {
         }
         let model = load_model(src).expect("load source glb");
         let stack = LayerStack::from_base(model.clips[0].clone());
-        let out_fbx = std::env::temp_dir().join("animstudio_m6_roundtrip.fbx");
+        let out_fbx = std::env::temp_dir().join(format!("animstudio_m6_roundtrip_{}.fbx", std::process::id()));
 
         export_fbx(&out_fbx, &model, &[stack], FbxPreset::Unreal).expect("export fbx via blender");
         let reloaded = load_model(&out_fbx).expect("reload exported fbx");
@@ -269,7 +269,7 @@ mod tests {
         clip.set_bone_key(pelvis, 1.0, tf, 1e-4);
         // A key that just holds the wrapper at rest must not keep it in the file.
         clip.set_bone_key(0, 0.0, model.skeleton.bones[0].rest_local, 1e-4);
-        let out = std::env::temp_dir().join("animstudio_unreal_layout.fbx");
+        let out = std::env::temp_dir().join(format!("animstudio_unreal_layout_{}.fbx", std::process::id()));
         export_fbx(&out, &model, &[LayerStack::from_base(clip)], FbxPreset::Unreal).expect("export");
         let scene = ufbx::load_file(out.to_str().unwrap(), ufbx::LoadOpts::default()).expect("read back");
         let _ = std::fs::remove_file(&out);

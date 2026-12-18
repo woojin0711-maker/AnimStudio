@@ -171,8 +171,11 @@ mod tests {
             source_project: Some("work.animproj.json".to_string()),
             bone_edits: Vec::new(),
         };
-        let dir = std::env::temp_dir();
-        let (gz, plain) = (dir.join("animstudio_test.animproj.json.gz"), dir.join("animstudio_test_plain.animproj.json"));
+        let (dir, pid) = (std::env::temp_dir(), std::process::id());
+        let (gz, plain) = (
+            dir.join(format!("animstudio_test_{pid}.animproj.json.gz")),
+            dir.join(format!("animstudio_test_plain_{pid}.animproj.json")),
+        );
         save_project_compressed(&gz, &proj).unwrap();
         save_project(&plain, &proj).unwrap();
         let (gz_len, plain_len) = (std::fs::metadata(&gz).unwrap().len(), std::fs::metadata(&plain).unwrap().len());
@@ -228,7 +231,7 @@ mod tests {
             bone_edits: vec![BoneEdit::Remove { name: "twist".into() }],
         };
 
-        let tmp = std::env::temp_dir().join("animstudio_test_roundtrip.animproj.json");
+        let tmp = std::env::temp_dir().join(format!("animstudio_test_roundtrip_{}.animproj.json", std::process::id()));
         save_project(&tmp, &proj).expect("save project");
         let loaded = load_project(&tmp).expect("load project");
         let _ = std::fs::remove_file(&tmp);
