@@ -901,6 +901,12 @@ pub fn sample_quat(keys: &[(f64, Quat)], t: f64) -> Option<Quat> {
     Some(slerp_shortest(q0, q1, alpha))
 }
 
+/// The key a `Step` clip holds at `t`. The same frame computed two ways can differ in the last
+/// digit; without the tolerance the held value would change one frame late.
+fn held_key<T>(keys: &[(f64, T)], t: f64) -> usize {
+    keys.partition_point(|k| k.0 <= t + 1e-6).saturating_sub(1)
+}
+
 /// The key segment `[i0, i1]` that holds `t`, and how far along it `t` is (0..1).
 /// `None` when `t` is on or outside the first/last key (callers hold that key's value).
 fn key_segment<T>(keys: &[(f64, T)], t: f64) -> Option<(usize, usize, f64)> {
@@ -1033,14 +1039,14 @@ pub fn sample_vec3_looped(
     if keys.len() == 1 || t <= first.0 {
         return Some(first.1);
     }
+    if mode == Interpolation::Step {
+        return Some(keys[held_key(keys, t)].1);
+    }
     let Some((i0, i1, u)) = key_segment(keys, t) else {
         // Past the last key, or two keys at the same time: hold the key at/before `t`.
         let idx = keys.partition_point(|k| k.0 <= t).saturating_sub(1);
         return Some(keys[idx].1);
     };
-    if mode == Interpolation::Step {
-        return Some(keys[i0].1);
-    }
     let (prev, next) = segment_neighbours(keys, i0, i1, loop_span);
     let (t0, v0) = keys[i0];
     let (t1, v1) = keys[i1];
@@ -1078,13 +1084,13 @@ pub fn sample_quat_looped(
     if keys.len() == 1 || t <= first.0 {
         return Some(first.1.normalize());
     }
+    if mode == Interpolation::Step {
+        return Some(keys[held_key(keys, t)].1.normalize());
+    }
     let Some((i0, i1, u)) = key_segment(keys, t) else {
         let idx = keys.partition_point(|k| k.0 <= t).saturating_sub(1);
         return Some(keys[idx].1.normalize());
     };
-    if mode == Interpolation::Step {
-        return Some(keys[i0].1.normalize());
-    }
     let same_side = |q: Quat, reference: Quat| if q.dot(reference) < 0.0 { -q } else { q };
     let (t0, q0) = (keys[i0].0, keys[i0].1.normalize());
     let (t1, q1) = (keys[i1].0, same_side(keys[i1].1.normalize(), q0));
@@ -1914,5 +1920,19 @@ mod tests {
         assert!((ks[2] - 0.8).abs() < 1e-4);
         assert!((ks[3] - 1.3).abs() < 1e-4);
         assert!((clip.duration - 1.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn step_key_shows_on_its_own_frame_however_the_time_was_computed() {
+        let keys: Vec<(f64, Vec3)> = (0..=60).map(|i| (i as f64 / 30.0, Vec3::X * i as f32)).collect();
+        let quats: Vec<(f64, Quat)> = (0..=60).map(|i| (i as f64 / 30.0, Quat::from_rotation_z(i as f32 * 0.02))).collect();
+        for i in 0..=48 {
+            // As the bakes step through a range: 0.4 s to 2 s in 48 frames.
+            let t = 0.4 + 1.6 * (i as f64 / 48.0);
+            let frame = (12 + i) as f32;
+            assert_eq!(sample_vec3_interp(&keys, t, Interpolation::Step).unwrap().x, frame);
+            let q = sample_quat_interp(&quats, t, Interpolation::Step).unwrap();
+            assert!(q.angle_between(Quat::from_rotation_z(frame * 0.02)) < 5e-3, "frame {frame}");
+        }
     }
 }
