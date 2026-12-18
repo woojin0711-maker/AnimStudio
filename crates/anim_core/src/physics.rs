@@ -1230,6 +1230,14 @@ pub fn bake_partial_ragdoll_to_layer(
         let anim_world = skeleton.compute_world_matrices(anim_pose);
 
         if idx > 0 {
+            // Capsules go where the ragdoll's bones are now, not where the animation has them.
+            let mut col_pose = anim_pose.clone();
+            if let Some(prev) = sim_results.last() {
+                for &b in &affected_bones {
+                    col_pose[b] = prev[b];
+                }
+            }
+            let col_world = skeleton.compute_world_matrices(&col_pose);
             for _ in 0..substeps {
                 // Keep pinned partial-ragdoll roots anchored to animated world transforms.
                 for &pb in &pinned {
@@ -1268,7 +1276,7 @@ pub fn bake_partial_ragdoll_to_layer(
                             COLLIDER_PUSH_MARGIN_M * scale.body,
                             b,
                             skeleton,
-                            &anim_world,
+                            &col_world,
                             colliders,
                         );
                     }
@@ -2842,5 +2850,26 @@ mod tests {
         let turn = turned_deg(pose[1].rotation, Quat::IDENTITY);
         assert!(turn < 0.1, "arm turned {turn} deg");
         assert!(world_p(&skel, &pose, 3).y < 1.5 - 0.02, "the arm does not fall");
+    }
+
+    #[test]
+    fn ragdoll_body_does_not_land_on_where_its_own_limbs_used_to_be() {
+        let skel = make_chain_skeleton();
+        // A capsule carried by the chain's end, 40 cm under the hips: in free fall they never meet.
+        let col = BodyCollider {
+            bone_index: 3,
+            offset: Vec3::new(-0.5, -0.7, 0.0),
+            end_offset: Vec3::new(-0.5, -0.7, 0.0),
+            radius: 0.15,
+            enabled: true,
+        };
+        let hips_y = |cols: &[BodyCollider]| {
+            let mut stack = LayerStack::from_base(Clip::new_empty("idle", 1.0, 30.0));
+            let range = PhysicsRangeConfig::default();
+            bake_partial_ragdoll_to_layer(&skel, &mut stack, &[0], None, &limp(), cols, &range).expect("ragdoll bake");
+            world_p(&skel, &stack.evaluate(&skel, 0.35), 0).y
+        };
+        let (free, with) = (hips_y(&[]), hips_y(&[col]));
+        assert!(with < free + 0.05, "hips stopped in mid-air at {with} m, {free} m without the capsule");
     }
 }
