@@ -1467,14 +1467,28 @@ impl AnimApp {
                 }
             }
             Action::RangeIn => {
+                let Some(dur) = self.current_stack().map(|s| s.duration()) else {
+                    return;
+                };
+                if self.play_time > dur - 2e-3 {
+                    self.status_msg = "클립의 끝에서는 작업 구간을 시작할 수 없습니다.".to_string();
+                    return;
+                }
                 self.work_start = self.play_time;
                 if self.work_end <= self.work_start {
-                    self.work_end = self.current_stack().map(|s| s.duration()).unwrap_or(self.work_start + 0.5);
+                    self.work_end = dur;
                 }
                 self.use_work_range = true;
                 self.status_msg = format!("작업 구간 시작: {}", frames_txt(self.work_start, self.clip_fps()));
             }
             Action::RangeOut => {
+                if self.active_stack.is_none() {
+                    return;
+                }
+                if self.play_time < 2e-3 {
+                    self.status_msg = "클립의 처음에서는 작업 구간을 끝낼 수 없습니다.".to_string();
+                    return;
+                }
                 self.work_end = self.play_time;
                 if self.work_end <= self.work_start {
                     self.work_start = 0.0;
@@ -7477,6 +7491,7 @@ impl AnimApp {
                         ui.label(t("이름", "Name"));
                         ui.add(egui::TextEdit::singleline(&mut st.base.name).desired_width(150.0));
                     });
+                    let old_dur = st.duration();
                     let mut dur = st.base.duration;
                     let mut fps = st.base.fps;
                     ui.horizontal(|ui| {
@@ -7496,6 +7511,13 @@ impl AnimApp {
                             for l in &mut st.layers {
                                 let last_key = l.clip.all_key_times().last().copied().unwrap_or(0.0);
                                 l.clip.duration = dur.max(last_key);
+                            }
+                            // A range up to the end of the clip stays up to the end.
+                            let new_dur = st.duration();
+                            let to_end = (self.work_end - old_dur).abs() < 1e-3;
+                            self.work_end = if to_end { new_dur } else { self.work_end.min(new_dur) };
+                            if self.work_start >= self.work_end {
+                                self.work_start = 0.0;
                             }
                         }
                         if num_box(
