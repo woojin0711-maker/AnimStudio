@@ -125,12 +125,8 @@ impl PresetDrawerState {
                         .on_disabled_hover_text("저장할 모델과 활성 클립이 필요합니다.")
                         .clicked()
                     {
-                        let trimmed = self.save_name.trim();
-                        let name = if trimmed.is_empty() {
-                            "Anim Preset".to_string()
-                        } else {
-                            trimmed.to_string()
-                        };
+                        // Left empty, the store names it after the clip.
+                        let name = self.save_name.trim().to_string();
                         action = Some(PresetDrawerAction::SaveCurrentAnim { name });
                         self.save_name.clear();
                     }
@@ -144,12 +140,7 @@ impl PresetDrawerState {
                         .on_disabled_hover_text("먼저 모델을 불러오세요.")
                         .clicked()
                     {
-                        let trimmed = self.save_name.trim();
-                        let name = if trimmed.is_empty() {
-                            "Mesh Preset".to_string()
-                        } else {
-                            trimmed.to_string()
-                        };
+                        let name = self.save_name.trim().to_string();
                         action = Some(PresetDrawerAction::SaveCurrentMesh { name });
                         self.save_name.clear();
                     }
