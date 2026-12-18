@@ -793,7 +793,10 @@ pub fn bake_spring_chains_to_layer(
 
     let mut state = SpringLiveState::default();
 
-    // Pre-roll warmup passes for seamless looping or settled initial velocity.
+    // Pre-roll warmup passes for seamless looping or settled initial velocity. Only a loop leads
+    // from its last frame into its first: any other clip settles in its first pose instead, or
+    // the jump back to the start would throw the chain toward where the clip ends.
+    let loops = source_loops(&sim_base_poses);
     let warmup_passes = cfg.loop_warmup_passes.min(8);
     let span = t1 - t0;
     for pass in 0..warmup_passes {
@@ -802,7 +805,7 @@ pub fn bake_spring_chains_to_layer(
             let step_dt = if pass == 0 && idx == 0 { 0.0 } else { dt };
             let _ = state.step(
                 skeleton,
-                &sim_base_poses[idx],
+                &sim_base_poses[if loops { idx } else { 0 }],
                 &active_bones,
                 cfg,
                 colliders,
@@ -827,7 +830,7 @@ pub fn bake_spring_chains_to_layer(
         sim_results.push(stepped);
     }
 
-    if cfg.seamless_loop && !range.use_subrange && source_loops(&sim_base_poses) {
+    if cfg.seamless_loop && !range.use_subrange && loops {
         close_spring_loop(&mut sim_results, &sim_times, &active_bones, SEAMLESS_LOOP_BLEND_SEC);
     }
 
@@ -2705,5 +2708,23 @@ mod tests {
         let cols = auto_generate_colliders(&skel, &[]);
         let thigh = cols.iter().find(|c| c.bone_index == 6).expect("thigh capsule");
         assert!((thigh.end_offset - thigh.offset).length() > 0.25, "thigh capsule is a ball: {thigh:?}");
+    }
+
+    #[test]
+    fn spring_bake_of_a_moving_one_shot_clip_starts_at_rest_not_at_its_end() {
+        let skel = make_chain_skeleton();
+        let mut base = Clip::new_empty("lunge", 1.0, 30.0);
+        let at = |x: f32| Transform::new(Vec3::new(x, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE);
+        base.set_bone_key(0, 0.0, at(0.0), 1e-4);
+        base.set_bone_key(0, 0.5, at(0.0), 1e-4);
+        base.set_bone_key(0, 1.0, at(-4.0), 1e-4);
+        let mut stack = LayerStack::from_base(base);
+        bake_spring_chains_to_layer(
+            &skel, &mut stack, &[1, 2, 3], &SpringChainConfig::default(), &[], &PhysicsRangeConfig::default(),
+        )
+        .expect("spring bake");
+        let pose = stack.evaluate(&skel, 0.0);
+        let hair = world_p(&skel, &pose, 2) - world_p(&skel, &pose, 1);
+        assert!(hair.x > 0.1, "hair starts thrown toward where the clip ends: {hair:?}");
     }
 }
