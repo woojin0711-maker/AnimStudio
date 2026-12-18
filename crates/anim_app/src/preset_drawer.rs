@@ -198,7 +198,9 @@ impl PresetDrawerState {
                         .cloned()
                         .collect();
 
-                    if filtered.is_empty() {
+                    if filtered.is_empty() && !self.store.anims.is_empty() {
+                        ui.weak(crate::lang::t("검색에 맞는 프리셋이 없습니다.", "No preset matches the search."));
+                    } else if filtered.is_empty() {
                         ui.weak("저장된 애니메이션 프리셋이 없습니다. 위의 '동작 저장'으로 저장하세요.");
                     } else {
                         for row in filtered.chunks(cols) {
@@ -234,7 +236,9 @@ impl PresetDrawerState {
                         .cloned()
                         .collect();
 
-                    if filtered.is_empty() {
+                    if filtered.is_empty() && !self.store.meshes.is_empty() {
+                        ui.weak(crate::lang::t("검색에 맞는 프리셋이 없습니다.", "No preset matches the search."));
+                    } else if filtered.is_empty() {
                         ui.weak("저장된 메시 프리셋이 없습니다. 위의 '메시 저장'으로 저장하세요.");
                     } else {
                         for row in filtered.chunks(cols) {
