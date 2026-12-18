@@ -20,7 +20,9 @@ pub struct ComInfo {
 pub fn compute_com_and_support(skeleton: &Skeleton, world_mats: &[Mat4]) -> ComInfo {
     let mut weighted_sum = Vec3::ZERO;
     let mut total_w = 0.0_f32;
-    let mut support_points = Vec::new();
+    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    // Each foot bone's ground point, and how far it is above its place in the rest pose.
+    let mut feet: Vec<(Vec3, f32)> = Vec::new();
 
     for (i, bone) in skeleton.bones.iter().enumerate() {
         let Some(&wm) = world_mats.get(i) else {
@@ -40,10 +42,15 @@ pub fn compute_com_and_support(skeleton: &Skeleton, world_mats: &[Mat4]) -> ComI
         weighted_sum += pos * w;
         total_w += w;
 
-        if n.contains("foot") || n.contains("ball") || n.contains("toe") || n.contains("ankle") {
-            support_points.push(Vec3::new(pos.x, 0.0, pos.z));
+        // Unreal's `ik_foot_*` helpers stay behind when a clip does not move them.
+        let is_foot = n.contains("foot") || n.contains("ball") || n.contains("toe") || n.contains("ankle");
+        if is_foot && !n.starts_with("ik_") {
+            feet.push((Vec3::new(pos.x, 0.0, pos.z), pos.y - rest_world[i].w_axis.y));
         }
     }
+    // Only what is down carries weight: as low as the lowest foot bone, give or take 5 cm.
+    let lowest = feet.iter().map(|f| f.1).fold(f32::INFINITY, f32::min);
+    let support_points: Vec<Vec3> = feet.iter().filter(|f| f.1 <= lowest + 0.05).map(|f| f.0).collect();
 
     let com_world = if total_w > 1e-5 {
         weighted_sum / total_w
@@ -1499,6 +1506,34 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_lifted_foot_does_not_hold_the_body_up() {
+        let skel = chain(&[
+            ("root", None, Vec3::ZERO),
+            ("pelvis", Some(0), Vec3::Y),
+            ("foot_l", Some(1), Vec3::new(0.4, -0.9, 0.0)),
+            ("ball_l", Some(2), Vec3::new(0.0, -0.1, 0.1)),
+            ("foot_r", Some(1), Vec3::new(-0.4, -0.9, 0.0)),
+            ("ball_r", Some(4), Vec3::new(0.0, -0.1, 0.1)),
+            // Unreal's helper bones stay on the floor when a clip does not move them.
+            ("ik_foot_root", Some(0), Vec3::ZERO),
+            ("ik_foot_l", Some(6), Vec3::new(0.4, 0.1, 0.0)),
+        ]);
+        let mut pose = skel.rest_pose();
+        let info = |p: &[Transform]| compute_com_and_support(&skel, &skel.compute_world_matrices(p));
+        assert!(info(&pose).is_balanced, "standing on both feet");
+        assert_eq!(info(&pose).support_points.len(), 4);
+        // On the toes: the heel is up, the balls still carry.
+        pose[2].translation.y += 0.1;
+        pose[3].translation.y -= 0.1;
+        assert!(info(&pose).support_points.iter().any(|p| p.x > 0.0 && p.z > 0.0), "{:?}", info(&pose));
+        pose = skel.rest_pose();
+        pose[2].translation.y += 0.3;
+        let lifted = info(&pose);
+        assert!(lifted.support_points.iter().all(|p| p.x < 0.0), "{lifted:?}");
+        assert!(!lifted.is_balanced, "the body hangs 40 cm beside its only foot");
     }
 
     #[test]
