@@ -229,6 +229,10 @@ impl SpringLiveState {
             return out;
         }
         let active_set: BTreeSet<usize> = active_bones.iter().copied().collect();
+        // Capsules of the swinging bones themselves overlap along the chain and between the strips
+        // of one cape, so they would keep pushing the cloth out of its own way.
+        let colliders: Vec<BodyCollider> =
+            colliders.iter().filter(|c| !active_set.contains(&c.bone_index)).cloned().collect();
 
         let anim_world = skeleton.compute_world_matrices(anim_pose);
         let safe_dt = if dt.is_finite() && dt > 0.0 {
@@ -352,7 +356,7 @@ impl SpringLiveState {
                             check_bone,
                             skeleton,
                             &cur_world,
-                            colliders,
+                            &colliders,
                         );
                     }
 
@@ -482,16 +486,16 @@ impl Default for WeaponInertiaConfig {
     }
 }
 
-/// Automatically generates capsule/sphere body colliders from skeleton hierarchy and optional bone mesh hulls.
-pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) -> Vec<BodyCollider> {
+/// Automatically generates capsule/sphere body colliders from skeleton hierarchy and the skin of each
+/// bone (`Model::bone_local_skin`, empty without a mesh).
+pub fn auto_generate_colliders(skeleton: &Skeleton, bone_skin: &[Vec<Vec3>]) -> Vec<BodyCollider> {
     let n = skeleton.bones.len();
     let mut colliders = Vec::new();
     if n == 0 {
         return colliders;
     }
     let scale = ScaleInfo::of(skeleton);
-    // A hull always starts with the joint itself, so a bone has skin only when there is more.
-    let skin_of = |i: usize| bone_hulls.get(i).filter(|pts| pts.iter().any(|&p| p != Vec3::ZERO));
+    let skin_of = |i: usize| bone_skin.get(i).filter(|pts| pts.iter().any(|&p| p != Vec3::ZERO));
     let has_mesh = (0..n).any(|i| skin_of(i).is_some());
     let above_hips: Vec<usize> = find_pelvis_or_root_bone(skeleton)
         .map_or_else(Vec::new, |p| ancestor_path(skeleton, p)[1..].to_vec());
@@ -561,14 +565,15 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_hulls: &[Vec<Vec3>]) ->
                 capsule_endpoints_from_aabb(center, extent)
             };
 
-            let mut max_dist_sq = 0.0_f32;
-            for &p in pts {
-                if p.is_finite() {
-                    let q = closest_point_on_segment(p, offset, end_offset);
-                    max_dist_sq = max_dist_sq.max((p - q).length_squared());
-                }
-            }
-            let radius = (max_dist_sq.sqrt() * 0.85).clamp(0.025 * k, 0.35 * k);
+            // As thick as most of the skin: one armour plate or spike that sticks out would make the
+            // capsule swallow the limbs beside it.
+            let mut dist: Vec<f32> = pts
+                .iter()
+                .filter(|p| p.is_finite())
+                .map(|&p| p.distance(closest_point_on_segment(p, offset, end_offset)))
+                .collect();
+            dist.sort_by(f32::total_cmp);
+            let radius = dist[(dist.len() - 1) * 6 / 10].clamp(0.025 * k, 0.35 * k);
             colliders.push(BodyCollider {
                 bone_index: i,
                 offset,
@@ -2188,6 +2193,19 @@ mod tests {
             .find(|c| c.bone_index == 2)
             .expect("chest collider missing");
         assert!(chest_col.radius >= 0.08 && chest_col.radius <= 0.35);
+
+        // A round thigh of 8 cm with one spike on it is still 8 cm thick.
+        let mut skin = vec![Vec::new(); skel.bones.len()];
+        skin[6] = (0..200)
+            .map(|i| {
+                let (a, y) = (i as f32, -0.1 - 0.25 * i as f32 / 200.0);
+                Vec3::new(a.cos() * 0.08, y, a.sin() * 0.08)
+            })
+            .chain([Vec3::new(0.4, -0.2, 0.0)])
+            .collect();
+        let cols = auto_generate_colliders(&skel, &skin);
+        let thigh = cols.iter().find(|c| c.bone_index == 6).expect("thigh capsule");
+        assert!((thigh.radius - 0.08).abs() < 0.01, "{}", thigh.radius);
     }
 
     #[test]
@@ -2342,6 +2360,26 @@ mod tests {
         let long = droop_deg(0.5);
         assert!(short > 3.0 && long > 3.0, "no droop: {short} / {long}");
         assert!((short - long).abs() < 3.0, "droop differs by length: {short} vs {long}");
+    }
+
+    #[test]
+    fn a_spring_chain_is_not_pushed_by_its_own_capsules() {
+        let skel = make_chain_skeleton();
+        let rest = skel.rest_pose();
+        let cfg = SpringChainConfig { floor_y: None, ..SpringChainConfig::default() };
+        let capsule = |bone_index: usize| BodyCollider {
+            bone_index,
+            offset: Vec3::ZERO,
+            end_offset: Vec3::X * 0.2,
+            radius: 0.3,
+            enabled: true,
+        };
+        let run = |cols: &[BodyCollider]| {
+            let mut live = SpringLiveState::default();
+            (0..60).map(|f| live.step(&skel, &rest, &[1, 2, 3], &cfg, cols, f as f64 / 60.0, 1.0 / 60.0)).last()
+        };
+        assert_eq!(run(&[capsule(1), capsule(2), capsule(3)]), run(&[]));
+        assert_ne!(run(&[capsule(0)]), run(&[]), "the body must still push the chain");
     }
 
     #[test]
@@ -2737,10 +2775,9 @@ mod tests {
         let aim = skel.bones.len();
         skel.bones.push(twist("aim_offset", 5));
         skel.bones.push(twist("aim_offset_end", aim));
-        // As `compute_bone_local_hulls` gives them: every bone starts with its own joint.
         let skinned = |i: usize| i >= 2 && i < aim;
         let hulls: Vec<Vec<Vec3>> = (0..skel.bones.len())
-            .map(|i| if skinned(i) { vec![Vec3::ZERO, Vec3::X * 0.08, Vec3::Z * -0.08] } else { vec![Vec3::ZERO] })
+            .map(|i| if skinned(i) { vec![Vec3::X * 0.08, Vec3::Z * -0.08] } else { Vec::new() })
             .collect();
         let cols = auto_generate_colliders(&skel, &hulls);
         let has = |b: usize| cols.iter().any(|c| c.bone_index == b);

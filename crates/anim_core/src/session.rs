@@ -1660,13 +1660,13 @@ impl AnimSession {
                     .as_ref()
                     .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
                 let skel = model.skeleton.clone();
-                let hulls = model.compute_bone_local_hulls();
+                let skin = model.bone_local_skin();
                 // The colliders edited in the Physics tab (or saved in the project) win over fresh ones.
                 let colliders = self
                     .colliders
                     .clone()
                     .filter(|c| !c.is_empty())
-                    .unwrap_or_else(|| auto_generate_colliders(&skel, &hulls));
+                    .unwrap_or_else(|| auto_generate_colliders(&skel, &skin));
                 let bones: Vec<usize> = if let Some(arr) = params["bones"].as_array() {
                     let mut list = Vec::new();
                     for v in arr {

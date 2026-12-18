@@ -2449,7 +2449,7 @@ impl AnimApp {
     fn init_model_helpers(&mut self) {
         if let Some(model) = &self.model {
             self.physics_ui.colliders =
-                auto_generate_colliders(&model.skeleton, &self.bone_hulls);
+                auto_generate_colliders(&model.skeleton, &model.bone_local_skin());
             self.physics_ui.spring_live.reset();
             if let Some((hr, hl)) = find_hand_pair(&model.skeleton) {
                 self.production_ui.prop_socket_bone = Some(hr);
@@ -2872,7 +2872,7 @@ impl AnimApp {
             PhysicsUiAction::RegenColliders => {
                 if let Some(model) = &self.model {
                     self.physics_ui.colliders =
-                        auto_generate_colliders(&model.skeleton, &self.bone_hulls);
+                        auto_generate_colliders(&model.skeleton, &model.bone_local_skin());
                     self.status_msg = format!(
                         "충돌 캡슐 {}개 자동 재생성 완료",
                         self.physics_ui.colliders.len()

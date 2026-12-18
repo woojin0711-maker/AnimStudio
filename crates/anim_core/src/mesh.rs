@@ -105,7 +105,8 @@ impl Model {
     }
 
     /// Computes up to 15 extremal bone-local surface sample points per bone for fast floor collision checks.
-    pub fn compute_bone_local_hulls(&self) -> Vec<Vec<Vec3>> {
+    /// The skin of each bone, in that bone's space.
+    pub fn bone_local_skin(&self) -> Vec<Vec<Vec3>> {
         let bone_count = self.skeleton.bones.len();
         let mut collected: Vec<Vec<Vec3>> = vec![Vec::new(); bone_count];
 
@@ -136,7 +137,10 @@ impl Model {
                 }
             }
         }
+        collected
+    }
 
+    pub fn compute_bone_local_hulls(&self) -> Vec<Vec<Vec3>> {
         let dirs = [
             Vec3::X,
             Vec3::NEG_X,
@@ -154,7 +158,7 @@ impl Model {
             Vec3::new(-1.0, -1.0, -1.0),
         ];
 
-        collected
+        self.bone_local_skin()
             .into_iter()
             .map(|pts| {
                 let mut hull = vec![Vec3::ZERO];

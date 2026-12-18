@@ -655,6 +655,8 @@ fn draw_collider_list(
     egui::ScrollArea::vertical()
         .id_salt("physics_collider_list")
         .max_height(ui.ctx().content_rect().height() * 0.5)
+        // Inside the panel's own scroll area, only what is left below would be used: two rows.
+        .min_scrolled_height(ui.ctx().content_rect().height() * 0.5)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for (idx, col) in state.colliders.iter_mut().enumerate() {
