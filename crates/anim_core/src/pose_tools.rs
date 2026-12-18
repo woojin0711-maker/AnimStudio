@@ -442,10 +442,7 @@ fn snap_non_leg_bone_to_floor(
         )
     } else {
         let mut out = local_pose.to_vec();
-        let dy = floor_y - pos.y;
-        if let Some(tf) = out.get_mut(bone_index) {
-            tf.translation.y += dy;
-        }
+        translate_bone_world(skeleton, &mut out, &world, bone_index, Vec3::Y * (floor_y - pos.y));
         out
     }
 }
@@ -1502,6 +1499,17 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn floor_snap_goes_straight_down_under_a_turned_parent() {
+        // A Blender armature: turned from Z-up to Y-up.
+        let mut skel = chain(&[("Armature", None, Vec3::ZERO), ("prop", Some(0), Vec3::new(0.3, 0.0, 1.0))]);
+        skel.bones[0].rest_local.rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let at = |p: &[Transform]| skel.compute_world_matrices(p)[1].w_axis.truncate();
+        let before = at(&skel.rest_pose());
+        let after = at(&snap_bone_to_floor(&skel, &skel.rest_pose(), 1, 0.0, false));
+        assert!(after.distance(Vec3::new(before.x, 0.0, before.z)) < 1e-4, "{before} went to {after}");
     }
 
     #[test]
