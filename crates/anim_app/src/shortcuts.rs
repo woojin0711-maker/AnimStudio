@@ -56,6 +56,7 @@ pub enum Action {
     TimelineMove,
     TimelineDuplicate,
     TimelineScale,
+    TimelineKeyKind,
 }
 
 use Action::*;
@@ -150,6 +151,7 @@ pub const GROUPS: &[(&str, &[(Action, &str, &[&str])])] = &[
             (TimelineMove, "고른 키 이동", &["G"]),
             (TimelineDuplicate, "고른 키 복제", &["Shift+D"]),
             (TimelineScale, "고른 구간 늘리기/줄이기", &["S"]),
+            (TimelineKeyKind, "고른 키 종류 바꾸기 (키·브레이크다운·익스트림)", &["R"]),
         ],
     ),
 ];

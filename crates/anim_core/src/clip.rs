@@ -11,6 +11,10 @@ pub struct Track {
     pub translations: Vec<(f64, Vec3)>,
     pub rotations: Vec<(f64, Quat)>,
     pub scales: Vec<(f64, Vec3)>,
+    /// Keys marked as something other than a plain key, by time. Only a mark that sits on one of
+    /// this track's keys counts; plain keys are not listed. Older project files have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_kinds: Vec<(f64, KeyKind)>,
 }
 
 impl Track {
@@ -20,7 +24,62 @@ impl Track {
             translations: Vec::new(),
             rotations: Vec::new(),
             scales: Vec::new(),
+            key_kinds: Vec::new(),
         }
+    }
+
+    /// The kind of the key at `time`, or `None` when this track has no key there.
+    pub fn key_kind_at(&self, time: f64, eps: f64) -> Option<KeyKind> {
+        if !self.has_key_at(time, eps) {
+            return None;
+        }
+        Some(
+            self.key_kinds
+                .iter()
+                .find(|(t, _)| (*t - time).abs() <= eps)
+                .map(|&(_, k)| k)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Marks the key at `time`. Returns `false` when this track has no key there.
+    pub fn set_key_kind(&mut self, time: f64, kind: KeyKind, eps: f64) -> bool {
+        if !self.has_key_at(time, eps) {
+            return false;
+        }
+        self.key_kinds.retain(|(t, _)| (*t - time).abs() > eps);
+        if kind != KeyKind::Key {
+            upsert_key(&mut self.key_kinds, time, kind, eps);
+        }
+        true
+    }
+
+    pub fn has_key_at(&self, time: f64, eps: f64) -> bool {
+        let at = |t: &f64| (*t - time).abs() <= eps;
+        self.translations.iter().any(|(t, _)| at(t))
+            || self.rotations.iter().any(|(t, _)| at(t))
+            || self.scales.iter().any(|(t, _)| at(t))
+    }
+
+    /// Moves every mark through `map` (time to new time, or `None` to drop the mark), then drops
+    /// marks that no longer sit on a key.
+    pub fn remap_key_kinds(&mut self, map: impl Fn(f64) -> Option<f64>, eps: f64) {
+        let old = std::mem::take(&mut self.key_kinds);
+        for (t, k) in old {
+            if let Some(nt) = map(t) {
+                upsert_key(&mut self.key_kinds, nt, k, eps);
+            }
+        }
+        self.prune_key_kinds(eps);
+    }
+
+    /// Drops marks whose key is gone.
+    pub fn prune_key_kinds(&mut self, eps: f64) {
+        let kinds = std::mem::take(&mut self.key_kinds);
+        self.key_kinds = kinds
+            .into_iter()
+            .filter(|&(t, _)| self.has_key_at(t, eps))
+            .collect();
     }
 
     pub fn upsert_translation(&mut self, time: f64, val: Vec3, eps: f64) {
@@ -48,6 +107,7 @@ impl Track {
         let before_s = self.scales.len();
         self.scales.retain(|(t, _)| (*t - time).abs() > eps);
         removed |= self.scales.len() != before_s;
+        self.key_kinds.retain(|(t, _)| (*t - time).abs() > eps);
         removed
     }
 
@@ -57,6 +117,19 @@ impl Track {
         moved |= move_channel_keys(&mut self.translations, old_time, new_t, eps);
         moved |= move_channel_keys(&mut self.rotations, old_time, new_t, eps);
         moved |= move_channel_keys(&mut self.scales, old_time, new_t, eps);
+        if moved {
+            // The moved key keeps its mark and replaces whatever key (and mark) was at the target.
+            let kind = self
+                .key_kinds
+                .iter()
+                .find(|(t, _)| (*t - old_time).abs() <= eps)
+                .map(|&(_, k)| k);
+            self.key_kinds
+                .retain(|(t, _)| (*t - old_time).abs() > eps && (*t - new_t).abs() > eps);
+            if let Some(k) = kind {
+                upsert_key(&mut self.key_kinds, new_t, k, eps);
+            }
+        }
         moved
     }
 
@@ -74,6 +147,15 @@ impl Track {
         if let Some(&(_, v)) = self.scales.iter().find(|(t, _)| (*t - src_time).abs() <= eps) {
             self.upsert_scale(dst_t, v, eps);
             copied = true;
+        }
+        if copied {
+            let kind = self
+                .key_kinds
+                .iter()
+                .find(|(t, _)| (*t - src_time).abs() <= eps)
+                .map(|&(_, k)| k)
+                .unwrap_or_default();
+            self.set_key_kind(dst_t, kind, eps);
         }
         copied
     }
@@ -128,6 +210,57 @@ pub fn dedup_sorted_times(times: &mut Vec<f64>, eps: f64) {
         out.push(t);
     }
     *times = out;
+}
+
+/// What a key is for, shown by its colour and size on the timeline (as in Blender's key types).
+/// It changes nothing about playback or export; it helps the animator read the motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum KeyKind {
+    /// An ordinary key.
+    #[default]
+    Key,
+    /// An in-between that shapes the move from one main pose to the next (Tween makes these).
+    Breakdown,
+    /// The furthest point of a move, such as the top of a jump or the end of a swing.
+    Extreme,
+}
+
+impl KeyKind {
+    pub const ALL: [KeyKind; 3] = [KeyKind::Key, KeyKind::Breakdown, KeyKind::Extreme];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyKind::Key => "키",
+            KeyKind::Breakdown => "브레이크다운",
+            KeyKind::Extreme => "익스트림",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyKind::Key => "key",
+            KeyKind::Breakdown => "breakdown",
+            KeyKind::Extreme => "extreme",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "key" | "keyframe" | "normal" => Some(KeyKind::Key),
+            "breakdown" | "bd" | "inbetween" | "in-between" => Some(KeyKind::Breakdown),
+            "extreme" => Some(KeyKind::Extreme),
+            _ => None,
+        }
+    }
+
+    /// Key, then Breakdown, then Extreme, then back to Key.
+    pub fn next(self) -> Self {
+        match self {
+            KeyKind::Key => KeyKind::Breakdown,
+            KeyKind::Breakdown => KeyKind::Extreme,
+            KeyKind::Extreme => KeyKind::Key,
+        }
+    }
 }
 
 /// How playback and export fill the time between two keys. Saved per clip.
@@ -238,6 +371,10 @@ impl Clip {
             self.tracks.insert(pos, Track::new(bone_index));
             &mut self.tracks[pos]
         };
+        // A key made where none was starts plain, even if an old mark was left at this time.
+        if !track.has_key_at(time, eps.max(1e-4)) {
+            track.key_kinds.retain(|(kt, _)| (*kt - time).abs() > eps.max(1e-4));
+        }
         if let Some(tr) = t {
             track.upsert_translation(time, tr, eps);
         }
@@ -258,6 +395,29 @@ impl Clip {
             self.tracks.remove(pos);
         }
         removed
+    }
+
+    /// The kind of `bone_index`'s key at `time`, or `None` when it has no key there.
+    pub fn key_kind(&self, bone_index: usize, time: f64, eps: f64) -> Option<KeyKind> {
+        self.tracks
+            .iter()
+            .find(|tr| tr.bone_index == bone_index)
+            .and_then(|tr| tr.key_kind_at(time, eps))
+    }
+
+    /// Marks `bone_index`'s key at `time`. Returns `false` when it has no key there.
+    pub fn set_key_kind(&mut self, bone_index: usize, time: f64, kind: KeyKind, eps: f64) -> bool {
+        self.tracks
+            .iter_mut()
+            .find(|tr| tr.bone_index == bone_index)
+            .is_some_and(|tr| tr.set_key_kind(time, kind, eps))
+    }
+
+    /// Drops key marks whose key is gone, after an edit that removed or resampled keys.
+    pub fn prune_key_kinds(&mut self, eps: f64) {
+        for tr in &mut self.tracks {
+            tr.prune_key_kinds(eps);
+        }
     }
 
     pub fn move_bone_key(
@@ -309,6 +469,7 @@ impl Clip {
 
         let mut extracted: Vec<(usize, f64, Option<Vec3>, Option<Quat>, Option<Vec3>)> =
             Vec::with_capacity(items.len());
+        let mut kinds: Vec<KeyKind> = Vec::with_capacity(items.len());
         for &(bi, src_t) in items {
             let Some(tr) = self.tracks.iter().find(|t| t.bone_index == bi) else {
                 continue;
@@ -330,6 +491,7 @@ impl Clip {
                 .map(|&(_, v)| v);
             if t_val.is_some() || r_val.is_some() || s_val.is_some() {
                 extracted.push((bi, src_t, t_val, r_val, s_val));
+                kinds.push(tr.key_kind_at(src_t, eps).unwrap_or_default());
             }
         }
 
@@ -340,9 +502,10 @@ impl Clip {
         }
 
         let count = extracted.len();
-        for (bi, src_t, t_val, r_val, s_val) in extracted {
+        for ((bi, src_t, t_val, r_val, s_val), kind) in extracted.into_iter().zip(kinds) {
             let dst_t = (src_t + dt).max(0.0);
             self.set_bone_key_channels(bi, dst_t, t_val, r_val, s_val, eps);
+            self.set_key_kind(bi, dst_t, kind, eps);
         }
         count
     }
@@ -363,6 +526,7 @@ impl Clip {
         let scale = scale.clamp(0.05, 20.0);
         let mut extracted: Vec<(usize, f64, Option<Vec3>, Option<Quat>, Option<Vec3>)> =
             Vec::with_capacity(items.len());
+        let mut kinds: Vec<KeyKind> = Vec::with_capacity(items.len());
         for &(bi, src_t) in items {
             let Some(tr) = self.tracks.iter().find(|t| t.bone_index == bi) else {
                 continue;
@@ -384,6 +548,7 @@ impl Clip {
                 .map(|&(_, v)| v);
             if t_val.is_some() || r_val.is_some() || s_val.is_some() {
                 extracted.push((bi, src_t, t_val, r_val, s_val));
+                kinds.push(tr.key_kind_at(src_t, eps).unwrap_or_default());
             }
         }
 
@@ -392,13 +557,14 @@ impl Clip {
         }
 
         let mut updated = Vec::with_capacity(extracted.len());
-        for (bi, src_t, t_val, r_val, s_val) in extracted {
+        for ((bi, src_t, t_val, r_val, s_val), kind) in extracted.into_iter().zip(kinds) {
             let mut dst_t = (pivot_time + (src_t - pivot_time) * scale).max(0.0);
             if let Some(fps) = snap_fps {
                 let f = fps.max(1.0) as f64;
                 dst_t = (dst_t * f).round() / f;
             }
             self.set_bone_key_channels(bi, dst_t, t_val, r_val, s_val, eps);
+            self.set_key_kind(bi, dst_t, kind, eps);
             updated.push((bi, dst_t));
         }
         updated
@@ -507,6 +673,20 @@ impl Clip {
                     mode,
                     loop_span,
                 );
+                tr.remap_key_kinds(
+                    |t| {
+                        Some(if t < region_start - eps {
+                            t
+                        } else if t <= region_end + eps {
+                            snap_time((new_start + (t - region_start) * scale).max(0.0), snap_fps)
+                        } else if ripple {
+                            clean_rippled_time(t, ripple_dt, snap_fps)
+                        } else {
+                            t
+                        })
+                    },
+                    eps,
+                );
                 for kt in tr.key_times() {
                     if kt >= new_start - eps && kt <= new_end + eps {
                         updated_selected.push((bi, kt));
@@ -515,6 +695,7 @@ impl Clip {
             } else {
                 let mut extracted: Vec<(f64, Option<Vec3>, Option<Quat>, Option<Vec3>)> =
                     Vec::new();
+                let mut kinds: Vec<KeyKind> = Vec::new();
                 for &(sb, src_t) in selected_items {
                     if sb != bi {
                         continue;
@@ -536,6 +717,7 @@ impl Clip {
                         .map(|&(_, v)| v);
                     if t_val.is_some() || r_val.is_some() || s_val.is_some() {
                         extracted.push((src_t, t_val, r_val, s_val));
+                        kinds.push(tr.key_kind_at(src_t, eps).unwrap_or_default());
                     }
                 }
                 for &(src_t, _, _, _) in &extracted {
@@ -558,8 +740,9 @@ impl Clip {
                     shift_tail(&mut tr.translations, region_end, eps, ripple_dt, snap_fps);
                     shift_tail(&mut tr.rotations, region_end, eps, ripple_dt, snap_fps);
                     shift_tail(&mut tr.scales, region_end, eps, ripple_dt, snap_fps);
+                    shift_tail(&mut tr.key_kinds, region_end, eps, ripple_dt, snap_fps);
                 }
-                for (src_t, t_val, r_val, s_val) in extracted {
+                for ((src_t, t_val, r_val, s_val), kind) in extracted.into_iter().zip(kinds) {
                     let mut dst_t = (new_start + (src_t - region_start) * scale).max(0.0);
                     if let Some(fps_val) = snap_fps {
                         let f = fps_val.max(1.0) as f64;
@@ -574,6 +757,7 @@ impl Clip {
                     if let Some(v) = s_val {
                         tr.upsert_scale(dst_t, v, eps);
                     }
+                    tr.set_key_kind(dst_t, kind, eps);
                     updated_selected.push((bi, dst_t));
                 }
             }
@@ -921,6 +1105,16 @@ pub fn sample_quat_looped(
         return Some(slerp_shortest(q0, q1, u as f32));
     }
     Some(q.normalize())
+}
+
+fn snap_time(t: f64, snap_fps: Option<f32>) -> f64 {
+    match snap_fps {
+        Some(fps) => {
+            let f = fps.max(1.0) as f64;
+            (t * f).round() / f
+        }
+        None => t,
+    }
 }
 
 fn clean_rippled_time(t: f64, ripple_dt: f64, snap_fps: Option<f32>) -> f64 {
@@ -1465,12 +1659,81 @@ mod tests {
                 translations: vec![],
                 rotations: vec![(0.0, q0), (1.0, q1)],
                 scales: vec![],
+                key_kinds: vec![],
             }],
             interpolation: Interpolation::Linear,
             looping: false,
         };
         let pose = sample_pose(&skel, &clip, 0.5);
         assert!(pose[0].rotation.dot(expected).abs() > 0.9999);
+    }
+
+    fn kinds_clip() -> Clip {
+        let mut clip = Clip::new_empty("k", 2.0, 10.0);
+        for (i, t) in [0.0, 0.5, 1.0, 1.5, 2.0].into_iter().enumerate() {
+            let tf = Transform {
+                translation: Vec3::splat(i as f32),
+                ..Transform::IDENTITY
+            };
+            clip.set_bone_key(0, t, tf, 1e-6);
+        }
+        clip.set_key_kind(0, 0.5, KeyKind::Breakdown, 1e-6);
+        clip.set_key_kind(0, 1.0, KeyKind::Extreme, 1e-6);
+        clip
+    }
+
+    #[test]
+    fn key_kinds_follow_their_keys_through_edits() {
+        let eps = 1e-6;
+        let mut clip = kinds_clip();
+        assert_eq!(clip.key_kind(0, 0.0, eps), Some(KeyKind::Key));
+        assert_eq!(clip.key_kind(0, 0.5, eps), Some(KeyKind::Breakdown));
+        assert_eq!(clip.key_kind(0, 0.7, eps), None, "no key, no kind");
+        assert!(!clip.set_key_kind(0, 0.7, KeyKind::Extreme, eps), "cannot mark a missing key");
+
+        // Moving one key carries its mark and drops the mark of the key it lands on.
+        assert!(clip.move_bone_key(0, 0.5, 1.0, eps));
+        assert_eq!(clip.key_kind(0, 1.0, eps), Some(KeyKind::Breakdown));
+
+        // Batch move, copy and delete.
+        let mut clip = kinds_clip();
+        clip.batch_transform_keys(&[(0, 0.5), (0, 1.0)], 0.2, false, eps);
+        assert_eq!(clip.key_kind(0, 0.7, eps), Some(KeyKind::Breakdown));
+        assert_eq!(clip.key_kind(0, 1.2, eps), Some(KeyKind::Extreme));
+        assert!(clip.copy_bone_key(0, 1.2, 1.8, eps));
+        assert_eq!(clip.key_kind(0, 1.8, eps), Some(KeyKind::Extreme));
+        clip.remove_bone_key(0, 1.2, eps);
+        clip.set_bone_key(0, 1.2, Transform::IDENTITY, eps);
+        assert_eq!(clip.key_kind(0, 1.2, eps), Some(KeyKind::Key), "a new key starts plain");
+
+        // Scaling and stretching move the marks with the keys.
+        let mut clip = kinds_clip();
+        let items: Vec<(usize, f64)> = [0.0, 0.5, 1.0].iter().map(|&t| (0, t)).collect();
+        clip.batch_scale_keys(&items, 0.0, 2.0, Some(10.0), eps);
+        assert_eq!(clip.key_kind(0, 1.0, eps), Some(KeyKind::Breakdown));
+        assert_eq!(clip.key_kind(0, 2.0, eps), Some(KeyKind::Extreme));
+        let mut clip = kinds_clip();
+        let items: Vec<(usize, f64)> = [0.5, 1.0].iter().map(|&t| (0, t)).collect();
+        clip.stretch_key_region(&items, 0.5, 1.5, true, Some(10.0), eps);
+        assert_eq!(clip.key_kind(0, 0.5, eps), Some(KeyKind::Breakdown));
+        assert_eq!(clip.key_kind(0, 1.5, eps), Some(KeyKind::Extreme));
+    }
+
+    #[test]
+    fn key_kinds_are_saved_and_old_files_have_none() {
+        let clip = kinds_clip();
+        let json = serde_json::to_string(&clip).unwrap();
+        let back: Clip = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.key_kind(0, 1.0, 1e-6), Some(KeyKind::Extreme));
+        let plain = Clip::new_empty("p", 1.0, 30.0);
+        let mut t = Track::new(0);
+        t.upsert_translation(0.0, Vec3::ZERO, 1e-6);
+        let mut plain = plain;
+        plain.tracks.push(t);
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("key_kinds"), "plain clips keep their old file shape");
+        assert_eq!(KeyKind::parse("Breakdown"), Some(KeyKind::Breakdown));
+        assert_eq!(KeyKind::Extreme.next(), KeyKind::Key);
     }
 
     #[test]
@@ -1483,6 +1746,22 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert!((keys[0] - 0.25).abs() < 1e-4);
         assert!((keys[1] - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_new_key_does_not_pick_up_a_stale_mark() {
+        let mut clip = kinds_clip();
+        // A rewrite that dropped the key at 1.0 but left its mark behind.
+        let tr = &mut clip.tracks[0];
+        tr.translations.retain(|(t, _)| (*t - 1.0).abs() > 1e-6);
+        tr.rotations.retain(|(t, _)| (*t - 1.0).abs() > 1e-6);
+        tr.scales.retain(|(t, _)| (*t - 1.0).abs() > 1e-6);
+        assert_eq!(clip.key_kind(0, 1.0, 1e-6), None);
+        clip.set_bone_key(0, 1.0, Transform::IDENTITY, 1e-6);
+        assert_eq!(clip.key_kind(0, 1.0, 1e-6), Some(KeyKind::Key), "a new key starts plain");
+        // Re-keying an existing key keeps its mark.
+        clip.set_bone_key(0, 0.5, Transform::IDENTITY, 1e-6);
+        assert_eq!(clip.key_kind(0, 0.5, 1e-6), Some(KeyKind::Breakdown));
     }
 
     #[test]

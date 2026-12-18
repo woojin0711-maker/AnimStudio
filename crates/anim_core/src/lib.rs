@@ -38,7 +38,7 @@ pub use cleanup::{
 pub use clip::{
     sample_pose, sample_quat, sample_quat_interp, sample_quat_looped, sample_scalar_smooth,
     sample_scalar_smooth_looped, sample_vec3, sample_vec3_interp, sample_vec3_looped,
-    slerp_shortest, Clip, Interpolation, Track,
+    slerp_shortest, Clip, Interpolation, KeyKind, Track,
 };
 pub use curve::{
     apply_euler_curves_to_track, eval_curve, extract_euler_curves, sample_euler_curves_deg,

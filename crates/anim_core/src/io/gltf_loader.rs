@@ -332,6 +332,7 @@ fn extract_gltf_clips(
                 translations: Vec::new(),
                 rotations: Vec::new(),
                 scales: Vec::new(),
+                key_kinds: Vec::new(),
             });
 
             match outputs {

@@ -138,6 +138,18 @@ pub fn insert_clip_range(clip: &mut Clip, start: f64, end: f64, at: f64, blend: 
         track.translations = splice_channel(&track.translations, v3, s, e, at, blend, dur);
         track.rotations = splice_channel(&track.rotations, q, s, e, at, blend, dur);
         track.scales = splice_channel(&track.scales, v3, s, e, at, blend, dur);
+        track.remap_key_kinds(
+            |t| {
+                if t < at - blend - 1e-4 {
+                    Some(t)
+                } else if t > at + blend + 1e-4 {
+                    Some(t + len)
+                } else {
+                    None
+                }
+            },
+            1e-4,
+        );
     }
     clip.duration = dur + len;
     clip.duration
@@ -199,6 +211,7 @@ pub fn trim_clip(clip: &mut Clip, t_start: f64, t_end: f64) {
         track.translations = trim_vec3_channel(&track.translations, ts, te, mode, fps, span);
         track.rotations = trim_quat_channel(&track.rotations, ts, te, mode, fps, span);
         track.scales = trim_vec3_channel(&track.scales, ts, te, mode, fps, span);
+        track.remap_key_kinds(|t| (t > ts - 1e-4 && t < te + 1e-4).then(|| (t - ts).max(0.0)), 1e-4);
     }
     clip.tracks.retain(|tr| !Track::is_empty(tr));
     clip.duration = new_dur;
@@ -335,6 +348,9 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
         for (t, _) in &mut track.scales {
             *t = map_t(*t);
         }
+        for (t, _) in &mut track.key_kinds {
+            *t = map_t(*t);
+        }
     }
     clip.duration = new_cursor.max(0.05);
 }
@@ -444,6 +460,7 @@ pub fn make_seamless_loop(skeleton: &Skeleton, clip: &mut Clip, blend_time: f64)
     fix_rotation_flips(clip);
     // The end now leads back into the start: mark it a cycle so Smooth keeps speed at the seam.
     clip.looping = true;
+    clip.prune_key_kinds(1e-4);
     adjusted_bones
 }
 
@@ -539,6 +556,7 @@ pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool, keep_sw
             clip.set_bone_key_channels(hip_idx, t, Some(v), None, None, 1e-5);
         }
     }
+    clip.prune_key_kinds(1e-4);
 
     Some(hip_idx)
 }
@@ -564,6 +582,7 @@ pub fn reduce_keys(clip: &mut Clip, bones: &[usize], pos_tol: f32, rot_tol_deg: 
         reduce_channel_for(&mut track.translations, mode, lerp, vec_sample, vec_dist, pos_tol);
         reduce_channel_for(&mut track.rotations, mode, slerp_shortest, quat_sample, quat_dist, rot_tol);
         reduce_channel_for(&mut track.scales, mode, lerp, vec_sample, vec_dist, pos_tol);
+        track.prune_key_kinds(1e-4);
         after += track.translations.len() + track.rotations.len() + track.scales.len();
     }
     (before, after)
@@ -794,6 +813,7 @@ mod tests {
             translations: vec![],
             rotations: vec![(0.0, q0), (0.5, q1)],
             scales: vec![],
+            key_kinds: vec![],
         });
         let fixed = fix_rotation_flips(&mut clip);
         assert_eq!(fixed, 1);
@@ -820,6 +840,7 @@ mod tests {
             translations: vec![],
             rotations: rots,
             scales: vec![],
+            key_kinds: vec![],
         });
 
         smooth_bone_range(&mut clip, 0, 0.0, 0.5, 2, 1.0);
@@ -912,8 +933,19 @@ mod tests {
             1e-4,
         );
         assert!(!clip.looping);
+        clip.set_bone_key(
+            0,
+            0.9,
+            Transform::new(Vec3::new(0.05, 0.95, 0.35), Quat::from_rotation_y(0.5), Vec3::ONE),
+            1e-4,
+        );
+        assert!(clip.set_key_kind(0, 0.9, crate::clip::KeyKind::Extreme, 1e-4));
         let n = make_seamless_loop(&skel, &mut clip, 0.2);
         assert_eq!(n, 1);
+        assert!(
+            clip.tracks[0].key_kinds.is_empty(),
+            "the rewritten tail drops the mark of the key it removed"
+        );
         assert!(clip.looping, "Make Loop marks the clip as a cycle");
         let rep = check_loop_continuity(&skel, &clip);
         assert!(rep.max_pos_diff_m < 1e-4, "pos diff {}", rep.max_pos_diff_m);

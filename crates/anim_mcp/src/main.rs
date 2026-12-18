@@ -438,6 +438,29 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "list_keys",
+            "description": "활성 클립(활성 레이어가 있으면 그 레이어)의 본별 키 시간과 키 종류(key, breakdown, extreme)를 돌려줍니다. bones로 본 이름이나 본 인덱스 목록을 주면 그 본만 봅니다. 이름이 같은 본이 둘 있으면 뒤의 본은 \"이름#인덱스\"로 나오니, 그 본만 보려면 인덱스를 주세요. 키 종류는 재생에 영향이 없고, 동작의 주 포즈(key), 사이 포즈(breakdown), 가장 멀리 간 지점(extreme)을 구분해 읽기 쉽게 합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bones": { "type": "array", "items": { "type": ["string", "integer"] } }
+                }
+            }
+        },
+        {
+            "name": "set_key_kind",
+            "description": "time(초)에 있는 키의 종류를 정합니다. bones를 생략하면 그 시간에 키가 있는 모든 본에 적용합니다. key: 보통 키, breakdown: 두 주 포즈 사이 모양을 잡는 사이 키, extreme: 점프 꼭대기나 휘두름 끝처럼 가장 멀리 간 지점. 재생과 내보내기는 바뀌지 않고, 타임라인 색과 list_keys에 보이며 프로젝트에 저장됩니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "time": { "type": "number" },
+                    "kind": { "type": "string", "enum": ["key", "breakdown", "extreme"] },
+                    "bones": { "type": "array", "items": { "type": ["string", "integer"] } }
+                },
+                "required": ["time", "kind"]
+            }
+        },
+        {
             "name": "retime_segments",
             "description": "구간별 배속(start, end, speed)을 적용합니다.",
             "inputSchema": {
