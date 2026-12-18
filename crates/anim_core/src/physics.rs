@@ -1108,6 +1108,14 @@ pub fn bake_partial_ragdoll_to_layer(
             affected_set.insert(i);
         }
     }
+    // The bones above the hips (armature, root) only carry the body around. As ragdoll parts they
+    // were a rigid pole from the floor to the hips, and the body could not fall.
+    let pelvis = find_pelvis_or_root_bone(skeleton).filter(|p| affected_set.contains(p));
+    if let Some(p) = pelvis {
+        for a in &ancestor_path(skeleton, p)[1..] {
+            affected_set.remove(a);
+        }
+    }
     let affected_bones: Vec<usize> = affected_set.iter().copied().collect();
     if affected_bones.is_empty() {
         return Err("래그돌을 적용할 유효한 본이 없습니다.".to_string());
@@ -1153,15 +1161,13 @@ pub fn bake_partial_ragdoll_to_layer(
         match skeleton.bones[b].parent {
             Some(p) if affected_set.contains(&p) => {
                 let len = (p0 - world0[p].transform_point3(Vec3::ZERO)).length();
-                if len > 1e-5 {
-                    edges.push((p, b, len));
-                }
+                edges.push((p, b, len));
             }
-            Some(_) => {
+            Some(_) if Some(b) != pelvis => {
                 // Attached to an animated ancestor outside the ragdoll set.
                 pinned.insert(b);
             }
-            None => {
+            _ => {
                 free_roots.insert(b);
             }
         }
@@ -1389,6 +1395,10 @@ pub fn bake_partial_ragdoll_to_layer(
                 } else {
                     continue;
                 };
+            // A child on the joint itself gives no direction to aim this bone.
+            if (cur_tip - pivot).length_squared() < 1e-10 {
+                continue;
+            }
 
             let cur_dir = (cur_tip - pivot).normalize_or(Vec3::Y);
             let new_dir = (goal_tip - pivot).normalize_or(cur_dir);
@@ -2781,5 +2791,56 @@ mod tests {
             let lag = turned_deg(sample_pose(&skel, &base, t)[5].rotation, stack.evaluate(&skel, t)[5].rotation);
             assert!(lag < 1.0, "weapon still shakes by {lag} deg at frame {f}, hand at rest");
         }
+    }
+
+    fn limp() -> RagdollConfig {
+        RagdollConfig { active_follow: 0.0, impulse_world: Vec3::ZERO, ..RagdollConfig::default() }
+    }
+
+    #[test]
+    fn whole_body_ragdoll_falls_instead_of_standing_on_its_root_bone() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let (pelvis, hand) = (2, 11);
+        for hit in [None, Some(hand)] {
+            let mut stack = LayerStack::from_base(Clip::new_empty("idle", 1.5, 30.0));
+            let cfg = RagdollConfig { impulse_world: Vec3::new(0.0, 0.0, -3.0), ..limp() };
+            let all: Vec<usize> = (0..skel.bones.len()).collect();
+            bake_partial_ragdoll_to_layer(&skel, &mut stack, &all, hit, &cfg, &[], &PhysicsRangeConfig::default())
+                .expect("ragdoll bake");
+            let pose = stack.evaluate(&skel, 1.5);
+            let y = world_p(&skel, &pose, pelvis).y;
+            assert!(y < 0.5, "hips still {y} m up after 1.5 s (hit {hit:?})");
+            for b in [0, 1] {
+                let turn = turned_deg(pose[b].rotation, skel.bones[b].rest_local.rotation);
+                assert!(turn < 0.1, "{} turned {turn} deg", skel.bones[b].name);
+            }
+        }
+    }
+
+    #[test]
+    fn ragdoll_leaves_a_bone_alone_when_its_child_sits_on_its_joint() {
+        let bone = |name: &str, parent, x: f32| Bone {
+            name: name.into(),
+            parent,
+            rest_local: Transform::new(Vec3::new(x, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let mut skel = Skeleton {
+            bones: vec![
+                bone("chest", None, 0.0),
+                bone("arm", Some(0), 0.2),
+                bone("arm_offset", Some(1), 0.0),
+                bone("fore", Some(2), 0.3),
+                bone("palm", Some(3), 0.3),
+            ],
+        };
+        skel.bones[0].rest_local.translation.y = 1.5;
+        let mut stack = LayerStack::from_base(Clip::new_empty("idle", 0.5, 30.0));
+        bake_partial_ragdoll_to_layer(&skel, &mut stack, &[1], None, &limp(), &[], &PhysicsRangeConfig::default())
+            .expect("ragdoll bake");
+        let pose = stack.evaluate(&skel, 0.1);
+        let turn = turned_deg(pose[1].rotation, Quat::IDENTITY);
+        assert!(turn < 0.1, "arm turned {turn} deg");
+        assert!(world_p(&skel, &pose, 3).y < 1.5 - 0.02, "the arm does not fall");
     }
 }
