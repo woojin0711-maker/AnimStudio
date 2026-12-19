@@ -70,6 +70,7 @@ fn bone_selector_combo(
 
     ui.horizontal(|ui| {
         ui.label(label);
+        let opening = !egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(id_salt));
         egui::ComboBox::from_id_salt(id_salt)
             .selected_text(crate::lang::name_tail(&current_text, 22))
             .width(150.0)
@@ -79,10 +80,11 @@ fn bone_selector_combo(
                     changed = true;
                 }
                 for (i, name) in bone_names.iter().enumerate() {
-                    if ui
-                        .selectable_label(*selected == Some(i), format!("[{i}] {name}"))
-                        .clicked()
-                    {
+                    let row = ui.selectable_label(*selected == Some(i), format!("[{i}] {name}"));
+                    if opening && *selected == Some(i) {
+                        row.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row.clicked() {
                         *selected = Some(i);
                         changed = true;
                     }

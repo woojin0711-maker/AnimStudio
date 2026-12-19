@@ -1,4 +1,4 @@
-use anim_core::{filter_top_selected_bones, project_point, screen_ray, Skeleton, Transform};
+use anim_core::{filter_top_selected_bones, project_point, read_body, screen_ray, Skeleton, Transform};
 use eframe::egui;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 
@@ -128,11 +128,9 @@ pub fn draw_control_points(
 ) {
     let rmin = Vec2::new(viewport_rect.min.x, viewport_rect.min.y);
     let rsize = Vec2::new(viewport_rect.width(), viewport_rect.height());
+    let body = read_body(skeleton);
 
-    for (i, bone) in skeleton.bones.iter().enumerate() {
-        let Some(wm) = world_mats.get(i) else {
-            continue;
-        };
+    for (i, wm) in world_mats.iter().enumerate().take(skeleton.bones.len()) {
         let pos = wm.transform_point3(Vec3::ZERO);
         let Some((sp, _)) = project_point(pos, view_proj, rmin, rsize) else {
             continue;
@@ -144,7 +142,7 @@ pub fn draw_control_points(
         let is_active = active_bone == Some(i);
         let is_sel = !is_active && selected_bones.contains(&i);
         let in_marquee = marquee_rect.is_some_and(|r| r.contains(center));
-        let major = is_major_bone(&bone.name);
+        let major = body.is_main_joint(skeleton, i);
         if is_active {
             painter.circle_filled(center, 7.0, egui::Color32::from_rgb(255, 168, 38));
             painter.circle_stroke(
@@ -231,22 +229,6 @@ pub fn draw_pinned_bone_markers(
         ));
         painter.circle_stroke(c, 8.2, egui::Stroke::new(1.2, inner_col));
     }
-}
-
-fn is_major_bone(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.contains("pelvis")
-        || n.contains("hips")
-        || n.contains("spine")
-        || n.contains("chest")
-        || n.contains("head")
-        || n.contains("hand")
-        || n.contains("foot")
-        || n.contains("wrist")
-        || n.contains("ankle")
-        || n.contains("clavicle")
-        || n.contains("shoulder")
-        || n == "root"
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -448,6 +430,10 @@ pub fn draw_and_interact_gizmo(
 
         if (mpos - drag.start_mouse).length() > 0.5 {
             drag.dirty = true;
+        }
+        // Until the mouse moves it may still be a click on the joint under the ring: no key yet.
+        if !drag.dirty {
+            return GizmoOutcome::Idle;
         }
         return GizmoOutcome::Dragging {
             bone_index: bone_idx,

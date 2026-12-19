@@ -171,10 +171,10 @@ impl OrbitCamera {
         self.target += forward * forward_amt + right * right_amt + Vec3::Y * up_amt;
     }
 
-    pub fn focus_point(&mut self, point: Vec3, max_dist: Option<f32>) {
+    pub fn focus_point(&mut self, point: Vec3, distance: Option<f32>) {
         self.target = point;
-        if let Some(md) = max_dist {
-            self.distance = self.distance.min(md.max(0.25)).max(0.05);
+        if let Some(d) = distance {
+            self.distance = d.max(0.05);
         }
         self.update_clip_planes();
     }
@@ -365,7 +365,7 @@ mod tests {
 
         cam.focus_point(Vec3::new(0.5, 1.4, -0.2), Some(1.2));
         assert!((cam.target - Vec3::new(0.5, 1.4, -0.2)).length() < 1e-5);
-        assert!(cam.distance <= 1.2 + 1e-5);
+        assert_eq!(cam.distance, 1.2);
     }
 
     #[test]

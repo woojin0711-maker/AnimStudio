@@ -12,10 +12,11 @@ use crate::clip::{slerp_shortest, Track};
 use crate::curve::{eval_curve, CurveKey, TangentMode};
 use crate::ik::{
     apply_pinned_limbs_ik, apply_world_rotation_delta, detect_humanoid_chains, translate_bone_world,
-    PartKinematicConfig,
+    BodyPartGroup, PartKinematicConfig,
 };
 use crate::layer::{LayerMode, LayerStack};
-use crate::pose_tools::find_pelvis_or_root_bone;
+use crate::limbs::read_body;
+use crate::physics::char_scale;
 use crate::skeleton::{Skeleton, Transform};
 
 pub const HUMANIZE_LAYER: &str = "Humanize";
@@ -225,16 +226,16 @@ fn smooth_spacing_frames(
 fn bone_delays(skeleton: &Skeleton, cfg: &HumanizeConfig, fps: f64) -> Vec<f64> {
     let n = skeleton.bones.len();
     let mut delays = vec![0.0; n];
-    let chains = detect_humanoid_chains(skeleton);
-    let Some(pelvis) = chains.pelvis.or_else(|| find_pelvis_or_root_bone(skeleton)) else {
+    let Some(pelvis) = detect_humanoid_chains(skeleton).pelvis else {
         return delays;
     };
-    let leg_roots: Vec<usize> = [chains.left_leg, chains.right_leg]
-        .into_iter()
-        .flatten()
-        .map(|l| l.upper)
-        .collect();
-    let right_arm_root = chains.right_arm.map(|a| a.clavicle.unwrap_or(a.upper));
+    let body = read_body(skeleton);
+    let leg_roots: Vec<usize> = body.feet().map(|l| l.joints[0]).collect();
+    let right_arm_root = body
+        .limbs
+        .iter()
+        .find(|l| l.part == BodyPartGroup::RightArm && !l.stands)
+        .map(|a| a.carrier.unwrap_or(a.joints[0]));
 
     for (b, delay) in delays.iter_mut().enumerate() {
         let (mut depth, mut under_pelvis, mut in_leg, mut in_right_arm) = (0usize, false, false, false);
@@ -281,14 +282,16 @@ fn apply_life(
     cfg: &HumanizeConfig,
 ) -> Vec<usize> {
     let chains = detect_humanoid_chains(skeleton);
+    let body = read_body(skeleton);
     let s = cfg.life_strength;
     let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
     let wpos = |b: usize| rest_world[b].transform_point3(Vec3::ZERO);
 
     // The character's left-right axis from the hips; world X if there are no legs.
-    let lateral = match (chains.left_leg, chains.right_leg) {
+    let hip = |part| body.limbs.iter().find(|l| l.part == part).map(|l| l.joints[0]);
+    let lateral = match (hip(BodyPartGroup::LeftLeg), hip(BodyPartGroup::RightLeg)) {
         (Some(l), Some(r)) => {
-            let v = wpos(r.upper) - wpos(l.upper);
+            let v = wpos(r) - wpos(l);
             Vec3::new(v.x, 0.0, v.z).try_normalize().unwrap_or(Vec3::X)
         }
         _ => Vec3::X,
@@ -306,12 +309,11 @@ fn apply_life(
     let shift_phase = TAU * unit(hash(cfg.seed, 0, 999));
 
     // Clavicles rotate about the forward axis; pick the sign that lifts each shoulder.
-    let clavicles: Vec<(usize, f32)> = [chains.left_arm, chains.right_arm]
-        .into_iter()
-        .flatten()
+    let arms = || body.limbs.iter().filter(|l| !l.stands);
+    let clavicles: Vec<(usize, f32)> = arms()
         .filter_map(|a| {
-            let c = a.clavicle?;
-            let lift = forward.cross(wpos(a.upper) - wpos(c)).y;
+            let c = a.carrier?;
+            let lift = forward.cross(wpos(a.joints[0]) - wpos(c)).y;
             (lift.abs() > 1e-6).then_some((c, lift.signum()))
         })
         .collect();
@@ -320,21 +322,19 @@ fn apply_life(
     let mut sway: Vec<(usize, f32)> = Vec::new();
     sway.extend(chains.spine_chain.iter().map(|&b| (b, 0.35)));
     sway.extend(chains.neck_head_chain.iter().map(|&b| (b, 0.7)));
-    for a in [chains.left_arm, chains.right_arm].into_iter().flatten() {
-        if let Some(c) = a.clavicle {
-            sway.push((c, 0.3));
-        }
-        sway.push((a.upper, 0.5));
-        sway.push((a.lower, 0.4));
+    sway.extend((0..skeleton.bones.len()).filter(|&b| body.parts[b] == BodyPartGroup::Tail).map(|b| (b, 0.7)));
+    for a in arms() {
+        sway.extend(a.carrier.map(|c| (c, 0.3)));
+        sway.push((a.joints[0], 0.5));
+        sway.extend(a.joints[1..a.joints.len() - 1].iter().map(|&b| (b, 0.4)));
     }
 
-    // Hip sway needs both legs so the feet can be held in place.
-    let legs: Vec<_> = [chains.left_leg, chains.right_leg].into_iter().flatten().collect();
-    let pelvis = chains.pelvis.filter(|_| legs.len() == 2);
+    // Hip sway needs legs on both sides so the feet can be held in place.
+    let pelvis = chains.pelvis.filter(|_| body.feet().count() >= 2);
+    let size = char_scale(skeleton);
     // No joint limits: they would pull knees the original motion already bends past them.
     let feet_pins = PartKinematicConfig {
-        pin_left_foot: true,
-        pin_right_foot: true,
+        pinned: body.feet().map(|l| l.end()).collect(),
         apply_limits: false,
         ..Default::default()
     };
@@ -353,7 +353,7 @@ fn apply_life(
             apply_world_rotation_delta(skeleton, pose, c, lift, false);
         }
         if let Some(p) = pelvis {
-            let shift = (TAU * shift_f * t + shift_phase).sin() as f32 * 0.006 * s;
+            let shift = (TAU * shift_f * t + shift_phase).sin() as f32 * 0.006 * size * s;
             translate_bone_world(skeleton, pose, p, lateral * shift);
         }
         for &(b, amp) in &sway {
@@ -370,9 +370,8 @@ fn apply_life(
     touched.extend(clavicles.iter().map(|&(c, _)| c));
     if let Some(p) = pelvis {
         touched.push(p);
-        for l in legs {
-            touched.extend([l.upper, l.lower, l.end]);
-            touched.extend(l.tip);
+        for l in body.feet() {
+            touched.extend(l.joints.iter().chain(&l.tip));
         }
     }
     touched

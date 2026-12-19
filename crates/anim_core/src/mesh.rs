@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
@@ -27,6 +29,31 @@ pub struct Material {
     pub name: String,
     pub base_color: [f32; 4],
     pub base_color_texture: Option<TextureData>,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub alpha_cutoff: f32,
+}
+
+impl Material {
+    pub fn pbr(name: impl Into<String>, base_color: [f32; 4], metallic: f32, roughness: f32) -> Self {
+        Self {
+            name: name.into(),
+            base_color,
+            base_color_texture: None,
+            metallic,
+            roughness,
+            emissive: [0.0; 3],
+            alpha_cutoff: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MorphTarget {
+    pub name: String,
+    pub position_deltas: Vec<[f32; 3]>,
+    pub normal_deltas: Vec<[f32; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +62,34 @@ pub struct MeshPrimitive {
     pub vertices: Vec<SkinnedVertex>,
     pub indices: Vec<u32>,
     pub material_index: Option<usize>,
+    pub morph_targets: Vec<MorphTarget>,
+}
+
+impl MeshPrimitive {
+    /// The same triangles with equal vertices written once. The FBX loader gives every corner a vertex of its own,
+    /// which makes an exported file five times too big.
+    pub fn welded(&self) -> Self {
+        let mut seen: HashMap<&[u8], u32> = HashMap::with_capacity(self.vertices.len() / 4);
+        let mut vertices = Vec::new();
+        let place: Vec<u32> = self
+            .vertices
+            .iter()
+            .map(|v| {
+                *seen.entry(bytemuck::bytes_of(v)).or_insert_with(|| {
+                    vertices.push(*v);
+                    vertices.len() as u32 - 1
+                })
+            })
+            .collect();
+        let indices = self.indices.iter().map(|&i| place[i as usize]).collect();
+        Self {
+            name: self.name.clone(),
+            vertices,
+            indices,
+            material_index: self.material_index,
+            morph_targets: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +104,55 @@ pub struct Model {
 }
 
 impl Model {
+    /// All unique morph target (blendshape) names present across this model's mesh primitives.
+    pub fn morph_target_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.primitives {
+            for mt in &p.morph_targets {
+                if !out.contains(&mt.name) {
+                    out.push(mt.name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns a copy of `self` with vertex positions & normals deformed by `weights` (0..1 per morph name).
+    pub fn with_morph_weights(&self, weights: &std::collections::BTreeMap<String, f32>) -> Self {
+        let mut out = self.clone();
+        if weights.is_empty() {
+            return out;
+        }
+        for prim in &mut out.primitives {
+            if prim.morph_targets.is_empty() {
+                continue;
+            }
+            for mt in &prim.morph_targets {
+                let w = weights.get(&mt.name).copied().unwrap_or(0.0);
+                if w.abs() < 1e-4 {
+                    continue;
+                }
+                for (vi, v) in prim.vertices.iter_mut().enumerate() {
+                    if let Some(&dp) = mt.position_deltas.get(vi) {
+                        v.position[0] += dp[0] * w;
+                        v.position[1] += dp[1] * w;
+                        v.position[2] += dp[2] * w;
+                    }
+                    if let Some(&dn) = mt.normal_deltas.get(vi) {
+                        let n = Vec3::new(
+                            v.normal[0] + dn[0] * w,
+                            v.normal[1] + dn[1] * w,
+                            v.normal[2] + dn[2] * w,
+                        )
+                        .normalize_or(Vec3::from(v.normal));
+                        v.normal = n.to_array();
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn total_vertices(&self) -> usize {
         self.primitives.iter().map(|p| p.vertices.len()).sum()
     }
@@ -104,7 +208,6 @@ impl Model {
         (min, max)
     }
 
-    /// Computes up to 15 extremal bone-local surface sample points per bone for fast floor collision checks.
     /// The skin of each bone, in that bone's space.
     pub fn bone_local_skin(&self) -> Vec<Vec<Vec3>> {
         let bone_count = self.skeleton.bones.len();
@@ -140,6 +243,7 @@ impl Model {
         collected
     }
 
+    /// The outermost skin of each bone, none for a bone without skin. Empty when the model has no skin at all.
     pub fn compute_bone_local_hulls(&self) -> Vec<Vec<Vec3>> {
         let dirs = [
             Vec3::X,
@@ -158,13 +262,14 @@ impl Model {
             Vec3::new(-1.0, -1.0, -1.0),
         ];
 
-        self.bone_local_skin()
-            .into_iter()
+        let skin = self.bone_local_skin();
+        if skin.iter().all(|pts| pts.is_empty()) {
+            return Vec::new();
+        }
+        skin.into_iter()
             .map(|pts| {
-                let mut hull = vec![Vec3::ZERO];
-                if pts.is_empty() {
-                    return hull;
-                }
+                // The joint itself is inside the body: a dog's hip joint lies by the floor without touching it.
+                let mut hull: Vec<Vec3> = Vec::new();
                 for dir in dirs {
                     if let Some(&ext) = pts.iter().max_by(|a, b| a.dot(dir).total_cmp(&b.dot(dir)))
                     {

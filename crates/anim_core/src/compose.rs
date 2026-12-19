@@ -1147,7 +1147,7 @@ pub fn compose(
                 bend += Vec3::from_array(curve(&k_elbow, time(i)));
             }
             bend += e * Vec3::new(0.0, 0.0, -0.4 * elbow_swing[i]);
-            pose = solve_two_bone_ik(skel, &pose, a.upper, a.lower, a.hand, target, Some(shoulder + body * (axes0 * bend) * 2.0), false);
+            pose = solve_two_bone_ik(skel, &pose, a.upper, a.lower, a.hand, target, shoulder + body * (axes0 * bend) * 2.0);
             let world = skel.compute_world_matrices(&pose);
             let miss = position(&world[a.hand]).distance(target);
             if miss > worst_miss.0 {
@@ -1175,7 +1175,7 @@ pub fn compose(
             let f = &feet[s][i];
             let (target, rot) = ankle(s, f, f.heel);
             let hip = position(&skel.compute_world_matrices(&pose)[l.thigh]);
-            pose = solve_two_bone_ik(skel, &pose, l.thigh, l.calf, l.foot, target, Some(knee_pole(i, s, f.turn, hip, target)), false);
+            pose = solve_two_bone_ik(skel, &pose, l.thigh, l.calf, l.foot, target, knee_pole(i, s, f.turn, hip, target));
             set_world_rotation(skel, &mut pose, l.foot, rot);
             // Toes stay flat on the floor while the heel is up.
             if l.ball != l.foot && f.heel > 0.0 {

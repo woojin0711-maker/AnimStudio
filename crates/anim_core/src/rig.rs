@@ -711,6 +711,189 @@ pub fn paint_weights(
     changed
 }
 
+/// Quadruped (dog / wolf / horse / beast) skeleton template sized to `(bounds_min, bounds_max)`.
+pub fn quadruped_template(bounds_min: Vec3, bounds_max: Vec3) -> RigDraft {
+    let cx = (bounds_min.x + bounds_max.x) * 0.5;
+    let cy = bounds_min.y;
+    let cz = (bounds_min.z + bounds_max.z) * 0.5;
+    let h = (bounds_max.y - bounds_min.y).max(0.2);
+    let len = (bounds_max.z - bounds_min.z).max(0.3);
+    let wid = (bounds_max.x - bounds_min.x).max(0.2);
+    let mut d = RigDraft {
+        joints: Vec::new(),
+        mirror_x: Some(cx),
+    };
+    let p = |rx: f32, ry: f32, rz: f32| Vec3::new(cx + rx * wid, cy + ry * h, cz + rz * len);
+
+    let root = d.push("root", None, p(0.0, 0.0, 0.0), false);
+    let pelvis = d.push("pelvis", Some(root), p(0.0, 0.62, -0.22), true);
+    let spine1 = d.push("spine_01", Some(pelvis), p(0.0, 0.66, -0.02), true);
+    let spine2 = d.push("spine_02", Some(spine1), p(0.0, 0.68, 0.16), true);
+    let neck = d.push("neck_01", Some(spine2), p(0.0, 0.78, 0.30), true);
+    let _head = d.push("head", Some(neck), p(0.0, 0.88, 0.42), true);
+    let t1 = d.push("tail_01", Some(pelvis), p(0.0, 0.64, -0.34), true);
+    let t2 = d.push("tail_02", Some(t1), p(0.0, 0.60, -0.46), true);
+    let _t3 = d.push("tail_03", Some(t2), p(0.0, 0.54, -0.56), true);
+
+    for (side, sx) in [("l", 0.24_f32), ("r", -0.24_f32)] {
+        // Foreleg (mapped as upperarm/lowerarm/hand for compatibility)
+        let sh = d.push(&format!("upperarm_{side}"), Some(spine2), p(sx, 0.58, 0.22), true);
+        let el = d.push(&format!("lowerarm_{side}"), Some(sh), p(sx, 0.32, 0.20), true);
+        let _pa = d.push(&format!("hand_{side}"), Some(el), p(sx, 0.05, 0.24), true);
+        // Hindleg
+        let th = d.push(&format!("thigh_{side}"), Some(pelvis), p(sx, 0.58, -0.24), true);
+        let ca = d.push(&format!("calf_{side}"), Some(th), p(sx, 0.30, -0.30), true);
+        let _fo = d.push(&format!("foot_{side}"), Some(ca), p(sx, 0.05, -0.22), true);
+    }
+    d
+}
+
+/// Winged humanoid (angel / demon / dragon-kin) template: standard humanoid + 3-segment L/R wings + tail.
+pub fn winged_humanoid_template(bounds_min: Vec3, bounds_max: Vec3) -> RigDraft {
+    let mut d = humanoid_template(bounds_min, bounds_max);
+    let h = (bounds_max.y - bounds_min.y).max(0.2);
+    let cx = (bounds_min.x + bounds_max.x) * 0.5;
+    let chest = d
+        .joints
+        .iter()
+        .position(|j| j.name == "spine_03")
+        .unwrap_or(0);
+    let pelvis = d
+        .joints
+        .iter()
+        .position(|j| j.name == "pelvis")
+        .unwrap_or(0);
+    let cpos = d.joints[chest].pos;
+    for (side, dir) in [("l", 1.0_f32), ("r", -1.0_f32)] {
+        let w1 = d.push(&format!("wing_01_{side}"), Some(chest), cpos + Vec3::new(dir * 0.14 * h, 0.05 * h, -0.08 * h), true);
+        let w2 = d.push(&format!("wing_02_{side}"), Some(w1), cpos + Vec3::new(dir * 0.34 * h, 0.18 * h, -0.14 * h), true);
+        let _w3 = d.push(&format!("wing_03_{side}"), Some(w2), cpos + Vec3::new(dir * 0.56 * h, 0.08 * h, -0.18 * h), true);
+    }
+    let ppos = d.joints[pelvis].pos;
+    let t1 = d.push("tail_01", Some(pelvis), ppos + Vec3::new(0.0, -0.05 * h, -0.14 * h), true);
+    let _t2 = d.push("tail_02", Some(t1), ppos + Vec3::new(0.0, -0.12 * h, -0.30 * h), true);
+    d.mirror_x = Some(cx);
+    d
+}
+
+/// Arachnid / multi-legged boss template (thorax + abdomen + 8 articulated legs).
+pub fn arachnid_template(bounds_min: Vec3, bounds_max: Vec3) -> RigDraft {
+    let cx = (bounds_min.x + bounds_max.x) * 0.5;
+    let cy = bounds_min.y;
+    let cz = (bounds_min.z + bounds_max.z) * 0.5;
+    let h = (bounds_max.y - bounds_min.y).max(0.2);
+    let len = (bounds_max.z - bounds_min.z).max(0.3);
+    let wid = (bounds_max.x - bounds_min.x).max(0.3);
+    let mut d = RigDraft {
+        joints: Vec::new(),
+        mirror_x: Some(cx),
+    };
+    let p = |rx: f32, ry: f32, rz: f32| Vec3::new(cx + rx * wid, cy + ry * h, cz + rz * len);
+
+    let root = d.push("root", None, p(0.0, 0.0, 0.0), false);
+    let thorax = d.push("pelvis", Some(root), p(0.0, 0.45, 0.08), true);
+    let _head = d.push("head", Some(thorax), p(0.0, 0.45, 0.32), true);
+    let _abd = d.push("tail_01", Some(thorax), p(0.0, 0.55, -0.28), true);
+
+    let z_rows = [0.22_f32, 0.10, -0.04, -0.16];
+    for (idx, &zr) in z_rows.iter().enumerate() {
+        for (side, sx) in [("l", 1.0_f32), ("r", -1.0_f32)] {
+            let coxa = d.push(&format!("leg{}_01_{side}", idx + 1), Some(thorax), p(sx * 0.14, 0.45, zr), true);
+            let femur = d.push(&format!("leg{}_02_{side}", idx + 1), Some(coxa), p(sx * 0.34, 0.72, zr * 1.1), true);
+            let _tarsus = d.push(&format!("leg{}_03_{side}", idx + 1), Some(femur), p(sx * 0.48, 0.04, zr * 1.25), true);
+        }
+    }
+    d
+}
+
+/// Laplacian smoothing pass over skin weights across adjacent triangle vertices (`strength` in `0..1`).
+pub fn smooth_model_weights(model: &mut Model, strength: f32) -> usize {
+    let a = strength.clamp(0.05, 0.9);
+    let mut touched = 0usize;
+    for prim in &mut model.primitives {
+        let n = prim.vertices.len();
+        if n == 0 || prim.indices.len() < 3 {
+            continue;
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for tri in prim.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 < n && i1 < n && i2 < n {
+                adj[i0].extend([i1, i2]);
+                adj[i1].extend([i0, i2]);
+                adj[i2].extend([i0, i1]);
+            }
+        }
+        let orig = prim.vertices.clone();
+        for i in 0..n {
+            if adj[i].is_empty() {
+                continue;
+            }
+            let mut accum: HashMap<u32, f32> = HashMap::new();
+            for k in 0..4 {
+                if orig[i].weights[k] > 0.0 {
+                    *accum.entry(orig[i].joints[k]).or_insert(0.0) += orig[i].weights[k] * (1.0 - a);
+                }
+            }
+            let inv_deg = a / (adj[i].len() as f32);
+            for &nb in &adj[i] {
+                for k in 0..4 {
+                    if orig[nb].weights[k] > 0.0 {
+                        *accum.entry(orig[nb].joints[k]).or_insert(0.0) += orig[nb].weights[k] * inv_deg;
+                    }
+                }
+            }
+            let ws: Vec<(u32, f32)> = accum.into_iter().collect();
+            (prim.vertices[i].joints, prim.vertices[i].weights) = pack_weights(ws);
+            touched += 1;
+        }
+    }
+    touched
+}
+
+/// Mirrors skin weights from the `+X` (left) half of `model` onto the `-X` (right) half,
+/// swapping `_l`/`_r` mirror bone indices automatically.
+pub fn mirror_model_weights_lr(model: &mut Model) -> usize {
+    let mirror_bone: Vec<usize> = (0..model.skeleton.bones.len())
+        .map(|i| find_mirror_bone(&model.skeleton, i).unwrap_or(i))
+        .collect();
+    let cx = (model.bounds_min.x + model.bounds_max.x) * 0.5;
+    let mut mirrored = 0usize;
+
+    for prim in &mut model.primitives {
+        let left_verts: Vec<(Vec3, [u32; 4], [f32; 4])> = prim
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] >= cx - 1e-3)
+            .map(|v| (Vec3::from(v.position), v.joints, v.weights))
+            .collect();
+        if left_verts.is_empty() {
+            continue;
+        }
+        for v in &mut prim.vertices {
+            if v.position[0] >= cx - 1e-3 {
+                continue;
+            }
+            let query = Vec3::new(2.0 * cx - v.position[0], v.position[1], v.position[2]);
+            if let Some((_, lj, lw)) = left_verts
+                .iter()
+                .min_by(|a, b| a.0.distance_squared(query).total_cmp(&b.0.distance_squared(query)))
+            {
+                let mut nj = *lj;
+                for j in &mut nj {
+                    if let Some(&mb) = mirror_bone.get(*j as usize) {
+                        *j = mb as u32;
+                    }
+                }
+                v.joints = nj;
+                v.weights = *lw;
+                mirrored += 1;
+            }
+        }
+    }
+    mirrored
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +946,7 @@ mod tests {
             vertices,
             indices,
             material_index: None,
+            morph_targets: Vec::new(),
         }
     }
 

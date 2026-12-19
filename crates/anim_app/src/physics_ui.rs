@@ -189,7 +189,7 @@ pub fn draw_physics_panel(
                 egui::Slider::new(&mut state.spring_cfg.gravity_scale, 0.0..=3.0)
                     .text(t("중력 배율", "Gravity Scale")),
             )
-            .on_hover_text("중력 배율. 본 길이와 상관없이 같은 각도로 처지도록 계산합니다 (1.0 = 기본).");
+            .on_hover_text("1이면 서 있을 때는 만든 자세 그대로이고, 몸이 기울면 그만큼 아래로 처집니다. 꼬리나 귀를 더 늘어뜨리려면 1보다 올리세요. 0이면 중력이 없습니다.");
             ui.add(
                 egui::Slider::new(&mut state.spring_cfg.tip_stiffness_scale, 0.1..=2.0)
                     .text(t("끝 강성", "Tip Stiffness")),

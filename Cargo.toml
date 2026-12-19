@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "1.0.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -16,7 +16,7 @@ bytemuck = { version = "1.25", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-gltf = "1.4"
+gltf = { version = "1.4", features = ["extras"] }
 ufbx = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard"] }

@@ -101,7 +101,7 @@ Rust + egui + wgpu로 만들었습니다.
 
 ## AI 에이전트 연동 (MCP)
 
-`anim_mcp.exe`는 Claude 같은 AI 에이전트가 AnimStudio를 조작하게 해 주는 MCP 서버입니다. 모델 열기, 본 선택, 키 찍기, IK, 레이어, 정리, 물리 베이크, 리타겟, 내보내기, 스크린샷, 보간·반복 클립 설정(`set_interpolation`), 키 목록과 키 종류(`list_keys`, `set_key_kind`), 공격 동작 제작(`compose_motion`, `refine_motion`, `score_motion`) 등 64개 명령을 제공합니다. 만드는 순서는 [공격동작 제작 가이드](docs/공격동작_제작_가이드.md)와 [일반동작 제작 가이드](docs/일반동작_제작_가이드.md)에 있습니다.
+`anim_mcp.exe`는 Claude 같은 AI 에이전트가 AnimStudio를 조작하게 해 주는 MCP 서버입니다. 모델 열기, 본 선택, 키 찍기, IK, 실시간 컨스트레인트, 커브 이징·역경직·체인 오프셋, 표정 모프·WAV 자동 립싱크, 전신 AutoPhysics, 스타일 전이·스마트 인비트윈·장르별 채점, BVH·OpenUSD·일괄 내보내기·엔진 노티파이, 공격 동작 제작(`compose_motion`, `refine_motion`, `score_motion`) 등 **87개 명령**을 제공합니다. 만드는 순서는 [공격동작 제작 가이드](docs/공격동작_제작_가이드.md)와 [일반동작 제작 가이드](docs/일반동작_제작_가이드.md)에 있습니다.
 
 **Claude Code에 등록:**
 

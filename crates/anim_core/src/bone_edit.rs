@@ -300,6 +300,7 @@ mod tests {
                 vertices: vec![v([4, 5, 0, 0], [0.7, 0.3, 0.0, 0.0]), v([3, 4, 9, 0], [0.2, 0.5, 0.3, 0.0])],
                 indices: vec![],
                 material_index: None,
+                morph_targets: vec![],
             }],
             materials: vec![],
             clips: vec![],

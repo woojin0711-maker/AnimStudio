@@ -1,37 +1,38 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anim_core::{
-    align_bone_with_parent, apply_euler_curves_to_track, apply_pinned_limbs_ik,
-    apply_world_pin_to_range, attach_model_as_prop, auto_generate_colliders, auto_map_skeletons,
-    bake_ballistic_impact_to_layer, bake_detected_foot_plants, bake_floor_collision_to_stack,
+    adapt_pose_to_terrain, align_bone_with_parent, apply_auto_twist_bones, apply_hitstop_impact, apply_pinned_limbs_ik,
+    apply_style_transfer_layer, apply_world_pin_to_range, attach_model_as_prop, auto_generate_colliders, auto_map_skeletons,
+    bake_auto_physics_to_layer, bake_ballistic_impact_to_layer, bake_detected_foot_plants, bake_floor_collision_to_stack,
     bake_partial_ragdoll_to_layer, bake_self_collision_to_layer, bake_spring_chains_to_layer,
-    bake_two_hand_grip_lock, bake_weapon_inertia_to_layer, check_loop_continuity,
+    bake_two_hand_grip_lock, bake_weapon_inertia_to_layer, batch_export_clips, char_scale, check_loop_continuity,
     classify_bone_part, collect_subtree_bones, compute_com_and_support, compute_prop_world_matrices,
-    create_builtin_weapon_prop, detect_foot_plants, detect_humanoid_chains, drop_body_to_floor,
-    enforce_floor_collision, eval_curve, export_fbx, export_glb, extract_euler_curves,
+    create_builtin_weapon_prop, detect_foot_plants, drop_body_to_floor,
+    enforce_floor_collision, evaluate_morph_weights, export_bvh, export_engine_notifies_json, export_fbx, export_glb, export_usda,
     extract_root_motion, filter_leaf_selected_bones, find_hand_pair, find_mirror_bone,
-    find_pelvis_or_root_bone, fix_rotation_flips, load_and_retarget_clips,
-    load_clips_for_skeleton, load_model, load_project, make_in_place, make_seamless_loop,
+    find_pelvis_or_root_bone, fix_rotation_flips, generate_smart_inbetweens, load_and_retarget_clips, load_animpack,
+    autosave_work, body_travel, load_clips_for_skeleton, load_model, load_project, locate, make_in_place, make_seamless_loop, model_for_export, offset_chain_keys, travel_clip,
     mirror_edit, mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
-    project_point, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_stack,
-    save_project, save_project_compressed, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
-    trim_stack, tween_pose, AnimProject, AnimSession, AttachedProp, BodyCollider, BodyPartGroup,
-    CameraNavMode, Clip, CurveKey, EditHistory, FbxPreset, KinematicMode, LayerMode, LayerStack,
-    Model, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
-    RetargetConfig, RetimeSegment, RpcResponse, SavedProp, TangentMode, Transform,
-    Interpolation, KeyKind, PROJECT_VERSION, sample_euler_curves_deg, sample_scalar_smooth_looped,
+    project_point, push_pull_pose, read_body, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_stack,
+    sample_bone_motion_arc, save_animpack, save_project, save_project_compressed, score_motion_genre, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
+    trim_stack, tween_pose, AnimProject, AnimSession, AttachedProp, AutoFootLockConfig, AutoPhysicsConfig, BatchExportConfig, BatchExportFormat, BodyCollider, BodyPartGroup,
+    CameraNavMode, Clip, EditHistory, FbxPreset, GenreReport, HitstopConfig, KinematicMode, LayerMode, LayerStack, LiveLinkStreamer,
+    Model, MotionGenre, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
+    RetargetConfig, RetimeSegment, RpcResponse, SavedProp, StyleTransferConfig, TerrainBlock, TerrainKind, Transform,
+    KeyKind, PROJECT_VERSION,
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
 use anim_core::rig::{
-    apply_rig, fit_humanoid_template, interior_point, paint_weights, ray_hits, skinned_positions,
-    RigDraft,
+    apply_rig, arachnid_template, fit_humanoid_template, interior_point, mirror_model_weights_lr,
+    paint_weights, quadruped_template, ray_hits, skinned_positions, smooth_model_weights,
+    winged_humanoid_template, RigDraft,
 };
 use anim_core::{
-    add_bone, apply_bone_edits, character_forward, cut_clip_for_stitch, remove_bone, view_yaw, BoneEdit,
+    add_bone, character_forward, cut_clip_for_stitch, remove_bone, view_yaw, BoneEdit,
 };
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -39,23 +40,28 @@ use glam::{Mat4, Quat, Vec2, Vec3};
 use image::{ExtendedColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
 
+use crate::constraints_ui::ConstraintsUiState;
+use crate::facial_audio_ui::FacialAudioUiState;
 use crate::features::{feature_checkboxes, Feature};
 use crate::gizmo::{
     apply_gizmo_delta_to_pose, draw_and_interact_gizmo, draw_control_points,
     draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSpace, GizmoState,
 };
+use crate::graph_editor::GraphEditorState;
 use crate::help::{HelpTopic, HelpUi};
 use crate::lang::{euler_deg, keep_euler, frames as frames_txt, num_box, t};
 use crate::physics_ui::{
     collider_handles, draw_colliders_3d_overlay, draw_physics_panel, physics_view_toggles, PhysicsUiAction,
     PhysicsUiState,
 };
+use crate::picker_studio_ui::PickerStudioUiState;
 use crate::preset_drawer::{PresetDrawerAction, PresetDrawerState};
 use crate::production_ui::{draw_production_panel, draw_retarget_settings, ProductionUiAction, ProductionUiState};
-use crate::renderer::{contact_sheet, sheet_cols, RenderOptions, ViewportRenderer};
+use crate::renderer::{contact_sheet, sheet_cols, RenderOptions, ShadingMode, ViewportRenderer};
 use crate::rig_ui::{draw_rig_panel, RigUiAction, RigUiState, WeightSnapshot};
 use crate::rpc::RpcBridge;
 use crate::shortcuts::{pressed_chords, Action, Shortcuts};
+use crate::stage_tools_ui::StageToolsUiState;
 use crate::undo::{ModelState, PhysicsSettings, Side, UndoStep};
 use crate::updater;
 
@@ -77,35 +83,6 @@ enum RightPanelTab {
 enum BottomTab {
     Timeline,
     GraphEditor,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CurveChannel {
-    Tx,
-    Ty,
-    Tz,
-    Rx,
-    Ry,
-    Rz,
-    Sx,
-    Sy,
-    Sz,
-}
-
-impl CurveChannel {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Tx => t("위치 X", "TX"),
-            Self::Ty => t("위치 Y", "TY"),
-            Self::Tz => t("위치 Z", "TZ"),
-            Self::Rx => t("회전 X", "RX"),
-            Self::Ry => t("회전 Y", "RY"),
-            Self::Rz => t("회전 Z", "RZ"),
-            Self::Sx => t("크기 X", "SX"),
-            Self::Sy => t("크기 Y", "SY"),
-            Self::Sz => t("크기 Z", "SZ"),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -205,7 +182,7 @@ impl Default for UiPrefs {
 const AUTOSAVE_SLOTS: usize = 10;
 const MAX_RECENT_FILES: usize = 10;
 
-fn autosave_age(time: std::time::SystemTime) -> String {
+fn autosave_age(time: SystemTime) -> String {
     match time.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0) {
         0 => "1분 안".to_string(),
         m if m < 60 => format!("{m}분 전"),
@@ -214,9 +191,7 @@ fn autosave_age(time: std::time::SystemTime) -> String {
     }
 }
 
-// shortcut: one set of slots for all running instances, so two open windows overwrite each
-// other's autosaves.
-/// The slot files. The first keeps the old single-file name, so an autosave left by an older
+/// The slot files, shared by all open windows. The first keeps the old single-file name, so an autosave left by an older
 /// version is still offered back.
 fn autosave_slots() -> Vec<PathBuf> {
     (1..=AUTOSAVE_SLOTS)
@@ -265,11 +240,11 @@ fn stack_names(stacks: &[LayerStack]) -> Vec<(&str, Vec<&str>, Vec<&str>)> {
 }
 
 /// Autosaves on disk with their times, newest first.
-fn existing_autosaves() -> Vec<(PathBuf, std::time::SystemTime)> {
+fn existing_autosaves() -> Vec<(PathBuf, SystemTime)> {
     let mut v: Vec<_> = autosave_slots()
         .into_iter()
         .filter_map(|p| {
-            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            let t = modified(&p)?;
             Some((p, t))
         })
         .collect();
@@ -277,25 +252,50 @@ fn existing_autosaves() -> Vec<(PathBuf, std::time::SystemTime)> {
     v
 }
 
-/// An empty slot if there is one, otherwise the one holding the oldest autosave. `avoid` is a
-/// slot about to be recovered from, which must not be overwritten first.
+/// An empty slot if there is one, otherwise the one to overwrite. `avoid` is a slot about to be
+/// recovered from, which must not be overwritten first.
 fn next_autosave_slot(avoid: Option<&Path>) -> PathBuf {
-    let slots = autosave_slots();
-    let usable = |p: &PathBuf| Some(p.as_path()) != avoid;
-    let oldest = existing_autosaves().into_iter().rev().map(|(p, _)| p).find(usable);
-    slots
-        .iter()
-        .find(|p| !p.exists() && usable(p))
-        .cloned()
-        .or(oldest)
-        .unwrap_or_else(|| slots[0].clone())
+    let mut slots = autosave_slots();
+    slots.retain(|p| Some(p.as_path()) != avoid);
+    if let Some(free) = slots.iter().find(|p| !p.exists()) {
+        return free.clone();
+    }
+    let saves = existing_autosaves().into_iter().filter(|(p, _)| slots.contains(p));
+    let saves: Vec<_> = saves.map(|(p, _)| (autosave_work(&p).map(|w| w.0), p)).collect();
+    slot_to_overwrite(&saves).unwrap_or(&slots[0]).clone()
 }
 
-fn remove_autosave_files() {
-    for p in autosave_slots() {
+/// The oldest autosave, but the newest one of each work only when nothing else is left: it may be
+/// the only copy. `saves` are the works and files, newest first.
+fn slot_to_overwrite(saves: &[(Option<u64>, PathBuf)]) -> Option<&PathBuf> {
+    let older = (0..saves.len()).rev().find(|&i| saves[..i].iter().any(|s| s.0 == saves[i].0));
+    older.map(|i| &saves[i]).or(saves.last()).map(|s| &s.1)
+}
+
+/// The autosaves, newest first, as the user sees them: how old, and of what.
+fn named_autosaves() -> Vec<(PathBuf, String)> {
+    let named = |(path, time): (PathBuf, SystemTime)| {
+        let about = autosave_work(&path).map(|w| w.1).unwrap_or_default();
+        let name = Path::new(&about).file_name().map(|n| format!(", {}", n.to_string_lossy()));
+        (path, autosave_age(time) + &name.unwrap_or_default())
+    };
+    existing_autosaves().into_iter().map(named).collect()
+}
+
+fn remove_autosaves(slots: impl IntoIterator<Item = PathBuf>) {
+    for p in slots {
         let _ = std::fs::remove_file(autosave_rig_path(&p));
         let _ = std::fs::remove_file(p);
     }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let whole = |p: &Path| std::path::absolute(p).unwrap_or(p.to_path_buf()).to_string_lossy().to_lowercase();
+    whole(a) == whole(b)
 }
 
 fn ui_prefs_path() -> PathBuf {
@@ -368,7 +368,7 @@ struct PoseClipboard {
 struct TlMenu {
     /// Snapped to a frame.
     time: f64,
-    /// The key of one bone under the cursor.
+    /// The row and time of the key under the cursor.
     key: Option<(usize, f64)>,
     /// The time of the summary-row key under the cursor, which stands for every bone.
     column: Option<f64>,
@@ -376,28 +376,15 @@ struct TlMenu {
 
 /// Timeline rows at or above this index are body-part headers, not bones.
 const GROUP_ROW: usize = usize::MAX - 16;
-/// Body parts in the order the timeline lists them.
-const TL_PARTS: [BodyPartGroup; 7] = [
-    BodyPartGroup::Torso,
-    BodyPartGroup::Head,
-    BodyPartGroup::LeftArm,
-    BodyPartGroup::RightArm,
-    BodyPartGroup::LeftLeg,
-    BodyPartGroup::RightLeg,
-    BodyPartGroup::Other,
-];
+fn part_name(p: BodyPartGroup, four_legged: bool) -> &'static str {
+    let (ko, en) = p.labels(four_legged);
+    t(ko, en)
+}
 
-fn part_name(p: BodyPartGroup) -> &'static str {
-    let en = match p {
-        BodyPartGroup::Torso => "Torso",
-        BodyPartGroup::Head => "Head",
-        BodyPartGroup::LeftArm => "L Arm",
-        BodyPartGroup::RightArm => "R Arm",
-        BodyPartGroup::LeftLeg => "L Leg",
-        BodyPartGroup::RightLeg => "R Leg",
-        BodyPartGroup::Other => "Other",
-    };
-    t(p.short_label(), en)
+fn set_pinned(pins: &mut std::collections::BTreeSet<usize>, ends: impl IntoIterator<Item = usize>, on: bool) {
+    for end in ends {
+        if on { pins.insert(end) } else { pins.remove(&end) };
+    }
 }
 
 /// What the user did to the rows of the skeleton list this frame.
@@ -500,6 +487,7 @@ pub struct AnimApp {
     kinematics: PartKinematicConfig,
     floor_collision_enabled: bool,
     floor_y: f32,
+    auto_twist: bool,
     floor_limb_slide: bool,
     show_com: bool,
     show_ghosts: bool,
@@ -515,19 +503,37 @@ pub struct AnimApp {
     fps_smooth: f32,
 
     bottom_tab: BottomTab,
-    curve_channel: CurveChannel,
-    curve_clamp_overshoot: bool,
-    curve_drag_key: Option<usize>,
-    /// The value range shown, held still while a curve key is dragged.
-    curve_drag_range: Option<(f32, f32)>,
+    graph_editor: GraphEditorState,
+    constraints_ui: ConstraintsUiState,
+    facial_audio_ui: FacialAudioUiState,
+    picker_studio_ui: PickerStudioUiState,
+    stage_tools: StageToolsUiState,
+    push_pull_factor: f32,
+    push_pull_start_pose: Option<Vec<Transform>>,
+    overlap_frames: f64,
+    hitstop_cfg: HitstopConfig,
+    /// Active drag on a 3D motion arc keyframe diamond: `(bone_index, key_time, drag_plane_world)`.
+    arc_drag_key: Option<(usize, f64, Vec3)>,
+    /// Background worker for non-blocking FBX / Batch / Video exports.
+    async_export_rx: Option<Receiver<Result<String, String>>>,
+    async_export_label: Option<String>,
+    live_link: LiveLinkStreamer,
+    auto_physics_cfg: AutoPhysicsConfig,
+    terrain_blocks: Vec<TerrainBlock>,
+    terrain_adapt_live: bool,
+    genre_kind: MotionGenre,
+    genre_report: Option<GenreReport>,
+    style_cfg: StyleTransferConfig,
 
     cleanup_speed: f64,
     cleanup_smooth_radius: usize,
     cleanup_smooth_strength: f32,
     loop_blend_time: f64,
     in_place_lock_y: bool,
-    loop_report_text: String,
-    /// The active clip and the clip count `loop_report_text` and the detected foot plants belong to.
+    in_place_keep_sway: bool,
+    /// How far the ends of the clip are apart, and the edit it was measured after: it says nothing about a later one.
+    loop_report: (String, u64),
+    /// The active clip and the clip count `loop_report` and the detected foot plants belong to.
     measured_clip: (Option<usize>, usize),
 
     pose_library: PoseLibrary,
@@ -604,6 +610,13 @@ pub struct AnimApp {
     checked_key: u64,
     last_autosave: Instant,
     recovery_prompt: bool,
+    /// Tells the open work's autosaves from those of other work and other windows. Given at the first autosave.
+    work_id: Option<u64>,
+    /// When the project file was last read or written here, to notice that something else wrote it since.
+    project_time: Option<SystemTime>,
+    /// The question asked before saving over a project that something else wrote is on screen.
+    overwrite_prompt: bool,
+    window_title: String,
 
     reduce_pos_tol: f32,
     reduce_rot_tol_deg: f32,
@@ -685,6 +698,7 @@ impl AnimApp {
             kinematics: PartKinematicConfig::default(),
             floor_collision_enabled: false,
             floor_y: 0.0,
+            auto_twist: true,
             floor_limb_slide: true,
             show_com: true,
             show_ghosts: false,
@@ -698,16 +712,32 @@ impl AnimApp {
             last_frame: Instant::now(),
             fps_smooth: 60.0,
             bottom_tab: BottomTab::Timeline,
-            curve_channel: CurveChannel::Rz,
-            curve_clamp_overshoot: true,
-            curve_drag_key: None,
-            curve_drag_range: None,
+            graph_editor: GraphEditorState::default(),
+            constraints_ui: ConstraintsUiState::new(),
+            facial_audio_ui: FacialAudioUiState::new(),
+            picker_studio_ui: PickerStudioUiState::default(),
+            stage_tools: StageToolsUiState::default(),
+            push_pull_factor: 1.0,
+            push_pull_start_pose: None,
+            overlap_frames: 2.0,
+            hitstop_cfg: HitstopConfig::default(),
+            arc_drag_key: None,
+            async_export_rx: None,
+            async_export_label: None,
+            live_link: LiveLinkStreamer::default(),
+            auto_physics_cfg: AutoPhysicsConfig::default(),
+            terrain_blocks: Vec::new(),
+            terrain_adapt_live: false,
+            genre_kind: MotionGenre::Locomotion,
+            genre_report: None,
+            style_cfg: StyleTransferConfig::default(),
             cleanup_speed: 2.0,
             cleanup_smooth_radius: 2,
             cleanup_smooth_strength: 0.7,
             loop_blend_time: 0.15,
             in_place_lock_y: false,
-            loop_report_text: String::new(),
+            in_place_keep_sway: true,
+            loop_report: Default::default(),
             measured_clip: (None, 0),
             pose_library: PoseLibrary::default(),
             pose_clipboard: None,
@@ -766,6 +796,10 @@ impl AnimApp {
             checked_key: 0,
             last_autosave: Instant::now(),
             recovery_prompt: !existing_autosaves().is_empty(),
+            work_id: None,
+            project_time: None,
+            overwrite_prompt: false,
+            window_title: String::new(),
             reduce_pos_tol: 0.001,
             reduce_rot_tol_deg: 0.25,
             humanize_cfg: HumanizeConfig::default(),
@@ -805,7 +839,6 @@ impl AnimApp {
             Ok(model) => {
                 self.renderer
                     .upload_model(&render_state.device, &render_state.queue, &model);
-                self.camera.frame_bounds(model.bounds_min, model.bounds_max);
                 self.stacks = model.clips.iter().cloned().map(LayerStack::from_base).collect();
                 self.active_stack = if self.stacks.is_empty() { None } else { Some(0) };
                 self.playing = false;
@@ -825,6 +858,8 @@ impl AnimApp {
                 self.renderer.upload_props(&render_state.device, &render_state.queue, &[]);
                 self.model_path = Some(path.to_path_buf());
                 self.project_path = None;
+                self.work_id = None;
+                self.pose_library = PoseLibrary::default();
                 // Hand-set joint limits belonged to the previous model's project.
                 anim_core::set_joint_limit_overrides(Default::default());
                 self.status_msg = format!(
@@ -844,6 +879,7 @@ impl AnimApp {
                     self.tl_view_end = dur.max(0.2);
                 }
                 self.sync_working_pose();
+                self.frame_model();
                 self.mark_saved();
                 self.add_recent(path);
             }
@@ -861,8 +897,15 @@ impl AnimApp {
         match load_clips_for_skeleton(path, &model.skeleton) {
             Ok(new_clips) if !new_clips.is_empty() => {
                 let count = new_clips.len();
+                let keyed: std::collections::HashSet<usize> =
+                    new_clips.iter().flat_map(|c| &c.tracks).map(|t| t.bone_index).collect();
+                let (keyed, bones) = (keyed.len(), model.skeleton.bones.len());
+                let other_names = if keyed * 2 < bones { anim_core::io::names_warning(path, &model.skeleton) } else { None };
                 self.add_clips("애니메이션 가져오기", new_clips.into_iter().map(LayerStack::from_base).collect());
-                self.status_msg = format!("애니메이션 {count}개 추가 완료");
+                self.status_msg = format!("애니메이션 {count}개 추가 완료 (본 {bones}개 중 {keyed}개가 움직임)");
+                if let Some(w) = other_names {
+                    self.status_msg = format!("{} 주의: {w}", self.status_msg);
+                }
             }
             Ok(_) => {
                 self.status_msg = "일치하는 본 트랙이 있는 애니메이션이 없습니다.".to_string();
@@ -875,21 +918,12 @@ impl AnimApp {
 
     fn open_project_file(&mut self, path: &Path, render_state: &egui_wgpu::RenderState) {
         match load_project(path) {
-            Ok(proj) => {
-                let mut mpath = PathBuf::from(&proj.model_path);
-                if mpath.is_relative() {
-                    if let Some(dir) = path.parent() {
-                        mpath = dir.join(&mpath);
-                    }
-                }
-                let loaded = load_model(&mpath)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut m| apply_bone_edits(&mut m, &proj.bone_edits).map(|_| m));
-                match loaded {
+            Ok(mut proj) => {
+                let mpath = locate(path, &proj.model_path);
+                match proj.load_model(&mpath) {
                     Ok(model) => {
                         self.renderer
                             .upload_model(&render_state.device, &render_state.queue, &model);
-                        self.camera.frame_bounds(model.bounds_min, model.bounds_max);
                         self.stacks = proj.stacks;
                         self.bone_edits = proj.bone_edits;
                         self.bone_remove_confirm = None;
@@ -907,8 +941,12 @@ impl AnimApp {
                         self.vp_box_select_cur = None;
                         self.selected_keys.clear();
                         self.forget_history();
+                        let moved = mpath != path.parent().unwrap_or(Path::new("")).join(&proj.model_path);
+                        let moved = moved.then(|| format!(" (모델은 옮겨진 자리에서 찾음: {})", mpath.display()));
                         self.model_path = Some(mpath);
                         self.project_path = Some(path.to_path_buf());
+                        self.project_time = modified(path);
+                        self.work_id = None;
                         self.pose_library = proj.pose_library;
                         self.bone_hulls = model.compute_bone_local_hulls();
                         self.model = Some(model);
@@ -923,9 +961,10 @@ impl AnimApp {
                         let prop_warning =
                             self.restore_props_and_colliders(proj.colliders, proj.props, render_state);
                         self.sync_working_pose();
+                        self.frame_model();
                         self.mark_saved();
                         self.add_recent(path);
-                        self.status_msg = format!("프로젝트 로드 완료: {}", path.display());
+                        self.status_msg = format!("프로젝트 로드 완료: {}{}", path.display(), moved.unwrap_or_default());
                         if let Some(w) = prop_warning {
                             self.status_msg = format!("{} (주의: {w})", self.status_msg);
                         }
@@ -982,9 +1021,8 @@ impl AnimApp {
             .prop_socket_bone
             .or(self.render_opts.selected_bone)
             .or_else(|| {
-                self.model
-                    .as_ref()
-                    .and_then(|m| find_hand_pair(&m.skeleton).map(|(r, _)| r))
+                let skel = &self.model.as_ref()?.skeleton;
+                find_hand_pair(skel).map(|(r, _)| r).or(read_body(skel).hub)
             })
             .unwrap_or(0)
     }
@@ -1021,16 +1059,24 @@ impl AnimApp {
         if let Some(cols) = colliders {
             self.physics_ui.colliders = cols;
         }
-        self.attached_props.clear();
-        let mut failed = Vec::new();
-        for sp in saved {
-            match sp.rebuild(&self.preset_drawer.store) {
-                Ok(prop) => self.attached_props.push(prop),
-                Err(e) => failed.push(e),
-            }
-        }
+        let failed = self.set_props(&saved);
         self.renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
-        (!failed.is_empty()).then(|| format!("소품을 다시 불러오지 못했습니다: {}", failed.join(", ")))
+        failed
+    }
+
+    /// Returns a warning about the props whose mesh could not be loaded. They stay in the list, so
+    /// that the next save keeps them.
+    fn set_props(&mut self, saved: &[SavedProp]) -> Option<String> {
+        let mut failed = Vec::new();
+        let store = &self.preset_drawer.store;
+        let rebuilt = saved.iter().map(|sp| {
+            sp.rebuild(store).unwrap_or_else(|e| {
+                failed.push(e);
+                sp.stand_in()
+            })
+        });
+        self.attached_props = rebuilt.collect();
+        (!failed.is_empty()).then(|| format!("소품을 불러오지 못해 보이지 않습니다(프로젝트에는 남습니다): {}", failed.join(", ")))
     }
 
     /// A rig made in the app exists only in memory until it is written out as a GLB.
@@ -1058,8 +1104,9 @@ impl AnimApp {
         match save_project(save_path, &proj) {
             Ok(()) => {
                 self.project_path = Some(save_path.to_path_buf());
+                self.project_time = modified(save_path);
                 self.mark_saved();
-                remove_autosave_files();
+                self.remove_own_autosaves();
                 self.add_recent(save_path);
                 self.status_msg = format!("저장 완료: {}", save_path.display());
             }
@@ -1070,10 +1117,52 @@ impl AnimApp {
     }
 
     fn quick_save_project(&mut self) {
-        if let Some(existing) = self.project_path.clone() {
+        if self.project_changed_outside() {
+            self.overwrite_prompt = true;
+        } else if let Some(existing) = self.project_path.clone() {
             self.save_project_to_path(&existing);
         } else {
             self.save_project_dialog();
+        }
+    }
+
+    /// Something else (an agent's tool, a second window) wrote the open project file since it was read or saved here.
+    fn project_changed_outside(&self) -> bool {
+        let now = self.project_path.as_deref().and_then(modified);
+        self.project_time.is_some() && now.is_some() && now != self.project_time
+    }
+
+    fn draw_overwrite_prompt(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::unique("overwrite_prompt")).show(ctx, |ui| {
+            ui.strong(t(
+                "다른 창이나 프로그램이 이 프로젝트 파일을 바꿨습니다. 덮어쓰면 거기서 바꾼 것이 사라집니다.",
+                "Another window or program changed this project file. Overwriting it loses those changes.",
+            ));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let other = ui.button(t("다른 이름으로 저장", "Save As")).clicked();
+                let over = ui.button(t("덮어쓰기", "Overwrite")).clicked();
+                let cancel = ui.button(t("취소", "Cancel")).clicked();
+                (other, over, cancel)
+            })
+            .inner
+        });
+        let (other, over, cancel) = modal.inner;
+        if other || over || cancel || modal.should_close() {
+            self.overwrite_prompt = false;
+        }
+        if other {
+            self.save_project_dialog();
+        } else if let (true, Some(path)) = (over, self.project_path.clone()) {
+            self.save_project_to_path(&path);
+        }
+    }
+
+    /// Once the open work is saved, its autosaves are of no use. The others stay: they may be the only copy.
+    fn remove_own_autosaves(&mut self) {
+        if let Some(id) = self.work_id.take() {
+            let saves = existing_autosaves().into_iter().map(|(p, _)| p);
+            remove_autosaves(saves.filter(|p| autosave_work(p).is_some_and(|w| w.0 == id)));
         }
     }
 
@@ -1158,7 +1247,11 @@ impl AnimApp {
             // Do not leave the previous occupant's rig beside a save that no longer uses it.
             let _ = std::fs::remove_file(&rig);
         }
-        if let Err(e) = save_project_compressed(&slot, &proj) {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        let id = *self.work_id.get_or_insert(now.as_millis() as u64);
+        let about = self.project_path.as_ref().or(self.model_path.as_ref());
+        let about = about.map(|p| p.display().to_string()).unwrap_or_default();
+        if let Err(e) = save_project_compressed(&slot, &proj, (id, &about)) {
             self.status_msg = format!("자동 저장 실패: {e}");
         }
     }
@@ -1172,8 +1265,7 @@ impl AnimApp {
 
     /// Called every frame: at most once per the chosen interval, and only after an edit.
     fn tick_autosave(&mut self, ctx: &egui::Context) {
-        // Never overwrite an autosave the user has not decided about yet.
-        if self.recovery_prompt || self.model.is_none() || !self.prefs.autosave_enabled {
+        if self.model.is_none() || !self.prefs.autosave_enabled {
             return;
         }
         let interval = Duration::from_secs(self.prefs.autosave_minutes.max(1) * 60);
@@ -1196,10 +1288,15 @@ impl AnimApp {
     }
 
     fn recover_autosave(&mut self, path: &Path, rs: &egui_wgpu::RenderState) {
+        self.stash_unsaved_work(Some(path));
         let source = load_project(path).ok().and_then(|p| p.source_project);
         self.open_project_file(path, rs);
         if self.project_path.as_deref() == Some(path) {
+            self.work_id = autosave_work(path).map(|w| w.0);
             self.project_path = source.map(PathBuf::from);
+            // A project file newer than the autosave was written by something else since.
+            let saved = self.project_path.as_deref().and_then(modified);
+            self.project_time = saved.filter(|t| modified(path) > Some(*t)).or(Some(SystemTime::UNIX_EPOCH));
             self.saved_hash = None;
             // Recovered from the autosave rig: the next save must write it next to the project.
             self.rig_ui.unsaved = self.model_path.as_deref() == Some(autosave_rig_path(path).as_path());
@@ -1209,7 +1306,7 @@ impl AnimApp {
     }
 
     fn draw_recovery_window(&mut self, ctx: &egui::Context, rs: Option<&egui_wgpu::RenderState>) {
-        let saves = existing_autosaves();
+        let saves = named_autosaves();
         let (mut recover, mut discard) = (None, false);
         egui::Window::new("작업 복구")
             .collapsible(false)
@@ -1218,10 +1315,9 @@ impl AnimApp {
             .show(ctx, |ui| {
                 ui.label("저장하지 않은 작업이 자동 저장되어 있습니다. 복구할 시점을 고르세요.");
                 ui.add_space(6.0);
-                for (k, (path, time)) in saves.iter().enumerate() {
-                    let age = autosave_age(*time);
+                for (k, (path, name)) in saves.iter().enumerate() {
                     let latest = if k == 0 { " (가장 최근)" } else { "" };
-                    if ui.button(format!("{}. {age}{latest} 복구", k + 1)).clicked() {
+                    if ui.button(format!("{}. {name}{latest} 복구", k + 1)).clicked() {
                         recover = Some(path.clone());
                     }
                 }
@@ -1238,7 +1334,7 @@ impl AnimApp {
             }
         } else if discard {
             self.recovery_prompt = false;
-            remove_autosave_files();
+            remove_autosaves(autosave_slots());
         }
     }
 
@@ -1288,7 +1384,7 @@ impl AnimApp {
                         .iter()
                         .map(|&(_, t)| t)
                         .fold(f64::INFINITY, f64::min);
-                    self.playing = false;
+                    self.stop_playing();
                     self.timeline_key_action = Some(TimelineKeyAction::Move {
                         anchor_time: if anchor.is_finite() { anchor } else { self.play_time },
                         items: self.selected_keys.clone(),
@@ -1316,7 +1412,7 @@ impl AnimApp {
                         .map(|p| p.x)
                         .unwrap_or(0.0);
                     let has_before = self.has_keys_before_on_selected_bones(t_mn);
-                    self.playing = false;
+                    self.stop_playing();
                     self.timeline_key_action = Some(TimelineKeyAction::Scale {
                         edge: ScaleEdge::ModalFromRight,
                         orig_min: t_mn,
@@ -1454,7 +1550,8 @@ impl AnimApp {
                         KinematicMode::Fk => "FK",
                         KinematicMode::Ik => "IK",
                     };
-                    self.status_msg = format!("{} 모드 전환: {}", group.label_ko(), mode_str);
+                    let name = group.labels(read_body(&model.skeleton).four_legged).0;
+                    self.status_msg = format!("{name} 모드 전환: {mode_str}");
                 }
             }
             Action::ResetRotation => self.reset_transform_channels(false, true, false, self.all_bones_selected),
@@ -1479,11 +1576,13 @@ impl AnimApp {
                 }
             }
             Action::PlayPause => {
-                if self.active_stack.is_some() {
-                    self.playing = !self.playing;
+                if self.playing {
+                    self.stop_playing();
+                } else if self.active_stack.is_some() {
+                    self.playing = true;
                     // Without repeat the playhead rests on the last frame, where playing on would stop at once.
                     let (start, end) = self.tool_range();
-                    if self.playing && !self.looping && self.play_time >= end - 1e-6 {
+                    if !self.looping && self.play_time >= end - 1e-6 {
                         self.play_time = start;
                     }
                 }
@@ -1536,11 +1635,7 @@ impl AnimApp {
             Action::NextClip => self.cycle_clip(1),
             Action::PrevClip => self.cycle_clip(-1),
             Action::FocusBone if !self.all_bones_selected => self.focus_selected_bone(),
-            Action::FrameAll | Action::FocusBone => {
-                if let Some(m) = &self.model {
-                    self.camera.frame_bounds(m.bounds_min, m.bounds_max);
-                }
-            }
+            Action::FrameAll | Action::FocusBone => self.frame_model(),
             Action::ViewFront => self.camera.set_view_preset(0.0, 0.0),
             Action::ViewBack => self.camera.set_view_preset(PI, 0.0),
             Action::ViewSide => self.camera.set_view_preset(FRAC_PI_2, 0.0),
@@ -1625,8 +1720,9 @@ impl AnimApp {
         ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Scale, format!("{} ({})", t("크기", "Scale"), self.prefs.shortcuts.text(Action::Scale)))
             .on_hover_text(format!("크기 기즈모 모드 (단축키: {})", self.prefs.shortcuts.text(Action::Scale)));
         let free = self.kinematics.free_move;
-        let all_fk = !free && self.kinematics.all_fk_enabled();
-        let all_ik = !free && self.kinematics.all_ik_enabled();
+        let parts = self.body_parts();
+        let all_fk = !free && self.kinematics.all_in(&parts, KinematicMode::Fk);
+        let all_ik = !free && self.kinematics.all_in(&parts, KinematicMode::Ik);
         // Clicking the lit FK or IK again turns both off: Move(G) then drags the bone itself.
         const OFF_TIP: &str = "켜져 있을 때 다시 누르면 FK·IK가 모두 꺼집니다. 그때 이동(G)으로 끌면 본 자체가 그 위치로 옮겨집니다(관절이 떨어질 수 있으니 얼굴 본·무기 본·늘어나는 표현에 씁니다).";
         if ui
@@ -1671,7 +1767,8 @@ impl AnimApp {
                     KinematicMode::Fk => "FK",
                     KinematicMode::Ik => "IK",
                 };
-                format!("{} ({}:{m})", t("부위별 IK/FK", "Part IK/FK"), part_name(g))
+                let g = part_name(g, read_body(&model.skeleton).four_legged);
+                format!("{} ({g}:{m})", t("부위별 IK/FK", "Part IK/FK"))
             } else {
                 t("부위별 IK/FK", "Part IK/FK").to_string()
             };
@@ -1751,8 +1848,33 @@ impl AnimApp {
             .on_hover_text("선택한 본의 전체 시간 이동 궤적(Motion Trail) 표시");
         ui.checkbox(&mut self.render_opts.show_grid, t("바닥 격자", "Grid"))
             .on_hover_text("바닥 그리드 및 X/Z 원점 축 표시");
+        ui.checkbox(&mut self.render_opts.show_floor_shadow, t("그림자", "Shadow"))
+            .on_hover_text("바닥 접촉 그림자 표시 (발 접지·체공 높이 판별용)");
         ui.checkbox(&mut self.render_opts.silhouette, t("실루엣", "Silhouette"))
             .on_hover_text("포즈 실루엣 가독성을 확인하는 단색 실루엣 모드");
+        let shade_lbl = match self.render_opts.shading_mode {
+            ShadingMode::Pbr => "PBR",
+            ShadingMode::MatCap => "MatCap",
+            ShadingMode::Clay => "Clay",
+        };
+        if ui
+            .small_button(shade_lbl)
+            .on_hover_text("뷰포트 셰이딩 전환 (PBR → MatCap → Clay)")
+            .clicked()
+        {
+            self.render_opts.shading_mode = match self.render_opts.shading_mode {
+                ShadingMode::Pbr => ShadingMode::MatCap,
+                ShadingMode::MatCap => ShadingMode::Clay,
+                ShadingMode::Clay => ShadingMode::Pbr,
+            };
+        }
+        ui.checkbox(&mut self.render_opts.show_wireframe, t("와이어", "Wire"))
+            .on_hover_text("메시 와이어프레임 오버레이 표시");
+        ui.checkbox(&mut self.render_opts.use_dqs, "DQS")
+            .on_hover_text("Dual Quaternion Skinning (손목·어깨 비틀림 시 찌그러짐 방지)");
+        ui.checkbox(&mut self.auto_twist, t("트위스트", "Twist"))
+            .on_hover_text("손목·어깨 회전 시 트위스트 본(lowerarm_twist 등) 자동 분배");
+        self.stage_tools.draw_viewport_bar_toggles(ui);
         if self.shown(Feature::PhysicsTab) {
             physics_view_toggles(ui, &mut self.physics_ui);
         }
@@ -1821,9 +1943,7 @@ impl AnimApp {
             .on_disabled_hover_text("먼저 모델을 불러오세요.")
             .clicked()
         {
-            if let Some(m) = &self.model {
-                self.camera.frame_bounds(m.bounds_min, m.bounds_max);
-            }
+            self.frame_model();
         }
         if ui
             .add_enabled(
@@ -1930,28 +2050,102 @@ impl AnimApp {
                     });
                 });
                 ui.menu_button(t("내보내기", "Export"), |ui| {
+                    let has_clip = has_model && self.active_stack.is_some();
+                    let busy = self.async_export_rx.is_some();
                     let mut pick = None;
                     if ui
-                        .add_enabled(has_model, egui::Button::new("GLB..."))
+                        .add_enabled(has_model && !busy, egui::Button::new("GLB..."))
                         .on_hover_text("모델과 베이크된 애니메이션 클립을 GLB로 내보냅니다.")
                         .clicked()
                     {
                         pick = Some(None);
                     }
                     if ui
-                        .add_enabled(has_model, egui::Button::new("FBX (Unreal)..."))
-                        .on_hover_text("Blender를 거쳐 언리얼 설정의 FBX로 내보냅니다.")
+                        .add_enabled(has_model && !busy, egui::Button::new(t("GLB (애니메이션 전용)...", "GLB (Anim-Only)...")))
+                        .on_hover_text("메시와 텍스처를 제외하고 뼈대·동작만 가볍게 GLB로 내보냅니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_anim_only_glb_dialog();
+                    }
+                    if ui
+                        .add_enabled(has_model && !busy, egui::Button::new("FBX (Unreal)..."))
+                        .on_hover_text("백그라운드 비동기로 언리얼 설정의 FBX를 내보냅니다 (UI 멈춤 없음).")
                         .clicked()
                     {
                         pick = Some(Some(FbxPreset::Unreal));
                     }
                     if ui
-                        .add_enabled(has_model, egui::Button::new("FBX (Unity)..."))
-                        .on_hover_text("Blender를 거쳐 유니티 설정의 FBX로 내보냅니다.")
+                        .add_enabled(has_model && !busy, egui::Button::new("FBX (Unity)..."))
+                        .on_hover_text("백그라운드 비동기로 유니티 설정의 FBX를 내보냅니다 (UI 멈춤 없음).")
                         .clicked()
                     {
                         pick = Some(Some(FbxPreset::Unity));
                     }
+                    if ui
+                        .add_enabled(has_clip && !busy, egui::Button::new("BVH (Mocap)..."))
+                        .on_hover_text("현재 클립을 표준 모캡 BVH 파일로 네이티브 내보냅니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_bvh_dialog();
+                    }
+                    if ui
+                        .add_enabled(has_clip && !busy, egui::Button::new("USDA (OpenUSD)..."))
+                        .on_hover_text("현재 클립을 OpenUSD ASCII(.usda) SkelAnimation으로 네이티브 내보냅니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_usda_dialog();
+                    }
+                    if ui
+                        .add_enabled(has_model && !self.stacks.is_empty(), egui::Button::new(t("엔진 노티파이 JSON (UE/Unity)...", "Engine Notifies JSON...")))
+                        .on_hover_text("클립의 마커와 구간 마커(NotifyState)를 UE5/Unity용 JSON으로 내보냅니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_notifies_dialog();
+                    }
+                    if ui
+                        .add_enabled(has_model, egui::Button::new(t("원파일 번들 저장 (.animpack)...", "Save Portable .animpack...")))
+                        .on_hover_text("캐릭터 GLB + 모든 클립·레이어·마커·컨스트레인트를 단일 공유 파일(.animpack)로 묶어 저장합니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.save_animpack_dialog();
+                    }
+                    if ui
+                        .button(t("원파일 번들 열기 (.animpack)...", "Open Portable .animpack..."))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.open_animpack_dialog(rs);
+                    }
+                    ui.separator();
+                    ui.menu_button(t("엔진 라이브 링크 (UDP)", "Engine Live Link (UDP)"), |ui| {
+                        ui.checkbox(&mut self.live_link.enabled, t("실시간 포즈 스트리밍 켜기", "Stream Pose Live"));
+                        ui.horizontal(|ui| {
+                            ui.label("주소:");
+                            ui.text_edit_singleline(&mut self.live_link.target_addr);
+                        });
+                        ui.weak(format!("전송 패킷: {}", self.live_link.packets_sent));
+                    });
+                    ui.separator();
+                    ui.menu_button(t("클립별 일괄 내보내기 (Batch)", "Batch Export Clips"), |ui| {
+                        for (fmt, anim_only, lbl) in [
+                            (BatchExportFormat::Glb, false, "GLB (클립별 개별 파일)..."),
+                            (BatchExportFormat::Glb, true, "GLB Anim-Only (클립별)..."),
+                            (BatchExportFormat::FbxUnreal, false, "FBX Unreal (클립별)..."),
+                            (BatchExportFormat::FbxUnity, false, "FBX Unity (클립별)..."),
+                            (BatchExportFormat::Bvh, true, "BVH (클립별)..."),
+                            (BatchExportFormat::Usda, false, "USDA (클립별)..."),
+                        ] {
+                            if ui.add_enabled(has_model && !self.stacks.is_empty() && !busy, egui::Button::new(lbl)).clicked() {
+                                ui.close();
+                                self.batch_export_dialog(fmt, anim_only);
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui
                         .add_enabled(has_model, egui::Button::new(t("화면 그림 (PNG)...", "Viewport PNG...")))
@@ -1960,6 +2154,22 @@ impl AnimApp {
                     {
                         ui.close();
                         self.save_png_dialog(rs);
+                    }
+                    if ui
+                        .add_enabled(has_clip && !busy, egui::Button::new(t("플레이블라스트 GIF / MP4...", "Playblast GIF / MP4...")))
+                        .on_hover_text("현재 클립을 움직이는 GIF(내장) 또는 MP4/WebM(FFmpeg) 영상으로 렌더링합니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.playblast_dialog(rs, false);
+                    }
+                    if ui
+                        .add_enabled(has_clip && !busy, egui::Button::new(t("360° 턴테이블 GIF / MP4...", "360° Turntable GIF / MP4...")))
+                        .on_hover_text("캐릭터 주위를 360도 회전하며 재생하는 턴테이블 GIF/MP4를 렌더링합니다.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.playblast_dialog(rs, true);
                     }
                     if let Some(preset) = pick {
                         ui.close();
@@ -2039,7 +2249,7 @@ impl AnimApp {
         }
     }
 
-    /// `None` exports GLB, `Some(preset)` FBX through Blender.
+    /// `None` exports GLB, `Some(preset)` FBX asynchronously in the background.
     fn export_dialog(&mut self, preset: Option<FbxPreset>) {
         let (label, ext, name) = match preset {
             None => ("GLB", "glb", "export.glb"),
@@ -2053,17 +2263,297 @@ impl AnimApp {
         else {
             return;
         };
-        let Some(model) = &self.model else {
+        let Some(model) = self.model.clone() else {
             return;
         };
-        let result = match preset {
-            None => export_glb(&path, model, &self.stacks).map_err(|e| e.to_string()),
-            Some(p) => export_fbx(&path, model, &self.stacks, p).map_err(|e| e.to_string()),
+        let stacks = self.stacks.clone();
+        match preset {
+            None => {
+                self.status_msg = match export_glb(&path, &model, &stacks) {
+                    Ok(()) => format!("{label} 내보내기 완료: {}", path.display()),
+                    Err(e) => format!("{label} 내보내기 실패: {e}"),
+                };
+            }
+            Some(p) => {
+                self.spawn_async_export(format!("{label} 내보내는 중..."), move || {
+                    export_fbx(&path, &model, &stacks, p)
+                        .map(|()| format!("{label} 내보내기 완료: {}", path.display()))
+                        .map_err(|e| format!("{label} 내보내기 실패: {e}"))
+                });
+            }
+        }
+    }
+
+    fn spawn_async_export<F>(&mut self, label: String, job: F)
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.async_export_rx = Some(rx);
+        self.async_export_label = Some(label.clone());
+        self.status_msg = label;
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+    }
+
+    fn poll_async_export(&mut self) {
+        let Some(rx) = &self.async_export_rx else {
+            return;
         };
-        self.status_msg = match result {
-            Ok(()) => format!("{label} 내보내기 완료: {}", path.display()),
-            Err(e) => format!("{label} 내보내기 실패: {e}"),
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.status_msg = msg;
+                self.async_export_rx = None;
+                self.async_export_label = None;
+            }
+            Ok(Err(err)) => {
+                self.status_msg = err;
+                self.async_export_rx = None;
+                self.async_export_label = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.async_export_rx = None;
+                self.async_export_label = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn export_anim_only_glb_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("GLB (Anim-Only)", &["glb"])
+            .set_file_name("export_anim_only.glb")
+            .save_file()
+        else {
+            return;
         };
+        let Some(model) = &self.model else { return };
+        let stripped = model_for_export(model, true);
+        self.status_msg = match export_glb(&path, &stripped, &self.stacks) {
+            Ok(()) => format!("GLB (애니메이션 전용) 내보내기 완료: {}", path.display()),
+            Err(e) => format!("GLB 내보내기 실패: {e}"),
+        };
+    }
+
+    fn export_bvh_dialog(&mut self) {
+        let Some(st) = self.current_stack() else { return };
+        let default_name = format!("{}.bvh", st.base.name);
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("BVH Motion", &["bvh"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(model) = &self.model else { return };
+        self.status_msg = match export_bvh(&path, &model.skeleton, st) {
+            Ok(()) => format!("BVH 내보내기 완료: {}", path.display()),
+            Err(e) => format!("BVH 내보내기 실패: {e}"),
+        };
+    }
+
+    fn export_usda_dialog(&mut self) {
+        let Some(st) = self.current_stack() else { return };
+        let default_name = format!("{}.usda", st.base.name);
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("OpenUSD ASCII", &["usda"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(model) = &self.model else { return };
+        self.status_msg = match export_usda(&path, model, st, false) {
+            Ok(()) => format!("USDA 내보내기 완료: {}", path.display()),
+            Err(e) => format!("USDA 내보내기 실패: {e}"),
+        };
+    }
+
+    fn export_notifies_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Engine Notifies JSON", &["json"])
+            .set_file_name("anim_notifies.json")
+            .save_file()
+        else {
+            return;
+        };
+        let json = export_engine_notifies_json(&self.stacks);
+        self.status_msg = match std::fs::write(&path, json) {
+            Ok(()) => format!("엔진 노티파이 JSON 저장 완료: {}", path.display()),
+            Err(e) => format!("노티파이 저장 실패: {e}"),
+        };
+    }
+
+    fn save_animpack_dialog(&mut self) {
+        let Some(model) = &self.model else { return };
+        let default_name = format!("{}.animpack", model.name);
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("AnimStudio Bundle", &["animpack"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let tmp_glb = std::env::temp_dir().join(format!("animstudio_pack_{}.glb", std::process::id()));
+        let glb_bytes = match export_glb(&tmp_glb, model, &[])
+            .ok()
+            .and_then(|()| std::fs::read(&tmp_glb).ok())
+        {
+            Some(b) => {
+                let _ = std::fs::remove_file(&tmp_glb);
+                b
+            }
+            None => {
+                self.status_msg = "모델 GLB 패킹 실패".into();
+                return;
+            }
+        };
+        let Some(proj) = self.build_project() else {
+            self.status_msg = "프로젝트 스냅샷 생성 실패".into();
+            return;
+        };
+        let fname = format!("{}.glb", model.name);
+        self.status_msg = match save_animpack(&path, &proj, &fname, glb_bytes) {
+            Ok(()) => format!("원파일 번들 저장 완료: {}", path.display()),
+            Err(e) => e,
+        };
+    }
+
+    fn open_animpack_dialog(&mut self, rs: Option<&egui_wgpu::RenderState>) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("AnimStudio Bundle", &["animpack"])
+            .pick_file()
+        else {
+            return;
+        };
+        match load_animpack(&path) {
+            Ok(bundle) => {
+                let unpack_dir = std::env::temp_dir().join(format!("animstudio_unpacked_{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&unpack_dir);
+                let glb_path = unpack_dir.join(&bundle.model_filename);
+                if let Err(e) = std::fs::write(&glb_path, &bundle.model_glb_bytes) {
+                    self.status_msg = format!("번들 해제 실패: {e}");
+                    return;
+                }
+                let proj_path = unpack_dir.join("bundle.animproj.json");
+                let mut proj = bundle.project;
+                proj.model_path = glb_path.to_string_lossy().into_owned();
+                if let Err(e) = save_project(&proj_path, &proj) {
+                    self.status_msg = format!("번들 로드 실패: {e}");
+                    return;
+                }
+                if let Some(rs) = rs {
+                    self.open_project_file(&proj_path, rs);
+                    self.status_msg = format!(".animpack 번들 열기 완료: {}", path.display());
+                }
+            }
+            Err(e) => self.status_msg = e,
+        }
+    }
+
+    fn batch_export_dialog(&mut self, format: BatchExportFormat, anim_only: bool) {
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let Some(model) = self.model.clone() else { return };
+        let stacks = self.stacks.clone();
+        let cfg = BatchExportConfig {
+            format,
+            template: "{char}_{clip}".to_string(),
+            anim_only,
+        };
+        let lbl = format!("배치 내보내기 중 ({}개 클립, {})...", stacks.len(), format.label());
+        self.spawn_async_export(lbl, move || {
+            batch_export_clips(&dir, &model, &stacks, &cfg)
+                .map(|files| format!("배치 내보내기 완료: {}개 파일 → {}", files.len(), dir.display()))
+                .map_err(|e| format!("배치 내보내기 실패: {e}"))
+        });
+    }
+
+    fn playblast_dialog(&mut self, rs: Option<&egui_wgpu::RenderState>, turntable: bool) {
+        let (Some(rs), Some(model), Some(st)) = (rs, self.model.clone(), self.current_stack().cloned()) else {
+            return;
+        };
+        let default_name = if turntable {
+            format!("{}_turntable.gif", st.base.name)
+        } else {
+            format!("{}_playblast.gif", st.base.name)
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Animated GIF", &["gif"])
+            .add_filter("MP4 Video (FFmpeg)", &["mp4"])
+            .add_filter("WebM Video (FFmpeg)", &["webm"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+
+        let is_gif = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        let (w, h): (u32, u32) = if is_gif { (640, 360) } else { (1280, 720) };
+        let fps = if is_gif { st.fps().clamp(10.0, 24.0) } else { st.fps().clamp(15.0, 60.0) };
+        let dur = st.duration().max(0.1);
+        let frame_count = ((dur * fps as f64).round() as usize).clamp(2, if is_gif { 120 } else { 600 });
+
+        let mut off = ViewportRenderer::new(&rs.device, &rs.queue, w, h);
+        off.upload_model(&rs.device, &rs.queue, &model);
+        off.upload_props(&rs.device, &rs.queue, &self.attached_props);
+
+        let aspect = w as f32 / h as f32;
+        let base_cam = self.camera.clone();
+        let mut frames = Vec::with_capacity(frame_count);
+        for fi in 0..frame_count {
+            let u = fi as f64 / frame_count as f64;
+            let t = (u * dur).min(dur);
+            let mut pose = st.evaluate(&model.skeleton, t);
+            if self.auto_twist {
+                apply_auto_twist_bones(&model.skeleton, &mut pose);
+            }
+            let world_mats = model.skeleton.compute_world_matrices(&pose);
+            let skin_mats = model.skeleton.compute_skin_matrices(&pose);
+            let mut cam = base_cam.clone();
+            if turntable {
+                cam.yaw += (u as f32) * std::f32::consts::TAU;
+            }
+            let opts = RenderOptions {
+                show_mesh: self.render_opts.show_mesh,
+                show_bones: self.render_opts.show_bones,
+                show_grid: self.render_opts.show_grid,
+                silhouette: self.render_opts.silhouette,
+                prop_world_matrices: compute_prop_world_matrices(&world_mats, &self.attached_props),
+                shading_mode: self.render_opts.shading_mode,
+                show_floor_shadow: self.render_opts.show_floor_shadow,
+                show_wireframe: self.render_opts.show_wireframe,
+                use_dqs: self.render_opts.use_dqs,
+                floor_y: self.floor_y,
+                ..Default::default()
+            };
+            off.render(
+                &rs.device,
+                &rs.queue,
+                cam.view_proj(aspect),
+                cam.eye(),
+                Some(&model),
+                &world_mats,
+                &skin_mats,
+                &opts,
+            );
+            frames.push(off.readback_rgba(&rs.device, &rs.queue));
+        }
+
+        let lbl = format!("영상 인코딩 중 ({frame_count}프레임)...");
+        self.spawn_async_export(lbl, move || {
+            if is_gif {
+                crate::playblast::write_animated_gif(&path, &frames, w as u16, h as u16, fps)
+            } else {
+                crate::playblast::write_video_ffmpeg(&path, &frames, w, h, fps)
+            }
+            .map(|()| format!("플레이블라스트 저장 완료: {}", path.display()))
+        });
     }
 
     fn recent_files_menu(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
@@ -2101,15 +2591,15 @@ impl AnimApp {
     }
 
     fn autosaves_menu(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
-        let saves = existing_autosaves();
+        let saves = named_autosaves();
         if saves.is_empty() {
             ui.weak(t("자동 저장본 없음", "No autosaves"));
             return;
         }
         let mut pick = None;
-        for (k, (path, time)) in saves.iter().enumerate() {
+        for (k, (path, name)) in saves.iter().enumerate() {
             if ui
-                .button(format!("{}. {}", k + 1, autosave_age(*time)))
+                .button(format!("{}. {name}", k + 1))
                 .on_hover_text("이 시점으로 복구합니다. 지금 저장하지 않은 작업은 먼저 자동 저장본으로 남깁니다.")
                 .clicked()
             {
@@ -2118,7 +2608,6 @@ impl AnimApp {
         }
         if let (Some(p), Some(rs)) = (pick, rs) {
             ui.close();
-            self.stash_unsaved_work(Some(&p));
             self.recover_autosave(&p, rs);
         }
     }
@@ -2456,11 +2945,11 @@ impl AnimApp {
                 self.production_ui.two_hand_primary = Some(hr);
                 self.production_ui.two_hand_secondary = Some(hl);
             } else {
-                let fallback = (!model.skeleton.bones.is_empty()).then_some(0);
-                self.production_ui.prop_socket_bone = fallback;
+                self.production_ui.prop_socket_bone = None;
                 self.production_ui.two_hand_primary = None;
                 self.production_ui.two_hand_secondary = None;
             }
+            self.production_ui.foot_cfg = AutoFootLockConfig::for_size(char_scale(&model.skeleton));
             self.production_ui.detected_plants.clear();
         }
     }
@@ -2746,7 +3235,6 @@ impl AnimApp {
                     }
 
                     self.renderer.upload_model(&rs.device, &rs.queue, &loaded);
-                    self.camera.frame_bounds(loaded.bounds_min, loaded.bounds_max);
                     self.bone_hulls = loaded.compute_bone_local_hulls();
                     let name = loaded.name.clone();
                     self.model = Some(loaded);
@@ -2765,13 +3253,13 @@ impl AnimApp {
                     self.selected_keys.clear();
                     self.init_model_helpers();
                     // As when a rig is applied: each prop stays on the bone of the same name.
+                    let fallback = self.new_prop_socket();
                     let model = self.model.as_ref();
                     for prop in &mut self.attached_props {
                         prop.socket_bone = old_bones
                             .get(prop.socket_bone)
                             .and_then(|name| model?.skeleton.find_bone_by_name(name))
-                            .or(self.production_ui.prop_socket_bone)
-                            .unwrap_or(0);
+                            .unwrap_or(fallback);
                     }
                     self.side_seen = None;
                     if let Some(dur) = self.current_stack().map(|s| s.duration()) {
@@ -2781,6 +3269,7 @@ impl AnimApp {
                         self.tl_view_end = dur.max(0.2);
                     }
                     self.sync_working_pose();
+                    self.frame_model();
                     self.status_msg = format!(
                         "캐릭터 메시 프리셋 적용: {} (클립 {}개 유지)",
                         name,
@@ -2983,14 +3472,13 @@ impl AnimApp {
                     .pick_file()
                 {
                     match load_and_retarget_clips(&path, &skel, &self.production_ui.retarget_cfg) {
-                        Ok((clips, mapping, _)) => {
+                        Ok((clips, mapping, warning)) => {
                             let count = clips.len();
                             let mapped = mapping.len();
                             self.production_ui.last_mapping = mapping;
                             self.add_clips("리타게팅", clips.into_iter().map(LayerStack::from_base).collect());
-                            self.status_msg = format!(
-                                "리타게팅 완료: 클립 {count}개 추가 ({mapped}개 본 매핑)"
-                            );
+                            self.status_msg =
+                                warning.unwrap_or(format!("리타게팅 완료: 클립 {count}개 추가 ({mapped}개 본 매핑)"));
                         }
                         Err(e) => {
                             self.status_msg = format!("리타게팅 실패: {e}");
@@ -3076,9 +3564,10 @@ impl AnimApp {
                     b,
                     lim,
                 ) {
-                    Ok(n) => {
+                    Ok(pin) => {
                         self.sync_working_pose();
-                        self.status_msg = format!("양손 그립 IK 베이크 완료 ({n}프레임)");
+                        self.status_msg =
+                            pin.warning().unwrap_or_else(|| format!("양손 그립 IK 베이크 완료 ({}프레임)", pin.frames));
                     }
                     Err(err) => {
                         self.drop_last_record();
@@ -3090,7 +3579,8 @@ impl AnimApp {
                 let (Some(model), Some(st)) = (&self.model, self.current_stack()) else {
                     return;
                 };
-                let plants = detect_foot_plants(&model.skeleton, st, &self.production_ui.foot_cfg);
+                let skin = model.bone_local_skin();
+                let plants = detect_foot_plants(&model.skeleton, st, Some(&skin), &self.production_ui.foot_cfg);
                 let count = plants.len();
                 self.production_ui.detected_plants = plants;
                 self.status_msg = format!("발 접지 구간 {count}건 탐지 완료");
@@ -3108,9 +3598,10 @@ impl AnimApp {
                 self.record_history("자동 발 붙이기");
                 let st = self.current_stack_mut().unwrap();
                 match bake_detected_foot_plants(&skel, st, &plants, blend, lim) {
-                    Ok(n) => {
+                    Ok(pin) => {
                         self.sync_working_pose();
-                        self.status_msg = format!("자동 발 고정 베이크 완료 ({n}프레임)");
+                        self.status_msg =
+                            pin.warning().unwrap_or_else(|| format!("자동 발 고정 베이크 완료 ({}프레임)", pin.frames));
                     }
                     Err(err) => {
                         self.drop_last_record();
@@ -3167,10 +3658,20 @@ impl AnimApp {
         self.apply_pose_diff_to_working_and_key(&skel, &clamped);
     }
 
+    /// Shows the whole body as it is posed now, wherever the motion has taken it.
+    fn frame_model(&mut self) {
+        let (_, skin) = self.current_pose_matrices();
+        if let Some(m) = &self.model {
+            let (min, max) = m.compute_posed_bounds(&skin);
+            self.camera.frame_bounds(min, max);
+        }
+    }
+
     fn focus_selected_bone(&mut self) {
         let Some(model) = &self.model else {
             return;
         };
+        let size = char_scale(&model.skeleton);
         let sel = self.effective_selected_bones();
         if sel.is_empty() {
             return;
@@ -3190,9 +3691,8 @@ impl AnimApp {
                 .find(|(_, b)| b.parent == Some(bi))
                 .and_then(|(ci, _)| world_mats.get(ci))
                 .map(|cm| (cm.transform_point3(Vec3::ZERO) - bone_pos).length())
-                .unwrap_or(0.2);
-            let max_dist = (bone_len * 5.5).clamp(0.45, 1.8);
-            self.camera.focus_point(bone_pos, Some(max_dist));
+                .unwrap_or(0.2 * size);
+            self.camera.focus_point(bone_pos, Some((bone_len * 5.5).clamp(0.45 * size, 1.8 * size)));
             if let Some(b) = model.skeleton.bones.get(bi) {
                 self.status_msg = format!("본 포커스: {}", b.name);
             }
@@ -3210,10 +3710,18 @@ impl AnimApp {
             }
             if count > 0 && bmin.is_finite() && bmax.is_finite() {
                 let center = (bmin + bmax) * 0.5;
-                let max_dist = ((bmax - bmin).length() * 1.8).clamp(0.5, 4.0);
-                self.camera.focus_point(center, Some(max_dist));
+                self.camera.focus_point(center, Some(((bmax - bmin).length() * 1.8).max(0.5 * size)));
                 self.status_msg = format!("선택 본 {}개 포커스", count);
             }
+        }
+    }
+
+    /// Playback also passes between frames, where a key would show on neither one: stopping goes to the nearest frame.
+    fn stop_playing(&mut self) {
+        if std::mem::take(&mut self.playing) {
+            let end = self.current_stack().map_or(0.0, |s| s.duration());
+            self.play_time = self.snap_time_if_enabled(self.play_time, false).min(end);
+            self.sync_working_pose();
         }
     }
 
@@ -3334,7 +3842,7 @@ impl AnimApp {
         if targets.is_empty() {
             return;
         }
-        self.playing = false;
+        self.stop_playing();
         self.ensure_active_stack();
         self.record_history("기본 자세로");
         for bi in &targets {
@@ -3381,7 +3889,7 @@ impl AnimApp {
         if self.working_pose.len() < n_bones {
             return;
         }
-        self.playing = false;
+        self.stop_playing();
         self.ensure_active_stack();
         self.record_history("전체 본에 키");
         let pose = self.working_pose.clone();
@@ -3591,7 +4099,7 @@ impl AnimApp {
         if sel.is_empty() {
             return;
         }
-        self.playing = false;
+        self.stop_playing();
         self.ensure_active_stack();
         self.record_history(if sel.len() == 1 { "본에 키" } else { "선택한 본에 키" });
         let pose = self.working_pose.clone();
@@ -3802,6 +4310,7 @@ impl AnimApp {
     /// Bone indices kept outside the clips, which mean nothing once the skeleton is another one.
     fn reset_bone_indexed_state(&mut self) {
         self.kinematics.bone_overrides.clear();
+        self.kinematics.pinned.clear();
         self.pose_clipboard = None;
         self.production_ui.last_mapping.clear();
         self.render_opts.ghost_bone_filter = None;
@@ -3809,7 +4318,7 @@ impl AnimApp {
         self.physics_ui.self_col_cfg.ignore_pairs.clear();
         self.physics_preview = None;
         self.measured_clip = (None, 0);
-        self.loop_report_text.clear();
+        self.loop_report.0.clear();
         self.review.compare = None;
         self.review.intent = None;
         self.review.score = None;
@@ -3946,7 +4455,7 @@ impl AnimApp {
             self.status_msg = "복사된 포즈가 없습니다.".to_string();
             return;
         };
-        self.playing = false;
+        self.stop_playing();
         self.ensure_active_stack();
         self.record_history(if mirrored { "포즈 반전 붙여넣기" } else { "포즈 붙여넣기" });
         let next = paste_copied_pose(&skel, &self.working_pose, &cb.full_pose, &cb.bones, mirrored);
@@ -4048,16 +4557,10 @@ impl AnimApp {
 
     fn set_side(&mut self, side: Side) {
         if side.props != self.saved_props() {
-            let mut failed = Vec::new();
-            self.attached_props = side
-                .props
-                .iter()
-                .filter_map(|sp| sp.rebuild(&self.preset_drawer.store).map_err(|e| failed.push(e)).ok())
-                .collect();
-            self.props_upload = true;
-            if !failed.is_empty() {
-                self.status_msg = format!("소품을 다시 불러오지 못했습니다: {}", failed.join(", "));
+            if let Some(w) = self.set_props(&side.props) {
+                self.status_msg = w;
             }
+            self.props_upload = true;
         }
         let p = &mut self.physics_ui;
         p.colliders = side.colliders;
@@ -4133,6 +4636,7 @@ impl AnimApp {
             stacks: self.stacks.clone(),
             active: self.active_stack,
             bone_modes: self.kinematics.bone_overrides.clone(),
+            pinned: self.kinematics.pinned.clone(),
             hands: [pu.prop_socket_bone, pu.two_hand_primary, pu.two_hand_secondary],
             side: self.side(),
         })
@@ -4151,6 +4655,7 @@ impl AnimApp {
         self.stacks = st.stacks;
         self.active_stack = st.active;
         self.kinematics.bone_overrides = st.bone_modes;
+        self.kinematics.pinned = st.pinned;
         let pu = &mut self.production_ui;
         [pu.prop_socket_bone, pu.two_hand_primary, pu.two_hand_secondary] = st.hands;
         pu.detected_plants.clear();
@@ -4236,19 +4741,31 @@ impl AnimApp {
         let Some(model) = &self.model else {
             return (Vec::new(), Vec::new());
         };
-        let pose = if self.working_pose.len() == model.skeleton.bones.len() {
-            &self.working_pose
-        } else {
+        if self.working_pose.len() != model.skeleton.bones.len() {
+            let rest = model.skeleton.rest_pose();
             return (
-                model.skeleton.compute_world_matrices(&model.skeleton.rest_pose()),
-                model.skeleton.compute_skin_matrices(&model.skeleton.rest_pose()),
+                model.skeleton.compute_world_matrices(&rest),
+                model.skeleton.compute_skin_matrices(&rest),
             );
-        };
-        let (world, skin) = (
-            model.skeleton.compute_world_matrices(pose),
-            model.skeleton.compute_skin_matrices(pose),
-        );
-        (world, skin)
+        }
+        if self.auto_twist || (self.terrain_adapt_live && !self.terrain_blocks.is_empty()) {
+            let mut pose = self.working_pose.clone();
+            if self.terrain_adapt_live && !self.terrain_blocks.is_empty() {
+                adapt_pose_to_terrain(&model.skeleton, &mut pose, &self.terrain_blocks, self.floor_y);
+            }
+            if self.auto_twist {
+                apply_auto_twist_bones(&model.skeleton, &mut pose);
+            }
+            (
+                model.skeleton.compute_world_matrices(&pose),
+                model.skeleton.compute_skin_matrices(&pose),
+            )
+        } else {
+            (
+                model.skeleton.compute_world_matrices(&self.working_pose),
+                model.skeleton.compute_skin_matrices(&self.working_pose),
+            )
+        }
     }
 
     /// Moves the playhead to the next or previous key of the selected bones, or of any bone.
@@ -4434,9 +4951,64 @@ impl AnimApp {
             num_box(ui, "", egui::DragValue::new(&mut r.height[1]).speed(0.02).range(0.0..=3.0), "m");
         });
         ui.checkbox(&mut r.trail, t("무기 끝이 지나간 길 보이기", "Show the Weapon's Path"))
-            .on_hover_text("눈금 하나가 1프레임이라, 눈금 사이가 넓을수록 빠른 곳입니다. 흐린 쪽이 시작입니다. 무기가 없으면 오른손의 길을 그립니다. 작업 구간이 켜져 있으면 그 구간만 그립니다.");
+            .on_hover_text("눈금 하나가 1프레임이라, 눈금 사이가 넓을수록 빠른 곳입니다. 흐린 쪽이 시작입니다. 무기가 없으면 오른손, 손이 없는 캐릭터는 고른 본(안 골랐으면 머리)의 길을 그립니다. 작업 구간이 켜져 있으면 그 구간만 그립니다.");
         ui.checkbox(&mut r.butt, t("자루 끝으로 치는 동작", "Strikes with the Butt End"))
             .on_hover_text("창 자루나 개머리판으로 치는 동작이면 켜세요. 궤적과 판정이 무기의 반대쪽 끝을 봅니다.");
+
+        ui.separator();
+        ui.collapsing(t("전 장르 품질 진단 & 스타일 AI", "All-Genre Quality & Style AI"), |ui| {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("genre_diag_cb")
+                    .selected_text(self.genre_kind.label_ko())
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        for g in MotionGenre::ALL {
+                            ui.selectable_value(&mut self.genre_kind, g, g.label_ko());
+                        }
+                    });
+                if ui.add_enabled(has_clip, egui::Button::new(t("진단", "Score")).small()).clicked() {
+                    if let (Some(m), Some(st)) = (&self.model, self.current_stack()) {
+                        self.genre_report = Some(score_motion_genre(&m.skeleton, st, self.genre_kind));
+                    }
+                }
+            });
+            if let Some(ref rep) = self.genre_report {
+                let col = if rep.total_score >= 75.0 { green } else if rep.total_score >= 55.0 { orange } else { red };
+                ui.colored_label(col, format!("종합 점수: {:.0} / 100", rep.total_score));
+                for m in &rep.metrics {
+                    ui.small(format!("• {} ({:.0}): {}", m.name, m.score, m.note));
+                }
+            }
+            ui.separator();
+            ui.strong(t("모션 스타일 트랜스퍼 & 스마트 인비트윈", "Style Transfer & Smart In-Between"));
+            ui.add(egui::Slider::new(&mut self.style_cfg.heavy, 0.0..=1.0).text(t("무게감 (Heavy)", "Heavy")));
+            ui.add(egui::Slider::new(&mut self.style_cfg.agile, 0.0..=1.0).text(t("날렵함 (Agile)", "Agile")));
+            ui.add(egui::Slider::new(&mut self.style_cfg.fatigued, 0.0..=1.0).text(t("피로/부상 (Tired)", "Fatigued")));
+            ui.add(egui::Slider::new(&mut self.style_cfg.exaggeration, 0.5..=1.7).text(t("과장 (Exag)", "Exaggerate")));
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(has_clip, egui::Button::new(t("스타일 레이어 적용", "Apply Style")).small()).clicked() {
+                    if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        let cfg = self.style_cfg;
+                        self.record_history("스타일 트랜스퍼");
+                        let n = self.current_stack_mut().map_or(0, |st| apply_style_transfer_layer(&skel, st, &cfg, KEY_EPS));
+                        self.sync_working_pose();
+                        self.status_msg = format!("스타일 레이어 적용 완료 (키 {n}개)");
+                    }
+                }
+                if ui
+                    .add_enabled(has_clip, egui::Button::new(t("스마트 인비트윈 생성", "Smart In-Between")).small())
+                    .on_hover_text("희소한 키포즈 사이에 예비동작·중간 아크·오버슈트 브레이크다운을 자동 생성합니다.")
+                    .clicked()
+                {
+                    if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        self.record_history("스마트 인비트윈");
+                        let n = self.current_stack_mut().map_or(0, |st| generate_smart_inbetweens(&skel, st, 0.10, 0.12, KEY_EPS));
+                        self.sync_working_pose();
+                        self.status_msg = format!("스마트 인비트윈 완료 (브레이크다운 키 {n}개)");
+                    }
+                }
+            });
+        });
 
         ui.separator();
         ui.strong(t("판정", "Verdict"));
@@ -4619,8 +5191,9 @@ impl AnimApp {
     fn held_weapon(&self) -> Option<(usize, Vec3, Vec3)> {
         let m = self.model.as_ref()?;
         let props = self.attached_props.iter().map(|p| (p.socket_bone, p.visible));
-        anim_core::pick_weapon(&m.skeleton, props).map(|i| {
-            let p = &self.attached_props[i];
+        let p = &self.attached_props[anim_core::pick_weapon(&m.skeleton, props)?];
+        // One whose file is gone has no ends to swing.
+        (!p.model.primitives.is_empty()).then(|| {
             let (tip, butt) = anim_core::motion_ops::prop_ends(p);
             (p.socket_bone, tip, butt)
         })
@@ -4666,8 +5239,14 @@ impl AnimApp {
         let r = &self.review;
         let mut params = serde_json::json!({ "target": r.target_json() });
         if r.trail {
-            // Without a weapon the right hand stands in for it, as the scorer does.
-            let hand = anim_core::motion_ops::bone_for_role(&m.skeleton, "Hand_R").map(|b| m.skeleton.bones[b].name.clone());
+            // Without a weapon the right hand stands in for it, as the scorer does; a beast strikes with the picked
+            // bone, or bites.
+            let body = read_body(&m.skeleton);
+            let hand = anim_core::motion_ops::bone_for_role(&m.skeleton, "Hand_R")
+                .or(self.render_opts.selected_bone)
+                .or_else(|| body.head(&m.skeleton))
+                .or_else(|| body.limbs.first().map(|l| l.end()))
+                .map(|b| m.skeleton.bones[b].name.clone());
             let point = match (weapon, r.butt) {
                 (Some(_), true) => Some("butt".to_string()),
                 (Some(_), false) => Some("tip".to_string()),
@@ -4697,8 +5276,12 @@ impl AnimApp {
             };
             let orange = [1.0, 0.6, 0.2, 0.55];
             let moved = |mats: Vec<Mat4>| mats.into_iter().map(|w| shift * w).collect::<Vec<_>>();
-            self.render_opts.ghost_poses.push((moved(m.skeleton.compute_world_matrices(&pose)), orange));
+            let world_m = moved(m.skeleton.compute_world_matrices(&pose));
+            self.render_opts.ghost_poses.push((world_m.clone(), orange));
             self.render_opts.ghost_meshes.push((moved(m.skeleton.compute_skin_matrices(&pose)), orange));
+            if !self.attached_props.is_empty() {
+                self.render_opts.ghost_props.push((compute_prop_world_matrices(&world_m, &self.attached_props), orange));
+            }
         }
     }
 
@@ -4706,8 +5289,16 @@ impl AnimApp {
         while let Some(pending) = self.rpc.try_recv() {
             let req = pending.req;
             let req_id = req.id;
+            // What an agent saves under another name is a copy: the window stays on its own project.
+            let saves_to = req.params["path"].as_str().map(PathBuf::from).filter(|_| req.method == "save_project");
+            let copy = saves_to.as_ref().zip(self.project_path.as_ref()).is_some_and(|(to, open)| !same_path(to, open));
+            let before_copy = copy.then(|| {
+                (self.project_path.clone(), self.model_path.clone(), self.bone_edits.clone(), self.rig_ui.unsaved)
+            });
             // The session saves only a model path: write an in-app rig out first, as Ctrl+S does.
-            let rig_save_err = if req.method == "save_project" && self.rig_ui.unsaved {
+            let save_err = if saves_to.is_some() && !copy && self.project_changed_outside() {
+                Some("다른 프로그램이 이 프로젝트 파일을 바꿔서 덮어쓰지 않았습니다. 다른 이름으로 저장하거나, 창에서 Ctrl+S로 덮어쓸지 정하게 하세요.".to_string())
+            } else if req.method == "save_project" && self.rig_ui.unsaved {
                 req.params["path"].as_str().and_then(|p| {
                     let glb = rig_glb_path(Path::new(p));
                     match self.write_rig_glb(&glb) {
@@ -4723,7 +5314,7 @@ impl AnimApp {
             } else {
                 None
             };
-            let resp = if let Some(e) = rig_save_err {
+            let resp = if let Some(e) = save_err {
                 RpcResponse {
                     id: req_id,
                     ok: false,
@@ -4735,7 +5326,7 @@ impl AnimApp {
             } else if matches!(req.method.as_str(), "undo" | "redo") {
                 // The app's own history: it holds more than the session's, which knows only clips.
                 let undo = req.method == "undo";
-                self.playing = false;
+                self.stop_playing();
                 match self.step_history(undo) {
                     Some(label) => RpcResponse {
                         id: req_id,
@@ -4755,8 +5346,8 @@ impl AnimApp {
                     // Same as opening from the File menu: unsaved work goes to an autosave first.
                     self.stash_unsaved_work(None);
                 }
-                // Read-only calls leave a drag in progress alone.
-                if !matches!(
+                // Read-only calls leave a drag in progress and the playback alone.
+                let only_reads = matches!(
                     req.method.as_str(),
                     "get_scene_info"
                         | "get_bone_pose"
@@ -4764,13 +5355,18 @@ impl AnimApp {
                         | "check_loop"
                         | "sample_bone_curve"
                         | "score_motion"
+                        | "score_genre"
                         | "check_body_limits"
                         | "review_intent"
                         | "read_pose_as_plan"
                         | "list_markers"
                         | "list_keys"
+                        | "list_constraints"
+                        | "list_morphs"
                         | "rename_clip"
-                ) {
+                );
+                if !only_reads {
+                    self.stop_playing();
                     self.abandon_clip_edits(self.active_stack);
                 }
                 let prev_active = self.active_stack;
@@ -4841,9 +5437,9 @@ impl AnimApp {
                     self.forget_history();
                     if let (Some(model), Some(rs)) = (&self.model, render_state) {
                         self.renderer.upload_model(&rs.device, &rs.queue, model);
-                        self.camera.frame_bounds(model.bounds_min, model.bounds_max);
                         self.bone_hulls = model.compute_bone_local_hulls();
                     }
+                    self.frame_model();
                     self.init_model_helpers();
                     self.rig_ui.reset_for_new_model();
                     self.reset_bone_indexed_state();
@@ -4869,9 +5465,16 @@ impl AnimApp {
                     }
                 }
                 if rpc_res.is_ok()
+                    && !copy
                     && matches!(req.method.as_str(), "load_model" | "open_project" | "save_project")
                 {
+                    self.project_time = self.project_path.as_deref().and_then(modified);
                     self.mark_saved();
+                    if reload_gpu {
+                        self.work_id = None;
+                    } else {
+                        self.remove_own_autosaves();
+                    }
                 }
                 if rpc_res.is_ok()
                     && (reload_gpu
@@ -4888,8 +5491,10 @@ impl AnimApp {
                 }
 
                 match rpc_res {
-                    Ok(result) => {
-                        self.playing = false;
+                    Ok(mut result) => {
+                        if let Some((Some(open), ..)) = &before_copy {
+                            result["note"] = serde_json::json!(format!("사본으로 저장했습니다. 창에서 저장하면 계속 {}에 들어갑니다.", open.display()));
+                        }
                         self.status_msg = format!("MCP 실행: {}", req.method);
                         RpcResponse {
                             id: req_id,
@@ -4906,6 +5511,9 @@ impl AnimApp {
                     },
                 }
             };
+            if let Some(before) = before_copy {
+                (self.project_path, self.model_path, self.bone_edits, self.rig_ui.unsaved) = before;
+            }
             self.edit_run = None;
             self.track_side_edits();
             let _ = pending.reply.send(resp);
@@ -4954,11 +5562,17 @@ impl AnimApp {
             // What the viewport shows: weapon, weight colours, onion skins and trail.
             ghost_poses: self.render_opts.ghost_poses.clone(),
             ghost_meshes: self.render_opts.ghost_meshes.clone(),
+            ghost_props: self.render_opts.ghost_props.clone(),
             ghost_bone_filter: self.render_opts.ghost_bone_filter.clone(),
             motion_trail: self.render_opts.motion_trail.clone(),
             overlay_lines: Vec::new(),
             prop_world_matrices: Vec::new(),
             weight_bone: self.render_opts.weight_bone,
+            shading_mode: self.render_opts.shading_mode,
+            show_floor_shadow: self.render_opts.show_floor_shadow,
+            show_wireframe: self.render_opts.show_wireframe,
+            use_dqs: self.render_opts.use_dqs,
+            floor_y: self.floor_y,
         };
         let mut legend = Vec::new();
         if let (Some(m), Some(st)) = (&self.model, self.current_stack()) {
@@ -5060,14 +5674,12 @@ impl AnimApp {
 
 impl eframe::App for AnimApp {
     fn on_exit(&mut self) {
-        // Unsaved work stays in the autosave and is offered back on the next start.
-        if !self.recovery_prompt {
-            // Kept even with Auto Save off and after "don't save": this is the only copy.
-            if self.has_unsaved_work() {
-                self.write_autosave(None);
-            } else {
-                remove_autosave_files();
-            }
+        // Unsaved work stays in the autosave and is offered back on the next start. Kept even with
+        // Auto Save off and after "don't save": this is the only copy.
+        if self.has_unsaved_work() {
+            self.write_autosave(None);
+        } else {
+            self.remove_own_autosaves();
         }
         if self.restart_after_exit {
             updater::relaunch();
@@ -5081,7 +5693,6 @@ impl eframe::App for AnimApp {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close_confirmed
             && !self.restart_after_exit
-            && !self.recovery_prompt
             && self.has_unsaved_work()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -5089,6 +5700,13 @@ impl eframe::App for AnimApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             }
             self.close_prompt = true;
+        }
+        // Two windows look alike in the taskbar, and an agent may open or save something.
+        let open = self.project_path.as_ref().or(self.model_path.as_ref()).and_then(|p| p.file_name());
+        let title = open.map_or("AnimStudio".to_string(), |n| format!("{} - AnimStudio", n.to_string_lossy()));
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
         }
     }
 
@@ -5100,6 +5718,26 @@ impl eframe::App for AnimApp {
         }
         self.tick_autosave(&ctx);
         self.poll_updater(&ctx);
+        self.poll_async_export();
+        if self.live_link.enabled {
+            if let Some(model) = &self.model {
+                let morphs = self
+                    .active_stack
+                    .and_then(|i| self.stacks.get(i))
+                    .map(|st| evaluate_morph_weights(&st.morph_tracks, self.play_time))
+                    .unwrap_or_default();
+                let _ = self.live_link.send_pose(
+                    &model.name,
+                    &model.skeleton,
+                    &self.working_pose,
+                    &morphs,
+                    self.play_time,
+                );
+            }
+        }
+        if self.async_export_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         if !ctx.input(|i| i.pointer.secondary_down() || i.pointer.button_released(egui::PointerButton::Secondary)) {
             self.rmb_cancel = false;
         }
@@ -5114,6 +5752,21 @@ impl eframe::App for AnimApp {
         if dt > 1e-5 {
             let inst_fps = (1.0 / dt) as f32;
             self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
+        }
+
+        let (nla_pose, nla_baked) =
+            self.stage_tools
+                .draw_nla_and_blendspace_window(&ctx, self.model.as_ref(), &self.stacks, dt);
+        if let Some(pose) = nla_pose {
+            self.working_pose = pose;
+        }
+        if let Some(clip) = nla_baked {
+            self.record_history("NLA 클립 굽기");
+            let name = clip.name.clone();
+            self.stacks.push(LayerStack::from_base(clip));
+            self.active_stack = Some(self.stacks.len() - 1);
+            self.sync_working_pose();
+            self.status_msg = format!("NLA 시퀀스 클립 생성: {name}");
         }
 
         // Dropped files (smart detection: meshless motion FBX/GLB or Shift-drop appends animation)
@@ -5137,7 +5790,7 @@ impl eframe::App for AnimApp {
         let clip_now = (self.active_stack, self.stacks.len());
         if clip_now != self.measured_clip {
             self.measured_clip = clip_now;
-            self.loop_report_text.clear();
+            self.loop_report.0.clear();
             self.production_ui.detected_plants.clear();
         }
 
@@ -5238,6 +5891,9 @@ impl eframe::App for AnimApp {
         }
         if self.show_update_window {
             self.draw_update_window(&ctx);
+        }
+        if self.overwrite_prompt {
+            self.draw_overwrite_prompt(&ctx);
         }
         if self.close_prompt {
             self.draw_close_prompt(&ctx);
@@ -5376,7 +6032,7 @@ impl eframe::App for AnimApp {
         if self.prefs.show_timeline {
             egui::Panel::bottom("timeline_bar")
                 .resizable(true)
-                .default_size(190.0)
+                .default_size(265.0)
                 .min_size(bottom_min)
                 .max_size((ui.available_height() - middle_min).clamp(bottom_min, 640.0))
                 .show(ui, |ui| {
@@ -5433,7 +6089,7 @@ impl eframe::App for AnimApp {
         if self.prefs.show_right_panel {
             egui::Panel::right("layers_panel")
                 .resizable(true)
-                .default_size(310.0)
+                .default_size(335.0)
                 .min_size(235.0)
                 .show(ui, |ui| {
                     let rigging = self.rig_ui.draft.is_some() || self.rig_ui.paint;
@@ -5496,6 +6152,64 @@ impl eframe::App for AnimApp {
                                         &selected,
                                         &range_note,
                                     );
+                                    ui.separator();
+                                    ui.collapsing(t("전신 AutoPhysics (Cascadeur급 물리 보정)", "Full-Body AutoPhysics"), |ui| {
+                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.blend, 0.0..=1.0).text(t("물리 블렌드", "Blend")));
+                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.lean_strength, 0.0..=1.5).text(t("가속 기울기", "Inertial Lean")));
+                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.balance_strength, 0.0..=1.0).text(t("균형 보정", "Fulcrum Balance")));
+                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.weapon_mass_kg, 0.0..=25.0).text(t("무기 무게(kg)", "Weapon kg")));
+                                        if ui
+                                            .add_enabled(has_stack_now && self.model.is_some(), egui::Button::new(t("전신 AutoPhysics 레이어 생성", "Apply AutoPhysics Layer")))
+                                            .on_hover_text("공중 포물선, 지면 반력 균형, 가속도 관성 기울기를 계산해 AutoPhysics 레이어로 굽습니다.")
+                                            .clicked()
+                                        {
+                                            if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                                                self.auto_physics_cfg.floor_y = self.floor_y;
+                                                let cfg = self.auto_physics_cfg;
+                                                self.record_history("전신 AutoPhysics");
+                                                let r = self
+                                                    .current_stack_mut()
+                                                    .map(|st| bake_auto_physics_to_layer(&skel, st, &cfg, KEY_EPS));
+                                                match r {
+                                                    Some(Ok(n)) => {
+                                                        self.sync_working_pose();
+                                                        self.status_msg = format!("AutoPhysics 레이어 생성 완료 (키 {n}개)");
+                                                    }
+                                                    Some(Err(e)) => self.status_msg = e,
+                                                    None => {}
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.collapsing(format!("{} ({})", t("지형 블록 (계단 · 경사로 · 벽)", "Terrain Blocks"), self.terrain_blocks.len()), |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (lbl, kind) in [
+                                                ("+ 계단", TerrainKind::Stairs),
+                                                ("+ 경사로", TerrainKind::Slope),
+                                                ("+ 상자", TerrainKind::Box),
+                                                ("+ 벽", TerrainKind::Wall),
+                                            ] {
+                                                if ui.small_button(lbl).clicked() {
+                                                    self.terrain_blocks.push(TerrainBlock::preset(kind));
+                                                }
+                                            }
+                                        });
+                                        ui.checkbox(&mut self.terrain_adapt_live, t("발 자동 지형 적응 (계단 오르기)", "Auto Foot Terrain Adapt"));
+                                        let mut rem = None;
+                                        for (ti, blk) in self.terrain_blocks.iter_mut().enumerate() {
+                                            ui.horizontal(|ui| {
+                                                ui.label(&blk.name);
+                                                ui.add(egui::DragValue::new(&mut blk.center.z).speed(0.05).prefix("Z "));
+                                                ui.add(egui::DragValue::new(&mut blk.size.y).speed(0.05).range(0.1..=5.0).prefix("H "));
+                                                if ui.small_button("×").clicked() {
+                                                    rem = Some(ti);
+                                                }
+                                            });
+                                        }
+                                        if let Some(ri) = rem {
+                                            self.terrain_blocks.remove(ri);
+                                        }
+                                    });
                                 });
                         }
                         RightPanelTab::Polish | RightPanelTab::Props => {
@@ -5682,6 +6396,8 @@ impl AnimApp {
                     .filter(|&(b, _)| b != i)
                     .filter_map(|(b, m)| re(b).map(|nb| (nb, m)))
                     .collect();
+                self.kinematics.pinned =
+                    self.kinematics.pinned.iter().filter(|&&b| b != i).filter_map(|&b| re(b)).collect();
                 self.physics_ui.colliders.retain(|c| c.bone_index != i);
                 for c in &mut self.physics_ui.colliders {
                     c.bone_index = re(c.bone_index).unwrap_or(c.bone_index);
@@ -5736,9 +6452,17 @@ impl AnimApp {
         let st = &mut self.rig_ui;
         match action {
             RigUiAction::Apply => self.apply_rig_draft(rs),
-            RigUiAction::Template | RigUiAction::Blank | RigUiAction::EditCurrent => {
+            RigUiAction::Template
+            | RigUiAction::QuadrupedTemplate
+            | RigUiAction::WingedTemplate
+            | RigUiAction::ArachnidTemplate
+            | RigUiAction::Blank
+            | RigUiAction::EditCurrent => {
                 st.draft = Some(match action {
                     RigUiAction::Template => fit_humanoid_template(model),
+                    RigUiAction::QuadrupedTemplate => quadruped_template(model.bounds_min, model.bounds_max),
+                    RigUiAction::WingedTemplate => winged_humanoid_template(model.bounds_min, model.bounds_max),
+                    RigUiAction::ArachnidTemplate => arachnid_template(model.bounds_min, model.bounds_max),
                     RigUiAction::Blank => RigDraft::default(),
                     _ => RigDraft::from_model(model),
                 });
@@ -5752,6 +6476,24 @@ impl AnimApp {
                 } else {
                     "관절 점을 끌어 메시에 맞춘 뒤 '자동 가중치로 적용'을 누르세요.".to_string()
                 };
+            }
+            RigUiAction::SmoothWeights => {
+                if let Some(m) = self.model.as_mut() {
+                    let n = smooth_model_weights(m, 0.45);
+                    self.rig_ui.needs_upload = true;
+                    self.rig_ui.unsaved = true;
+                    self.rig_ui.rev += 1;
+                    self.status_msg = format!("전체 가중치 부드럽게 완료 (정점 {n}개)");
+                }
+            }
+            RigUiAction::MirrorWeightsLr => {
+                if let Some(m) = self.model.as_mut() {
+                    let n = mirror_model_weights_lr(m);
+                    self.rig_ui.needs_upload = true;
+                    self.rig_ui.unsaved = true;
+                    self.rig_ui.rev += 1;
+                    self.status_msg = format!("가중치 L→R 대칭 복사 완료 (정점 {n}개)");
+                }
             }
             RigUiAction::Cancel => {
                 st.draft = None;
@@ -5801,6 +6543,7 @@ impl AnimApp {
         self.active_stack = None;
         self.bone_edits.clear();
         self.kinematics.bone_overrides.clear();
+        self.kinematics.pinned.clear();
         self.production_ui.last_mapping.clear();
         self.selected_keys.clear();
         self.pose_clipboard = None;
@@ -5808,16 +6551,16 @@ impl AnimApp {
         self.history.record("리그 적용", UndoStep::Model(Box::new(before)));
         self.side_seen = None;
         self.init_model_helpers();
+        self.select_single_bone(None);
         // Each prop stays on the bone of the same name, so a shield does not end up in the sword hand.
+        let fallback = self.new_prop_socket();
         let model = self.model.as_ref();
         for prop in &mut self.attached_props {
             prop.socket_bone = old_bones
                 .get(prop.socket_bone)
                 .and_then(|name| model?.skeleton.find_bone_by_name(name))
-                .or(self.production_ui.prop_socket_bone)
-                .unwrap_or(0);
+                .unwrap_or(fallback);
         }
-        self.select_single_bone(None);
         self.sync_working_pose();
         self.status_msg = format!(
             "리그 적용: 본 {bones}개, 자동 가중치 완료. '가중치 칠하기'로 다듬고 프로젝트를 저장하세요."
@@ -6045,8 +6788,11 @@ impl AnimApp {
         });
         ui.horizontal(|ui| {
             ui.label(t("찾기:", "Search:"));
-            ui.add(egui::TextEdit::singleline(&mut self.bone_filter).desired_width(135.0))
-                .on_hover_text("본 이름으로 필터링합니다.");
+            let mut ended = ui
+                .add(egui::TextEdit::singleline(&mut self.bone_filter).desired_width(135.0))
+                .on_hover_text("본 이름으로 필터링합니다.")
+                .changed()
+                && self.bone_filter.is_empty();
             if !self.bone_filter.is_empty()
                 && ui
                     .small_button("X")
@@ -6054,6 +6800,11 @@ impl AnimApp {
                     .clicked()
             {
                 self.bone_filter.clear();
+                ended = true;
+            }
+            if ended {
+                // Back in the tree: open and scroll to the bone found by the search.
+                self.revealed_bone = None;
             }
         });
         if let Some(model) = &self.model {
@@ -6304,12 +7055,13 @@ impl AnimApp {
             if let (Some(bone), Some(&cur_tf)) =
                 (model.skeleton.bones.get(bi), self.working_pose.get(bi))
             {
-                let part_group = classify_bone_part(&model.skeleton, bi);
+                let body = read_body(&model.skeleton);
+                let part_group = body.parts[bi];
                 let cur_mode = self.kinematics.mode_for_bone(&model.skeleton, bi);
                 let free = self.kinematics.free_move;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&bone.name);
-                    ui.small(format!("[{}]", part_name(part_group)));
+                    ui.small(format!("[{}]", part_name(part_group, body.four_legged)));
                     if ui
                         .selectable_label(!free && cur_mode == KinematicMode::Fk, "FK")
                         .on_hover_text("이 부위를 FK 모드로 전환합니다.")
@@ -6337,24 +7089,15 @@ impl AnimApp {
                         }
                         self.gizmo.mode = GizmoMode::Translate;
                     }
-                    match part_group {
-                        BodyPartGroup::LeftArm => {
-                            ui.checkbox(&mut self.kinematics.pin_left_hand, t("고정", "Pin"))
-                                .on_hover_text("왼손 월드 위치 고정");
+                    if let Some(limb) = body.limb_of(bi) {
+                        let mut pinned = self.kinematics.pinned.contains(&limb.end());
+                        if ui
+                            .checkbox(&mut pinned, t("고정", "Pin"))
+                            .on_hover_text("다른 부위를 움직여도 이 팔다리의 끝은 지금 자리에 남습니다.")
+                            .changed()
+                        {
+                            set_pinned(&mut self.kinematics.pinned, [limb.end()], pinned);
                         }
-                        BodyPartGroup::RightArm => {
-                            ui.checkbox(&mut self.kinematics.pin_right_hand, t("고정", "Pin"))
-                                .on_hover_text("오른손 월드 위치 고정");
-                        }
-                        BodyPartGroup::LeftLeg => {
-                            ui.checkbox(&mut self.kinematics.pin_left_foot, t("고정", "Pin"))
-                                .on_hover_text("왼발 월드 위치 고정");
-                        }
-                        BodyPartGroup::RightLeg => {
-                            ui.checkbox(&mut self.kinematics.pin_right_foot, t("고정", "Pin"))
-                                .on_hover_text("오른발 월드 위치 고정");
-                        }
-                        _ => {}
                     }
                 });
                 let mut tf = cur_tf;
@@ -6401,7 +7144,7 @@ impl AnimApp {
                 if any_changed {
                     self.ensure_active_stack();
                     self.record_run(("bone trs", bi), "본 위치·회전·크기");
-                    self.playing = false;
+                    self.stop_playing();
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                         let mut next = self.working_pose.clone();
                         next[bi] = tf;
@@ -6441,7 +7184,7 @@ impl AnimApp {
             .show(ui, |ui| {
                 ui.small(match (custom, guess) {
                     (Some(_), _) => "직접 설정한 값 사용 중 (IK·래그돌·자가충돌에 적용)",
-                    (None, Some(_)) => "본 이름으로 추정한 기본값 사용 중",
+                    (None, Some(_)) => "본 이름으로 추정한 값입니다. 팔다리를 IK로 끌 때는 직접 고친 값만 지킵니다.",
                     (None, None) => "제한 없음 (본 이름으로 추정되지 않는 본)",
                 });
                 let mut lim = custom.or(guess).unwrap_or(free);
@@ -7033,17 +7776,7 @@ impl AnimApp {
                     .on_disabled_hover_text("활성 클립이 없습니다.")
                     .clicked()
                 {
-                    if let (Some(model), Some(st)) = (&self.model, self.current_stack()) {
-                        let rep = check_loop_continuity(&model.skeleton, st.active_clip());
-                        self.loop_report_text = format!(
-                            "{} {:.3}m | {} {:.1}° ({})",
-                            t("처음과 끝의 위치 차이", "Pos Δ"),
-                            rep.max_pos_diff_m,
-                            t("회전 차이", "Rot Δ"),
-                            rep.max_rot_diff_deg,
-                            rep.worst_bone.as_deref().unwrap_or("-")
-                        );
-                    }
+                    self.measure_loop();
                 }
             });
 
@@ -7067,47 +7800,52 @@ impl AnimApp {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                         self.record_history("루프 만들기");
                         let bt = self.loop_blend_time;
-                        let mut n = 0;
+                        let (mut n, mut travel) = (0, 0.0);
                         if let Some(st) = self.current_stack_mut() {
-                            n = make_seamless_loop(&skel, st.active_clip_mut(), bt);
-                            let rep = check_loop_continuity(&skel, st.active_clip());
-                            self.loop_report_text = format!(
-                                "{} {:.3}m | {} {:.1}° ({})",
-                                t("처음과 끝의 위치 차이", "Pos Δ"),
-                                rep.max_pos_diff_m,
-                                t("회전 차이", "Rot Δ"),
-                                rep.max_rot_diff_deg,
-                                rep.worst_bone.as_deref().unwrap_or("-")
-                            );
+                            travel = body_travel(&skel, st).length();
+                            n = make_seamless_loop(st, bt);
                         }
+                        self.measure_loop();
                         self.sync_working_pose();
-                        self.status_msg = format!("자동 루프 보정 완료 ({n}개 본). 반복 클립으로 표시했습니다.");
+                        self.status_msg = if travel > 0.1 * char_scale(&skel) {
+                            format!("몸이 {travel:.2}m 나아가는 동작이라 끝에서 그만큼 되돌아옵니다. 실행 취소한 뒤 제자리 만들기를 먼저 누르세요.")
+                        } else {
+                            format!("자동 루프 보정 완료 ({n}개 본). 반복 클립으로 표시했습니다.")
+                        };
                     }
                 }
             });
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(has_stack, egui::Button::new(t("제자리 만들기", "In-Place")))
-                    .on_hover_text("전진하는 걷기·달리기 모션의 루트/골반 수평 이동(X/Z)을 제자리로 고정합니다.")
+                    .on_hover_text("앞으로 나아가는 걷기·달리기를 제자리 동작으로 바꿉니다. 빠진 속도를 상태 줄에 알려 주니, 게임에서 캐릭터를 그 속도로 움직이면 발이 미끄러지지 않습니다.")
                     .on_disabled_hover_text("활성 클립이 없습니다.")
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                         self.record_history("제자리 만들기");
-                        let lock_y = self.in_place_lock_y;
-                        let locked = self
-                            .current_stack_mut()
-                            .and_then(|st| make_in_place(&skel, st.active_clip_mut(), lock_y, false));
+                        let (lock_y, keep_sway) = (self.in_place_lock_y, self.in_place_keep_sway);
+                        let done = self.current_stack_mut().ok_or("활성 클립이 없습니다.".to_string()).and_then(|st| {
+                            let before = body_travel(&skel, st);
+                            make_in_place(&skel, travel_clip(&skel, st)?, lock_y, keep_sway)
+                                .ok_or("고정할 루트/골반 본을 찾지 못했습니다.")?;
+                            Ok(((before - body_travel(&skel, st)).length(), st.duration()))
+                        });
                         self.sync_working_pose();
-                        self.status_msg = match locked {
-                            Some(bi) => format!("제자리 고정 완료: {}", skel.bones[bi].name),
-                            None => {
+                        self.status_msg = match done {
+                            Ok((moved, dur)) => format!(
+                                "제자리로 만들었습니다. 빠진 이동은 {moved:.2}m, 초속 {:.2}m입니다.",
+                                moved as f64 / dur.max(1e-3)
+                            ),
+                            Err(e) => {
                                 self.drop_last_record();
-                                "고정할 루트/골반 본을 찾지 못했습니다.".to_string()
+                                format!("제자리 만들기 실패: {e}")
                             }
                         };
                     }
                 }
+                ui.checkbox(&mut self.in_place_keep_sway, t("흔들림 남기기", "Keep Sway"))
+                    .on_hover_text("켜면 일정하게 나아간 만큼만 빼고 골반이 좌우·앞뒤로 흔들리는 움직임은 남깁니다. 걷기·달리기는 켜야 발이 덜 미끄러집니다. 끄면 골반이 한 점에 묶입니다.");
                 ui.checkbox(&mut self.in_place_lock_y, t("높이도 고정", "Lock Y"))
                     .on_hover_text("켜면 수평(X/Z)뿐 아니라 수직 높이(Y) 이동도 함께 고정합니다.");
                 if ui
@@ -7116,22 +7854,21 @@ impl AnimApp {
                     .on_disabled_hover_text("활성 클립이 없습니다.")
                     .clicked()
                 {
-                    let skel = self.model.as_ref().map(|m| m.skeleton.clone());
-                    let clip = self.current_stack().map(|s| s.active_clip().clone());
-                    if let (Some(skel), Some(mut clip)) = (skel, clip) {
-                        match extract_root_motion(&skel, &mut clip) {
+                    if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        self.record_history("루트 모션 뽑기");
+                        let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.".to_string());
+                        match st.and_then(|st| extract_root_motion(&skel, travel_clip(&skel, st)?)) {
                             Ok((root, hip)) => {
-                                self.record_history("루트 모션 뽑기");
-                                if let Some(st) = self.current_stack_mut() {
-                                    *st.active_clip_mut() = clip;
-                                }
                                 self.sync_working_pose();
                                 self.status_msg = format!(
                                     "루트 모션 추출 완료: {} → {}",
                                     skel.bones[hip].name, skel.bones[root].name
                                 );
                             }
-                            Err(e) => self.status_msg = format!("루트 모션 추출 실패: {e}"),
+                            Err(e) => {
+                                self.drop_last_record();
+                                self.status_msg = format!("루트 모션 추출 실패: {e}");
+                            }
                         }
                     }
                 }
@@ -7183,16 +7920,30 @@ impl AnimApp {
                 }
             });
 
-            if !self.loop_report_text.is_empty() {
-                ui.monospace(&self.loop_report_text);
+            if !self.loop_report.0.is_empty() && self.loop_report.1 == self.history.revision() {
+                ui.monospace(&self.loop_report.0);
             }
         });
+    }
+
+    fn measure_loop(&mut self) {
+        let (Some(model), Some(st)) = (&self.model, self.current_stack()) else { return };
+        let rep = check_loop_continuity(&model.skeleton, st);
+        let text = format!(
+            "{} {:.3}m | {} {:.1}° ({})",
+            t("처음과 끝의 위치 차이", "Pos Δ"),
+            rep.max_pos_diff_m,
+            t("회전 차이", "Rot Δ"),
+            rep.max_rot_diff_deg,
+            rep.worst_bone.as_deref().unwrap_or("-")
+        );
+        self.loop_report = (text, self.history.revision());
     }
 
     fn draw_pose_tools_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.kinematics.apply_limits, t("관절 제한", "Joint Limits"))
-                .on_hover_text("IK 계산 시 무릎·팔꿈치 등 관절 각도 제한을 적용합니다.");
+                .on_hover_text("IK로 끌 때 무릎과 팔꿈치가 반대로 꺾이지 않게 하고, 본 정보의 관절 각도 제한에 직접 넣은 각도를 지킵니다.");
             ui.add_enabled_ui(self.kinematics.full_body_pull, |ui| {
                 num_box(
                     ui,
@@ -7210,22 +7961,15 @@ impl AnimApp {
         });
 
         ui.strong(t("부위별 FK / IK · 고정", "FK / IK and Pin by Part")).on_hover_text(format!("선택한 부위만 바꾸기: {}", self.prefs.shortcuts.text(Action::ToggleIkPart)));
+        let body = self.model.as_ref().map(|m| read_body(&m.skeleton)).unwrap_or_default();
         egui::Grid::new("part_kinematics_grid")
             .num_columns(4)
             .spacing([6.0, 3.0])
             .show(ui, |ui| {
-                let rows: [(BodyPartGroup, &str); 6] = [
-                    (BodyPartGroup::Torso, t("몸통", "Torso")),
-                    (BodyPartGroup::Head, t("머리", "Head")),
-                    (BodyPartGroup::LeftArm, t("왼팔", "Left arm")),
-                    (BodyPartGroup::RightArm, t("오른팔", "Right arm")),
-                    (BodyPartGroup::LeftLeg, t("왼다리", "Left leg")),
-                    (BodyPartGroup::RightLeg, t("오른다리", "Right leg")),
-                ];
-                for (group, label) in rows {
+                for group in self.body_parts() {
                     // In Free mode no part shows as FK or IK.
                     let cur = (!self.kinematics.free_move).then(|| self.kinematics.mode_for_group(group));
-                    ui.label(label);
+                    ui.label(part_name(group, body.four_legged));
                     if ui
                         .selectable_label(cur == Some(KinematicMode::Fk), "FK")
                         .clicked()
@@ -7239,25 +7983,18 @@ impl AnimApp {
                         self.kinematics.set_group_mode(group, KinematicMode::Ik);
                         self.gizmo.mode = GizmoMode::Translate;
                     }
-                    match group {
-                        BodyPartGroup::LeftArm => {
-                            ui.checkbox(&mut self.kinematics.pin_left_hand, t("고정", "Pin"))
-                                .on_hover_text("다른 부위를 움직일 때 왼손을 현재 월드 위치에 고정합니다.");
-                        }
-                        BodyPartGroup::RightArm => {
-                            ui.checkbox(&mut self.kinematics.pin_right_hand, t("고정", "Pin"))
-                                .on_hover_text("다른 부위를 움직일 때 오른손을 현재 월드 위치에 고정합니다.");
-                        }
-                        BodyPartGroup::LeftLeg => {
-                            ui.checkbox(&mut self.kinematics.pin_left_foot, t("고정", "Pin"))
-                                .on_hover_text("골반·상체를 움직일 때 왼발을 현재 월드 위치에 고정합니다.");
-                        }
-                        BodyPartGroup::RightLeg => {
-                            ui.checkbox(&mut self.kinematics.pin_right_foot, t("고정", "Pin"))
-                                .on_hover_text("골반·상체를 움직일 때 오른발을 현재 월드 위치에 고정합니다.");
-                        }
-                        _ => {
-                            ui.label("");
+                    // A spider has four legs a side: the row holds them all.
+                    let ends: Vec<usize> = body.limbs.iter().filter(|l| l.part == group).map(|l| l.end()).collect();
+                    if ends.is_empty() {
+                        ui.label("");
+                    } else {
+                        let mut pinned = ends.iter().all(|e| self.kinematics.pinned.contains(e));
+                        if ui
+                            .checkbox(&mut pinned, t("고정", "Pin"))
+                            .on_hover_text("다른 부위를 움직여도 이 손이나 발은 지금 자리에 남습니다.")
+                            .changed()
+                        {
+                            set_pinned(&mut self.kinematics.pinned, ends, pinned);
                         }
                     }
                     ui.end_row();
@@ -7277,7 +8014,7 @@ impl AnimApp {
             {
                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                     let sel = self.effective_selected_bones();
-                    self.playing = false;
+                    self.stop_playing();
                     self.ensure_active_stack();
                     self.record_history("발 붙이기");
                     let hulls =
@@ -7291,9 +8028,18 @@ impl AnimApp {
                         self.kinematics.apply_limits,
                         true,
                     );
+                    let gaps = anim_core::sole_heights(&skel, &next, hulls, &sel);
+                    let off = gaps.iter().copied().max_by(|a, b| (a.1 - self.floor_y).abs().total_cmp(&(b.1 - self.floor_y).abs()));
+                    self.status_msg = match off {
+                        None => "바닥을 딛는 다리를 찾지 못했습니다.".to_string(),
+                        Some((foot, y)) if (y - self.floor_y).abs() > 0.01 => format!(
+                            "{}이(가) 바닥에서 {:.0}cm 떨어져 있습니다. 다리가 닿지 않는 자세입니다.",
+                            skel.bones[foot].name,
+                            (y - self.floor_y).abs() * 100.0
+                        ),
+                        _ => format!("발 {}개를 바닥에 붙였습니다.", gaps.len()),
+                    };
                     self.apply_pose_diff_to_working_and_key(&skel, &next);
-                    self.status_msg =
-                        format!("발 바닥 접지 완료 (바닥 높이 {:.2}m)", self.floor_y);
                 }
             }
             if ui
@@ -7303,7 +8049,7 @@ impl AnimApp {
                 .clicked()
             {
                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
-                    self.playing = false;
+                    self.stop_playing();
                     self.ensure_active_stack();
                     self.record_history("몸 내리기");
                     let hulls =
@@ -7324,7 +8070,7 @@ impl AnimApp {
                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                     let targets = self.effective_selected_bones();
                     if !targets.is_empty() {
-                        self.playing = false;
+                        self.stop_playing();
                         self.ensure_active_stack();
                         self.record_history("부모와 일직선");
                         let mut next = self.working_pose.clone();
@@ -7342,13 +8088,17 @@ impl AnimApp {
                 .clicked()
             {
                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
-                    self.playing = false;
+                    self.stop_playing();
                     self.ensure_active_stack();
                     self.record_history("좌우 반전");
                     let next = mirror_pose(&skel, &self.working_pose);
                     self.apply_pose_diff_to_working_and_key(&skel, &next);
                     self.apply_floor_to_working_pose(None);
-                    self.status_msg = "포즈 좌우 반전 완료".to_string();
+                    self.status_msg = if read_body(&skel).mirror.iter().flatten().next().is_some() {
+                        "포즈 좌우 반전 완료".to_string()
+                    } else {
+                        "좌우 짝이 되는 본을 찾지 못해 본마다 제자리에서 뒤집었습니다.".to_string()
+                    };
                 }
             }
         });
@@ -7478,23 +8228,27 @@ impl AnimApp {
             if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                 let targets = filter_leaf_selected_bones(&skel, &self.effective_selected_bones());
                 if !targets.is_empty() {
-                    self.playing = false;
+                    self.stop_playing();
                     self.ensure_active_stack();
                     self.record_history("구간 고정");
                     let ((ps, pe), pb, lim) = (self.tool_range(), self.pin_blend, self.kinematics.apply_limits);
-                    let mut total_frames = 0_usize;
+                    let mut pinned = anim_core::PinResult::default();
                     let mut last_err: Option<String> = None;
                     if let Some(st) = self.current_stack_mut() {
                         for bi in &targets {
                             match apply_world_pin_to_range(&skel, st, *bi, ps, pe, pb, lim, false) {
-                                Ok(n) => total_frames = total_frames.max(n),
+                                Ok(pin) => {
+                                    pinned.frames = pinned.frames.max(pin.frames);
+                                    pinned.miss = pinned.miss.max(pin.miss);
+                                }
                                 Err(e) => last_err = Some(e),
                             }
                         }
                     }
                     self.sync_working_pose();
-                    if total_frames > 0 {
-                        self.status_msg = format!("발/손 고정 완료 ({total_frames}프레임 키)");
+                    if pinned.frames > 0 {
+                        self.status_msg =
+                            pinned.warning().unwrap_or_else(|| format!("발/손 고정 완료 ({}프레임 키)", pinned.frames));
                     } else if let Some(e) = last_err {
                         self.drop_last_record();
                         self.status_msg = e;
@@ -7512,7 +8266,7 @@ impl AnimApp {
             )
             .on_hover_text("이전 키와 다음 키 사이를 비율(0~1) 또는 오버슈트(-0.25~1.25)로 보간해 브레이크다운 포즈를 만듭니다.");
         if tween_resp.changed() && self.record_run("tween", "앞뒤 키 섞기") {
-            self.playing = false;
+            self.stop_playing();
             if let (Some(skel), Some(st)) =
                 (self.model.as_ref().map(|m| &m.skeleton), self.current_stack())
             {
@@ -7561,6 +8315,186 @@ impl AnimApp {
         }
 
         ui.separator();
+        let has_clip = self.active_stack.is_some();
+        if let (Some(skel), Some(si)) = (
+            self.model.as_ref().map(|m| m.skeleton.clone()),
+            self.active_stack.filter(|&i| i < self.stacks.len()),
+        ) {
+            let mut st_copy = self.stacks[si].clone();
+            let c_res = self.constraints_ui.draw_panel(
+                ui,
+                &skel,
+                &mut st_copy,
+                &self.working_pose,
+                self.render_opts.selected_bone,
+                self.play_time,
+            );
+            if let Some(lbl) = c_res.undo_label {
+                self.record_run("constraints_ui", lbl);
+            }
+            if c_res.edited {
+                self.stacks[si] = st_copy;
+                self.sync_working_pose();
+            }
+            if let Some(msg) = c_res.status_msg {
+                self.status_msg = msg;
+            }
+        }
+        if let (Some(model_clone), Some(si)) = (
+            self.model.clone(),
+            self.active_stack.filter(|&i| i < self.stacks.len()),
+        ) {
+            let mut st_copy = self.stacks[si].clone();
+            let fa_res = self.facial_audio_ui.draw_panel(ui, &model_clone, &mut st_copy, self.play_time);
+            if let Some(lbl) = fa_res.undo_label {
+                self.record_run("facial_audio", lbl);
+            }
+            if fa_res.edited {
+                self.stacks[si] = st_copy;
+                self.sync_working_pose();
+            }
+            if let Some(msg) = fa_res.status_msg {
+                self.status_msg = msg;
+            }
+        }
+        if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+            let sel_bone = self.render_opts.selected_bone;
+            let sel_bones = self.render_opts.selected_bones.clone();
+            let mut pose_copy = self.working_pose.clone();
+            let ps_res = self.picker_studio_ui.draw_panel(ui, &skel, &mut pose_copy, sel_bone, &sel_bones);
+            if let Some((bi, additive)) = ps_res.select_bone {
+                let mut next = if additive {
+                    self.render_opts.selected_bones.clone()
+                } else {
+                    Vec::new()
+                };
+                if !next.contains(&bi) {
+                    next.push(bi);
+                }
+                self.set_selected_bones(next, Some(bi));
+            }
+            if let Some(lbl) = ps_res.undo_label {
+                self.record_run("picker_studio", lbl);
+            }
+            if ps_res.pose_changed {
+                self.working_pose = pose_copy.clone();
+                if self.auto_key {
+                    for bi in ps_res.changed_bones {
+                        if let Some(&tf) = pose_copy.get(bi) {
+                            self.key_bone_at_current_time(bi, tf);
+                        }
+                    }
+                }
+            }
+            if let Some(msg) = ps_res.status_msg {
+                self.status_msg = msg;
+            }
+        }
+        ui.collapsing(t("애니메이션 어시스트 (과장 · 오프셋 · 히트스톱)", "Motion Assist (Push/Pull · Overlap · Hitstop)"), |ui| {
+            // Push / Pull (Exaggerate / Relax against rest pose)
+            let pp_resp = ui
+                .add_enabled(
+                    has_model && has_clip,
+                    egui::Slider::new(&mut self.push_pull_factor, 0.0..=1.8)
+                        .text(t("과장/완화 (Rest 대비)", "Push/Pull vs Rest")),
+                )
+                .on_hover_text("0 = 기본 자세(Blend Default), 1 = 현재 자세, 1.2~1.8 = 포즈 과장(Exaggerate)");
+            if pp_resp.drag_started() {
+                self.push_pull_start_pose = Some(self.working_pose.clone());
+                self.record_history("포즈 과장/완화");
+            }
+            if pp_resp.changed() {
+                if let (Some(skel), Some(start)) = (
+                    self.model.as_ref().map(|m| m.skeleton.clone()),
+                    self.push_pull_start_pose.clone(),
+                ) {
+                    let rest = skel.rest_pose();
+                    let filter = self.effective_selected_bones();
+                    let filter_opt = (!filter.is_empty()).then_some(filter.as_slice());
+                    let next = push_pull_pose(&start, &rest, self.push_pull_factor, filter_opt);
+                    self.working_pose = next.clone();
+                    if self.auto_key {
+                        for (bi, &tf) in next.iter().enumerate() {
+                            if bi < skel.bones.len() && tf != start[bi] {
+                                self.key_bone_at_current_time(bi, tf);
+                            }
+                        }
+                    }
+                }
+            }
+            if pp_resp.drag_stopped() {
+                self.push_pull_start_pose = None;
+                self.push_pull_factor = 1.0;
+            }
+
+            // Hierarchy Overlap / Offset Keys
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.overlap_frames)
+                        .speed(0.25)
+                        .range(-15.0..=15.0)
+                        .suffix("F/관절"),
+                );
+                if ui
+                    .add_enabled(has_model && has_clip, egui::Button::new(t("계층 오프셋 적용", "Offset Chain")))
+                    .on_hover_text("선택한 본 체인(1본 선택 시 하위 전체)을 부모→자식 순으로 프레임 시프트해 팔로우스루를 만듭니다.")
+                    .clicked()
+                {
+                    if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                        let mut bones = self.effective_selected_bones();
+                        if bones.len() == 1 {
+                            bones = collect_subtree_bones(&skel, bones[0]);
+                        }
+                        if bones.len() >= 2 {
+                            self.record_history("계층 오프셋");
+                            let range = self.work_range_on().then_some((self.work_start, self.work_end));
+                            let overlap = self.overlap_frames;
+                            let shifted = if let Some(st) = self.current_stack_mut() {
+                                offset_chain_keys(st.active_clip_mut(), &skel, &bones, overlap, range, KEY_EPS)
+                            } else {
+                                0
+                            };
+                            self.sync_working_pose();
+                            self.status_msg = format!("계층 오프셋 완료: {shifted}개 키 시프트");
+                        } else {
+                            self.status_msg = "자식이 있는 본 또는 2개 이상 본을 선택하세요.".to_string();
+                        }
+                    }
+                }
+            });
+
+            // One-Click Hitstop + Micro-Shake + Squash & Stretch
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.hold_frames).range(1..=12).prefix("홀드 ").suffix("F"));
+                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.shake_amplitude).speed(0.002).range(0.0..=0.08).prefix("진동 "));
+                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.squash_amount).speed(0.01).range(-0.3..=0.4).prefix("스쿼시 "));
+            });
+            if ui
+                .add_enabled(has_model && has_clip, egui::Button::new(t("지금 프레임에 타격 히트스톱 넣기", "Insert Impact Hitstop Here")))
+                .on_hover_text("현재 시간에 홀드 프레임 + 감쇠 미세 진동 + 볼륨 보존 스쿼시&스트레치를 삽입합니다.")
+                .clicked()
+            {
+                if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
+                    let t_now = self.play_time;
+                    let cfg = self.hitstop_cfg;
+                    let bones = self.effective_selected_bones();
+                    self.record_history("타격 히트스톱");
+                    let res = self
+                        .current_stack_mut()
+                        .map(|st| apply_hitstop_impact(st, &skel, t_now, &cfg, &bones, KEY_EPS));
+                    match res {
+                        Some(Ok(n)) => {
+                            self.sync_working_pose();
+                            self.status_msg = format!("히트스톱 적용 ({}F, 키 {n}개 기록)", cfg.hold_frames);
+                        }
+                        Some(Err(e)) => self.status_msg = format!("히트스톱 실패: {e}"),
+                        None => {}
+                    }
+                }
+            }
+        });
+
+        ui.separator();
         ui.strong(t("포즈 보관함 (프로젝트에 함께 저장)", "Pose Library (saved with the project)"));
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.new_pose_name).desired_width(110.0))
@@ -7598,7 +8532,7 @@ impl AnimApp {
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
-                        self.playing = false;
+                        self.stop_playing();
                         self.ensure_active_stack();
                         self.record_history("보관한 포즈 적용");
                         let next =
@@ -7614,7 +8548,7 @@ impl AnimApp {
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
-                        self.playing = false;
+                        self.stop_playing();
                         self.ensure_active_stack();
                         self.record_history("보관한 포즈 일부 적용");
                         let next = self.pose_library.apply_pose(
@@ -7641,6 +8575,12 @@ impl AnimApp {
         }
     }
 
+    /// The parts the model has, cloth and props aside.
+    fn body_parts(&self) -> Vec<BodyPartGroup> {
+        let body = self.model.as_ref().map(|m| read_body(&m.skeleton)).unwrap_or_default();
+        BodyPartGroup::ALL.into_iter().filter(|p| *p != BodyPartGroup::Other && body.parts.contains(p)).collect()
+    }
+
     /// With 좌우 대칭 on, the edit `before` -> `next` also moves the partners of the dragged bones,
     /// except in a limb the user pinned.
     fn with_symmetry(
@@ -7655,15 +8595,9 @@ impl AnimApp {
             return next;
         }
         let mut out = mirror_edit(skel, before, &next, dragged, active);
-        let k = &self.kinematics;
+        let body = read_body(skel);
         for (bi, slot) in out.iter_mut().enumerate() {
-            let pinned = match classify_bone_part(skel, bi) {
-                BodyPartGroup::LeftArm => k.pin_left_hand,
-                BodyPartGroup::RightArm => k.pin_right_hand,
-                BodyPartGroup::LeftLeg => k.pin_left_foot,
-                BodyPartGroup::RightLeg => k.pin_right_foot,
-                _ => false,
-            };
+            let pinned = body.limb_with(skel, bi).is_some_and(|l| self.kinematics.pinned.contains(&l.end()));
             if pinned {
                 *slot = next[bi];
             }
@@ -8379,15 +9313,15 @@ impl AnimApp {
         if !self.timeline_hovered {
             self.tl_top_bones = if self.all_bones_selected { Vec::new() } else { self.render_opts.selected_bones.clone() };
         }
-        let mut part_keys: Vec<Vec<f64>> = vec![Vec::new(); TL_PARTS.len()];
-        let mut part_bones: Vec<Vec<usize>> = vec![Vec::new(); TL_PARTS.len()];
+        let mut part_bones: Vec<Vec<usize>> = vec![Vec::new(); BodyPartGroup::ALL.len()];
         let track_rows = match &self.model {
             Some(m) if show_dopesheet && !self.dopesheet_only_selected => {
                 let (mut rows, rest): (Vec<_>, Vec<_>) =
                     track_rows.into_iter().partition(|r| self.tl_top_bones.contains(&r.0));
-                let parts: Vec<BodyPartGroup> = rest.iter().map(|r| classify_bone_part(&m.skeleton, r.0)).collect();
+                let body = read_body(&m.skeleton);
+                let parts: Vec<BodyPartGroup> = rest.iter().map(|r| body.parts[r.0]).collect();
                 let mut rest: Vec<Option<_>> = rest.into_iter().map(Some).collect();
-                for (pi, part) in TL_PARTS.iter().enumerate() {
+                for (pi, part) in BodyPartGroup::ALL.iter().enumerate() {
                     let members: Vec<_> = (0..rest.len()).filter(|&i| parts[i] == *part).filter_map(|i| rest[i].take()).collect();
                     if members.is_empty() {
                         continue;
@@ -8396,10 +9330,9 @@ impl AnimApp {
                     let mut keys: Vec<f64> = members.iter().flat_map(|r| r.2.iter().copied()).collect();
                     keys.sort_by(|a, b| a.total_cmp(b));
                     keys.dedup_by(|a, b| (*a - *b).abs() <= KEY_EPS);
-                    part_keys[pi] = keys;
                     part_bones[pi] = members.iter().map(|r| r.0).collect();
                     let arrow = if open { "▼" } else { "▶" };
-                    rows.push((GROUP_ROW + pi, format!("{arrow} {} ({})", part_name(*part), members.len()), Vec::new(), Vec::new()));
+                    rows.push((GROUP_ROW + pi, format!("{arrow} {} ({})", part_name(*part, body.four_legged), members.len()), keys, Vec::new()));
                     if open {
                         rows.extend(members);
                     }
@@ -8408,6 +9341,8 @@ impl AnimApp {
             }
             _ => track_rows,
         };
+        // The bones whose keys a row shows: its own, or the whole part's on a header row.
+        let row_bones = |bi: usize| if bi >= GROUP_ROW { part_bones[bi - GROUP_ROW].clone() } else { vec![bi] };
 
         let row_h = 19.0_f32;
         let summary_y0 = rect.min.y + ruler_h;
@@ -8520,12 +9455,11 @@ impl AnimApp {
             {
                 let y0 = summary_y0 + row_h * (vis_ri as f32 + 1.0);
                 let cy = y0 + row_h * 0.5;
-                if sel_bone_set.contains(bi) {
+                let bones = row_bones(*bi);
+                if bones.iter().any(|b| sel_bone_set.contains(b)) {
                     max_selected_vis_y = max_selected_vis_y.max((y0 + row_h).min(body_bottom - 1.0));
                 }
-                // A header row shows every key of its bones; a box over it selects them.
                 let is_group = *bi >= GROUP_ROW;
-                let bkeys = if is_group { &part_keys[*bi - GROUP_ROW] } else { bkeys };
                 let is_sel = !is_group && self.is_bone_selected(*bi);
                 if is_group {
                     painter.rect_filled(
@@ -8589,11 +9523,7 @@ impl AnimApp {
                     if x < track_area_left || x > track_area_right {
                         continue;
                     }
-                    let key_sel = if is_group {
-                        part_bones[*bi - GROUP_ROW].iter().any(|&b| self.has_key_selected(b, *t))
-                    } else {
-                        self.has_key_selected(*bi, *t)
-                    };
+                    let key_sel = bones.iter().any(|&b| self.has_key_selected(b, *t));
                     let kind = kind_of(Some(*bi), *t);
                     if key_sel {
                         let r = key_kind_radius(kind, 5.3);
@@ -9035,11 +9965,14 @@ impl AnimApp {
                 }
                 match pick {
                     Pick::DeleteKey(bi, kt) => {
+                        let bones = row_bones(bi);
                         self.record_history("키 지우기");
                         if let Some(st) = self.current_stack_mut() {
-                            st.active_clip_mut().remove_bone_key(bi, kt, KEY_EPS);
+                            for &b in &bones {
+                                st.active_clip_mut().remove_bone_key(b, kt, KEY_EPS);
+                            }
                         }
-                        self.selected_keys.retain(|&(b, st)| b != bi || (st - kt).abs() > KEY_EPS);
+                        self.selected_keys.retain(|&(b, st)| !bones.contains(&b) || (st - kt).abs() > KEY_EPS);
                         self.sync_working_pose();
                         self.status_msg = format!("키 삭제 ({})", frames_txt(kt, fps));
                     }
@@ -9093,7 +10026,7 @@ impl AnimApp {
                         let vis_ri = ((pos.y - (summary_y0 + row_h)) / row_h).floor() as usize;
                         if let Some((bi, _, bkeys, _)) = track_rows.get(vis_ri + self.dopesheet_scroll_row) {
                             if *bi >= GROUP_ROW {
-                                let part = TL_PARTS[*bi - GROUP_ROW];
+                                let part = BodyPartGroup::ALL[*bi - GROUP_ROW];
                                 match self.tl_open_parts.iter().position(|x| *x == part) {
                                     Some(i) => {
                                         self.tl_open_parts.remove(i);
@@ -9294,7 +10227,7 @@ impl AnimApp {
                                         cur_min: t_mn,
                                         cur_max: t_mx,
                                     });
-                                    self.playing = false;
+                                    self.stop_playing();
                                     started_action = true;
                                 }
                             }
@@ -9309,10 +10242,10 @@ impl AnimApp {
                             if let Some((bi, _, bkeys, _)) =
                                 track_rows.get(vis_ri + self.dopesheet_scroll_row)
                             {
-                                if let Some(&kt) = bkeys
-                                    .iter()
-                                    .find(|&&t| (x_for_time(t) - pos.x).abs() <= 7.5 && self.has_key_selected(*bi, t))
-                                {
+                                let bones = row_bones(*bi);
+                                if let Some(&kt) = bkeys.iter().find(|&&t| {
+                                    (x_for_time(t) - pos.x).abs() <= 7.5 && bones.iter().any(|&b| self.has_key_selected(b, t))
+                                }) {
                                     move_anchor = Some(kt);
                                 }
                             }
@@ -9340,7 +10273,7 @@ impl AnimApp {
                                 base_stack: base,
                                 changed: false,
                             });
-                            self.playing = false;
+                            self.stop_playing();
                             started_action = true;
                         }
                     }
@@ -9388,8 +10321,12 @@ impl AnimApp {
                                     .iter()
                                     .find(|&&t| (x_for_time(t) - pos.x).abs() <= 7.5)
                                 {
-                                    self.select_single_bone(Some(*bi));
-                                    hit_items.push((*bi, kt));
+                                    if *bi < GROUP_ROW {
+                                        self.select_single_bone(Some(*bi));
+                                    }
+                                    let bones = row_bones(*bi);
+                                    hit_items = self.collect_all_bone_keys_at(kt);
+                                    hit_items.retain(|(b, _)| bones.contains(b));
                                 }
                             }
                         } else if let Some(&kt) = all_keys
@@ -9709,13 +10646,14 @@ impl AnimApp {
                                 .take(max_rows)
                                 .enumerate()
                             {
+                                // The box takes a row when it touches the row's diamonds.
                                 let cy = summary_y0 + row_h * (vis_ri as f32 + 1.5);
-                                if cy < r.min.y || cy > r.max.y {
+                                if cy + 5.0 < r.min.y || cy - 5.0 > r.max.y {
                                     continue;
                                 }
                                 let in_box = |kt: f64| kt >= t_min - KEY_EPS && kt <= t_max + KEY_EPS;
                                 if *bi >= GROUP_ROW {
-                                    let bones = &part_bones[*bi - GROUP_ROW];
+                                    let bones = row_bones(*bi);
                                     if let Some(st) = self.current_stack() {
                                         for tr in st.active_clip().tracks.iter().filter(|tr| bones.contains(&tr.bone_index)) {
                                             picked.extend(tr.key_times().into_iter().filter(|&kt| in_box(kt)).map(|kt| (tr.bone_index, kt)));
@@ -9754,413 +10692,41 @@ impl AnimApp {
         }
     }
 
-    /// Clip-wide interpolation: what playback, export and the curve above all use between keys.
-    fn draw_interpolation_picker(&mut self, ui: &mut egui::Ui) {
-        let current = self.current_stack().map(|s| s.active_clip().interpolation);
-        ui.label(t("보간:", "Interpolation:"))
-            .on_hover_text("키 사이를 어떻게 채울지 정합니다. 재생과 내보내기(glTF/FBX)에 그대로 반영되고, 클립마다 프로젝트에 저장됩니다.");
-        for mode in Interpolation::ALL {
-            let hover = match mode {
-                Interpolation::Smooth => "부드러운 곡선(Auto Clamped). 처음·끝 키와 방향이 바뀌는 키에서 천천히 멈췄다 출발하고, 키 값을 넘어서 튀지 않습니다.",
-                Interpolation::Linear => "키 사이를 일정한 속도의 직선으로 잇습니다. 예전 프로젝트의 기본값입니다.",
-                Interpolation::Step => "다음 키까지 값을 유지합니다. 포즈와 타이밍만 보는 블로킹 단계에 씁니다.",
-            };
-            let name = match mode {
-                Interpolation::Smooth => t("부드럽게", "Smooth"),
-                Interpolation::Linear => t("직선", "Linear"),
-                Interpolation::Step => t("계단", "Step"),
-            };
-            let selected = current == Some(mode);
-            let resp = ui
-                .add_enabled_ui(current.is_some(), |ui| ui.selectable_label(selected, name))
-                .inner
-                .on_hover_text(hover);
-            if resp.clicked() && !selected {
-                self.abandon_clip_edits(self.active_stack);
-                self.record_history("보간 바꾸기");
-                if let Some(st) = self.current_stack_mut() {
-                    st.active_clip_mut().interpolation = mode;
-                }
-                self.sync_working_pose();
-                self.status_msg = format!("보간을 {name}(으)로 바꿨습니다. 재생과 내보내기에 반영됩니다.");
-            }
-        }
-        let looping = self.current_stack().map(|s| s.active_clip().looping);
-        let mut checked = looping.unwrap_or(false);
-        let resp = ui
-            .add_enabled_ui(looping.is_some(), |ui| ui.checkbox(&mut checked, t("반복 클립", "Looping Clip")))
-            .inner
-            .on_hover_text("걷기·달리기처럼 끝이 처음으로 이어지는 클립이면 켜세요. 보간이 부드럽게일 때 끝에서 처음으로 넘어가는 곳에서 멈칫하지 않고 같은 속도로 이어집니다. 루프 만들기를 누르면 자동으로 켜집니다.");
-        if resp.changed() {
-            self.abandon_clip_edits(self.active_stack);
-            self.record_history("반복 클립");
-            if let Some(st) = self.current_stack_mut() {
-                st.active_clip_mut().looping = checked;
-            }
-            self.sync_working_pose();
-            self.status_msg = if checked {
-                "반복 클립으로 표시했습니다. 보간이 부드럽게일 때 끝에서 처음으로 끊김 없이 이어집니다.".to_string()
-            } else {
-                "반복 클립 표시를 껐습니다.".to_string()
-            };
-        }
-    }
-
     fn draw_graph_editor_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for ch in [
-                CurveChannel::Tx,
-                CurveChannel::Ty,
-                CurveChannel::Tz,
-                CurveChannel::Rx,
-                CurveChannel::Ry,
-                CurveChannel::Rz,
-                CurveChannel::Sx,
-                CurveChannel::Sy,
-                CurveChannel::Sz,
-            ] {
-                ui.selectable_value(&mut self.curve_channel, ch, ch.label())
-                    .on_hover_text("편집할 채널 선택 (T=위치, R=회전, S=크기)");
-            }
-            ui.separator();
-            self.draw_interpolation_picker(ui);
-        });
-
-        let (Some(bi), Some(st)) = (self.render_opts.selected_bone, self.current_stack()) else {
-            ui.label(t("본과 활성 클립을 선택하면 커브가 표시됩니다.", "Select a bone and a clip to see its curves."));
+        let Some(bi) = self.render_opts.selected_bone else {
+            ui.label(t(
+                "본과 활성 클립을 선택하면 커브가 표시됩니다.",
+                "Select a bone and a clip to see its curves.",
+            ));
             return;
         };
-        let dur = st.duration().max(0.1);
-        let clip = st.active_clip();
-        let track = clip.tracks.iter().find(|tr| tr.bone_index == bi);
-        let interp = clip.interpolation;
-        let loop_span = clip.loop_span();
-        let key_mode = match interp {
-            Interpolation::Linear => TangentMode::Linear,
-            Interpolation::Step => TangentMode::Step,
-            Interpolation::Smooth => TangentMode::Auto,
+        let play_time = self.play_time;
+        let snap = self.timeline_snap_frames;
+        let Some(stack_idx) = self.active_stack.filter(|&i| i < self.stacks.len()) else {
+            ui.label(t(
+                "본과 활성 클립을 선택하면 커브가 표시됩니다.",
+                "Select a bone and a clip to see its curves.",
+            ));
+            return;
         };
-
-        let mut curve_keys: Vec<CurveKey> = match (track, self.curve_channel) {
-            (Some(tr), CurveChannel::Tx) => tr
-                .translations
-                .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.x, key_mode))
-                .collect(),
-            (Some(tr), CurveChannel::Ty) => tr
-                .translations
-                .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.y, key_mode))
-                .collect(),
-            (Some(tr), CurveChannel::Tz) => tr
-                .translations
-                .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.z, key_mode))
-                .collect(),
-            (Some(tr), CurveChannel::Rx) => extract_euler_curves(tr)[0]
-                .iter()
-                .map(|k| CurveKey::new(k.time, k.value, key_mode))
-                .collect(),
-            (Some(tr), CurveChannel::Ry) => extract_euler_curves(tr)[1]
-                .iter()
-                .map(|k| CurveKey::new(k.time, k.value, key_mode))
-                .collect(),
-            (Some(tr), CurveChannel::Rz) => extract_euler_curves(tr)[2]
-                .iter()
-                .map(|k| CurveKey::new(k.time, k.value, key_mode))
-                .collect(),
-            (Some(tr), CurveChannel::Sx) => tr
-                .scales
-                .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.x, key_mode))
-                .collect(),
-            (Some(tr), CurveChannel::Sy) => tr
-                .scales
-                .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.y, key_mode))
-                .collect(),
-            (Some(tr), CurveChannel::Sz) => tr
-                .scales
-                .iter()
-                .map(|&(t, v)| CurveKey::new(t, v.z, key_mode))
-                .collect(),
-            (None, _) => Vec::new(),
-        };
-
-        let avail = ui.available_size();
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(avail.x.max(80.0), avail.y.max(90.0)),
-            egui::Sense::click_and_drag(),
-        );
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(22, 24, 30));
-
-        // Blender-style 22px Top Time Scrub Ruler in Graph Editor as well
-        let g_ruler_h = 22.0_f32;
-        let g_fps = self.current_stack().map(|s| s.fps()).unwrap_or(30.0).max(1.0) as f64;
-        painter.rect_filled(
-            egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + g_ruler_h)),
-            0.0,
-            egui::Color32::from_rgb(18, 20, 26),
-        );
-        painter.line_segment(
-            [
-                egui::pos2(rect.min.x, rect.min.y + g_ruler_h),
-                egui::pos2(rect.max.x, rect.min.y + g_ruler_h),
-            ],
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(68, 76, 94)),
-        );
-
-        // Fitted once per drag: refitting to the key being dragged would move the scale under the mouse.
-        let (vmin, vmax) = self.curve_drag_range.unwrap_or_else(|| {
-            let rotation = matches!(self.curve_channel, CurveChannel::Rx | CurveChannel::Ry | CurveChannel::Rz);
-            curve_view_range(curve_keys.iter().map(|k| k.value), if rotation { 1.0 } else { 0.02 })
-        });
-
-        let x_for_t = |t: f64| -> f32 {
-            rect.min.x + 12.0 + ((t / dur).clamp(0.0, 1.0) as f32) * (rect.width() - 24.0).max(1.0)
-        };
-        let y_for_v = |v: f32| -> f32 {
-            let frac = ((v - vmin) / (vmax - vmin)).clamp(0.0, 1.0);
-            let top = rect.min.y + g_ruler_h + 6.0;
-            let bot = rect.max.y - 8.0;
-            bot - frac * (bot - top).max(1.0)
-        };
-        let v_for_y = |y: f32| -> f32 {
-            let top = rect.min.y + g_ruler_h + 6.0;
-            let bot = rect.max.y - 8.0;
-            // Not clamped, so a key can be dragged past the values now in view.
-            vmin + (bot - y) / (bot - top).max(1.0) * (vmax - vmin)
-        };
-
-        // Zero line
-        if vmin <= 0.0 && vmax >= 0.0 {
-            let y0 = y_for_v(0.0);
-            painter.line_segment(
-                [egui::pos2(rect.min.x, y0), egui::pos2(rect.max.x, y0)],
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 62, 75)),
-            );
+        let mut stack_copy = self.stacks[stack_idx].clone();
+        let res = self.graph_editor.draw(ui, &mut stack_copy, bi, play_time, snap);
+        if res.stop_playing {
+            self.stop_playing();
         }
-
-        if curve_keys.is_empty() {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                t("지금 편집하는 레이어에는 이 본의 이 채널 키가 없습니다.", "This bone has no keys on this channel in the layer being edited."),
-                egui::FontId::proportional(12.0),
-                egui::Color32::from_rgb(150, 158, 175),
-            );
+        if let Some(lbl) = res.record_undo_label {
+            self.record_run("graph_editor", lbl);
         }
-
-        // Sampled curve
-        if !curve_keys.is_empty() {
-            let samples = 96;
-            // The keys' own times too, so the line goes through every key and a step stays upright.
-            let mut sample_times: Vec<f64> = (0..=samples)
-                .map(|s| dur * (s as f64 / samples as f64))
-                .chain(curve_keys.iter().flat_map(|k| [(k.time - 2e-3).max(0.0), k.time]))
-                .collect();
-            sample_times.sort_by(f64::total_cmp);
-            let rot_axis = match self.curve_channel {
-                CurveChannel::Rx => Some(0),
-                CurveChannel::Ry => Some(1),
-                CurveChannel::Rz => Some(2),
-                _ => None,
-            };
-            // Rotation plays back on quaternions, so sample those and show their Euler angles;
-            // this is the motion you get, not a curve through the keys' Euler values.
-            let rot_samples = match (rot_axis, track) {
-                (Some(_), Some(tr)) => {
-                    sample_euler_curves_deg(&tr.rotations, &sample_times, interp, loop_span)
-                }
-                _ => Vec::new(),
-            };
-            let pairs: Vec<(f64, f32)> = curve_keys.iter().map(|k| (k.time, k.value)).collect();
-            let mut pts = Vec::with_capacity(sample_times.len());
-            for (s, &t) in sample_times.iter().enumerate() {
-                let v = if let Some(a) = rot_axis {
-                    rot_samples.get(s).map(|deg| deg[a])
-                } else if interp == Interpolation::Smooth {
-                    // Same rule as playback, so the curve shown is the motion you get.
-                    sample_scalar_smooth_looped(&pairs, t, loop_span)
-                } else {
-                    eval_curve(&curve_keys, t, self.curve_clamp_overshoot)
-                };
-                if let Some(v) = v {
-                    pts.push(egui::pos2(x_for_t(t), y_for_v(v)));
-                }
-            }
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(
-                    pts,
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 200, 250)),
-                ));
-            }
-        }
-
-        let t_for_x = |x: f32| -> f64 {
-            let frac = ((x - (rect.min.x + 12.0)) / (rect.width() - 24.0).max(1.0)).clamp(0.0, 1.0) as f64;
-            frac * dur
-        };
-
-        // Right-click near a key node deletes that key
-        if resp.clicked_by(egui::PointerButton::Secondary) {
-            if let Some(mpos) = resp.interact_pointer_pos() {
-                if let Some((ki, _)) = curve_keys.iter().enumerate().min_by(|(_, a), (_, b)| {
-                    let da = egui::pos2(x_for_t(a.time), y_for_v(a.value)).distance(mpos);
-                    let db = egui::pos2(x_for_t(b.time), y_for_v(b.value)).distance(mpos);
-                    da.total_cmp(&db)
-                }) {
-                    let d = egui::pos2(x_for_t(curve_keys[ki].time), y_for_v(curve_keys[ki].value))
-                        .distance(mpos);
-                    if d <= 10.0 {
-                        let kt = curve_keys[ki].time;
-                        self.record_history("커브 키 지우기");
-                        if let Some(st) = self.current_stack_mut() {
-                            st.active_clip_mut().remove_bone_key(bi, kt, KEY_EPS);
-                        }
-                        self.selected_keys.retain(|&(b, st)| b != bi || (st - kt).abs() > KEY_EPS);
-                        self.sync_working_pose();
-                        self.status_msg = format!("커브 키 삭제 ({kt:.2}s)");
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Key nodes & drag interaction (or scrub playhead when clicking/dragging empty space)
-        if resp.drag_started_by(egui::PointerButton::Primary) {
-            if let Some(mpos) = resp.interact_pointer_pos() {
-                if let Some((ki, _)) = curve_keys.iter().enumerate().min_by(|(_, a), (_, b)| {
-                    let da = egui::pos2(x_for_t(a.time), y_for_v(a.value)).distance(mpos);
-                    let db = egui::pos2(x_for_t(b.time), y_for_v(b.value)).distance(mpos);
-                    da.total_cmp(&db)
-                }) {
-                    let d = egui::pos2(x_for_t(curve_keys[ki].time), y_for_v(curve_keys[ki].value))
-                        .distance(mpos);
-                    if d <= 10.0 {
-                        self.playing = false;
-                        self.curve_drag_key = Some(ki);
-                        self.curve_drag_range = Some((vmin, vmax));
-                    }
-                }
-            }
-        }
-
-        let mut edited_curve = false;
-        if let Some(ki) = self.curve_drag_key {
-            if resp.dragged_by(egui::PointerButton::Primary) {
-                if let Some(mpos) = resp.interact_pointer_pos() {
-                    if let Some(k) = curve_keys.get_mut(ki) {
-                        self.record_run("curve key", "커브 키 옮기기");
-                        k.value = v_for_y(mpos.y);
-                        edited_curve = true;
-                    }
-                }
-            } else {
-                self.curve_drag_key = None;
-                self.curve_drag_range = None;
-            }
-        } else if resp.clicked_by(egui::PointerButton::Primary)
-            || resp.dragged_by(egui::PointerButton::Primary)
-        {
-            if let Some(mpos) = resp.interact_pointer_pos() {
-                if mpos.y <= rect.min.y + g_ruler_h || self.timeline_scrubbing {
-                    self.timeline_scrubbing = ui.ctx().input(|i| i.pointer.primary_down());
-                    self.playing = false;
-                    let alt_down = ui.ctx().input(|i| i.modifiers.alt);
-                    self.play_time = self.snap_time_if_enabled(t_for_x(mpos.x), alt_down).clamp(0.0, dur);
-                    self.sync_working_pose();
-                }
-            }
-        } else {
-            self.timeline_scrubbing = false;
-        }
-
-        for (ki, k) in curve_keys.iter().enumerate() {
-            let p = egui::pos2(x_for_t(k.time), y_for_v(k.value));
-            let col = if self.curve_drag_key == Some(ki) {
-                egui::Color32::WHITE
-            } else {
-                egui::Color32::from_rgb(255, 175, 45)
-            };
-            painter.circle_filled(p, 4.5, col);
-            if self.curve_drag_key == Some(ki) {
-                painter.text(
-                    p + egui::vec2(8.0, -10.0),
-                    egui::Align2::LEFT_BOTTOM,
-                    format!("{:.2}s : {:.2}", k.time, k.value),
-                    egui::FontId::monospace(11.0),
-                    egui::Color32::WHITE,
-                );
-            }
-        }
-
-        // Blue Playhead + Frame Badge
-        let ph_x = x_for_t(self.play_time);
-        painter.line_segment(
-            [egui::pos2(ph_x, rect.min.y + g_ruler_h), egui::pos2(ph_x, rect.max.y)],
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(72, 150, 250)),
-        );
-        let cur_f = (self.play_time * g_fps).round() as i64;
-        let badge_rect = egui::Rect::from_center_size(
-            egui::pos2(ph_x.clamp(rect.min.x + 16.0, rect.max.x - 16.0), rect.min.y + g_ruler_h * 0.5),
-            egui::vec2(28.0, 16.0),
-        );
-        painter.rect_filled(badge_rect, 3.0, egui::Color32::from_rgb(56, 132, 238));
-        painter.text(
-            badge_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("{cur_f}"),
-            egui::FontId::monospace(10.5),
-            egui::Color32::WHITE,
-        );
-
-        if edited_curve {
-            let ch = self.curve_channel;
-            let clamp = self.curve_clamp_overshoot;
-            if let Some(st) = self.current_stack_mut() {
-                if let Some(tr) = st.active_clip_mut().tracks.iter_mut().find(|t| t.bone_index == bi)
-                {
-                    match ch {
-                        CurveChannel::Tx | CurveChannel::Ty | CurveChannel::Tz => {
-                            for (i, k) in curve_keys.iter().enumerate() {
-                                if let Some((_, v)) = tr.translations.get_mut(i) {
-                                    match ch {
-                                        CurveChannel::Tx => v.x = k.value,
-                                        CurveChannel::Ty => v.y = k.value,
-                                        CurveChannel::Tz => v.z = k.value,
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        CurveChannel::Rx | CurveChannel::Ry | CurveChannel::Rz => {
-                            let mut all = extract_euler_curves(tr);
-                            let axis = match ch {
-                                CurveChannel::Rx => 0,
-                                CurveChannel::Ry => 1,
-                                _ => 2,
-                            };
-                            all[axis] = curve_keys;
-                            apply_euler_curves_to_track(tr, &all, clamp);
-                        }
-                        CurveChannel::Sx | CurveChannel::Sy | CurveChannel::Sz => {
-                            for (i, k) in curve_keys.iter().enumerate() {
-                                if let Some((_, v)) = tr.scales.get_mut(i) {
-                                    match ch {
-                                        CurveChannel::Sx => v.x = k.value.clamp(0.05, 10.0),
-                                        CurveChannel::Sy => v.y = k.value.clamp(0.05, 10.0),
-                                        CurveChannel::Sz => v.z = k.value.clamp(0.05, 10.0),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if res.edited {
+            self.stacks[stack_idx] = stack_copy;
             self.sync_working_pose();
+        }
+        if let Some(nt) = res.play_time_changed {
+            self.play_time = nt;
+            self.sync_working_pose();
+        }
+        if let Some(msg) = res.status_msg {
+            self.status_msg = msg;
         }
     }
 
@@ -10221,6 +10787,7 @@ impl AnimApp {
             };
             let mut ghosts = Vec::new();
             let mut ghost_meshes = Vec::new();
+            let mut ghost_props = Vec::new();
             let mut ghost_bone_filter = None;
             let mut trail = Vec::new();
             if let (Some(model), Some(st)) =
@@ -10292,11 +10859,23 @@ impl AnimApp {
                                 false,
                             );
                         }
+                        let need_world = gs.show_bones || (gs.show_mesh && !self.attached_props.is_empty());
+                        let world_m = need_world.then(|| model.skeleton.compute_world_matrices(&p));
                         if gs.show_bones {
-                            ghosts.push((model.skeleton.compute_world_matrices(&p), col));
+                            if let Some(wm) = world_m.clone() {
+                                ghosts.push((wm, col));
+                            }
                         }
                         if gs.show_mesh {
                             ghost_meshes.push((model.skeleton.compute_skin_matrices(&p), col));
+                            if let Some(wm) = &world_m {
+                                if !self.attached_props.is_empty() {
+                                    ghost_props.push((
+                                        compute_prop_world_matrices(wm, &self.attached_props),
+                                        col,
+                                    ));
+                                }
+                            }
                         }
                     };
 
@@ -10314,31 +10893,56 @@ impl AnimApp {
                         self.render_opts.selected_bone.into_iter().collect()
                     };
                     if !trail_bones.is_empty() {
-                        let dur = st.duration();
-                        let samples = 36;
-                        let mut per_bone: Vec<Vec<Vec3>> = vec![Vec::with_capacity(samples + 1); trail_bones.len()];
-                        for s in 0..=samples {
-                            let t = dur * (s as f64 / samples as f64);
-                            let p = st.evaluate(&model.skeleton, t);
-                            let w = model.skeleton.compute_world_matrices(&p);
-                            for (ti, &bi) in trail_bones.iter().enumerate() {
-                                if let Some(m) = w.get(bi) {
-                                    per_bone[ti].push(m.transform_point3(glam::Vec3::ZERO));
-                                }
-                            }
-                        }
-                        trail = per_bone;
+                        trail = trail_bones
+                            .iter()
+                            .map(|&bi| {
+                                sample_bone_motion_arc(st, &model.skeleton, bi, 180)
+                                    .into_iter()
+                                    .map(|s| s.world_pos)
+                                    .collect()
+                            })
+                            .collect();
                     }
                 }
             }
             self.render_opts.ghost_poses = ghosts;
             self.render_opts.ghost_meshes = ghost_meshes;
+            self.render_opts.ghost_props = ghost_props;
             self.render_opts.ghost_bone_filter = ghost_bone_filter;
             self.render_opts.motion_trail = trail;
             self.apply_review_overlay();
+            if !self.terrain_blocks.is_empty() {
+                let col = [0.35, 0.85, 0.72, 0.85];
+                for blk in &self.terrain_blocks {
+                    for (a, b) in blk.wireframe_edges() {
+                        self.render_opts.overlay_lines.push(crate::renderer::LineVertex {
+                            position: a.to_array(),
+                            color: col,
+                        });
+                        self.render_opts.overlay_lines.push(crate::renderer::LineVertex {
+                            position: b.to_array(),
+                            color: col,
+                        });
+                    }
+                }
+            }
+            self.render_opts.floor_y = self.floor_y;
             self.render_opts.prop_world_matrices = compute_prop_world_matrices(&world_mats, &self.attached_props);
             let aspect = (px_w as f32) / (px_h as f32).max(1.0);
             let view_proj = self.camera.view_proj(aspect);
+
+            if let (Some(model), Some(st)) = (
+                &self.model,
+                self.active_stack.and_then(|i| self.stacks.get(i)),
+            ) {
+                self.facial_audio_ui.sync_gpu_morphs(
+                    &render_state.queue,
+                    &self.renderer,
+                    model,
+                    st,
+                    self.play_time,
+                );
+            }
 
             self.renderer.render(
                 &render_state.device,
@@ -10415,13 +11019,184 @@ impl AnimApp {
                 }
             }
 
+            // Editable 3D Motion Arc: frame spacing dots (speed heat) + draggable keyframe diamonds
+            let mut arc_busy = self.arc_drag_key.is_some();
+            if self.show_trail && self.rig_ui.draft.is_none() && !self.rig_ui.paint {
+                if let (Some(bi), Some(skel), Some(st)) = (
+                    self.render_opts.selected_bone,
+                    self.model.as_ref().map(|m| m.skeleton.clone()),
+                    self.current_stack().cloned(),
+                ) {
+                    let samples = sample_bone_motion_arc(&st, &skel, bi, 180);
+                    let max_spd = samples.iter().map(|s| s.speed).fold(0.5_f32, f32::max);
+                    let rmin = Vec2::new(rect.min.x, rect.min.y);
+                    let rsize = Vec2::new(rect.width(), rect.height());
+                    let pointer = ctx.input(|i| i.pointer.hover_pos());
+                    let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+                    let primary_down = ctx.input(|i| i.pointer.primary_down());
+                    let alt_down = ctx.input(|i| i.modifiers.alt);
+
+                    let mut hovered_arc_key: Option<(f64, Vec3)> = None;
+                    for s in &samples {
+                        let Some((sp, _)) = project_point(s.world_pos, view_proj, rmin, rsize) else {
+                            continue;
+                        };
+                        let p2 = egui::pos2(sp.x, sp.y);
+                        if s.is_keyframe {
+                            let d = pointer.map_or(999.0, |mp| mp.distance(p2));
+                            if d <= 9.0 && !self.gizmo.is_dragging() && !capsule_busy && !alt_down {
+                                hovered_arc_key = Some((s.time, s.world_pos));
+                            }
+                            let is_active = self.arc_drag_key.is_some_and(|(db, dt, _)| db == bi && (dt - s.time).abs() <= KEY_EPS);
+                            let r = if is_active || d <= 9.0 { 5.5 } else { 4.2 };
+                            let pts = vec![
+                                egui::pos2(p2.x, p2.y - r),
+                                egui::pos2(p2.x + r, p2.y),
+                                egui::pos2(p2.x, p2.y + r),
+                                egui::pos2(p2.x - r, p2.y),
+                            ];
+                            vp_painter.add(egui::Shape::convex_polygon(
+                                pts,
+                                if is_active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(255, 200, 50)
+                                },
+                                egui::Stroke::new(1.0, egui::Color32::BLACK),
+                            ));
+                        } else {
+                            // Speed-colored spacing tick (blue=slow -> yellow -> red=fast)
+                            let u = (s.speed / max_spd).clamp(0.0, 1.0);
+                            let col = egui::Color32::from_rgba_unmultiplied(
+                                (60.0 + 195.0 * u) as u8,
+                                (160.0 + 70.0 * (1.0 - (u - 0.5).abs() * 2.0)) as u8,
+                                (240.0 * (1.0 - u)) as u8,
+                                200,
+                            );
+                            vp_painter.circle_filled(p2, 2.2, col);
+                        }
+                    }
+
+                    if self.arc_drag_key.is_none() && primary_pressed {
+                        if let Some((kt, wp)) = hovered_arc_key {
+                            self.stop_playing();
+                            self.play_time = kt;
+                            self.sync_working_pose();
+                            self.arc_drag_key = Some((bi, kt, wp));
+                            arc_busy = true;
+                        }
+                    }
+
+                    if let Some((db, kt, plane_pt)) = self.arc_drag_key {
+                        if primary_down {
+                            if let Some(mp) = pointer {
+                                let eye = self.camera.eye();
+                                let view_dir = (plane_pt - eye).normalize_or(Vec3::NEG_Z);
+                                if let Some((ro, rd)) = screen_ray(Vec2::new(mp.x, mp.y), rmin, rsize, view_proj) {
+                                    let denom = rd.dot(view_dir);
+                                    if denom.abs() > 1e-5 {
+                                        let t_hit = (plane_pt - ro).dot(view_dir) / denom;
+                                        if t_hit > 0.0 {
+                                            let target_w = ro + rd * t_hit;
+                                            let base_pose = st.evaluate(&skel, kt);
+                                            let base_world = skel.compute_world_matrices(&base_pose);
+                                            let cur_w = base_world
+                                                .get(db)
+                                                .map(|m| m.transform_point3(Vec3::ZERO))
+                                                .unwrap_or(plane_pt);
+                                            let delta_w = target_w - cur_w;
+                                            if delta_w.length_squared() > 1e-8 {
+                                                self.record_run("arc_drag", "3D 아크 키 옮기기");
+                                                let mut cfg = self.kinematics.clone();
+                                                cfg.set_all(KinematicMode::Ik);
+                                                let next_pose = solve_viewport_translate_drag(
+                                                    &skel,
+                                                    &base_pose,
+                                                    &base_world,
+                                                    &[db],
+                                                    db,
+                                                    delta_w,
+                                                    &cfg,
+                                                    None,
+                                                );
+                                                if let Some(st_mut) = self.current_stack_mut() {
+                                                    for (cb, (&old_tf, &new_tf)) in
+                                                        base_pose.iter().zip(next_pose.iter()).enumerate()
+                                                    {
+                                                        if old_tf != new_tf {
+                                                            st_mut.active_clip_mut().set_bone_key(cb, kt, new_tf, KEY_EPS);
+                                                        }
+                                                    }
+                                                }
+                                                self.play_time = kt;
+                                                self.sync_working_pose();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            arc_busy = true;
+                        } else {
+                            self.arc_drag_key = None;
+                        }
+                    }
+                }
+            }
+
+            // Live 3D Constraint Handles (IK Targets, Pole Vectors, Aim Targets)
+            let mut constraint_busy = self.constraints_ui.is_dragging();
+            if self.rig_ui.draft.is_none() && !self.rig_ui.paint {
+                if let Some(si) = self.active_stack.filter(|&i| i < self.stacks.len()) {
+                    if !self.stacks[si].constraints.is_empty() {
+                        let allow = !self.gizmo.is_dragging()
+                            && !capsule_busy
+                            && !arc_busy
+                            && !ctx.input(|i| i.modifiers.alt);
+                        let mut st_copy = self.stacks[si].clone();
+                        let (busy, edited) = self.constraints_ui.draw_and_interact_3d(
+                            ctx,
+                            &vp_painter,
+                            &mut st_copy,
+                            self.play_time,
+                            view_proj,
+                            self.camera.eye(),
+                            rect,
+                            allow,
+                        );
+                        if edited {
+                            self.record_run("constraint_3d", "3D 컨스트레인트 핸들 이동");
+                            self.stacks[si] = st_copy;
+                            self.sync_working_pose();
+                        }
+                        constraint_busy |= busy;
+                    }
+                }
+            }
+
+            let cur_f = (self.play_time * self.current_stack().map(|s| s.fps()).unwrap_or(30.0) as f64).round() as i64;
+            let grease_busy = self.stage_tools.draw_grease_pencil(ctx, &vp_painter, rect, cur_f);
+            self.stage_tools.draw_reference_overlay(ctx, rect);
+            self.stage_tools.draw_game_cam_pip(
+                ctx,
+                render_state,
+                rect,
+                self.model.as_ref(),
+                &world_mats,
+                &skin_mats,
+                &self.render_opts,
+                &self.camera,
+                self.play_time,
+            );
+
             // Draw control points + interactive 3D gizmo
             let effective_bone = self.effective_gizmo_bone();
             let vp_marquee_rect = match (self.vp_box_select_start, self.vp_box_select_cur) {
                 (Some(a), Some(b)) => Some(egui::Rect::from_two_pos(a, b)),
                 _ => None,
             };
-            let mut gizmo_busy = self.gizmo.is_dragging() || capsule_busy;
+            let mut gizmo_busy = self.gizmo.is_dragging() || capsule_busy || arc_busy || constraint_busy || grease_busy;
+            // A ring was pressed and let go without moving: a click on the joint under it, if there is one.
+            let mut ring_click = false;
             // Placing joints or painting weights owns the left mouse button.
             let rig_mode = self.rig_ui.draft.is_some() || self.rig_ui.paint;
             if self.show_controls && !rig_mode {
@@ -10439,42 +11214,9 @@ impl AnimApp {
                         vp_marquee_rect,
                     );
 
-                    if self.kinematics.pin_left_hand
-                        || self.kinematics.pin_right_hand
-                        || self.kinematics.pin_left_foot
-                        || self.kinematics.pin_right_foot
-                    {
-                        let chains = detect_humanoid_chains(&skel_clone);
-                        let mut pinned_bones = Vec::new();
-                        if self.kinematics.pin_left_hand {
-                            if let Some(c) = chains.left_arm {
-                                pinned_bones.push(c.end);
-                            }
-                        }
-                        if self.kinematics.pin_right_hand {
-                            if let Some(c) = chains.right_arm {
-                                pinned_bones.push(c.end);
-                            }
-                        }
-                        if self.kinematics.pin_left_foot {
-                            if let Some(c) = chains.left_leg {
-                                pinned_bones.push(c.end);
-                            }
-                        }
-                        if self.kinematics.pin_right_foot {
-                            if let Some(c) = chains.right_leg {
-                                pinned_bones.push(c.end);
-                            }
-                        }
-                        if !pinned_bones.is_empty() {
-                            draw_pinned_bone_markers(
-                                &vp_painter,
-                                &world_mats,
-                                view_proj,
-                                rect,
-                                &pinned_bones,
-                            );
-                        }
+                    if !self.kinematics.pinned.is_empty() {
+                        let pinned: Vec<usize> = self.kinematics.pinned.iter().copied().collect();
+                        draw_pinned_bone_markers(&vp_painter, &world_mats, view_proj, rect, &pinned);
                     }
 
                     let outcome = draw_and_interact_gizmo(
@@ -10490,14 +11232,15 @@ impl AnimApp {
                         rect,
                         effective_bone.filter(|_| !capsule_busy),
                     );
-                    if !matches!(outcome, GizmoOutcome::Idle) {
+                    ring_click = matches!(outcome, GizmoOutcome::DragEnded { changed: false });
+                    if !matches!(outcome, GizmoOutcome::Idle) && !ring_click {
                         gizmo_busy = true;
                     }
 
                     match outcome {
                         GizmoOutcome::Idle => {}
                         GizmoOutcome::DragStarted => {
-                            self.playing = false;
+                            self.stop_playing();
                             self.ensure_active_stack();
                             self.gizmo_drag_snapshot = self.current_stack().cloned();
                             self.ik_drag_start_pose = Some(self.working_pose.clone());
@@ -10546,18 +11289,8 @@ impl AnimApp {
                                     new_local,
                                     delta,
                                 );
-                                if self.kinematics.pin_left_hand
-                                    || self.kinematics.pin_right_hand
-                                    || self.kinematics.pin_left_foot
-                                    || self.kinematics.pin_right_foot
-                                {
-                                    next_pose = apply_pinned_limbs_ik(
-                                        &skel_clone,
-                                        &base_pose,
-                                        &next_pose,
-                                        &self.kinematics,
-                                    );
-                                }
+                                next_pose =
+                                    apply_pinned_limbs_ik(&skel_clone, &base_pose, &next_pose, &self.kinematics);
                                 let next_pose =
                                     self.with_symmetry(&skel_clone, &base_pose, next_pose, &targets, bone_index);
                                 self.apply_pose_diff_to_working_and_key(&skel_clone, &next_pose);
@@ -10739,7 +11472,7 @@ impl AnimApp {
                         } else {
                             self.select_single_bone(Some(picked));
                         }
-                    } else if !shift && !ctrl && self.has_any_bone_selected() {
+                    } else if !shift && !ctrl && !ring_click && self.has_any_bone_selected() {
                         self.select_single_bone(None);
                         self.status_msg = "본 선택 해제".to_string();
                     }
@@ -10908,6 +11641,7 @@ impl AnimApp {
 }
 
 /// The values the curve editor shows: the keys' own span with a quarter of it above and below.
+#[cfg(test)]
 fn curve_view_range(values: impl Iterator<Item = f32>, min_pad: f32) -> (f32, f32) {
     let (lo, hi) = values.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
     if lo > hi {
@@ -11151,6 +11885,23 @@ mod tests {
         let (lo, hi) = curve_view_range([1.0].into_iter(), 0.02);
         assert!(lo < 1.0 && hi > 1.0);
         assert_eq!(curve_view_range(std::iter::empty(), 1.0), (-1.0, 1.0));
+    }
+
+    #[test]
+    fn an_autosave_never_overwrites_the_newest_one_of_other_work_while_an_older_one_is_left() {
+        let saves = |works: &[Option<u64>]| -> Vec<(Option<u64>, PathBuf)> {
+            works.iter().enumerate().map(|(i, w)| (*w, PathBuf::from(i.to_string()))).collect()
+        };
+        for (works, slot) in [
+            (vec![Some(1), Some(1), Some(1)], Some("2")),
+            // The oldest is the only copy of work 2, and of the one from an older version.
+            (vec![Some(1), Some(1), Some(2)], Some("1")),
+            (vec![Some(3), None, None, Some(2), None], Some("4")),
+            (vec![Some(1), Some(2), Some(3)], Some("2")),
+            (vec![], None),
+        ] {
+            assert_eq!(slot_to_overwrite(&saves(&works)), slot.map(PathBuf::from).as_ref(), "{works:?}");
+        }
     }
 
     #[test]

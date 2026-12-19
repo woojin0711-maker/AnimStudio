@@ -128,18 +128,18 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 64개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
+AI가 쓰는 명령은 87개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
-| 파일 | 모델·동작·프로젝트 열기, 저장, 다른 뼈대 동작 옮기기, GLB·FBX 내보내기 | `load_model`, `load_anim`, `retarget_anim`, `open_project`, `save_project`, `export_glb`, `export_fbx` |
+| 파일과 내보내기 | 모델·동작·프로젝트 열기, 저장, IK 리타겟, GLB·FBX·BVH·OpenUSD·일괄 내보내기, 노티파이 | `load_model`, `load_anim`, `retarget_anim`, `export_glb`, `export_fbx`, `export_bvh`, `export_usda`, `batch_export`, `export_notifies` |
 | 클립 | 고르기, 복제, 이름 바꾸기, 지우기, 자르기, 잇기, 구간 복사 | `select_clip`, `duplicate_clip`, `rename_clip`, `delete_clip`, `trim_clip`, `stitch_clips`, `copy_range` |
-| 포즈와 키 | 본 움직이기, IK, 좌우 뒤집기, 손가락 쥐기, 키 지우기·줄이기, 키 종류, 보간 | `set_bone_pose`, `solve_ik`, `mirror_pose`, `curl_fingers`, `delete_keys`, `reduce_keys`, `set_key_kind`, `set_interpolation` |
-| 레이어 | 추가, 세기, 합치기, 지우기 | `add_layer`, `set_layer_weight`, `bake_layers`, `delete_layer` |
-| 다듬기 | 발 붙이기, 바닥에 맞추기, 구간 부드럽게, 반복 만들기, 제자리, 루트 모션, 박자 바꾸기 | `auto_foot_lock`, `snap_to_floor`, `smooth_range`, `make_seamless_loop`, `make_in_place`, `extract_root_motion`, `retime_segments` |
-| 공격 만들기 | 계획으로 전신 공격 만들기, 수치 다듬기, 점수와 의도 확인 | `compose_motion`, `refine_motion`, `score_motion`, `review_intent`, `animation_guide` |
-| 검사 | 관절이 사람의 한계를 넘는지, 반복이 이어지는지 | `check_body_limits`, `apply_body_limits`, `check_loop` |
-| 그 밖에 | 소품 붙이기, 물리 굳히기, 프리셋, 마커, 화면 찍기, 되돌리기 | `attach_prop`, `bake_spring_physics`, `apply_anim_preset`, `add_marker`, `list_markers`, `capture_viewport`, `undo` |
+| 포즈와 커브 | 본 움직이기, IK, 좌우 뒤집기, 손가락 그립, 체인 커브, 키 이징, 역경직, 체인 오프셋, 과장·완화 | `set_bone_pose`, `solve_ik`, `apply_finger_grip`, `apply_chain_curve`, `set_key_ease`, `apply_hitstop`, `offset_chain_keys`, `push_pull_pose` |
+| 컨스트레인트와 레이어 | 실시간 IK·풋롤·시선·공간전환 컨스트레인트, 레이어 추가·세기·합치기 | `add_constraint`, `list_constraints`, `bake_constraints`, `add_layer`, `set_layer_weight`, `bake_layers` |
+| 표정과 음성 | 모프 타겟 조회·키 찍기, 자동 눈 깜빡임, WAV 자동 립싱크 | `list_morphs`, `set_morph`, `auto_blink`, `auto_lipsync` |
+| 다듬기와 물리 | 발 붙이기, 바닥 맞추기, 루프, 자동 트위스트, 스프링 물리, 전신 AutoPhysics | `auto_foot_lock`, `make_seamless_loop`, `extract_root_motion`, `bake_auto_twist`, `bake_spring_physics`, `bake_auto_physics` |
+| AI 제작과 검사 | 공격 합성·다듬기, 장르별 채점, 스타일 전이, 스마트 인비트윈, 신체 한계 검사 | `compose_motion`, `refine_motion`, `score_motion`, `score_genre`, `apply_style_transfer`, `smart_inbetween`, `check_body_limits` |
+| 그 밖에 | 소품 붙이기, 프리셋, 점·구간 마커, 화면 찍기, 되돌리기, 일괄 호출 | `attach_prop`, `apply_anim_preset`, `add_marker`, `list_markers`, `capture_viewport`, `undo`, `batch` |
 
 앱에서는 되지만 AI는 못 하는 일도 있습니다. 관절 놓기와 가중치 칠하기 같은 **리그** 탭의 일은 직접 해야 합니다.
 

@@ -1,20 +1,22 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use glam::Vec3;
 
-use crate::bone_edit::BoneEdit;
+use crate::bone_edit::{apply_bone_edits, BoneEdit};
 use crate::ik::JointLimit;
 use crate::io::LoadError;
 use crate::layer::LayerStack;
+use crate::mesh::Model;
 use crate::motion_ops::PropSource;
 use crate::physics::BodyCollider;
 use crate::pose_tools::PoseLibrary;
 use crate::skeleton::Transform;
 
-pub const PROJECT_VERSION: u32 = 1;
+/// 2: a model file saved in the middle of a motion no longer stands in that pose at rest.
+pub const PROJECT_VERSION: u32 = 2;
 
 /// An attached prop without its mesh: enough to rebuild it from `source` on load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +48,31 @@ impl SavedProp {
         prop.grip_local_pos = self.grip_local_pos;
         prop.visible = self.visible;
         Ok(prop)
+    }
+
+    /// The prop without its mesh, for when that cannot be found: the next save must not lose the prop.
+    pub fn stand_in(&self) -> crate::motion_ops::AttachedProp {
+        let file = match &self.source {
+            PropSource::File(path) => Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        crate::motion_ops::AttachedProp {
+            name: format!("{} (못 찾음)", file.unwrap_or_else(|| "프리셋".to_string())),
+            source: self.source.clone(),
+            socket_bone: self.socket_bone,
+            local_offset: self.local_offset,
+            grip_local_pos: self.grip_local_pos,
+            model: crate::mesh::Model {
+                name: String::new(),
+                skeleton: crate::motion_ops::rigid_prop_skeleton(),
+                primitives: Vec::new(),
+                materials: Vec::new(),
+                clips: Vec::new(),
+                bounds_min: Vec3::ZERO,
+                bounds_max: Vec3::ZERO,
+            },
+            visible: self.visible,
+        }
     }
 }
 
@@ -87,6 +114,37 @@ pub struct AnimProject {
     pub joint_limits: BTreeMap<String, JointLimit>,
 }
 
+impl AnimProject {
+    /// The model this project is about, with the bones added and removed in it. `file` is where it lies now.
+    pub fn load_model(&mut self, file: &Path) -> Result<Model, String> {
+        let mut model = crate::io::load_model(file).map_err(|e| e.to_string())?;
+        apply_bone_edits(&mut model, &self.bone_edits)?;
+        let is_fbx = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx"));
+        if self.version < 2 && is_fbx {
+            let mut was = crate::io::fbx_loader::read_fbx(file, true).map_err(|e| e.to_string())?;
+            apply_bone_edits(&mut was, &self.bone_edits)?;
+            self.keep_old_rest(&model.skeleton.rest_pose(), &was.skeleton.rest_pose());
+        }
+        Ok(model)
+    }
+
+    /// A bone without keys shows the rest pose. Where that has changed, keys the old one, so the clips look as they did.
+    fn keep_old_rest(&mut self, now: &[Transform], was: &[Transform]) {
+        for (bone, was) in was.iter().enumerate().filter(|&(i, was)| now[i] != *was) {
+            for clip in self.stacks.iter_mut().map(|s| &mut s.base) {
+                let track = clip.tracks.iter().find(|t| t.bone_index == bone);
+                let (t, r, s) = track.map_or((true, true, true), |t| {
+                    (t.translations.is_empty(), t.rotations.is_empty(), t.scales.is_empty())
+                });
+                if t || r || s {
+                    let (t, r, s) = (t.then_some(was.translation), r.then_some(was.rotation), s.then_some(was.scale));
+                    clip.set_bone_key_channels(bone, 0.0, t, r, s, 1e-4);
+                }
+            }
+        }
+    }
+}
+
 pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -100,14 +158,17 @@ pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError>
 
 /// Gzip-compressed compact JSON, for autosaves: they are written every few minutes and kept
 /// ten deep, and baked layers make a project about 14 times smaller compressed.
-/// `load_project` reads these as well.
-pub fn save_project_compressed(path: &Path, project: &AnimProject) -> Result<(), LoadError> {
+/// `load_project` reads these as well. `work` is a number for the work being saved and what it is about; they go into
+/// the file's header, where `autosave_work` finds them without unpacking the rest.
+pub fn save_project_compressed(path: &Path, project: &AnimProject, work: (u64, &str)) -> Result<(), LoadError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut gz = flate2::GzBuilder::new()
+        .comment(format!("{} {}", work.0, work.1))
+        .write(Vec::new(), flate2::Compression::fast());
     serde_json::to_writer(&mut gz, project)
         .map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
     write_then_rename(path, &gz.finish()?)
@@ -120,6 +181,27 @@ fn write_then_rename(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// The `work` a file was given by `save_project_compressed`. `None` for one from before 0.9.
+pub fn autosave_work(path: &Path) -> Option<(u64, String)> {
+    let gz = flate2::read::GzDecoder::new(std::fs::File::open(path).ok()?);
+    let (id, about) = std::str::from_utf8(gz.header()?.comment()?).ok()?.split_once(' ')?;
+    Some((id.parse().ok()?, about.to_string()))
+}
+
+/// Where a file named in a project is. When the project's folder was moved or copied with everything in it, the
+/// written path is gone, but the file lies where it lay as seen from the project.
+pub fn locate(project: &Path, file: &str) -> PathBuf {
+    let dir = project.parent().unwrap_or(Path::new(""));
+    let named = dir.join(file);
+    if named.exists() {
+        return named;
+    }
+    let parts: Vec<_> = named.components().collect();
+    let last = |n: usize| parts[parts.len().saturating_sub(n)..].iter().collect::<PathBuf>();
+    let above = dir.ancestors().take(4).flat_map(|up| [up.join(last(2)), up.join(last(3))]);
+    std::iter::once(dir.join(last(1))).chain(above).find(|p| p.is_file()).unwrap_or(named)
 }
 
 pub fn load_project(path: &Path) -> Result<AnimProject, LoadError> {
@@ -135,8 +217,17 @@ pub fn load_project(path: &Path) -> Result<AnimProject, LoadError> {
     } else {
         String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
     };
-    serde_json::from_str(&text)
-        .map_err(|e| LoadError::Gltf(format!("프로젝트 역직렬화 실패: {e}")))
+    let mut project: AnimProject = serde_json::from_str(&text)
+        .map_err(|e| LoadError::Gltf(format!("프로젝트 역직렬화 실패: {e}")))?;
+    for prop in &mut project.props {
+        if let PropSource::File(file) = &mut prop.source {
+            let found = locate(path, file);
+            if found.exists() {
+                *file = found.display().to_string();
+            }
+        }
+    }
+    Ok(project)
 }
 
 #[cfg(test)]
@@ -147,6 +238,26 @@ mod tests {
     use crate::motion_ops::BuiltinPropKind;
     use crate::skeleton::Transform;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn an_old_project_keeps_its_look_where_the_rest_pose_changed() {
+        let at = |x: f32, turn: f32| Transform::new(Vec3::X * x, Quat::from_rotation_y(turn), Vec3::ONE);
+        // Bone 0 rests as before, bone 1 has no keys, bone 2 only turns.
+        let (was, now) = ([at(0.0, 0.0), at(1.0, 0.5), at(2.0, 0.5)], [at(0.0, 0.0), at(5.0, 0.0), at(6.0, 0.0)]);
+        let mut walk = Clip::new_empty("walk", 1.0, 30.0);
+        walk.set_bone_key_channels(2, 0.5, None, Some(Quat::from_rotation_y(0.9)), None, 1e-4);
+        let mut proj: AnimProject = serde_json::from_str(r#"{"version":1,"model_path":"m.fbx","active_stack":0,"stacks":[],"pose_library":{"poses":[]}}"#).unwrap();
+        proj.stacks = vec![LayerStack::from_base(walk)];
+        proj.keep_old_rest(&now, &was);
+        let clip = &proj.stacks[0].base;
+        let track = |bone: usize| clip.tracks.iter().find(|t| t.bone_index == bone);
+        assert!(track(0).is_none(), "a bone that rests as before was keyed");
+        let still = track(1).unwrap();
+        assert_eq!((still.translations[0].1, still.rotations[0].1), (was[1].translation, was[1].rotation));
+        let turning = track(2).unwrap();
+        assert_eq!((turning.translations[0].1, turning.rotations.len()), (was[2].translation, 1), "its own keys stay as they are");
+        assert!(turning.rotations[0].1.angle_between(Quat::from_rotation_y(0.9)) < 1e-5);
+    }
 
     #[test]
     fn compressed_project_loads_back_and_is_smaller() {
@@ -176,15 +287,43 @@ mod tests {
             dir.join(format!("animstudio_test_{pid}.animproj.json.gz")),
             dir.join(format!("animstudio_test_plain_{pid}.animproj.json")),
         );
-        save_project_compressed(&gz, &proj).unwrap();
+        save_project_compressed(&gz, &proj, (7, r"D:\내 작업\hero.glb")).unwrap();
         save_project(&plain, &proj).unwrap();
         let (gz_len, plain_len) = (std::fs::metadata(&gz).unwrap().len(), std::fs::metadata(&plain).unwrap().len());
         let loaded = load_project(&gz).unwrap();
+        assert_eq!(autosave_work(&gz), Some((7, r"D:\내 작업\hero.glb".to_string())));
+        assert_eq!(autosave_work(&plain), None);
         let _ = (std::fs::remove_file(&gz), std::fs::remove_file(&plain));
         assert!(gz_len * 4 < plain_len, "compressed {gz_len} vs plain {plain_len}");
         assert_eq!(loaded.source_project.as_deref(), Some("work.animproj.json"));
         // Plain JSON also rounds the last digit of some times, so compare the keys, not the text.
         assert_eq!(loaded.stacks[0].base.tracks[0].rotations.len(), 60);
+    }
+
+    #[test]
+    fn a_moved_project_finds_its_files_and_keeps_a_prop_it_cannot_find() {
+        let dir = std::env::temp_dir().join(format!("animstudio_test_moved_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        for f in ["work/beside.glb", "models/hero.glb"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let project = dir.join("work/a.animproj.json");
+        let found = [r"Q:\old\work\beside.glb", r"Q:\old\models\hero.glb", "beside.glb"].map(|f| locate(&project, f));
+        let lost = locate(&project, r"Q:\old\models\other.glb");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, [dir.join("work/beside.glb"), dir.join("models/hero.glb"), dir.join("work/beside.glb")]);
+        assert_eq!(lost, Path::new(r"Q:\old\models\other.glb"));
+
+        let saved = SavedProp {
+            source: PropSource::File("gone.glb".into()),
+            socket_bone: 4,
+            local_offset: Transform::IDENTITY,
+            grip_local_pos: Vec3::Y,
+            visible: true,
+        };
+        let kept = saved.stand_in();
+        assert_eq!((&kept.source, kept.socket_bone, kept.grip_local_pos, kept.visible), (&saved.source, 4, Vec3::Y, true));
     }
 
     #[test]

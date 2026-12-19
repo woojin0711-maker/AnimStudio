@@ -172,6 +172,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
         if prim.vertices.is_empty() || prim.indices.is_empty() {
             continue;
         }
+        let prim = &prim.welded();
         let vcount = prim.vertices.len();
         let mut pos_f = Vec::with_capacity(vcount * 3);
         let mut nrm_f = Vec::with_capacity(vcount * 3);

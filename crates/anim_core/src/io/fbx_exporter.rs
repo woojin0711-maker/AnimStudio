@@ -333,6 +333,7 @@ mod tests {
                 vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
                 indices: vec![0, 1, 2],
                 material_index: None,
+                morph_targets: vec![],
             }],
             materials: vec![],
             clips: vec![],
@@ -349,6 +350,75 @@ mod tests {
         let res = export_fbx(&out, &model, &stacks, FbxPreset::Unity);
         let _ = std::fs::remove_file(&out);
         res.expect("the clip with keys is in the file");
+    }
+
+    /// Blender adds an armature object named like our first bone, so two nodes of the file mean that one bone.
+    #[test]
+    fn a_unity_fbx_plays_upright_on_the_model_it_came_from() {
+        use crate::clip::{sample_pose, Clip};
+        use crate::mesh::{MeshPrimitive, SkinnedVertex};
+        use glam::{Quat, Vec3};
+        let mut skeleton = crate::limbs::tests::rig("
+            Armature - 0 0 0
+            root Armature 0 0 0
+            pelvis root 0 1 0
+            spine_01 pelvis 0 1.3 0
+        ");
+        // As the game's own models come in: the top bone carries the turn from Z up to Y up.
+        let turn = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        skeleton.bones[0].rest_local.rotation = turn;
+        skeleton.bones[1].rest_local.rotation = turn.inverse();
+        let world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+        for (b, w) in skeleton.bones.iter_mut().zip(world) {
+            b.inverse_bind = w.inverse();
+        }
+        let corner = |x: f32, y: f32| SkinnedVertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+            joints: [2, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let model = Model {
+            name: "t".into(),
+            primitives: vec![MeshPrimitive {
+                name: "p".into(),
+                // Two triangles of one square, with a vertex of its own for every corner as the FBX loader gives them.
+                vertices: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(x, y)| corner(x, y)).to_vec(),
+                indices: (0..6).collect(),
+                material_index: None,
+                morph_targets: vec![],
+            }],
+            skeleton,
+            materials: vec![],
+            clips: vec![],
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ONE,
+        };
+        let square = model.primitives[0].welded();
+        assert_eq!((square.vertices.len(), square.indices), (4, vec![0, 1, 2, 0, 2, 3]));
+        if find_blender_exe().is_err() {
+            return;
+        }
+        let mut clip = Clip::new_empty("c", 1.0, 30.0);
+        let mut tf = model.skeleton.bones[2].rest_local;
+        clip.set_bone_key(2, 0.0, tf, 1e-4);
+        tf.translation.y -= 0.3;
+        tf.rotation = Quat::from_rotation_x(0.5) * tf.rotation;
+        clip.set_bone_key(2, 1.0, tf, 1e-4);
+        clip.set_bone_key(0, 0.0, model.skeleton.bones[0].rest_local, 1e-4);
+        let out = std::env::temp_dir().join(format!("animstudio_unity_back_{}.fbx", std::process::id()));
+        export_fbx(&out, &model, &[LayerStack::from_base(clip.clone())], FbxPreset::Unity).expect("export");
+        let back = crate::io::load_clips_for_skeleton(&out, &model.skeleton).expect("read back");
+        let again = load_model(&out).expect("the file as a model");
+        let _ = std::fs::remove_file(&out);
+        let world = |c: &Clip| model.skeleton.compute_world_matrices(&sample_pose(&model.skeleton, c, 1.0));
+        let (want, got) = (world(&clip), world(&back[0]));
+        for b in 0..model.skeleton.bones.len() {
+            let (a, b) = (want[b].transform_point3(Vec3::ONE), got[b].transform_point3(Vec3::ONE));
+            assert!(a.distance(b) < 1e-3, "{a} {b}");
+        }
+        assert_eq!(again.total_triangles(), 2);
     }
 
     /// What comes out must match what Unreal itself exports: centimetres, the clip's own frame rate,

@@ -47,6 +47,11 @@ fn default_fbx_opts<'a>() -> ufbx::LoadOpts<'a> {
 }
 
 pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
+    read_fbx(path, false)
+}
+
+/// `as_saved` leaves the bones at rest in the pose the file was saved in.
+pub(crate) fn read_fbx(path: &Path, as_saved: bool) -> Result<Model, LoadError> {
     let path_str = path.to_string_lossy();
     let scene = ufbx::load_file(&path_str, default_fbx_opts())
         .map_err(|e| LoadError::Fbx(format!("{e:?}")))?;
@@ -160,7 +165,10 @@ pub fn load_fbx(path: &Path) -> Result<Model, LoadError> {
         });
     }
 
-    let skeleton = Skeleton { bones };
+    let mut skeleton = Skeleton { bones };
+    if !as_saved {
+        skeleton.rest_as_bound(&cluster_ibms);
+    }
 
     // Materials
     let mut mat_id_to_idx: HashMap<u32, usize> = HashMap::new();
@@ -337,13 +345,19 @@ fn extract_fbx_clips(
         30.0
     };
 
-    let mut mapped_nodes: Vec<(&ufbx::Node, usize)> = Vec::new();
+    // Blender puts the bones under an armature object. When that object and the first bone carry the same name
+    // ("Armature"), both stand for one bone of the model, which then moves by the two together.
+    let mut mapped_nodes: Vec<(Option<&ufbx::Node>, &ufbx::Node, usize)> = Vec::new();
     for node in &scene.nodes {
         if node.is_root {
             continue;
         }
         if let Some(bidx) = map_node_to_bone(node) {
-            mapped_nodes.push((node, bidx));
+            if node.children.iter().any(|c| map_node_to_bone(c) == Some(bidx)) {
+                continue;
+            }
+            let wrapper = node.parent.as_deref().filter(|p| !p.is_root && map_node_to_bone(p) == Some(bidx));
+            mapped_nodes.push((wrapper, node, bidx));
         }
     }
 
@@ -359,12 +373,13 @@ fn extract_fbx_clips(
         let num_frames = ((duration * fps).round() as usize).max(1) + 1;
         let mut tracks: Vec<Track> = mapped_nodes
             .iter()
-            .map(|&(_, bone_index)| Track {
+            .map(|&(_, _, bone_index)| Track {
                 bone_index,
                 translations: Vec::with_capacity(num_frames),
                 rotations: Vec::with_capacity(num_frames),
                 scales: Vec::with_capacity(num_frames),
                 key_kinds: Vec::new(),
+                key_tangents: Vec::new(),
             })
             .collect();
 
@@ -376,7 +391,7 @@ fn extract_fbx_clips(
             };
             let eval_t = (t_begin + local_t).min(t_end);
 
-            for (ti, &(node, bidx)) in mapped_nodes.iter().enumerate() {
+            let local = |node: &ufbx::Node, bidx: usize| {
                 let mut tf = ufbx_tf_to_transform(node.evaluate_transform(&stack.anim, eval_t));
                 // ufbx bakes the axis conversion into the file's top node. A clip file without the
                 // model's armature node puts it on a bone whose skeleton parent already carries it,
@@ -395,6 +410,13 @@ fn extract_fbx_clips(
                             tf = Transform::from_mat4_or_identity(root_m * tf.to_mat4());
                         }
                     }
+                }
+                tf
+            };
+            for (ti, &(wrapper, node, bidx)) in mapped_nodes.iter().enumerate() {
+                let mut tf = local(node, bidx);
+                if let Some(w) = wrapper {
+                    tf = Transform::from_mat4_or_identity(local(w, bidx).to_mat4() * tf.to_mat4());
                 }
                 tracks[ti].translations.push((local_t, tf.translation));
                 tracks[ti].rotations.push((local_t, tf.rotation));
@@ -518,6 +540,7 @@ fn build_fbx_primitive(
         vertices,
         indices,
         material_index,
+        morph_targets: Vec::new(),
     }
 }
 
@@ -568,6 +591,10 @@ fn extract_fbx_material(
         name: mat.element.name.to_string(),
         base_color,
         base_color_texture: tex_data,
+        metallic: 0.05,
+        roughness: 0.58,
+        emissive: [0.0; 3],
+        alpha_cutoff: 0.0,
     }
 }
 

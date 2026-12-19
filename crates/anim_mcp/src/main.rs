@@ -34,13 +34,14 @@ fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
     };
     // Windows takes the whole timeout to report a closed port, which dominated headless work.
     // A "not running" answer is trusted for a second, so a freshly opened window is still found.
-    static LAST_MISS: Mutex<Option<Instant>> = Mutex::new(None);
+    static LAST_MISS: Mutex<Option<(u16, Instant)>> = Mutex::new(None);
+    let port = rpc_port();
     let mut last_miss = LAST_MISS.lock().unwrap_or_else(|e| e.into_inner());
-    if last_miss.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+    if last_miss.is_some_and(|(p, t)| p == port && t.elapsed() < Duration::from_secs(1)) {
         return GuiForward::NotRunning;
     }
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(120)) else {
-        *last_miss = Some(Instant::now());
+        *last_miss = Some((port, Instant::now()));
         return GuiForward::NotRunning;
     };
     *last_miss = None;
@@ -48,7 +49,9 @@ fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
     if working_without {
         return GuiForward::Appeared;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    // An export runs a whole Blender before it answers, and the window finishes it whether or not anyone waits.
+    let patience = if req.method.starts_with("export_") || req.method == "batch_export" { 600 } else { 30 };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(patience)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let failed = |why: &str| {
         GuiForward::Failed(format!(
@@ -70,7 +73,7 @@ fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
             Ok(resp) => GuiForward::Replied(resp),
             Err(_) => failed("응답 해석 실패"),
         },
-        Err(_) => failed("30초 안에 응답 없음"),
+        Err(_) => failed(&format!("{patience}초 안에 응답 없음")),
     }
 }
 
@@ -609,7 +612,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "retarget_anim",
-            "description": "외부 FBX/GLB 애니메이션을 불러와 현재 캐릭터 스켈레톤에 자동 매핑·리타게팅합니다. flat_feet:true는 굽 높은 신발로 만든 원본처럼 뒤꿈치를 든 채 선 동작을 발바닥이 붙게 옮깁니다(필요하면 결과의 warning이 알려 줌).",
+            "description": "외부 FBX/GLB/BVH 애니메이션을 불러와 현재 캐릭터 스켈레톤에 자동 매핑·리타게팅합니다. flat_feet:true는 굽 높은 신발로 만든 원본처럼 뒤꿈치를 든 채 선 동작을 발바닥이 붙게 옮깁니다. ik_blend(0..1)를 주면 체형 비율이 달라도 손·발 목표 위치를 IK로 보정합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -617,7 +620,8 @@ fn tool_definitions() -> Value {
                     "scale_root_translation": { "type": "boolean" },
                     "preserve_target_bone_lengths": { "type": "boolean" },
                     "root_scale_override": { "type": "number" },
-                    "flat_feet": { "type": "boolean" }
+                    "flat_feet": { "type": "boolean" },
+                    "ik_blend": { "type": "number" }
                 },
                 "required": ["path"]
             }
@@ -763,11 +767,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "add_marker",
-            "description": "활성 클립의 타임라인에 마커를 찍습니다. time과 name 하나, 또는 markers: [{time, name}] 여러 개. 같은 이름의 마커가 있으면 옮깁니다. review_intent의 beats를 markers로 넘기면 준비·타격·회복 구간이 앱의 타임라인에 보입니다.",
+            "description": "활성 클립의 타임라인에 점 또는 구간(end_time) 마커를 찍습니다. time과 name 하나(end_time을 주면 AnimNotifyState 구간 마커), 또는 markers: [{time, end_time?, name}] 여러 개. 같은 이름의 마커가 있으면 옮깁니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "time": { "type": "number" },
+                    "end_time": { "type": "number" },
                     "name": { "type": "string" },
                     "markers": { "type": "array", "items": { "type": "object" } }
                 }
@@ -861,6 +866,287 @@ fn tool_definitions() -> Value {
                     "start_time": { "type": "number" },
                     "end_time": { "type": "number" },
                     "blend_sec": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "set_key_ease",
+            "description": "키프레임별 이징 프리셋(12종) 또는 커스텀 3차 베지어 [x1,y1,x2,y2]를 적용합니다. bones·time·start_time/end_time으로 범위를 좁힐 수 있습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bones": { "type": "array" },
+                    "time": { "type": "number" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "preset": {
+                        "type": "string",
+                        "enum": [
+                            "auto_smooth", "linear", "step", "ease_in", "ease_out", "ease_in_out",
+                            "snappy_strike", "heavy_weight", "overshoot", "anticipate", "bounce", "moving_hold"
+                        ]
+                    },
+                    "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                }
+            }
+        },
+        {
+            "name": "apply_hitstop",
+            "description": "타격 시각(time, 기본 현재 시각)에 역경직(hold_frames)과 감쇠 미세 진동(shake_amplitude), 부피 보존 스쿼시·스트레치(squash_amount)를 넣고 뒤 키·마커를 밀어 줍니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "time": { "type": "number" },
+                    "hold_frames": { "type": "integer" },
+                    "shake_amplitude": { "type": "number" },
+                    "squash_amount": { "type": "number" },
+                    "bones": { "type": "array" }
+                }
+            }
+        },
+        {
+            "name": "offset_chain_keys",
+            "description": "본 체인의 계층 깊이에 따라 키 시각을 단계적으로 밀어(frames_per_bone) 팔로우스루·오버래핑 액션을 만듭니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bones": { "type": "array", "minItems": 2 },
+                    "frames_per_bone": { "type": "number" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" }
+                },
+                "required": ["bones", "frames_per_bone"]
+            }
+        },
+        {
+            "name": "push_pull_pose",
+            "description": "현재(또는 time) 포즈를 기준 포즈(기본 레스트 포즈, reference_time 지정 시 그 시각 포즈) 대비 factor(예: 1.25 과장, 0.7 완화)만큼 과장·완화해 키를 찍습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "factor": { "type": "number" },
+                    "time": { "type": "number" },
+                    "reference_time": { "type": "number" },
+                    "bones": { "type": "array" }
+                },
+                "required": ["factor"]
+            }
+        },
+        {
+            "name": "bake_auto_twist",
+            "description": "스켈레톤의 트위스트/롤 본(twist, roll)을 자동 감지해 스윙-트위스트 분해 결과를 활성 클립에 베이크합니다.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "list_constraints",
+            "description": "활성 클립에 걸린 실시간 비파괴 컨스트레인트 목록을 조회합니다(읽기 전용).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "add_constraint",
+            "description": "활성 클립에 실시간 비파괴 컨스트레인트(ik_target, foot_roll, aim, space_switch)를 추가합니다. 평가 시 자동으로 적용되며 bake_constraints로 레이어에 구울 수 있습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["ik_target", "foot_roll", "aim", "space_switch"] },
+                    "bone": {},
+                    "name": { "type": "string" },
+                    "time": { "type": "number" },
+                    "weight": { "type": "number" },
+                    "target_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "pole_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "lock_rotation": { "type": "boolean" },
+                    "toe_bone": {},
+                    "roll_deg": { "type": "number" },
+                    "bank_deg": { "type": "number" },
+                    "max_angle_deg": { "type": "number" },
+                    "parent_bone": {}
+                },
+                "required": ["kind", "bone"]
+            }
+        },
+        {
+            "name": "remove_constraint",
+            "description": "활성 클립의 컨스트레인트를 제거합니다. index를 생략하면 모두 지웁니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "index": { "type": "integer" } }
+            }
+        },
+        {
+            "name": "bake_constraints",
+            "description": "활성화된 실시간 컨스트레인트를 비파괴 Override 레이어에 베이크합니다(기본으로 원본 컨스트레인트 비활성화).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "disable_after_bake": { "type": "boolean" } }
+            }
+        },
+        {
+            "name": "export_bvh",
+            "description": "활성 클립을 표준 모션캡처 BVH(.bvh) 파일로 내보냅니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "export_usda",
+            "description": "모델과 활성 클립을 OpenUSD ASCII(.usda) 파일로 내보냅니다. anim_only:true면 메시를 제외하고 뼈대·애니메이션만 담습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "anim_only": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "batch_export",
+            "description": "여러 클립(기본 전체, clips로 선택 가능)을 out_dir에 개별 파일로 일괄 내보냅니다. format: glb, fbx_unreal, fbx_unity, bvh, usda. template 기본값은 {char}_{clip}입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "out_dir": { "type": "string" },
+                    "format": { "type": "string", "enum": ["glb", "fbx_unreal", "fbx_unity", "bvh", "usda"] },
+                    "template": { "type": "string" },
+                    "anim_only": { "type": "boolean" },
+                    "clips": { "type": "array" }
+                },
+                "required": ["out_dir"]
+            }
+        },
+        {
+            "name": "export_notifies",
+            "description": "타임라인의 점·구간 마커를 언리얼/유니티용 AnimNotify/AnimationEvent JSON으로 내보냅니다. path를 주면 파일로 저장하고, 생략하면 JSON을 바로 돌려줍니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "clips": { "type": "array" }
+                }
+            }
+        },
+        {
+            "name": "list_morphs",
+            "description": "모델의 모프 타겟(블렌드셰이프) 이름 목록과 time 시각의 현재 가중치를 조회합니다(읽기 전용).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "time": { "type": "number" } }
+            }
+        },
+        {
+            "name": "set_morph",
+            "description": "활성 클립의 모프 타겟(블렌드셰이프) 키를 찍습니다. 단일(morph + weight) 또는 여러 개(weights: {이름: 가중치})를 지원합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "time": { "type": "number" },
+                    "morph": { "type": "string" },
+                    "weight": { "type": "number" },
+                    "weights": { "type": "object" }
+                }
+            }
+        },
+        {
+            "name": "auto_blink",
+            "description": "모델의 눈 깜빡임 모프 타겟(blink 등)에 자연스러운 주기(interval_sec, 기본 3.2초)의 자동 깜빡임 키를 생성합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "interval_sec": { "type": "number" } }
+            }
+        },
+        {
+            "name": "auto_lipsync",
+            "description": "WAV 음성 파일(wav_path)을 분석해 입 모양 모프 타겟과 턱(jaw) 본에 자동 립싱크 키를 찍습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "wav_path": { "type": "string" } },
+                "required": ["wav_path"]
+            }
+        },
+        {
+            "name": "apply_finger_grip",
+            "description": "손가락 그립 프리셋(open, relaxed, fist, sword, trigger, point, peace)과 개별 손가락 굽힘·벌림을 활성 레이어에 키로 찍습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hand": { "type": "string", "enum": ["right", "left", "both"] },
+                    "preset": { "type": "string", "enum": ["open", "relaxed", "fist", "sword", "trigger", "point", "peace"] },
+                    "time": { "type": "number" },
+                    "thumb": { "type": "number" },
+                    "index": { "type": "number" },
+                    "middle": { "type": "number" },
+                    "ring": { "type": "number" },
+                    "pinky": { "type": "number" },
+                    "spread": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "apply_chain_curve",
+            "description": "척추·꼬리·날개·망토 같은 본 체인에 부드러운 C-커브, S-커브, 사인파를 적용해 키를 찍습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bones": { "type": "array", "minItems": 1 },
+                    "time": { "type": "number" },
+                    "pitch_deg": { "type": "number" },
+                    "yaw_deg": { "type": "number" },
+                    "s_curve_deg": { "type": "number" },
+                    "wave_phase": { "type": "number" }
+                },
+                "required": ["bones"]
+            }
+        },
+        {
+            "name": "bake_auto_physics",
+            "description": "공중 중력 포물선, 접지 지지점 밸런스, 가속 관성 상체 기울기, 무기 질량 보정을 계산해 비파괴 AutoPhysics Override 레이어로 베이크합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "gravity": { "type": "number" },
+                    "blend": { "type": "number" },
+                    "lean_strength": { "type": "number" },
+                    "balance_strength": { "type": "number" },
+                    "weapon_mass_kg": { "type": "number" },
+                    "floor_y": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "score_genre",
+            "description": "활성 클립을 장르별(locomotion 이동, idle_acting 대기·연기, hit_reaction 피격, quadruped 사족보행) 기준으로 채점하고 개선 조언을 돌려줍니다(읽기 전용).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "genre": { "type": "string", "enum": ["locomotion", "idle_acting", "hit_reaction", "quadruped"] }
+                },
+                "required": ["genre"]
+            }
+        },
+        {
+            "name": "apply_style_transfer",
+            "description": "무거움(heavy), 민첩함(agile), 피로·부상(fatigued), 과장도(exaggeration)를 비파괴 StyleTransfer Override 레이어로 적용합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "heavy": { "type": "number" },
+                    "agile": { "type": "number" },
+                    "fatigued": { "type": "number" },
+                    "exaggeration": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "smart_inbetween",
+            "description": "성긴 블로킹 키들 사이에 예비동작(anticipation), 곡선 브레이크다운, 오버슈트(overshoot)를 자동 생성해 비파괴 SmartInbetween Override 레이어로 넣습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "anticipation": { "type": "number" },
+                    "overshoot": { "type": "number" }
                 }
             }
         },
@@ -1145,6 +1431,8 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    static TEST_RPC_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn numbers_are_shortened_and_pictures_encoded() {
         let mut v = json!({ "a": [0.30000001192092896, -0.00001, 3], "b": { "c": 1.0 }, "world_rotation_quat": [[0.12345678]] });
@@ -1155,6 +1443,7 @@ mod tests {
 
     #[test]
     fn mcp_jsonrpc_workflow_headless() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Never reach a real AnimStudio window: it would load the test model over the user's work.
         std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
         let mut server = Server::default();
@@ -1238,5 +1527,258 @@ mod tests {
             }))
         .unwrap();
         assert_eq!(undo_res["result"]["isError"], false);
+    }
+
+    #[test]
+    fn mcp_all_new_v1_tools_end_to_end() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+
+        // Build a synthetic humanoid model with fingers, twist bone, jaw bone, and morph targets.
+        use anim_core::{Bone, Clip, LayerStack, MeshPrimitive, Model, MorphTarget, Skeleton, SkinnedVertex, Transform};
+        use glam::{Quat, Vec3};
+
+        let bone = |name: &str, parent: Option<usize>, y: f32, x: f32| Bone {
+            name: name.to_string(),
+            parent,
+            rest_local: Transform::new(Vec3::new(x, y, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: glam::Mat4::IDENTITY,
+        };
+        let skel = Skeleton {
+            bones: vec![
+                bone("Hips", None, 1.0, 0.0),            // 0
+                bone("Spine", Some(0), 0.2, 0.0),        // 1
+                bone("Chest", Some(1), 0.25, 0.0),       // 2
+                bone("Head", Some(2), 0.25, 0.0),        // 3
+                bone("Jaw", Some(3), -0.05, 0.0),        // 4
+                bone("UpperArm_R", Some(2), 0.1, 0.2),   // 5
+                bone("Forearm_R", Some(5), 0.0, 0.28),   // 6
+                bone("Forearm_Twist_R", Some(6), 0.0, 0.14), // 7
+                bone("Hand_R", Some(6), 0.0, 0.26),      // 8
+                bone("Index1_R", Some(8), 0.0, 0.06),    // 9
+                bone("Thumb1_R", Some(8), -0.02, 0.04),  // 10
+                bone("UpperLeg_L", Some(0), -0.1, -0.1), // 11
+                bone("LowerLeg_L", Some(11), -0.45, 0.0),// 12
+                bone("Foot_L", Some(12), -0.45, 0.0),    // 13
+                bone("Toe_L", Some(13), 0.0, 0.0),       // 14
+                bone("UpperLeg_R", Some(0), -0.1, 0.1),  // 15
+                bone("LowerLeg_R", Some(15), -0.45, 0.0),// 16
+                bone("Foot_R", Some(16), -0.45, 0.0),    // 17
+            ],
+        };
+
+        let verts = vec![
+            SkinnedVertex { position: [0.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0], joints: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            SkinnedVertex { position: [0.2, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [1.0, 0.0], joints: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            SkinnedVertex { position: [0.0, 0.2, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0, 1.0], joints: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+        ];
+        let prim = MeshPrimitive {
+            name: "Body".to_string(),
+            vertices: verts,
+            indices: vec![0, 1, 2],
+            material_index: None,
+            morph_targets: vec![
+                MorphTarget { name: "eyeBlinkLeft".to_string(), position_deltas: vec![[0.0, -0.01, 0.0]; 3], normal_deltas: vec![] },
+                MorphTarget { name: "jawOpen".to_string(), position_deltas: vec![[0.0, -0.02, 0.0]; 3], normal_deltas: vec![] },
+            ],
+        };
+        let mut clip = Clip::new_empty("v1_test_clip", 1.2, 30.0);
+        for (t, ang) in [(0.0, 0.0_f32), (0.6, 0.7_f32), (1.2, 0.0_f32)] {
+            clip.set_bone_key(0, t, Transform::new(Vec3::new(0.0, 1.0 + 0.05 * ang, t as f32 * 0.5), Quat::IDENTITY, Vec3::ONE), 1e-4);
+            clip.set_bone_key(5, t, Transform { translation: Vec3::new(0.2, 0.1, 0.0), rotation: Quat::from_rotation_z(ang), scale: Vec3::ONE }, 1e-4);
+            clip.set_bone_key(6, t, Transform { translation: Vec3::new(0.28, 0.0, 0.0), rotation: Quat::from_rotation_y(ang * 0.8), scale: Vec3::ONE }, 1e-4);
+            clip.set_bone_key(8, t, Transform { translation: Vec3::new(0.26, 0.0, 0.0), rotation: Quat::from_rotation_x(ang * 0.9), scale: Vec3::ONE }, 1e-4);
+        }
+        let model = Model {
+            name: "V1Hero".to_string(),
+            skeleton: skel.clone(),
+            primitives: vec![prim],
+            materials: vec![],
+            clips: vec![clip.clone()],
+            bounds_min: Vec3::new(-0.5, 0.0, -0.5),
+            bounds_max: Vec3::new(0.5, 1.8, 0.5),
+        };
+        server.session.model = Some(model);
+        server.session.stacks = vec![LayerStack::from_base(clip)];
+        server.session.active_stack = Some(0);
+        server.session.working_pose = skel.rest_pose();
+
+        // Verify tool count >= 85
+        let list = server.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+        assert!(list["result"]["tools"].as_array().unwrap().len() >= 85);
+
+        let mut call_ok = |name: &str, args: Value| -> Value {
+            let resp = server
+                .handle(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }))
+                .unwrap();
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert_eq!(resp["result"]["isError"], false, "{name} failed: {text}");
+            serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+        };
+
+        // Verify scene info includes morph_targets
+        let info = call_ok("get_scene_info", json!({ "bones": false }));
+        assert_eq!(info["model"]["morph_targets"].as_array().unwrap().len(), 2);
+
+        // M1: Ease preset, custom Bezier, hitstop, chain offset, push/pull
+        assert!(call_ok("set_key_ease", json!({ "bones": ["UpperArm_R"], "preset": "snappy_strike" }))["updated_keys"].as_u64().unwrap() >= 1);
+        assert!(call_ok("set_key_ease", json!({ "bones": ["Forearm_R"], "time": 0.0, "bezier": [0.2, 0.9, 0.3, 1.0] }))["updated_keys"].as_u64().unwrap() >= 1);
+        assert!(call_ok("offset_chain_keys", json!({ "bones": ["UpperArm_R", "Forearm_R", "Hand_R"], "frames_per_bone": 1.5 }))["shifted_keys"].as_u64().unwrap() >= 1);
+        assert!(call_ok("push_pull_pose", json!({ "time": 0.6, "factor": 1.3, "bones": ["UpperArm_R"] }))["keyed_bones"].as_u64().unwrap() >= 1);
+        let hs = call_ok("apply_hitstop", json!({ "time": 0.6, "hold_frames": 2, "shake_amplitude": 0.01, "squash_amount": 0.1 }));
+        assert!(hs["duration"].as_f64().unwrap() > 1.2);
+
+        // M2: Auto twist bake
+        call_ok("bake_auto_twist", json!({}));
+
+        // M3: Live constraints add/list/bake/remove
+        call_ok("add_constraint", json!({ "kind": "ik_target", "bone": "Hand_R", "target_world": [0.4, 1.4, 0.2] }));
+        call_ok("add_constraint", json!({ "kind": "foot_roll", "bone": "Foot_L", "toe_bone": "Toe_L", "roll_deg": 20.0 }));
+        call_ok("add_constraint", json!({ "kind": "aim", "bone": "Head", "target_world": [0.0, 1.7, 2.0] }));
+        call_ok("add_constraint", json!({ "kind": "space_switch", "bone": "Hand_R", "parent_bone": "Hips" }));
+        assert_eq!(call_ok("list_constraints", json!({}))["constraints"].as_array().unwrap().len(), 4);
+        assert!(call_ok("bake_constraints", json!({ "disable_after_bake": true }))["written_keys"].as_u64().unwrap() > 0);
+        assert_eq!(call_ok("remove_constraint", json!({ "index": 3 }))["remaining"].as_u64().unwrap(), 3);
+
+        // M5: Morph targets, auto blink, WAV auto lipsync
+        call_ok("set_morph", json!({ "time": 0.2, "morph": "jawOpen", "weight": 0.75 }));
+        call_ok("set_morph", json!({ "time": 0.5, "weights": { "jawOpen": 0.2, "eyeBlinkLeft": 0.8 } }));
+        let morphs = call_ok("list_morphs", json!({ "time": 0.2 }));
+        assert!((morphs["weights"]["jawOpen"].as_f64().unwrap() - 0.75).abs() < 0.01);
+        assert!(call_ok("auto_blink", json!({ "interval_sec": 1.0 }))["written_keys"].as_u64().unwrap() >= 3);
+
+        // Write a tiny valid 16kHz PCM mono WAV for auto_lipsync test
+        let tmp_dir = std::env::temp_dir().join(format!("animstudio_mcp_v1_test_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let wav_path = tmp_dir.join("speech.wav");
+        {
+            let sr = 16000u32;
+            let n = 8000usize;
+            let data_bytes = (n * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sr.to_le_bytes());
+            wav.extend_from_slice(&(sr * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..n {
+                let s = ((i as f32 / sr as f32) * 220.0 * std::f32::consts::TAU).sin();
+                wav.extend_from_slice(&((s * 20000.0) as i16).to_le_bytes());
+            }
+            std::fs::write(&wav_path, wav).unwrap();
+        }
+        assert!(call_ok("auto_lipsync", json!({ "wav_path": wav_path.display().to_string() }))["written_keys"].as_u64().unwrap() > 0);
+
+        // M6: Finger grip & chain curve
+        assert!(call_ok("apply_finger_grip", json!({ "hand": "right", "preset": "sword", "time": 0.1 }))["keyed_bones"].as_u64().unwrap() >= 2);
+        assert!(call_ok("apply_chain_curve", json!({ "bones": ["Spine", "Chest", "Head"], "pitch_deg": 18.0, "s_curve_deg": 10.0, "time": 0.3 }))["keyed_bones"].as_u64().unwrap() == 3);
+
+        // M7: Range marker & engine notifies JSON
+        call_ok("add_marker", json!({ "time": 0.2, "end_time": 0.55, "name": "HitWindow" }));
+        let notifies = call_ok("export_notifies", json!({}));
+        assert_eq!(notifies["clips"][0]["notifies"][0]["kind"], "NotifyState");
+
+        // M9 & M10: AutoPhysics, Genre Scorer, Style Transfer, Smart In-Between
+        assert!(call_ok("bake_auto_physics", json!({ "blend": 0.6, "weapon_mass_kg": 2.5 }))["written_keys"].as_u64().unwrap() > 0);
+        for g in ["locomotion", "idle_acting", "hit_reaction", "quadruped"] {
+            let rep = call_ok("score_genre", json!({ "genre": g }));
+            assert!(rep["total_score"].as_f64().unwrap() >= 0.0);
+        }
+        assert!(call_ok("apply_style_transfer", json!({ "heavy": 0.7, "exaggeration": 1.2 }))["written_keys"].as_u64().unwrap() > 0);
+        assert!(call_ok("smart_inbetween", json!({ "anticipation": 0.15, "overshoot": 0.12 }))["written_keys"].as_u64().unwrap() > 0);
+
+        // M4: BVH, USDA, Batch Export, and BVH roundtrip via retarget_anim(ik_blend)
+        let bvh_path = tmp_dir.join("out.bvh");
+        let usda_path = tmp_dir.join("out.usda");
+        let batch_dir = tmp_dir.join("batch");
+        let notifies_path = tmp_dir.join("notifies.json");
+        call_ok("export_bvh", json!({ "path": bvh_path.display().to_string() }));
+        call_ok("export_usda", json!({ "path": usda_path.display().to_string(), "anim_only": true }));
+        call_ok("export_notifies", json!({ "path": notifies_path.display().to_string() }));
+        let batch = call_ok("batch_export", json!({ "out_dir": batch_dir.display().to_string(), "format": "glb", "anim_only": true }));
+        assert_eq!(batch["exported_count"].as_u64().unwrap(), 1);
+        assert!(bvh_path.exists() && usda_path.exists() && notifies_path.exists());
+
+        // Test retarget_anim with ik_blend from the exported BVH
+        let rt = call_ok("retarget_anim", json!({ "path": bvh_path.display().to_string(), "ik_blend": 0.5 }));
+        assert_eq!(rt["loaded_clips"].as_u64().unwrap(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mcp_gui_tcp_forwarding_roundtrip() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: RpcRequest = serde_json::from_str(line.trim()).unwrap();
+            let resp = RpcResponse {
+                id: req.id,
+                ok: true,
+                result: json!({ "echo_method": req.method, "time": req.params["time"] }),
+                error: None,
+            };
+            writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let prev = std::env::var("ANIMSTUDIO_RPC_PORT").ok();
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", port.to_string());
+        let mut server = Server::default();
+        let out = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "set_time", "arguments": { "time": 0.42 } }
+            }))
+            .unwrap();
+        match prev {
+            Some(p) => std::env::set_var("ANIMSTUDIO_RPC_PORT", p),
+            None => std::env::set_var("ANIMSTUDIO_RPC_PORT", "1"),
+        }
+        handle.join().unwrap();
+        assert_eq!(out["result"]["isError"], false);
+        let text = out["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\"echo_method\":\"set_time\""), "{text}");
+    }
+
+    #[test]
+    fn every_declared_mcp_tool_is_wired() {
+        let mut session = AnimSession::default();
+        let tools = tool_definitions();
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 87, "unexpected MCP tool count: {}", arr.len());
+        for t in arr {
+            let name = t["name"].as_str().unwrap();
+            if matches!(name, "animation_guide" | "batch" | "capture_viewport") {
+                continue;
+            }
+            if let Err(err) = session.execute_rpc(name, &json!({})) {
+                assert!(
+                    !err.contains("알 수 없는 RPC 메서드"),
+                    "MCP tool `{name}` is declared in tool_definitions() but not handled in AnimSession::execute_rpc"
+                );
+            }
+        }
     }
 }

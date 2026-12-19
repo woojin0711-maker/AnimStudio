@@ -4,9 +4,11 @@ use std::path::Path;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::ik::{auto_detect_two_bone_chain, solve_two_bone_ik};
+use crate::ik::{ik_joints, is_pelvis_or_root_bone, solve_limb_ik, BodyPartGroup};
 use crate::io::LoadError;
 use crate::layer::LayerStack;
+use crate::limbs::read_body;
+use crate::physics::char_scale;
 use crate::skeleton::{Skeleton, Transform};
 
 #[derive(Debug, Clone)]
@@ -21,36 +23,50 @@ pub fn compute_com_and_support(skeleton: &Skeleton, world_mats: &[Mat4]) -> ComI
     let mut weighted_sum = Vec3::ZERO;
     let mut total_w = 0.0_f32;
     let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let body = read_body(skeleton);
+    let scale = char_scale(skeleton);
+    let n = skeleton.bones.len().min(world_mats.len());
+    // Bones above the pelvis stay at the origin and weigh nothing.
+    let weighs = |i: usize| body.hub.is_none_or(|h| is_in_subtree(skeleton, i, h));
+    let mut members = [0.0_f32; BodyPartGroup::ALL.len()];
+    for i in (0..n).filter(|&i| weighs(i)) {
+        members[body.parts[i] as usize] += 1.0;
+    }
+    for i in (0..n).filter(|&i| weighs(i)) {
+        // Percent of the body a part weighs, shared by its bones: thirty finger bones weigh no more than one hand.
+        let part = body.parts[i];
+        let share = match part {
+            BodyPartGroup::Torso => 48.0,
+            BodyPartGroup::Head => 8.0,
+            BodyPartGroup::LeftArm | BodyPartGroup::RightArm if !body.four_legged => 5.0,
+            BodyPartGroup::LeftArm | BodyPartGroup::RightArm => 8.0,
+            BodyPartGroup::LeftLeg | BodyPartGroup::RightLeg => 16.0,
+            BodyPartGroup::LeftWing | BodyPartGroup::RightWing => 4.0,
+            BodyPartGroup::Tail => 4.0,
+            BodyPartGroup::Fingers | BodyPartGroup::Other => 1.0,
+        };
+        let w = share / members[part as usize];
+        weighted_sum += world_mats[i].w_axis.truncate() * w;
+        total_w += w;
+    }
     // Each foot bone's ground point, and how far it is above its place in the rest pose.
     let mut feet: Vec<(Vec3, f32)> = Vec::new();
-
-    for (i, bone) in skeleton.bones.iter().enumerate() {
-        let Some(&wm) = world_mats.get(i) else {
-            continue;
-        };
-        let pos = wm.transform_point3(Vec3::ZERO);
-        let n = bone.name.to_ascii_lowercase();
-        let w = if n.contains("pelvis") || n.contains("hips") || n.contains("spine") {
-            3.0
-        } else if n.contains("chest") || n.contains("head") || n.contains("thigh") {
-            2.0
-        } else if n.contains("twist") {
-            0.2
+    let legs: Vec<_> = body.feet().collect();
+    for i in 0..n {
+        let part = body.parts[i];
+        let in_foot = if legs.is_empty() {
+            matches!(part, BodyPartGroup::LeftLeg | BodyPartGroup::RightLeg) // legs too short to have a knee
         } else {
-            1.0
+            legs.iter().any(|l| l.part == part && is_in_subtree(skeleton, i, l.end()))
         };
-        weighted_sum += pos * w;
-        total_w += w;
-
-        // Unreal's `ik_foot_*` helpers stay behind when a clip does not move them.
-        let is_foot = n.contains("foot") || n.contains("ball") || n.contains("toe") || n.contains("ankle");
-        if is_foot && !n.starts_with("ik_") {
+        if in_foot {
+            let pos = world_mats[i].w_axis.truncate();
             feet.push((Vec3::new(pos.x, 0.0, pos.z), pos.y - rest_world[i].w_axis.y));
         }
     }
-    // Only what is down carries weight: as low as the lowest foot bone, give or take 5 cm.
+    // Only what is down carries weight: as low as the lowest foot bone, give or take 5 cm on a person.
     let lowest = feet.iter().map(|f| f.1).fold(f32::INFINITY, f32::min);
-    let support_points: Vec<Vec3> = feet.iter().filter(|f| f.1 <= lowest + 0.05).map(|f| f.0).collect();
+    let support_points: Vec<Vec3> = feet.iter().filter(|f| f.1 <= lowest + 0.05 * scale).map(|f| f.0).collect();
 
     let com_world = if total_w > 1e-5 {
         weighted_sum / total_w
@@ -62,16 +78,16 @@ pub fn compute_com_and_support(skeleton: &Skeleton, world_mats: &[Mat4]) -> ComI
     let is_balanced = if support_points.is_empty() {
         true
     } else if support_points.len() == 1 {
-        com_ground.distance(support_points[0]) <= 0.18
+        com_ground.distance(support_points[0]) <= 0.18 * scale
     } else {
-        // Compute distance to bounding box + margin (0.14m foot width/length)
+        // Compute distance to bounding box + margin (0.14m foot width/length on a person)
         let mut smin = Vec3::splat(f32::INFINITY);
         let mut smax = Vec3::splat(f32::NEG_INFINITY);
         for &sp in &support_points {
             smin = smin.min(sp);
             smax = smax.max(sp);
         }
-        let margin = 0.14;
+        let margin = 0.14 * scale;
         com_ground.x >= smin.x - margin
             && com_ground.x <= smax.x + margin
             && com_ground.z >= smin.z - margin
@@ -86,8 +102,76 @@ pub fn compute_com_and_support(skeleton: &Skeleton, world_mats: &[Mat4]) -> ComI
     }
 }
 
-/// Locks `end_bone` to its world position at `start_time` across `[start_time, end_time]`,
-/// blending IK weight smoothly over `blend_time` at both edges, and writes to the active layer.
+/// How a pin went.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PinResult {
+    pub frames: usize,
+    /// The furthest (m) the limb stayed away from where it was to hold, on the frames it held in full.
+    pub miss: f32,
+}
+
+impl PinResult {
+    /// What to tell the user when the limb was too short for some of the frames.
+    pub fn warning(&self) -> Option<String> {
+        (self.miss > 0.01).then(|| {
+            format!("몸이 너무 멀어 최대 {:.0}cm 못 미친 프레임이 있습니다. 그 구간에서 골반을 가까이 옮기거나 구간을 줄이세요.", self.miss * 100.0)
+        })
+    }
+}
+
+/// The frames from `t0` to `t1` with both ends, and every key `bones` have on the way: a key left out would keep its
+/// old pose between the new ones.
+fn bake_times(stack: &LayerStack, bones: &[usize], t0: f64, t1: f64) -> Vec<f64> {
+    let fps = stack.fps().max(1.0) as f64;
+    let frames = (t0 * fps).ceil() as i64..=(t1 * fps).floor() as i64;
+    let keys = bones.iter().flat_map(|&b| stack.active_clip().bone_key_times(b)).filter(|t| (t0..=t1).contains(t));
+    let mut times: Vec<f64> = [t0, t1].into_iter().chain(frames.map(|f| f as f64 / fps)).chain(keys).collect();
+    crate::clip::dedup_sorted_times(&mut times, 1e-3);
+    times
+}
+
+/// Takes the end of a limb where `goal` wants it on every frame from `t0` to `t1`, easing in and out over
+/// `blend_time`, and keys the limb. `goal` sees the world pose of the frame. With a turn it holds that turn too.
+pub(crate) fn bake_limb_goal(
+    skeleton: &Skeleton,
+    stack: &mut LayerStack,
+    joints: &[usize],
+    (t0, t1): (f64, f64),
+    blend_time: f64,
+    apply_limits: bool,
+    goal: impl Fn(&[Mat4]) -> (Vec3, Option<Quat>),
+) -> PinResult {
+    let end_bone = joints[joints.len() - 1];
+    let span = (t1 - t0).max(0.0);
+    let times = bake_times(stack, joints, t0, t1);
+    // Sample everything before writing: each written key changes how the next frame interpolates.
+    let source: Vec<Vec<Transform>> = times.iter().map(|&t| stack.evaluate(skeleton, t)).collect();
+    let mut miss = 0.0_f32;
+    for (&t, cur) in times.iter().zip(&source) {
+        let w = if blend_time > 1e-5 && span > 2e-5 {
+            let x = ((t - t0).min(t1 - t) / blend_time).clamp(0.0, 1.0) as f32;
+            x * x * (3.0 - 2.0 * x)
+        } else {
+            1.0
+        };
+        let (place, turn) = goal(&skeleton.compute_world_matrices(cur));
+        let mut solved = solve_limb_ik(skeleton, cur, joints, place, None, None, apply_limits);
+        if let Some(turn) = turn {
+            set_world_rotation(skeleton, &mut solved, end_bone, turn);
+        }
+        if w >= 1.0 {
+            miss = miss.max(skeleton.compute_world_matrices(&solved)[end_bone].w_axis.truncate().distance(place));
+        }
+        let keyed = if turn.is_some() { joints } else { &joints[..joints.len() - 1] };
+        for &b in keyed {
+            stack.set_bone_pose_at(skeleton, t, b, blend_transform(cur[b], solved[b], w), 1e-3);
+        }
+    }
+    PinResult { frames: times.len(), miss }
+}
+
+/// Holds `end_bone` where it is in the world at `start_time` across `[start_time, end_time]`, easing in and out over
+/// `blend_time`, and writes to the active layer. Its turn stays as the clip has it, or holds too with `lock_rotation`.
 pub fn apply_world_pin_to_range(
     skeleton: &Skeleton,
     stack: &mut LayerStack,
@@ -97,14 +181,14 @@ pub fn apply_world_pin_to_range(
     blend_time: f64,
     apply_limits: bool,
     lock_rotation: bool,
-) -> Result<usize, String> {
+) -> Result<PinResult, String> {
     let (t0, t1) = if start_time <= end_time {
         (start_time.max(0.0), end_time.max(0.0))
     } else {
         (end_time.max(0.0), start_time.max(0.0))
     };
-    let (root_b, mid_b, _) = auto_detect_two_bone_chain(skeleton, end_bone)
-        .ok_or_else(|| "선택한 본에 2-Bone 부모 사슬이 없습니다.".to_string())?;
+    let joints = ik_joints(skeleton, end_bone)
+        .ok_or_else(|| "이 본은 몸통에 바로 붙어 있어 고정할 수 없습니다. 손이나 발처럼 더 끝쪽 본을 고르세요.".to_string())?;
 
     let start_pose = stack.evaluate(skeleton, t0);
     let start_world = skeleton.compute_world_matrices(&start_pose);
@@ -112,49 +196,11 @@ pub fn apply_world_pin_to_range(
         .get(end_bone)
         .map(|m| m.transform_point3(Vec3::ZERO))
         .ok_or_else(|| "유효하지 않은 본 인덱스입니다.".to_string())?;
-    let lock_rot = start_world[end_bone].to_scale_rotation_translation().1;
-
-    let fps = stack.fps().max(1.0) as f64;
-    let span = (t1 - t0).max(0.0);
-    let steps = ((span * fps).round() as usize).max(1);
-    let blend = blend_time.max(0.0);
-    let mut keyed = 0;
-
-    let times: Vec<f64> = (0..=steps).map(|i| t0 + span * (i as f64 / steps as f64)).collect();
-    // Sample everything before writing: each written key changes how the next frame interpolates.
-    let source: Vec<Vec<Transform>> = times.iter().map(|&t| stack.evaluate(skeleton, t)).collect();
-    for (&t, cur_pose) in times.iter().zip(&source) {
-        let w = if blend > 1e-5 && span > 2e-5 {
-            let w_in = ((t - t0) / blend).clamp(0.0, 1.0);
-            let w_out = ((t1 - t) / blend).clamp(0.0, 1.0);
-            w_in.min(w_out) as f32
-        } else {
-            1.0
-        };
-
-        let mut solved = solve_two_bone_ik(
-            skeleton,
-            cur_pose,
-            root_b,
-            mid_b,
-            end_bone,
-            target_world,
-            None,
-            apply_limits,
-        );
-        if lock_rotation {
-            set_world_rotation(skeleton, &mut solved, end_bone, lock_rot);
-        }
-
-        let keyed_bones: &[usize] = if lock_rotation { &[root_b, mid_b, end_bone] } else { &[root_b, mid_b] };
-        for &b in keyed_bones {
-            let desired = blend_transform(cur_pose[b], solved[b], w);
-            stack.set_bone_pose_at(skeleton, t, b, desired, 1e-3);
-        }
-        keyed += 1;
-    }
-
-    Ok(keyed)
+    let turn_of = |world: &[Mat4]| world[end_bone].to_scale_rotation_translation().1;
+    let lock_rot = lock_rotation.then(|| turn_of(&start_world));
+    Ok(bake_limb_goal(skeleton, stack, &joints, (t0, t1), blend_time, apply_limits, |world| {
+        (target_world, lock_rot.or_else(|| Some(turn_of(world))))
+    }))
 }
 
 /// Turns `bone` in `pose` so its world rotation becomes `world_rot`.
@@ -164,124 +210,6 @@ pub fn set_world_rotation(skeleton: &Skeleton, pose: &mut [Transform], bone: usi
         .map(|p| skeleton.compute_world_matrices(pose)[p].to_scale_rotation_translation().1)
         .unwrap_or(Quat::IDENTITY);
     pose[bone].rotation = (parent_rot.inverse() * world_rot).normalize();
-}
-
-fn is_toe_or_ball_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    !n.contains("eye") && (n.contains("toe") || n.contains("ball"))
-}
-
-fn is_foot_or_ankle_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    (n.contains("foot") || n.contains("ankle")) && !is_toe_or_ball_name(name)
-}
-
-fn is_leg_segment_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.contains("calf")
-        || n.contains("shin")
-        || n.contains("knee")
-        || n.contains("thigh")
-        || n.contains("upperleg")
-        || n.contains("upleg")
-        || n.contains("lowerleg")
-        || n.contains("lowleg")
-}
-
-fn bone_depth_from(skeleton: &Skeleton, mut idx: usize, ancestor: usize) -> Option<usize> {
-    let mut depth = 0;
-    let max_hops = skeleton.bones.len();
-    loop {
-        if idx == ancestor {
-            return Some(depth);
-        }
-        depth += 1;
-        if depth > max_hops {
-            return None;
-        }
-        idx = skeleton.bones.get(idx)?.parent?;
-    }
-}
-
-fn resolve_leg_foot_chain(skeleton: &Skeleton, bone_index: usize) -> Option<(usize, usize, usize)> {
-    let bone = skeleton.bones.get(bone_index)?;
-    let foot_b = if is_foot_or_ankle_name(&bone.name) {
-        Some(bone_index)
-    } else if is_toe_or_ball_name(&bone.name) {
-        let mut cur = bone.parent;
-        let mut hops = 0;
-        let mut found = None;
-        while let Some(p) = cur {
-            if hops > skeleton.bones.len() {
-                break;
-            }
-            if let Some(pb) = skeleton.bones.get(p) {
-                if is_foot_or_ankle_name(&pb.name) {
-                    found = Some(p);
-                    break;
-                }
-                cur = pb.parent;
-            } else {
-                break;
-            }
-            hops += 1;
-        }
-        found
-    } else if is_leg_segment_name(&bone.name) {
-        let mut best: Option<(usize, usize)> = None;
-        for d in 0..skeleton.bones.len() {
-            if d == bone_index || !is_foot_or_ankle_name(&skeleton.bones[d].name) {
-                continue;
-            }
-            if let Some(depth) = bone_depth_from(skeleton, d, bone_index) {
-                if best.map_or(true, |(_, bd)| depth < bd) {
-                    best = Some((d, depth));
-                }
-            }
-        }
-        best.map(|(d, _)| d)
-    } else {
-        None
-    }?;
-
-    auto_detect_two_bone_chain(skeleton, foot_b)
-}
-
-fn find_all_foot_chains(skeleton: &Skeleton) -> Vec<(usize, usize, usize)> {
-    let mut chains = Vec::new();
-    for i in 0..skeleton.bones.len() {
-        if !is_foot_or_ankle_name(&skeleton.bones[i].name) {
-            continue;
-        }
-        // Skip nested foot helper bones if an ancestor is already a foot/ankle.
-        let mut cur = skeleton.bones[i].parent;
-        let mut has_foot_ancestor = false;
-        let mut hops = 0;
-        while let Some(p) = cur {
-            if hops > skeleton.bones.len() {
-                break;
-            }
-            if let Some(pb) = skeleton.bones.get(p) {
-                if is_foot_or_ankle_name(&pb.name) {
-                    has_foot_ancestor = true;
-                    break;
-                }
-                cur = pb.parent;
-            } else {
-                break;
-            }
-            hops += 1;
-        }
-        if has_foot_ancestor {
-            continue;
-        }
-        if let Some(chain) = auto_detect_two_bone_chain(skeleton, i) {
-            if !chains.iter().any(|&(_, _, fb)| fb == chain.2) {
-                chains.push(chain);
-            }
-        }
-    }
-    chains
 }
 
 fn translate_bone_world(
@@ -311,80 +239,33 @@ fn translate_bone_world(
 }
 
 fn subtree_min_y(subtree: &[usize], world: &[Mat4], bone_hulls: Option<&[Vec<Vec3>]>) -> Option<f32> {
-    let mut min_y = f32::INFINITY;
-    for &b in subtree {
-        if let Some(&wm) = world.get(b) {
-            let lp = bone_lowest_world_point(b, wm, bone_hulls);
-            if lp.y.is_finite() {
-                min_y = min_y.min(lp.y);
-            }
-        }
-    }
-    min_y.is_finite().then_some(min_y)
+    let lowest = |&b: &usize| Some(bone_lowest_world_point(b, *world.get(b)?, bone_hulls)?.y);
+    subtree.iter().filter_map(lowest).filter(|y| y.is_finite()).min_by(f32::total_cmp)
 }
 
-fn compute_knee_pole_world(
+/// `bone` and what grows from it, without the cloth and straps that hang there.
+pub(crate) fn solid_subtree(skeleton: &Skeleton, bone: usize) -> Vec<usize> {
+    let body = read_body(skeleton);
+    collect_subtree_bones(skeleton, bone).into_iter().filter(|&b| b == bone || !body.hangs[b]).collect()
+}
+
+/// How high the lowest skin of each foot is, for the legs of `bones` or for every leg.
+pub fn sole_heights(
     skeleton: &Skeleton,
-    cur_world: &[Mat4],
-    rest_world: &[Mat4],
-    thigh_b: usize,
-    calf_b: usize,
-    foot_b: usize,
-    foot_subtree: &[usize],
-) -> Vec3 {
-    let p0 = cur_world[thigh_b].transform_point3(Vec3::ZERO);
-    let p1 = cur_world[calf_b].transform_point3(Vec3::ZERO);
-    let p2 = cur_world[foot_b].transform_point3(Vec3::ZERO);
-    let leg_len = ((p1 - p0).length() + (p2 - p1).length()).max(0.5);
-
-    // 1. Current knee bend if clearly non-collinear
-    let cur_leg_dir = (p2 - p0).normalize_or(Vec3::NEG_Y);
-    let cur_v = p1 - p0;
-    let cur_ortho = cur_v - cur_leg_dir * cur_v.dot(cur_leg_dir);
-    if cur_ortho.length() > leg_len * 0.02 {
-        return p0 + cur_ortho.normalize() * leg_len;
+    pose: &[Transform],
+    bone_hulls: Option<&[Vec<Vec3>]>,
+    bones: &[usize],
+) -> Vec<(usize, f32)> {
+    let body = read_body(skeleton);
+    let world = skeleton.compute_world_matrices(pose);
+    let mut feet: Vec<usize> =
+        bones.iter().filter_map(|&b| body.limb_with(skeleton, b)).filter(|l| l.stands).map(|l| l.end()).collect();
+    if feet.is_empty() {
+        feet = body.feet().map(|l| l.end()).collect();
     }
-
-    // Rotation delta of thigh's parent (pelvis) from rest to current pose
-    let parent_delta = skeleton.bones[thigh_b]
-        .parent
-        .filter(|&p| p < cur_world.len() && p < rest_world.len())
-        .map(|p| mat4_orthonormal_rot(cur_world[p]) * mat4_orthonormal_rot(rest_world[p]).transpose())
-        .unwrap_or(Mat3::IDENTITY);
-
-    // 2. Rest-pose knee bend rotated into current body frame
-    let r0 = rest_world[thigh_b].transform_point3(Vec3::ZERO);
-    let r1 = rest_world[calf_b].transform_point3(Vec3::ZERO);
-    let r2 = rest_world[foot_b].transform_point3(Vec3::ZERO);
-    let r_leg_dir = (r2 - r0).normalize_or(Vec3::NEG_Y);
-    let r_v = r1 - r0;
-    let r_ortho = r_v - r_leg_dir * r_v.dot(r_leg_dir);
-    if r_ortho.length() > leg_len * 0.01 {
-        let dir = (parent_delta * r_ortho.normalize()).normalize_or(Vec3::Z);
-        return p0 + dir * leg_len;
-    }
-
-    // 3. Rest-pose foot -> toe horizontal forward direction rotated into current body frame
-    let toe_b = foot_subtree
-        .iter()
-        .copied()
-        .find(|&b| b != foot_b && is_toe_or_ball_name(&skeleton.bones[b].name))
-        .or_else(|| foot_subtree.iter().copied().find(|&b| b != foot_b));
-    if let Some(tb) = toe_b {
-        if tb < rest_world.len() {
-            let rest_fwd = rest_world[tb].transform_point3(Vec3::ZERO)
-                - rest_world[foot_b].transform_point3(Vec3::ZERO);
-            let fwd_horiz = Vec3::new(rest_fwd.x, 0.0, rest_fwd.z);
-            if fwd_horiz.length() > 1e-4 {
-                let dir = (parent_delta * fwd_horiz.normalize()).normalize_or(Vec3::Z);
-                return p0 + dir * leg_len;
-            }
-        }
-    }
-
-    // 4. Fallback: character forward (+Z in rest space) rotated by pelvis
-    let dir = (parent_delta * Vec3::Z).normalize_or(Vec3::Z);
-    p0 + dir * leg_len
+    feet.sort_unstable();
+    feet.dedup();
+    feet.into_iter().filter_map(|f| Some((f, subtree_min_y(&solid_subtree(skeleton, f), &world, bone_hulls)?))).collect()
 }
 
 fn level_foot_sole_and_reset_toes(
@@ -422,41 +303,37 @@ fn level_foot_sole_and_reset_toes(
     }
 }
 
+/// Lowers or lifts a hand, a head or any other bone until its skin touches the floor.
 fn snap_non_leg_bone_to_floor(
     skeleton: &Skeleton,
     local_pose: &[Transform],
+    bone_hulls: Option<&[Vec<Vec3>]>,
     bone_index: usize,
     floor_y: f32,
     apply_limits: bool,
 ) -> Vec<Transform> {
-    let world = skeleton.compute_world_matrices(local_pose);
-    let Some(&wm) = world.get(bone_index) else {
-        return local_pose.to_vec();
-    };
-    let pos = wm.transform_point3(Vec3::ZERO);
-
-    if let Some((root_b, mid_b, _)) = auto_detect_two_bone_chain(skeleton, bone_index) {
-        let target = Vec3::new(pos.x, floor_y, pos.z);
-        solve_two_bone_ik(
-            skeleton,
-            local_pose,
-            root_b,
-            mid_b,
-            bone_index,
-            target,
-            None,
-            apply_limits,
-        )
-    } else {
-        let mut out = local_pose.to_vec();
-        translate_bone_world(skeleton, &mut out, &world, bone_index, Vec3::Y * (floor_y - pos.y));
-        out
+    let mut out = local_pose.to_vec();
+    let touching = solid_subtree(skeleton, bone_index);
+    let joints = ik_joints(skeleton, bone_index);
+    // The hand tilts with the forearm, so its lowest skin is another one after each step.
+    for _ in 0..4 {
+        let world = skeleton.compute_world_matrices(&out);
+        let Some(wm) = world.get(bone_index) else { return out };
+        let pos = wm.transform_point3(Vec3::ZERO);
+        let gap = Vec3::Y * (floor_y - subtree_min_y(&touching, &world, bone_hulls).unwrap_or(pos.y));
+        if gap.y.abs() < 5e-4 {
+            break;
+        }
+        match &joints {
+            Some(joints) => out = solve_limb_ik(skeleton, &out, joints, pos + gap, None, None, apply_limits),
+            None => translate_bone_world(skeleton, &mut out, &world, bone_index, gap),
+        }
     }
+    out
 }
 
 struct FootPlantTarget {
-    thigh_b: usize,
-    calf_b: usize,
+    joints: Vec<usize>,
     foot_b: usize,
     foot_subtree: Vec<usize>,
     ankle_target: Vec3,
@@ -466,43 +343,41 @@ struct FootPlantTarget {
     needed_drop: f32,
 }
 
-fn plant_leg_chains_to_floor(
+/// Puts the feet of `legs` (the joints of each, hip to foot) on the floor.
+fn plant_legs_to_floor(
     skeleton: &Skeleton,
     local_pose: &[Transform],
     bone_hulls: Option<&[Vec<Vec3>]>,
-    chains: &[(usize, usize, usize)],
+    legs: &[Vec<usize>],
     floor_y: f32,
     apply_limits: bool,
     allow_pelvis_drop: bool,
 ) -> Vec<Transform> {
     let mut out = local_pose.to_vec();
     let n = skeleton.bones.len().min(out.len());
-    if n == 0 || chains.is_empty() {
+    if n == 0 || legs.is_empty() {
         return out;
     }
+    let scale = char_scale(skeleton);
 
     let rest_pose = skeleton.rest_pose();
     let rest_world = skeleton.compute_world_matrices(&rest_pose);
     let cur_world = skeleton.compute_world_matrices(&out);
 
-    let mut targets: Vec<FootPlantTarget> = Vec::with_capacity(chains.len());
-    for &(thigh_b, calf_b, foot_b) in chains {
-        if thigh_b >= n || calf_b >= n || foot_b >= n {
-            continue;
-        }
-        let foot_subtree = collect_subtree_bones(skeleton, foot_b);
+    let mut targets: Vec<FootPlantTarget> = Vec::with_capacity(legs.len());
+    for joints in legs {
+        let foot_b = joints[joints.len() - 1];
+        let foot_subtree = solid_subtree(skeleton, foot_b);
         let rest_ankle_y = rest_world[foot_b].transform_point3(Vec3::ZERO).y;
         let rest_sole_min_y = subtree_min_y(&foot_subtree, &rest_world, bone_hulls).unwrap_or(rest_ankle_y);
-        let sole_clearance = (rest_ankle_y - rest_sole_min_y).clamp(0.0, 0.35);
+        let sole_clearance = (rest_ankle_y - rest_sole_min_y).clamp(0.0, 0.35 * scale);
 
         let cur_ankle = cur_world[foot_b].transform_point3(Vec3::ZERO);
         let ankle_target = Vec3::new(cur_ankle.x, floor_y + sole_clearance, cur_ankle.z);
 
-        let hip_pos = cur_world[thigh_b].transform_point3(Vec3::ZERO);
-        let knee_pos = cur_world[calf_b].transform_point3(Vec3::ZERO);
-        let l1 = (knee_pos - hip_pos).length();
-        let l2 = (cur_ankle - knee_pos).length();
-        let max_reach = (l1 + l2) * 0.992;
+        let at = |b: usize| cur_world[b].transform_point3(Vec3::ZERO);
+        let hip_pos = at(joints[0]);
+        let max_reach = joints.windows(2).map(|w| at(w[0]).distance(at(w[1]))).sum::<f32>() * 0.992;
         let dxz = Vec2::new(ankle_target.x - hip_pos.x, ankle_target.z - hip_pos.z).length();
         let max_hip_y = if dxz < max_reach {
             ankle_target.y + (max_reach * max_reach - dxz * dxz).sqrt()
@@ -512,8 +387,7 @@ fn plant_leg_chains_to_floor(
         let needed_drop = (hip_pos.y - max_hip_y).max(0.0);
 
         targets.push(FootPlantTarget {
-            thigh_b,
-            calf_b,
+            joints: joints.clone(),
             foot_b,
             foot_subtree,
             ankle_target,
@@ -562,29 +436,14 @@ fn plant_leg_chains_to_floor(
         }
     }
 
-    // Pass 1: 2-bone leg IK + sole leveling + toe flatten
-    for t in &targets {
-        let world_now = skeleton.compute_world_matrices(&out);
-        let pole_world = compute_knee_pole_world(
-            skeleton,
-            &world_now,
-            &rest_world,
-            t.thigh_b,
-            t.calf_b,
-            t.foot_b,
-            &t.foot_subtree,
-        );
-        out = solve_two_bone_ik(
-            skeleton,
-            &out,
-            t.thigh_b,
-            t.calf_b,
-            t.foot_b,
-            t.ankle_target,
-            Some(pole_world),
-            apply_limits,
-        );
+    let plant = |pose: Vec<Transform>, t: &FootPlantTarget| {
+        let mut out = solve_limb_ik(skeleton, &pose, &t.joints, t.ankle_target, None, None, apply_limits);
         level_foot_sole_and_reset_toes(skeleton, &mut out, &rest_world, t.foot_b, &t.foot_subtree);
+        out
+    };
+    // Pass 1: leg IK + sole leveling + toe flatten
+    for t in &targets {
+        out = plant(out, t);
     }
 
     // Pass 2: Exact sole contact refinement pass (< 1mm target)
@@ -596,12 +455,12 @@ fn plant_leg_chains_to_floor(
     for (idx, t) in targets.iter_mut().enumerate() {
         if let Some(actual_min_y) = subtree_min_y(&t.foot_subtree, &world_after_p1, bone_hulls) {
             let err_y = floor_y - actual_min_y;
-            if err_y.abs() > 2e-4 && err_y.abs() < 0.25 {
+            if err_y.abs() > 2e-4 && err_y.abs() < 0.25 * scale {
                 t.ankle_target.y += err_y;
                 needs_refine[idx] = true;
                 any_refine = true;
                 if allow_pelvis_drop {
-                    let hip_now = world_after_p1[t.thigh_b].transform_point3(Vec3::ZERO);
+                    let hip_now = world_after_p1[t.joints[0]].transform_point3(Vec3::ZERO);
                     let dxz = Vec2::new(t.ankle_target.x - hip_now.x, t.ankle_target.z - hip_now.z).length();
                     let max_hip_y = if dxz < t.max_reach {
                         t.ankle_target.y + (t.max_reach * t.max_reach - dxz * dxz).sqrt()
@@ -631,27 +490,7 @@ fn plant_leg_chains_to_floor(
             if !needs_refine[idx] && !pelvis_moved {
                 continue;
             }
-            let world_now = skeleton.compute_world_matrices(&out);
-            let pole_world = compute_knee_pole_world(
-                skeleton,
-                &world_now,
-                &rest_world,
-                t.thigh_b,
-                t.calf_b,
-                t.foot_b,
-                &t.foot_subtree,
-            );
-            out = solve_two_bone_ik(
-                skeleton,
-                &out,
-                t.thigh_b,
-                t.calf_b,
-                t.foot_b,
-                t.ankle_target,
-                Some(pole_world),
-                apply_limits,
-            );
-            level_foot_sole_and_reset_toes(skeleton, &mut out, &rest_world, t.foot_b, &t.foot_subtree);
+            out = plant(out, t);
         }
     }
 
@@ -667,17 +506,10 @@ pub fn plant_foot_to_floor(
     apply_limits: bool,
     allow_pelvis_drop: bool,
 ) -> Vec<Transform> {
-    if let Some(chain) = resolve_leg_foot_chain(skeleton, bone_index) {
-        plant_leg_chains_to_floor(
-            skeleton,
-            local_pose,
-            bone_hulls,
-            &[chain],
-            floor_y,
-            apply_limits,
-            allow_pelvis_drop,
-        )
-    } else if is_root_or_pelvis_bone(skeleton, bone_index) {
+    if let Some(leg) = read_body(skeleton).limb_with(skeleton, bone_index).filter(|l| l.stands) {
+        let legs = [leg.joints.clone()];
+        plant_legs_to_floor(skeleton, local_pose, bone_hulls, &legs, floor_y, apply_limits, allow_pelvis_drop)
+    } else if is_pelvis_or_root_bone(skeleton, bone_index) {
         plant_feet_to_floor(
             skeleton,
             local_pose,
@@ -688,7 +520,7 @@ pub fn plant_foot_to_floor(
             allow_pelvis_drop,
         )
     } else {
-        snap_non_leg_bone_to_floor(skeleton, local_pose, bone_index, floor_y, apply_limits)
+        snap_non_leg_bone_to_floor(skeleton, local_pose, bone_hulls, bone_index, floor_y, apply_limits)
     }
 }
 
@@ -701,42 +533,27 @@ pub fn plant_feet_to_floor(
     apply_limits: bool,
     allow_pelvis_drop: bool,
 ) -> Vec<Transform> {
-    let mut chains: Vec<(usize, usize, usize)> = Vec::new();
-    for &b in selected_bones {
-        if let Some(chain) = resolve_leg_foot_chain(skeleton, b) {
-            if !chains.iter().any(|&(_, _, fb)| fb == chain.2) {
-                chains.push(chain);
-            }
+    let body = read_body(skeleton);
+    let mut legs: Vec<Vec<usize>> = Vec::new();
+    for leg in selected_bones.iter().filter_map(|&b| body.limb_with(skeleton, b)).filter(|l| l.stands) {
+        if !legs.contains(&leg.joints) {
+            legs.push(leg.joints.clone());
         }
     }
-
-    if chains.is_empty() {
-        chains = find_all_foot_chains(skeleton);
+    let whole_body = selected_bones.is_empty() || selected_bones.iter().any(|&b| is_pelvis_or_root_bone(skeleton, b));
+    if legs.is_empty() && whole_body {
+        legs = body.feet().map(|l| l.joints.clone()).collect();
+        if legs.is_empty() {
+            return drop_body_to_floor(skeleton, local_pose, bone_hulls, floor_y);
+        }
     }
-
-    if !chains.is_empty() {
-        return plant_leg_chains_to_floor(
-            skeleton,
-            local_pose,
-            bone_hulls,
-            &chains,
-            floor_y,
-            apply_limits,
-            allow_pelvis_drop,
-        );
-    }
-
-    if selected_bones.is_empty()
-        || selected_bones
-            .iter()
-            .any(|&b| is_root_or_pelvis_bone(skeleton, b))
-    {
-        return drop_body_to_floor(skeleton, local_pose, bone_hulls, floor_y);
+    if !legs.is_empty() {
+        return plant_legs_to_floor(skeleton, local_pose, bone_hulls, &legs, floor_y, apply_limits, allow_pelvis_drop);
     }
 
     let mut out = local_pose.to_vec();
     for b in filter_leaf_selected_bones(skeleton, selected_bones) {
-        out = snap_non_leg_bone_to_floor(skeleton, &out, b, floor_y, apply_limits);
+        out = snap_non_leg_bone_to_floor(skeleton, &out, bone_hulls, b, floor_y, apply_limits);
     }
     out
 }
@@ -757,23 +574,8 @@ pub fn drop_body_to_floor(
     };
 
     let world = skeleton.compute_world_matrices(&out);
-    let mut global_min_y = f32::INFINITY;
-    for i in 0..n {
-        if !is_in_subtree(skeleton, i, hip) {
-            continue;
-        }
-        let lp = bone_lowest_world_point(i, world[i], bone_hulls);
-        if lp.y.is_finite() {
-            global_min_y = global_min_y.min(lp.y);
-        }
-    }
-    if !global_min_y.is_finite() {
-        return out;
-    }
-
-    let delta_y = floor_y - global_min_y;
-    if delta_y.abs() > 1e-6 {
-        translate_bone_world(skeleton, &mut out, &world, hip, Vec3::Y * delta_y);
+    if let Some(lowest) = subtree_min_y(&solid_subtree(skeleton, hip), &world, bone_hulls) {
+        translate_bone_world(skeleton, &mut out, &world, hip, Vec3::Y * (floor_y - lowest));
     }
     out
 }
@@ -785,10 +587,10 @@ pub fn snap_bone_to_floor(
     floor_y: f32,
     apply_limits: bool,
 ) -> Vec<Transform> {
-    if resolve_leg_foot_chain(skeleton, bone_index).is_some() {
+    if read_body(skeleton).limb_with(skeleton, bone_index).is_some_and(|l| l.stands) {
         plant_foot_to_floor(skeleton, local_pose, None, bone_index, floor_y, apply_limits, true)
     } else {
-        snap_non_leg_bone_to_floor(skeleton, local_pose, bone_index, floor_y, apply_limits)
+        snap_non_leg_bone_to_floor(skeleton, local_pose, None, bone_index, floor_y, apply_limits)
     }
 }
 
@@ -803,9 +605,14 @@ pub fn align_bone_with_parent(
         return out;
     };
 
-    let children: Vec<usize> = (0..skeleton.bones.len())
+    let mut children: Vec<usize> = (0..skeleton.bones.len())
         .filter(|&i| skeleton.bones[i].parent == Some(bone_index))
         .collect();
+    // A cape on the spine or a sword in the hand says nothing about where the bone points.
+    let body = read_body(skeleton);
+    if children.iter().any(|&c| body.parts[c] != BodyPartGroup::Other) {
+        children.retain(|&c| body.parts[c] != BodyPartGroup::Other);
+    }
     let world = skeleton.compute_world_matrices(&out);
     let p_p = world[parent_idx].transform_point3(Vec3::ZERO);
     let p_b = world[bone_index].transform_point3(Vec3::ZERO);
@@ -856,158 +663,14 @@ pub fn tween_pose(pose_a: &[Transform], pose_b: &[Transform], alpha: f32) -> Vec
         .collect()
 }
 
+/// The bone in the same place on the other side of the body.
 pub fn find_mirror_bone(skeleton: &Skeleton, bone_index: usize) -> Option<usize> {
-    let full_name = &skeleton.bones.get(bone_index)?.name;
-    let (ns_prefix, base_name) = split_bone_namespace(full_name);
-
-    let try_candidate = |mirrored_base: String| -> Option<usize> {
-        let with_ns = if ns_prefix.is_empty() {
-            mirrored_base.clone()
-        } else {
-            format!("{ns_prefix}{mirrored_base}")
-        };
-        skeleton
-            .find_bone_by_name(&with_ns)
-            .or_else(|| skeleton.find_bone_by_name(&mirrored_base))
-            .filter(|&idx| idx != bone_index)
-    };
-
-    // 1. Word tokens (safe anywhere in name)
-    let word_pairs = [
-        ("Left", "Right"),
-        ("Right", "Left"),
-        ("LEFT", "RIGHT"),
-        ("RIGHT", "LEFT"),
-        ("left", "right"),
-        ("right", "left"),
-    ];
-    for (pat, rep) in word_pairs {
-        if let Some(pos) = base_name.find(pat) {
-            let cand = format!("{}{}{}", &base_name[..pos], rep, &base_name[pos + pat.len()..]);
-            if let Some(idx) = try_candidate(cand) {
-                return Some(idx);
-            }
-        }
-    }
-
-    // 2. Suffix tokens
-    let suffix_pairs = [
-        ("_L", "_R"),
-        ("_R", "_L"),
-        ("_l", "_r"),
-        ("_r", "_l"),
-        (".L", ".R"),
-        (".R", ".L"),
-        (".l", ".r"),
-        (".r", ".l"),
-        ("-L", "-R"),
-        ("-R", "-L"),
-        ("-l", "-r"),
-        ("-r", "-l"),
-        (" L", " R"),
-        (" R", " L"),
-    ];
-    for (pat, rep) in suffix_pairs {
-        if let Some(stem) = base_name.strip_suffix(pat) {
-            if let Some(idx) = try_candidate(format!("{stem}{rep}")) {
-                return Some(idx);
-            }
-        }
-    }
-
-    // 3. Prefix tokens
-    let prefix_pairs = [
-        ("L_", "R_"),
-        ("R_", "L_"),
-        ("l_", "r_"),
-        ("r_", "l_"),
-        ("L.", "R."),
-        ("R.", "L."),
-        ("l.", "r."),
-        ("r.", "l."),
-        ("L-", "R-"),
-        ("R-", "L-"),
-        ("l-", "r-"),
-        ("r-", "l-"),
-        ("L ", "R "),
-        ("R ", "L "),
-    ];
-    for (pat, rep) in prefix_pairs {
-        if let Some(rest) = base_name.strip_prefix(pat) {
-            if let Some(idx) = try_candidate(format!("{rep}{rest}")) {
-                return Some(idx);
-            }
-        }
-    }
-
-    // 4. Bounded infix tokens (never matches bare 'l'/'r' inside words like pelvis/lowerarm)
-    let infix_pairs = [
-        ("_L_", "_R_"),
-        ("_R_", "_L_"),
-        ("_l_", "_r_"),
-        ("_r_", "_l_"),
-        (".L.", ".R."),
-        (".R.", ".L."),
-        (".l.", ".r."),
-        (".r.", ".l."),
-        ("-L-", "-R-"),
-        ("-R-", "-L-"),
-        ("-l-", "-r-"),
-        ("-r-", "-l-"),
-        (" L ", " R "),
-        (" R ", " L "),
-        ("_L.", "_R."),
-        ("_R.", "_L."),
-        (".L_", ".R_"),
-        (".R_", ".L_"),
-    ];
-    for (pat, rep) in infix_pairs {
-        if let Some(pos) = base_name.find(pat) {
-            let cand = format!("{}{}{}", &base_name[..pos], rep, &base_name[pos + pat.len()..]);
-            if let Some(idx) = try_candidate(cand) {
-                return Some(idx);
-            }
-        }
-    }
-
-    None
-}
-
-fn split_bone_namespace(name: &str) -> (&str, &str) {
-    let sep_pos = name.rfind(':').into_iter().chain(name.rfind('|')).max();
-    match sep_pos {
-        Some(pos) => (&name[..=pos], &name[pos + 1..]),
-        None => ("", name),
-    }
+    read_body(skeleton).mirror.get(bone_index).copied().flatten()
 }
 
 fn mat4_orthonormal_rot(m: Mat4) -> Mat3 {
     let (_, q, _) = m.to_scale_rotation_translation();
     Mat3::from_quat(q.normalize())
-}
-
-fn detect_symmetry_normal(skeleton: &Skeleton, rest_world: &[Mat4]) -> Vec3 {
-    let mut diff_sum = Vec3::ZERO;
-    for i in 0..skeleton.bones.len().min(rest_world.len()) {
-        if let Some(m) = find_mirror_bone(skeleton, i) {
-            if m < rest_world.len() && m != i {
-                let pi = rest_world[i].transform_point3(Vec3::ZERO);
-                let pm = rest_world[m].transform_point3(Vec3::ZERO);
-                diff_sum += (pi - pm).abs();
-            }
-        }
-    }
-    let max_c = diff_sum.x.max(diff_sum.y).max(diff_sum.z);
-    if max_c < 1e-3 {
-        return Vec3::X;
-    }
-    if diff_sum.x >= diff_sum.z && diff_sum.x >= diff_sum.y {
-        Vec3::X
-    } else if diff_sum.z >= diff_sum.y {
-        Vec3::Z
-    } else {
-        Vec3::Y
-    }
 }
 
 /// Rig-agnostic world-space pose mirror across the skeleton's symmetry plane.
@@ -1021,16 +684,14 @@ pub fn mirror_pose(skeleton: &Skeleton, local_pose: &[Transform]) -> Vec<Transfo
     let rest_pose = skeleton.rest_pose();
     let rest_world = skeleton.compute_world_matrices(&rest_pose);
     let cur_world = skeleton.compute_world_matrices(local_pose);
-    let sym_normal = detect_symmetry_normal(skeleton, &rest_world);
-    let m3 = Mat3::from_diagonal(Vec3::ONE - 2.0 * sym_normal);
+    let body = read_body(skeleton);
+    let m3 = Mat3::from_diagonal(Vec3::ONE - 2.0 * body.across);
 
     let mut out = local_pose.to_vec();
     let mut new_world: Vec<Mat4> = Vec::with_capacity(n_bones);
 
     for i in 0..n_bones {
-        let src = find_mirror_bone(skeleton, i)
-            .filter(|&m| m < n_bones)
-            .unwrap_or(i);
+        let src = body.mirror[i].filter(|&m| m < n_bones).unwrap_or(i);
 
         let r_rest_src = mat4_orthonormal_rot(rest_world[src]);
         let r_cur_src = mat4_orthonormal_rot(cur_world[src]);
@@ -1092,7 +753,8 @@ pub fn mirror_edit(
 ) -> Vec<Transform> {
     let mut out = after.to_vec();
     let n = skeleton.bones.len().min(before.len()).min(after.len());
-    let partner = |b: usize| find_mirror_bone(skeleton, b).filter(|&m| m < n);
+    let body = read_body(skeleton);
+    let partner = |b: usize| body.mirror.get(b).copied().flatten().filter(|&m| m < n);
     let handles: Vec<usize> = dragged.iter().copied().filter(|&d| d < n && partner(d).is_some()).collect();
     if handles.is_empty() {
         return out;
@@ -1106,7 +768,7 @@ pub fn mirror_edit(
     };
 
     let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
-    let normal = detect_symmetry_normal(skeleton, &rest_world);
+    let normal = body.across;
     let m3 = Mat3::from_diagonal(Vec3::ONE - 2.0 * normal);
     let side = |b: usize, m: usize| {
         (rest_world[b].transform_point3(Vec3::ZERO) - rest_world[m].transform_point3(Vec3::ZERO)).dot(normal) > 0.0
@@ -1184,44 +846,20 @@ pub fn paste_copied_pose(
     out
 }
 
+/// The bone that carries the whole body: the pelvis, where the legs meet, or the root.
 pub fn find_pelvis_or_root_bone(skeleton: &Skeleton) -> Option<usize> {
-    if let Some(idx) = skeleton.bones.iter().position(|b| {
-        let n = b.name.to_ascii_lowercase();
-        n.contains("pelvis") || n.contains("hips")
-    }) {
-        return Some(idx);
-    }
-    skeleton
-        .bones
-        .iter()
-        .position(|b| b.parent.is_none())
+    read_body(skeleton)
+        .hub
+        .or_else(|| skeleton.bones.iter().position(|b| b.parent.is_none()))
         .or_else(|| (!skeleton.bones.is_empty()).then_some(0))
 }
 
-fn is_root_or_pelvis_bone(skeleton: &Skeleton, bi: usize) -> bool {
-    let Some(bone) = skeleton.bones.get(bi) else {
-        return false;
+/// The lowest skin of a bone, `None` when it has none. Without a mesh its joint stands in.
+fn bone_lowest_world_point(bi: usize, wm: Mat4, bone_hulls: Option<&[Vec<Vec3>]>) -> Option<Vec3> {
+    let Some(hulls) = bone_hulls.filter(|h| !h.is_empty()) else {
+        return Some(wm.transform_point3(Vec3::ZERO));
     };
-    if bone.parent.is_none() {
-        return true;
-    }
-    let n = bone.name.to_ascii_lowercase();
-    n.contains("pelvis") || n.contains("hips") || n == "root" || n.contains("armature")
-}
-
-fn bone_lowest_world_point(bi: usize, wm: Mat4, bone_hulls: Option<&[Vec<Vec3>]>) -> Vec3 {
-    if let Some(pts) = bone_hulls.and_then(|h| h.get(bi)).filter(|v| !v.is_empty()) {
-        let mut best = wm.transform_point3(pts[0]);
-        for &p in &pts[1..] {
-            let wp = wm.transform_point3(p);
-            if wp.y < best.y {
-                best = wp;
-            }
-        }
-        best
-    } else {
-        wm.transform_point3(Vec3::ZERO)
-    }
+    hulls.get(bi)?.iter().map(|&p| wm.transform_point3(p)).min_by(|a, b| a.y.total_cmp(&b.y))
 }
 
 /// Prevents any body part (head, torso, limbs, hands, feet, mesh hulls) from passing below `floor_y`.
@@ -1241,9 +879,10 @@ pub fn enforce_floor_collision(
         return out;
     }
 
+    let body = read_body(skeleton);
     if limb_slide && !skip_limb_swing {
         for p in 0..n {
-            if is_root_or_pelvis_bone(skeleton, p) {
+            if is_pelvis_or_root_bone(skeleton, p) {
                 continue;
             }
             let world = skeleton.compute_world_matrices(&out);
@@ -1252,17 +891,12 @@ pub fn enforce_floor_collision(
                 continue;
             }
 
-            let mut lowest = bone_lowest_world_point(p, world[p], bone_hulls);
-            for d in (p + 1)..n {
-                if is_in_subtree(skeleton, d, p) {
-                    let cand = bone_lowest_world_point(d, world[d], bone_hulls);
-                    if cand.y < lowest.y {
-                        lowest = cand;
-                    }
-                }
-            }
-
-            if lowest.y < floor_y - 1e-4 {
+            // Cloth lifts itself off the floor, not the bone it hangs from.
+            let lowest = (p..n)
+                .filter(|&d| is_in_subtree(skeleton, d, p) && (body.hangs[p] || !body.hangs[d]))
+                .filter_map(|d| bone_lowest_world_point(d, world[d], bone_hulls))
+                .min_by(|a, b| a.y.total_cmp(&b.y));
+            if let Some(lowest) = lowest.filter(|l| l.y < floor_y - 1e-4) {
                 let v = lowest - piv;
                 let r = v.length();
                 let vy_req = floor_y - piv.y;
@@ -1290,39 +924,12 @@ pub fn enforce_floor_collision(
         }
     }
 
+    // The lift moves only the hip's subtree: a root bone resting at y=0 must not add to it.
     let world = skeleton.compute_world_matrices(&out);
-    let hip = find_pelvis_or_root_bone(skeleton);
-    let mut global_min_y = f32::INFINITY;
-    for i in 0..n {
-        // The lift moves only the hip's subtree: a root bone resting at y=0 must not add to it.
-        if !hip.is_some_and(|h| is_in_subtree(skeleton, i, h)) {
-            continue;
-        }
-        let lp = bone_lowest_world_point(i, world[i], bone_hulls);
-        if lp.y.is_finite() {
-            global_min_y = global_min_y.min(lp.y);
-        }
-    }
-
-    if global_min_y < floor_y - 1e-4 {
-        let lift = floor_y - global_min_y;
-        if let Some(hip) = hip {
-            if hip < n {
-                let parent_w = skeleton.bones[hip]
-                    .parent
-                    .filter(|&pi| pi < world.len())
-                    .map(|pi| world[pi])
-                    .unwrap_or(Mat4::IDENTITY);
-                let inv_pw = if parent_w.determinant().abs() > 1e-8 {
-                    parent_w.inverse()
-                } else {
-                    Mat4::IDENTITY
-                };
-                let delta_local = inv_pw.transform_vector3(Vec3::Y * lift);
-                if delta_local.is_finite() {
-                    out[hip].translation += delta_local;
-                }
-            }
+    if let Some(hip) = find_pelvis_or_root_bone(skeleton).filter(|&h| h < n) {
+        let lowest = subtree_min_y(&solid_subtree(skeleton, hip), &world, bone_hulls);
+        if let Some(y) = lowest.filter(|&y| y < floor_y - 1e-4) {
+            translate_bone_world(skeleton, &mut out, &world, hip, Vec3::Y * (floor_y - y));
         }
     }
 
@@ -1337,12 +944,8 @@ pub fn bake_floor_collision_to_stack(
     floor_y: f32,
     limb_slide: bool,
 ) -> (usize, Vec<usize>) {
-    let dur = stack.duration();
-    let fps = stack.fps().max(1.0) as f64;
-    let steps = ((dur * fps).round() as usize).max(1);
-    let times: Vec<f64> = (0..=steps)
-        .map(|i| if i == steps { dur } else { (i as f64 / fps).min(dur) })
-        .collect();
+    let all: Vec<usize> = (0..skeleton.bones.len()).collect();
+    let times = bake_times(stack, &all, 0.0, stack.duration());
 
     // Sample all frames first: keys written at one frame change how later frames interpolate.
     let frames: Vec<(Vec<Transform>, Vec<Transform>)> = times
@@ -1592,6 +1195,39 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_says_how_far_the_limb_fell_short() {
+        let skel = leg_skeleton();
+        let mut clip = Clip::new_empty("jump", 1.0, 30.0);
+        for (t, y) in [(0.0, 0.9), (0.5, 1.4), (1.0, 0.9)] {
+            clip.set_bone_key(0, t, Transform::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY, Vec3::ONE), 1e-4);
+        }
+        let mut stack = LayerStack::from_base(clip);
+        let pin = apply_world_pin_to_range(&skel, &mut stack, 3, 0.0, 1.0, 0.0, true, false).unwrap();
+        assert!((0.45..0.55).contains(&pin.miss) && pin.warning().is_some(), "{pin:?}");
+    }
+
+    /// A dog's hip joint can lie by the floor and a strap below it. Neither is something the body stands on.
+    #[test]
+    fn only_skin_of_the_body_meets_the_floor() {
+        let skel = chain(&[
+            ("root", None, Vec3::ZERO),
+            ("pelvis", Some(0), Vec3::new(0.0, -0.02, 0.0)),
+            ("spine_01", Some(1), Vec3::new(0.0, 0.6, 0.1)),
+            ("head", Some(2), Vec3::new(0.0, 0.2, 0.3)),
+            ("jess_l_01", Some(2), Vec3::new(0.0, -0.5, 0.0)),
+        ]);
+        let skin = |y: f32| vec![Vec3::new(0.0, y, 0.0)];
+        let hulls = vec![Vec::new(), Vec::new(), skin(-0.55), skin(-0.1), skin(-0.3)];
+        let rest = skel.rest_pose();
+        let lift = |p: &[Transform]| (p[1].translation - rest[1].translation).y;
+        assert!(lift(&enforce_floor_collision(&skel, &rest, Some(&hulls), 0.0, false, false)).abs() < 1e-5);
+        assert!((lift(&drop_body_to_floor(&skel, &rest, Some(&hulls), 0.0)) + 0.03).abs() < 1e-4);
+        // The strap lies down on the floor by itself.
+        let laid = enforce_floor_collision(&skel, &rest, Some(&hulls), 0.0, true, false);
+        assert!(laid[4].rotation.angle_between(rest[4].rotation) > 0.1 && laid[3].rotation == rest[3].rotation);
+    }
+
+    #[test]
     fn floor_snap_goes_straight_down_under_a_turned_parent() {
         // A Blender armature: turned from Z-up to Y-up.
         let mut skel = chain(&[("Armature", None, Vec3::ZERO), ("prop", Some(0), Vec3::new(0.3, 0.0, 1.0))]);
@@ -1621,6 +1257,20 @@ mod tests {
         let forearm = (p(2) - p(1)).normalize();
         let fingers = ((p(3) + p(4)) * 0.5 - p(2)).normalize();
         assert!(forearm.dot(fingers) > 0.999, "hand {fingers} vs forearm {forearm}");
+    }
+
+    #[test]
+    fn a_cape_does_not_say_where_the_spine_points() {
+        let skel = chain(&[
+            ("pelvis", None, Vec3::Y),
+            ("spine_01", Some(0), Vec3::Y * 0.2),
+            ("spine_02", Some(1), Vec3::Y * 0.2),
+            ("cape_01", Some(1), Vec3::new(0.0, 0.1, -0.3)),
+            ("cape_02", Some(3), Vec3::Y * -0.4),
+        ]);
+        let rest = skel.rest_pose();
+        let out = align_bone_with_parent(&skel, &rest, 1);
+        assert!(out[1].rotation.angle_between(rest[1].rotation) < 1e-3, "a straight back was turned to {}", out[1].rotation);
     }
 
     #[test]
@@ -1713,7 +1363,7 @@ mod tests {
         let mut stack = LayerStack::from_base(base);
         stack.add_layer("pin", crate::layer::LayerMode::Override);
         let keyed = apply_world_pin_to_range(&skel, &mut stack, 3, 0.0, 0.5, 0.0, false, false).unwrap();
-        assert!(keyed >= 10);
+        assert!(keyed.frames >= 10 && keyed.warning().is_none());
 
         let w0 = skel.compute_world_matrices(&stack.evaluate(&skel, 0.0));
         let foot0 = w0[3].transform_point3(Vec3::ZERO);
@@ -2233,7 +1883,7 @@ mod tests {
 
         let mut min_y = f32::INFINITY;
         for i in 0..skel.bones.len() {
-            min_y = min_y.min(bone_lowest_world_point(i, world_after[i], Some(&hulls)).y);
+            min_y = bone_lowest_world_point(i, world_after[i], Some(&hulls)).map_or(min_y, |p| min_y.min(p.y));
         }
         assert!(
             min_y.abs() < 1e-4,
@@ -2256,7 +1906,7 @@ mod tests {
         let mut lifted_min_y = f32::INFINITY;
         for i in 0..skel.bones.len() {
             lifted_min_y =
-                lifted_min_y.min(bone_lowest_world_point(i, world_lifted[i], Some(&hulls)).y);
+                bone_lowest_world_point(i, world_lifted[i], Some(&hulls)).map_or(lifted_min_y, |p| lifted_min_y.min(p.y));
         }
         assert!(
             lifted_min_y.abs() < 1e-4,

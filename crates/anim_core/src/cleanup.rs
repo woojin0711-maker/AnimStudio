@@ -3,7 +3,9 @@ use glam::{Mat4, Quat, Vec3};
 use crate::clip::{
     sample_pose, sample_quat_looped, sample_vec3_looped, slerp_shortest, Clip, Interpolation, Track,
 };
-use crate::layer::{weight_curve_at, LayerStack};
+use crate::ik::is_strict_descendant;
+use crate::layer::{weight_curve_at, AnimLayer, LayerMode, LayerStack};
+use crate::pose_tools::find_pelvis_or_root_bone;
 use crate::skeleton::Skeleton;
 
 #[derive(Debug, Clone, Copy)]
@@ -59,63 +61,110 @@ pub fn smooth_bone_range(
     if radius_frames == 0 || s <= 0.0 {
         return false;
     }
+    let inside = |t: f64| t >= ts && t <= te;
 
-    // Translations
     if track.translations.len() >= 3 {
         let orig = track.translations.clone();
+        let closed = same_place(orig[0].1, orig[orig.len() - 1].1);
         for (i, (t, val)) in track.translations.iter_mut().enumerate() {
-            if *t < ts || *t > te {
+            let Some(near) = smoothing_window(i, orig.len(), radius_frames, closed, |k| inside(orig[k].0)) else { continue };
+            if !inside(*t) {
                 continue;
             }
-            let lo = i.saturating_sub(radius_frames);
-            let hi = (i + radius_frames).min(orig.len() - 1);
-            let mut sum = Vec3::ZERO;
-            let mut w_sum = 0.0_f32;
-            for (j, &(_, vj)) in orig.iter().enumerate().take(hi + 1).skip(lo) {
-                let d = (j as f32 - i as f32) / (radius_frames as f32 + 0.5);
-                let w = (-d * d * 2.0).exp();
-                sum += vj * w;
-                w_sum += w;
-            }
-            if w_sum > 1e-6 {
-                *val = val.lerp(sum / w_sum, s);
-            }
+            let (sum, w_sum) = near.fold((Vec3::ZERO, 0.0), |(sum, n), (j, w)| (sum + orig[j].1 * w, n + w));
+            *val = val.lerp(sum / w_sum, s);
         }
     }
 
     // Rotations in tangent space around each key's reference quaternion
     if track.rotations.len() >= 3 {
         let orig = track.rotations.clone();
+        let closed = same_turn(orig[0].1, orig[orig.len() - 1].1);
         for (i, (t, val)) in track.rotations.iter_mut().enumerate() {
-            if *t < ts || *t > te {
+            let Some(near) = smoothing_window(i, orig.len(), radius_frames, closed, |k| inside(orig[k].0)) else { continue };
+            if !inside(*t) {
                 continue;
             }
             let q_ref = orig[i].1.normalize();
-            let lo = i.saturating_sub(radius_frames);
-            let hi = (i + radius_frames).min(orig.len() - 1);
-            let mut vec_sum = Vec3::ZERO;
-            let mut w_sum = 0.0_f32;
-            for (j, &(_, qj_raw)) in orig.iter().enumerate().take(hi + 1).skip(lo) {
-                let qj = qj_raw.normalize();
-                let mut dq = (q_ref.inverse() * qj).normalize();
+            let (sum, w_sum) = near.fold((Vec3::ZERO, 0.0), |(sum, n), (j, w)| {
+                let mut dq = (q_ref.inverse() * orig[j].1.normalize()).normalize();
                 if dq.w < 0.0 {
                     dq = -dq;
                 }
-                let (axis, angle) = dq.to_axis_angle();
-                let rot_vec = axis * angle;
-                let d = (j as f32 - i as f32) / (radius_frames as f32 + 0.5);
-                let w = (-d * d * 2.0).exp();
-                vec_sum += rot_vec * w;
-                w_sum += w;
-            }
-            if w_sum > 1e-6 {
-                let avg_vec = (vec_sum / w_sum) * s;
-                *val = (q_ref * Quat::from_scaled_axis(avg_vec)).normalize();
-            }
+                (sum + dq.to_scaled_axis() * w, n + w)
+            });
+            *val = (q_ref * Quat::from_scaled_axis(sum / w_sum * s)).normalize();
         }
     }
 
     true
+}
+
+fn same_place(a: Vec3, b: Vec3) -> bool {
+    a.distance(b) < 1e-5
+}
+
+fn same_turn(a: Quat, b: Quat) -> bool {
+    a.normalize().angle_between(b.normalize()) < 1e-3
+}
+
+/// The keys around key `i` with their weights. Where the last key repeats the first, the neighbours come from across
+/// the seam so that both ends move alike; when only one end is in the range, that end stays (`None`).
+fn smoothing_window(
+    i: usize,
+    n: usize,
+    radius: usize,
+    closed: bool,
+    inside: impl Fn(usize) -> bool,
+) -> Option<impl Iterator<Item = (usize, f32)>> {
+    if closed && (i == 0 || i == n - 1) && !(inside(0) && inside(n - 1)) {
+        return None;
+    }
+    let (i, n, r) = (i as isize, n as isize, radius as isize);
+    Some((-r..=r).filter_map(move |d| {
+        let j = if closed { (i + d).rem_euclid(n - 1) } else { i + d };
+        let x = d as f32 / (radius as f32 + 0.5);
+        (0..n).contains(&j).then(|| (j as usize, (-x * x * 2.0).exp()))
+    }))
+}
+
+/// `insert_clip_range` for a clip with its layers and markers.
+pub fn insert_stack_range(stack: &mut LayerStack, start: f64, end: f64, at: f64, blend: f64) -> f64 {
+    let dur = stack.duration();
+    let (s, e) = (start.min(end).clamp(0.0, dur), start.max(end).clamp(0.0, dur));
+    let (len, at) = (e - s, at.clamp(0.0, dur));
+    if len < 1e-3 {
+        return dur;
+    }
+    for clip in every_clip(stack) {
+        clip.duration = dur;
+        insert_clip_range(clip, s, e, at, blend);
+    }
+    let later = |t: f64| if t > at + 1e-4 { t + len } else { t };
+    for l in &mut stack.layers {
+        if l.active_range.is_some_and(|(a, b)| a < e && b > s) {
+            range_to_weight_keys(l);
+        }
+        l.active_range = l.active_range.map(|(a, b)| (later(a), later(b)));
+        l.weight_keys = splice_channel(&l.weight_keys, |k, t| Some(weight_curve_at(k, t)), s, e, at, 0.0, dur);
+    }
+    stack.markers.iter_mut().for_each(|m| m.time = later(m.time));
+    stack.duration()
+}
+
+/// A layer that is on for one stretch, written as weight keys instead, which can be on for several.
+fn range_to_weight_keys(l: &mut AnimLayer) {
+    let Some((a, b)) = l.active_range.take().map(|(a, b)| (a.min(b), a.max(b))) else { return };
+    let w = |t: f64| if l.weight_keys.is_empty() { 1.0 } else { weight_curve_at(&l.weight_keys, t) };
+    let mut keys = vec![(a - 1e-3, 0.0), (a, w(a))];
+    keys.extend(l.weight_keys.iter().copied().filter(|k| k.0 > a + 1e-4 && k.0 < b - 1e-4));
+    keys.extend([(b, w(b)), (b + 1e-3, 0.0)]);
+    keys.retain(|k| k.0 >= 0.0);
+    l.weight_keys = keys;
+}
+
+fn every_clip(stack: &mut LayerStack) -> impl Iterator<Item = &mut Clip> {
+    std::iter::once(&mut stack.base).chain(stack.layers.iter_mut().map(|l| &mut l.clip))
 }
 
 /// Copies `[start, end]` of the clip and inserts it at `at`, pushing later keys back by its length.
@@ -183,7 +232,8 @@ fn splice_channel<T: Copy>(
     out.extend(seg.into_iter().map(|(t, v)| (at + t, v)));
     if let Some(v) = sample(keys, at + blend).filter(|_| at + blend <= dur) {
         let t = at + blend + shift_after;
-        if out.last().is_none_or(|&(lt, _)| t > lt + 1e-4) {
+        // Without a blend the clip goes on from a second key at the same time: a cut, not a slope to the next key.
+        if at + blend < dur - 1e-4 || out.last().is_none_or(|&(lt, _)| t > lt + 1e-4) {
             out.push((t, v));
         }
     }
@@ -295,7 +345,7 @@ pub fn trim_stack(stack: &mut LayerStack, t_start: f64, t_end: f64) {
     let dur = stack.duration();
     let ts = t_start.min(t_end).clamp(0.0, dur);
     let te = t_start.max(t_end).clamp(ts + 0.05, dur.max(ts + 0.05));
-    for clip in std::iter::once(&mut stack.base).chain(stack.layers.iter_mut().map(|l| &mut l.clip)) {
+    for clip in every_clip(stack) {
         clip.duration = clip.duration.max(dur);
         trim_clip(clip, ts, te);
     }
@@ -316,10 +366,10 @@ pub fn trim_stack(stack: &mut LayerStack, t_start: f64, t_end: f64) {
 /// Changes the speed of parts of a clip, with its layers and markers.
 pub fn retime_stack(stack: &mut LayerStack, segments: &[RetimeSegment]) {
     let dur = stack.duration();
-    let Some((map_t, new_dur)) = retime_map(dur, segments) else {
+    let Some((map_t, new_dur, borders)) = retime_map(dur, segments) else {
         return;
     };
-    for clip in std::iter::once(&mut stack.base).chain(stack.layers.iter_mut().map(|l| &mut l.clip)) {
+    for clip in every_clip(stack) {
         clip.duration = dur;
         retime_clip_segments(clip, segments);
     }
@@ -327,13 +377,15 @@ pub fn retime_stack(stack: &mut LayerStack, segments: &[RetimeSegment]) {
     let map_out = |t: f64| if t < 0.0 { t } else { map_t(t) + (t - dur).max(0.0) };
     for l in &mut stack.layers {
         l.active_range = l.active_range.map(|(a, b)| (map_out(a), map_out(b)));
+        add_keys_at(&mut l.weight_keys, &borders, |k, t| Some(weight_curve_at(k, t)), |a, b| a == b);
         l.weight_keys.iter_mut().for_each(|k| k.0 = map_out(k.0));
     }
     stack.markers.iter_mut().for_each(|m| m.time = map_t(m.time).min(new_dur));
 }
 
-/// Where each time of a clip goes when `segments` change speed, and the new duration.
-fn retime_map(duration: f64, segments: &[RetimeSegment]) -> Option<(impl Fn(f64) -> f64, f64)> {
+/// Where each time of a clip goes when `segments` change speed, the new duration, and the times inside the clip where
+/// the speed changes.
+fn retime_map(duration: f64, segments: &[RetimeSegment]) -> Option<(impl Fn(f64) -> f64, f64, Vec<f64>)> {
     if duration <= 0.0 {
         return None;
     }
@@ -373,6 +425,7 @@ fn retime_map(duration: f64, segments: &[RetimeSegment]) -> Option<(impl Fn(f64)
         new_cursor += len;
     }
 
+    let borders = pieces.iter().skip(1).map(|p| p.0).collect();
     let map_t = move |t: f64| -> f64 {
         for &(os, oe, ns, spd) in &pieces {
             if t <= oe || (oe - duration).abs() < 1e-6 {
@@ -382,14 +435,36 @@ fn retime_map(duration: f64, segments: &[RetimeSegment]) -> Option<(impl Fn(f64)
         }
         new_cursor
     };
-    Some((map_t, new_cursor.max(0.05)))
+    Some((map_t, new_cursor.max(0.05), borders))
+}
+
+/// Keys a moving channel at `times`, with the value that plays there. Where the speed changes between two keys, moving
+/// only those two would spread the change over everything between them.
+fn add_keys_at<T: Copy>(
+    keys: &mut Vec<(f64, T)>,
+    times: &[f64],
+    sample: impl Fn(&[(f64, T)], f64) -> Option<T>,
+    same: impl Fn(T, T) -> bool,
+) {
+    let before = keys.clone();
+    for &t in times {
+        let i = keys.partition_point(|k| k.0 < t);
+        let (Some(a), Some(b)) = (i.checked_sub(1).map(|i| keys[i]), keys.get(i).copied()) else { continue };
+        if t - a.0 > 1e-4 && b.0 - t > 1e-4 && !same(a.1, b.1) {
+            keys.splice(i..i, sample(&before, t).map(|v| (t, v)));
+        }
+    }
 }
 
 pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
-    let Some((map_t, new_dur)) = retime_map(clip.duration, segments) else {
+    let Some((map_t, new_dur, borders)) = retime_map(clip.duration, segments) else {
         return;
     };
+    let (mode, span) = (clip.interpolation, clip.loop_span());
     for track in &mut clip.tracks {
+        add_keys_at(&mut track.translations, &borders, |k, t| sample_vec3_looped(k, t, mode, span), same_place);
+        add_keys_at(&mut track.rotations, &borders, |k, t| sample_quat_looped(k, t, mode, span), same_turn);
+        add_keys_at(&mut track.scales, &borders, |k, t| sample_vec3_looped(k, t, mode, span), same_place);
         for (t, _) in &mut track.translations {
             *t = map_t(*t);
         }
@@ -406,113 +481,117 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
     clip.duration = new_dur;
 }
 
-pub fn check_loop_continuity(skeleton: &Skeleton, clip: &Clip) -> LoopReport {
-    let p0 = sample_pose(skeleton, clip, 0.0);
-    let p1 = sample_pose(skeleton, clip, clip.duration);
-    let mut max_pos = 0.0_f32;
-    let mut max_rot = 0.0_f32;
-    let mut worst_bone = None;
-
+/// How far the first and the last pose of what plays (every layer together) are apart.
+pub fn check_loop_continuity(skeleton: &Skeleton, stack: &LayerStack) -> LoopReport {
+    let p0 = stack.evaluate(skeleton, 0.0);
+    let p1 = stack.evaluate(skeleton, stack.duration());
+    let world = skeleton.compute_world_matrices(&p0);
+    let mut out = LoopReport { max_pos_diff_m: 0.0, max_rot_diff_deg: 0.0, worst_bone: None };
+    let mut worst = 0.0;
     for (i, bone) in skeleton.bones.iter().enumerate() {
-        let (Some(&a), Some(&b)) = (p0.get(i), p1.get(i)) else {
-            continue;
-        };
-        let pd = (a.translation - b.translation).length();
-        let dot = a.rotation.normalize().dot(b.rotation.normalize()).abs().clamp(0.0, 1.0);
+        // An FBX can keep its bones in cm under a scaled root.
+        let metres = bone.parent.map_or(1.0, |p| world[p].x_axis.truncate().length());
+        let pd = (p0[i].translation - p1[i].translation).length() * metres;
+        let dot = p0[i].rotation.normalize().dot(p1[i].rotation.normalize()).abs().clamp(0.0, 1.0);
         let rd = (2.0 * dot.acos()).to_degrees();
-        if pd > max_pos || rd > max_rot {
-            max_pos = max_pos.max(pd);
-            if rd > max_rot {
-                max_rot = rd;
-                worst_bone = Some(bone.name.clone());
-            } else if worst_bone.is_none() {
-                worst_bone = Some(bone.name.clone());
-            }
+        out.max_pos_diff_m = out.max_pos_diff_m.max(pd);
+        out.max_rot_diff_deg = out.max_rot_diff_deg.max(rd);
+        // 1 cm shows about as much as 2 degrees.
+        let gap = (pd / 0.01).max(rd / 2.0);
+        if gap > worst {
+            worst = gap;
+            out.worst_bone = Some(bone.name.clone());
         }
     }
-
-    LoopReport {
-        max_pos_diff_m: max_pos,
-        max_rot_diff_deg: max_rot,
-        worst_bone,
-    }
+    out
 }
 
-/// Smoothly closes the end of `clip` onto its start pose over `blend_time` seconds
-/// using smoothstep pose-difference decay so velocity is preserved and loop error becomes zero.
-pub fn make_seamless_loop(skeleton: &Skeleton, clip: &mut Clip, blend_time: f64) -> usize {
-    if clip.duration <= 0.05 || clip.tracks.is_empty() {
+/// How far (m, along the ground) the hips end from where they start.
+pub fn body_travel(skeleton: &Skeleton, stack: &LayerStack) -> Vec3 {
+    let Some(hip) = find_pelvis_or_root_bone(skeleton) else { return Vec3::ZERO };
+    let at = |t: f64| skeleton.compute_world_matrices(&stack.evaluate(skeleton, t))[hip].w_axis.truncate();
+    (at(stack.duration()) - at(0.0)) * Vec3::new(1.0, 0.0, 1.0)
+}
+
+/// Closes the end of the clip and of every layer onto its start over `blend_time` seconds, easing in so that the speed
+/// is kept. Channels that close already are left alone. Returns how many bones changed.
+pub fn make_seamless_loop(stack: &mut LayerStack, blend_time: f64) -> usize {
+    let dur = stack.duration();
+    if dur <= 0.05 {
         return 0;
     }
-    let dur = clip.duration;
-    let fps = clip.fps.max(1.0) as f64;
-    let win = blend_time.clamp(1.0 / fps, dur * 0.5);
-    let t_start = (dur - win).max(0.0);
-
-    let pose_start = sample_pose(skeleton, clip, 0.0);
-    let pose_end = sample_pose(skeleton, clip, dur);
-    let track_bones: Vec<usize> = clip.tracks.iter().map(|t| t.bone_index).collect();
-
-    let steps = ((win * fps).round() as usize).max(2);
-    let mut sampled_times = Vec::with_capacity(steps + 1);
-    let mut sampled_poses = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let t = if i == steps {
-            dur
-        } else {
-            (t_start + win * (i as f64 / steps as f64)).min(dur)
+    let fps = stack.fps().max(1.0) as f64;
+    let steps = ((blend_time.min(dur * 0.5) * fps).round() as usize).max(1);
+    let frames: Vec<(f64, f32)> = (0..=steps)
+        .map(|i| {
+            let s = i as f32 / steps as f32;
+            ((dur - (steps - i) as f64 / fps).max(0.0), s * s * (3.0 - 2.0 * s))
+        })
+        .collect();
+    let mut changed = std::collections::HashSet::new();
+    for clip in every_clip(stack) {
+        clip.duration = dur;
+        let (mode, span) = (clip.interpolation, clip.loop_span());
+        let vec = |k: &[(f64, Vec3)], t: f64| sample_vec3_looped(k, t, mode, span);
+        let quat = |k: &[(f64, Quat)], t: f64| sample_quat_looped(k, t, mode, span);
+        let moved = |v: Vec3, first: Vec3, last: Vec3, u: f32| v + (first - last) * u;
+        let turned = |q: Quat, first: Quat, last: Quat, u: f32| {
+            (q * slerp_shortest(Quat::IDENTITY, (last.inverse() * first).normalize(), u)).normalize()
         };
-        sampled_times.push(t);
-        sampled_poses.push(sample_pose(skeleton, clip, t));
-    }
-
-    // Remove existing keys inside (t_start, dur] for animated tracks so smoothstep curve is clean
-    for track in &mut clip.tracks {
-        track.translations.retain(|(t, _)| *t <= t_start + 1e-4);
-        track.rotations.retain(|(t, _)| *t <= t_start + 1e-4);
-        track.scales.retain(|(t, _)| *t <= t_start + 1e-4);
-    }
-
-    let mut adjusted_bones = 0;
-    for bi in track_bones {
-        let (Some(&p0), Some(&p1)) = (pose_start.get(bi), pose_end.get(bi)) else {
-            continue;
-        };
-        let dt = p0.translation - p1.translation;
-        let mut dq = (p1.rotation.normalize().inverse() * p0.rotation.normalize()).normalize();
-        if dq.w < 0.0 {
-            dq = -dq;
+        for track in &mut clip.tracks {
+            let closed = [
+                close_channel(&mut track.translations, &frames, vec, same_place, moved),
+                close_channel(&mut track.rotations, &frames, quat, same_turn, turned),
+                close_channel(&mut track.scales, &frames, vec, same_place, moved),
+            ];
+            if closed.contains(&true) {
+                changed.insert(track.bone_index);
+                track.key_kinds.retain(|k| k.0 < frames[0].0 - 1e-4);
+            }
         }
-        let ds = Vec3::new(
-            if p1.scale.x.abs() > 1e-4 { p0.scale.x / p1.scale.x } else { 1.0 },
-            if p1.scale.y.abs() > 1e-4 { p0.scale.y / p1.scale.y } else { 1.0 },
-            if p1.scale.z.abs() > 1e-4 { p0.scale.z / p1.scale.z } else { 1.0 },
-        );
-
-        for (step_idx, (&t, pose_t)) in sampled_times.iter().zip(sampled_poses.iter()).enumerate() {
-            let tf = if step_idx == steps {
-                p0
-            } else {
-                let s = ((t - t_start) / win).clamp(0.0, 1.0) as f32;
-                let u = s * s * (3.0 - 2.0 * s);
-                let cur = pose_t[bi];
-                let t_new = cur.translation + dt * u;
-                let r_new =
-                    (cur.rotation.normalize() * crate::clip::slerp_shortest(Quat::IDENTITY, dq, u))
-                        .normalize();
-                let s_new = cur.scale * Vec3::ONE.lerp(ds, u);
-                crate::skeleton::Transform::new(t_new, r_new, s_new)
-            };
-            clip.set_bone_key(bi, t, tf, 1e-5);
-        }
-        adjusted_bones += 1;
+        fix_rotation_flips(clip);
+        // The end now leads back into the start: mark it a cycle so Smooth keeps speed at the seam.
+        clip.looping = true;
     }
+    changed.len()
+}
 
-    fix_rotation_flips(clip);
-    // The end now leads back into the start: mark it a cycle so Smooth keeps speed at the seam.
-    clip.looping = true;
-    clip.prune_key_kinds(1e-4);
-    adjusted_bones
+/// Leads a channel back to its first value over `frames` (time and how far it has come). False when it closes already.
+fn close_channel<T: Copy>(
+    keys: &mut Vec<(f64, T)>,
+    frames: &[(f64, f32)],
+    sample: impl Fn(&[(f64, T)], f64) -> Option<T>,
+    same: impl Fn(T, T) -> bool,
+    toward: impl Fn(T, T, T, f32) -> T,
+) -> bool {
+    let (Some(first), Some(last)) = (sample(keys, 0.0), sample(keys, frames[frames.len() - 1].0)) else {
+        return false;
+    };
+    if same(first, last) {
+        return false;
+    }
+    let eased: Vec<(f64, T)> =
+        frames.iter().filter_map(|&(t, u)| Some((t, toward(sample(keys, t)?, first, last, u)))).collect();
+    keys.retain(|k| k.0 < frames[0].0 - 1e-4);
+    keys.extend(eased);
+    true
+}
+
+/// The clip that carries the body: the base, whatever layer is being edited. Fails when a layer on top puts the body
+/// somewhere of its own, where a change to the base would not show.
+pub fn travel_clip<'a>(skeleton: &Skeleton, stack: &'a mut LayerStack) -> Result<&'a mut Clip, String> {
+    let hip = find_pelvis_or_root_bone(skeleton).ok_or("골반 본을 찾지 못했습니다.")?;
+    let above = |b: usize| is_strict_descendant(skeleton, hip, b);
+    let carries = |b: usize| b == hip || above(b) || skeleton.bones.get(b).and_then(|b| b.parent).is_some_and(above);
+    let covers = |l: &&AnimLayer| {
+        l.enabled
+            && l.mode == LayerMode::Override
+            && l.clip.tracks.iter().any(|t| !t.translations.is_empty() && carries(t.bone_index))
+    };
+    if let Some(l) = stack.layers.iter().find(covers) {
+        return Err(format!("'{}' 레이어가 몸 위치를 덮어쓰고 있어 바꿔도 보이지 않습니다. 레이어를 합친 뒤 다시 하세요.", l.name));
+    }
+    Ok(&mut stack.base)
 }
 
 /// Locks horizontal world-space locomotion (X/Z, and optionally Y) of the hips/root bone to frame 0,
@@ -526,7 +605,7 @@ pub fn make_in_place(skeleton: &Skeleton, clip: &mut Clip, lock_y: bool, keep_sw
     let fps = clip.fps.max(1.0) as f64;
     let steps = ((dur * fps).round() as usize).max(1);
 
-    let hip_idx = crate::pose_tools::find_pelvis_or_root_bone(skeleton)?;
+    let hip_idx = find_pelvis_or_root_bone(skeleton)?;
 
     let p0 = sample_pose(skeleton, clip, 0.0);
     let w0 = skeleton.compute_world_matrices(&p0);
@@ -774,7 +853,7 @@ fn reduce_channel<T: Copy>(
 /// world pose unchanged, so engines (e.g. Unreal "Enable Root Motion") can move the character
 /// from the root. Needs a root bone above the hips. Returns `(root, hips)`.
 pub fn extract_root_motion(skeleton: &Skeleton, clip: &mut Clip) -> Result<(usize, usize), String> {
-    let hip = crate::pose_tools::find_pelvis_or_root_bone(skeleton)
+    let hip = find_pelvis_or_root_bone(skeleton)
         .ok_or_else(|| "골반 본을 찾지 못했습니다.".to_string())?;
     let mut root = hip;
     while let Some(p) = skeleton.bones[root].parent {
@@ -804,15 +883,16 @@ pub fn extract_root_motion(skeleton: &Skeleton, clip: &mut Clip) -> Result<(usiz
         .map(|&t| skeleton.compute_world_matrices(&sample_pose(skeleton, clip, t)))
         .collect();
     let hip0 = orig_world[0][hip].transform_point3(Vec3::ZERO);
+    let root0 = orig_world[0][root].transform_point3(Vec3::ZERO);
 
-    // Pass 1: the root takes the hips' travel since frame 0.
+    // Pass 1: the root goes where the hips go from where it stood. What it travelled by itself is in there already.
     let root_keys: Vec<(f64, Vec3)> = times
         .iter()
         .enumerate()
         .map(|(i, &t)| {
             let hip_w = orig_world[i][hip].transform_point3(Vec3::ZERO);
-            let delta = Vec3::new(hip_w.x - hip0.x, 0.0, hip_w.z - hip0.z);
-            let world = orig_world[i][root].transform_point3(Vec3::ZERO) + delta;
+            let height = orig_world[i][root].transform_point3(Vec3::ZERO).y;
+            let world = Vec3::new(root0.x + hip_w.x - hip0.x, height, root0.z + hip_w.z - hip0.z);
             (t, skeleton.bones[root].parent.map_or(world, |p| orig_world[i][p].inverse().transform_point3(world)))
         })
         .collect();
@@ -865,6 +945,7 @@ mod tests {
             rotations: vec![(0.0, q0), (0.5, q1)],
             scales: vec![],
             key_kinds: vec![],
+            key_tangents: vec![],
         });
         let fixed = fix_rotation_flips(&mut clip);
         assert_eq!(fixed, 1);
@@ -892,6 +973,7 @@ mod tests {
             rotations: rots,
             scales: vec![],
             key_kinds: vec![],
+            key_tangents: vec![],
         });
 
         smooth_bone_range(&mut clip, 0, 0.0, 0.5, 2, 1.0);
@@ -920,7 +1002,7 @@ mod tests {
         st.layers[0].clip = layer_clip;
         st.layers[0].active_range = Some((1.0, 1.4));
         st.layers[0].weight_keys = vec![(0.0, 0.0), (2.0, 1.0)];
-        st.markers = [0.2, 1.2].map(|time| Marker { time, name: "m".into() }).to_vec();
+        st.markers = [0.2, 1.2].map(|time| Marker { time, name: "m".into(), end_time: None }).to_vec();
         st.active_layer = Some(0);
         let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} != {b}");
         let peak = |c: &Clip| c.tracks[0].translations.iter().max_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap().0;
@@ -968,6 +1050,55 @@ mod tests {
         // Retime first half (0.0..0.5) at 2.0x speed -> 0.25s + 0.5s = 0.75s total
         retime_clip_segments(&mut clip, &[RetimeSegment { start: 0.0, end: 0.5, speed: 2.0 }]);
         assert!((clip.duration - 0.75).abs() < 1e-4, "dur={}", clip.duration);
+
+        // Two keys far apart: only the half that is slowed down gets slower.
+        let mut sparse = Clip::new_empty("s", 1.0, 30.0);
+        sparse.interpolation = Interpolation::Linear;
+        sparse.set_bone_key_channels(0, 0.0, Some(Vec3::ZERO), None, None, 1e-4);
+        sparse.set_bone_key_channels(0, 1.0, Some(Vec3::X), None, None, 1e-4);
+        retime_clip_segments(&mut sparse, &[RetimeSegment { start: 0.5, end: 1.0, speed: 0.5 }]);
+        assert!((sample_pose(&skel, &sparse, 0.5)[0].translation.x - 0.5).abs() < 1e-4);
+        assert!((sample_pose(&skel, &sparse, 1.0)[0].translation.x - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn smoothing_a_loop_keeps_it_closed() {
+        let wave = |i: usize| (i as f32 / 10.0 * std::f32::consts::TAU).sin() + if i % 2 == 1 { 0.2 } else { 0.0 };
+        let mut clip = Clip::new_empty("loop", 1.0, 10.0);
+        for i in 0..=10 {
+            let w = wave(i % 10);
+            clip.set_bone_key(0, i as f64 / 10.0, Transform::new(Vec3::X * w, Quat::from_rotation_y(w), Vec3::ONE), 1e-6);
+        }
+        let start = clip.tracks[0].translations[0].1;
+        let ends = |c: &Clip| (c.tracks[0].translations[0].1, c.tracks[0].translations[10].1, c.tracks[0].rotations[0].1, c.tracks[0].rotations[10].1);
+        // Only the end is in the range: it stays with the start it has to meet.
+        let mut tail = clip.clone();
+        assert!(smooth_bone_range(&mut tail, 0, 0.6, 1.0, 2, 1.0));
+        assert_eq!(ends(&tail), ends(&clip));
+        assert!(tail.tracks[0].translations[8].1 != clip.tracks[0].translations[8].1);
+        assert!(smooth_bone_range(&mut clip, 0, 0.0, 1.0, 2, 1.0));
+        let (a, b, p, q) = ends(&clip);
+        assert!(a.distance(b) < 1e-5 && p.angle_between(q) < 1e-3, "{a} {b}");
+        assert!(a != start);
+    }
+
+    #[test]
+    fn the_body_moves_in_the_base_clip_whatever_layer_is_open() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let pelvis = skel.find_bone_by_name("pelvis").unwrap();
+        let mut st = LayerStack::from_base(Clip::new_empty("walk", 1.0, 30.0));
+        let rest = skel.bones[pelvis].rest_local.translation;
+        st.base.set_bone_key_channels(pelvis, 0.0, Some(rest), None, None, 1e-5);
+        st.base.set_bone_key_channels(pelvis, 1.0, Some(rest + Vec3::Z * 2.0), None, None, 1e-5);
+        st.add_layer("lean", LayerMode::Additive);
+        assert!((body_travel(&skel, &st).length() - 2.0).abs() < 1e-3);
+        let height = |st: &LayerStack| skel.compute_world_matrices(&st.evaluate(&skel, 0.5))[pelvis].w_axis.y;
+        let y = height(&st);
+        make_in_place(&skel, travel_clip(&skel, &mut st).unwrap(), false, false).unwrap();
+        assert!(body_travel(&skel, &st).length() < 1e-3 && (height(&st) - y).abs() < 1e-4);
+        st.add_layer("pin", LayerMode::Override);
+        st.layers[1].clip.set_bone_key_channels(pelvis, 0.0, Some(rest), None, None, 1e-5);
+        assert!(travel_clip(&skel, &mut st).unwrap_err().contains("pin"));
     }
 
     #[test]
@@ -983,11 +1114,11 @@ mod tests {
         let mut clip = Clip::new_empty("loop", 1.0, 30.0);
         clip.set_bone_key(0, 0.0, Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE), 1e-4);
         clip.set_bone_key(0, 1.0, Transform::new(Vec3::ZERO, Quat::from_rotation_y(0.5), Vec3::ONE), 1e-4);
-        let rep = check_loop_continuity(&skel, &clip);
+        let rep = check_loop_continuity(&skel, &LayerStack::from_base(clip.clone()));
         assert!(rep.max_rot_diff_deg > 25.0);
 
         clip.set_bone_key(0, 1.0, Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE), 1e-4);
-        let rep_ok = check_loop_continuity(&skel, &clip);
+        let rep_ok = check_loop_continuity(&skel, &LayerStack::from_base(clip));
         assert!(rep_ok.max_rot_diff_deg < 0.01);
     }
 
@@ -1028,14 +1159,21 @@ mod tests {
             1e-4,
         );
         assert!(clip.set_key_kind(0, 0.9, crate::clip::KeyKind::Extreme, 1e-4));
-        let n = make_seamless_loop(&skel, &mut clip, 0.2);
+        let mut st = LayerStack::from_base(clip);
+        // A layer that turns the body 0.2 m aside, with no place of its own: it must not gain one.
+        st.add_layer("turn", LayerMode::Additive);
+        let turn = [(0.0, 0.0), (1.0, 0.3)].map(|(t, a)| (t, Quat::from_rotation_x(a)));
+        st.layers[0].clip.tracks.push(Track { rotations: turn.to_vec(), ..Track::new(0) });
+        let n = make_seamless_loop(&mut st, 0.2);
         assert_eq!(n, 1);
+        assert!(st.layers[0].clip.tracks[0].translations.is_empty());
+        let clip = &st.base;
         assert!(
             clip.tracks[0].key_kinds.is_empty(),
             "the rewritten tail drops the mark of the key it removed"
         );
         assert!(clip.looping, "Make Loop marks the clip as a cycle");
-        let rep = check_loop_continuity(&skel, &clip);
+        let rep = check_loop_continuity(&skel, &st);
         assert!(rep.max_pos_diff_m < 1e-4, "pos diff {}", rep.max_pos_diff_m);
         assert!(rep.max_rot_diff_deg < 0.02, "rot diff {}", rep.max_rot_diff_deg);
     }
@@ -1227,6 +1365,10 @@ mod tests {
         let before: Vec<_> = [0.0, 0.5, 1.0].iter().map(|&t| world_at(&clip, t)).collect();
 
         assert_eq!(extract_root_motion(&skel, &mut clip), Ok((0, 1)));
+        // Done once more, nothing is left to take over.
+        let once = clip.clone();
+        assert_eq!(extract_root_motion(&skel, &mut clip), Ok((0, 1)));
+        assert!(world_at(&once, 1.0)[0].abs_diff_eq(world_at(&clip, 1.0)[0], 1e-4));
 
         let root_end = world_at(&clip, 1.0)[0].transform_point3(Vec3::ZERO);
         assert!(root_end.distance(Vec3::new(2.0, 0.0, 0.5)) < 1e-4, "root got {root_end}");
@@ -1279,5 +1421,34 @@ mod insert_range_tests {
         assert!((at(3.0) - Vec3::X).length() < 1e-4);
         assert!((at(4.0) - Vec3::Z).length() < 1e-4);
         assert!((at(1.0) - Vec3::X).length() < 1e-4);
+    }
+
+    #[test]
+    fn copying_a_range_takes_the_layers_along() {
+        let slide = |scale: f32| {
+            let mut c = Clip::new_empty("c", 2.0, 30.0);
+            c.tracks.push(Track { translations: vec![(0.0, Vec3::ZERO), (1.0, Vec3::X * scale), (2.0, Vec3::ZERO)], ..Track::new(0) });
+            c
+        };
+        let mut st = LayerStack::from_base(slide(1.0));
+        st.add_layer("l", LayerMode::Additive);
+        st.layers[0].clip = slide(0.5);
+        st.layers[0].active_range = Some((0.5, 1.2));
+        st.markers = vec![crate::layer::Marker { time: 1.8, name: "m".into(), end_time: None }];
+        let skel = Skeleton {
+            bones: vec![crate::skeleton::Bone {
+                name: "root".into(),
+                parent: None,
+                rest_local: crate::skeleton::Transform::IDENTITY,
+                inverse_bind: Mat4::IDENTITY,
+            }],
+        };
+        let before = st.clone();
+        assert!((insert_stack_range(&mut st, 0.6, 1.0, 1.5, 0.0) - 2.4).abs() < 1e-9);
+        let x = |st: &LayerStack, t: f64| st.evaluate(&skel, t)[0].translation.x;
+        for (new, old) in [(0.3, 0.3), (0.8, 0.8), (1.4, 1.4), (1.7, 0.8), (2.2, 1.8)] {
+            assert!((x(&st, new) - x(&before, old)).abs() < 1e-3, "{new}: {} != {}", x(&st, new), x(&before, old));
+        }
+        assert!((st.markers[0].time - 2.2).abs() < 1e-9);
     }
 }

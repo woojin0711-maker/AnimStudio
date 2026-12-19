@@ -1,6 +1,6 @@
 //! What one undo step puts back. Undo covers everything a project file saves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anim_core::physics::{
@@ -81,6 +81,7 @@ pub struct ModelState {
     pub stacks: Vec<LayerStack>,
     pub active: Option<usize>,
     pub bone_modes: BTreeMap<usize, KinematicMode>,
+    pub pinned: BTreeSet<usize>,
     /// The prop bone and the two hands picked in the props tab.
     pub hands: [Option<usize>; 3],
     pub side: Side,

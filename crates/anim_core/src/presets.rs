@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
@@ -277,8 +277,15 @@ impl PresetStore {
         validate_id(id)?;
         let bytes = fs::read(self.anim_payload_path(id))
             .map_err(|e| format!("Failed to read anim preset '{id}': {e}"))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Failed to parse anim preset '{id}': {e}"))
+        let mut preset: AnimPresetPayload = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Failed to parse anim preset '{id}': {e}"))?;
+        // Presets from before 0.9 may rest in the frame their FBX was saved at. There a bone without skin was bound where it rested.
+        let skel = &mut preset.source_skeleton;
+        let at_rest = skel.compute_world_matrices(&skel.rest_pose());
+        let moved = skel.bones.iter().enumerate().filter(|(i, b)| !(at_rest[*i] * b.inverse_bind).abs_diff_eq(Mat4::IDENTITY, 1e-3));
+        let binds = moved.map(|(i, b)| (i, b.inverse_bind)).collect();
+        skel.rest_as_bound(&binds);
+        Ok(preset)
     }
 
     pub fn delete_preset(&mut self, kind: PresetKind, id: &str) -> Result<(), String> {
@@ -843,6 +850,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_preset_saved_from_a_posed_file_loads_with_its_real_rest_pose() {
+        let tmp = TempDirGuard::new("posed_rest");
+        let mut store = PresetStore::new(tmp.path.clone());
+        let skel = make_test_skeleton();
+        let mut posed = skel.clone();
+        posed.bones[1].rest_local.rotation = Quat::from_rotation_x(0.7);
+        posed.bones[2].rest_local.rotation = Quat::from_rotation_z(0.7);
+        let id = store.save_anim_preset("Wave", &posed, &make_test_clip()).unwrap().id;
+        let loaded = store.load_anim_preset(&id).unwrap().source_skeleton;
+        let at = |s: &Skeleton| s.compute_world_matrices(&s.rest_pose());
+        assert!(at(&loaded).iter().zip(at(&skel)).all(|(a, b)| a.abs_diff_eq(b, 1e-5)), "{:?}", loaded.rest_pose());
+    }
+
     fn make_test_clip() -> Clip {
         let mut clip = Clip::new_empty("Wave", 1.0, 30.0);
         clip.set_bone_key(
@@ -911,12 +932,9 @@ mod tests {
                 vertices: verts,
                 indices,
                 material_index: Some(0),
+                morph_targets: vec![],
             }],
-            materials: vec![Material {
-                name: "DefaultMat".to_string(),
-                base_color: [0.8, 0.7, 0.6, 1.0],
-                base_color_texture: None,
-            }],
+            materials: vec![Material::pbr("DefaultMat", [0.8, 0.7, 0.6, 1.0], 0.0, 0.55)],
             clips: vec![make_test_clip()],
             bounds_min: Vec3::new(-0.4, 0.0, -0.4),
             bounds_max: Vec3::new(0.4, 1.8, 0.5),

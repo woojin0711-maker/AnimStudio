@@ -125,6 +125,10 @@ pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
             name: mat.name().unwrap_or("Material").to_string(),
             base_color: pbr.base_color_factor(),
             base_color_texture: tex,
+            metallic: pbr.metallic_factor(),
+            roughness: pbr.roughness_factor().clamp(0.08, 1.0),
+            emissive: mat.emissive_factor(),
+            alpha_cutoff: mat.alpha_cutoff().unwrap_or(0.0),
         });
     }
 
@@ -238,6 +242,33 @@ pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
                 compute_flat_normals(&mut vertices, &indices);
             }
 
+            let target_names: Vec<String> = mesh
+                .extras()
+                .as_ref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+                .and_then(|v| {
+                    v.get("targetNames")?
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                })
+                .unwrap_or_default();
+            let mut morph_targets = Vec::new();
+            for (ti, (pos_it, nrm_it, _tan_it)) in reader.read_morph_targets().enumerate() {
+                let name = target_names
+                    .get(ti)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Morph_{ti}"));
+                let position_deltas: Vec<[f32; 3]> = pos_it.map(|it| it.collect()).unwrap_or_default();
+                let normal_deltas: Vec<[f32; 3]> = nrm_it.map(|it| it.collect()).unwrap_or_default();
+                if !position_deltas.is_empty() || !normal_deltas.is_empty() {
+                    morph_targets.push(crate::mesh::MorphTarget {
+                        name,
+                        position_deltas,
+                        normal_deltas,
+                    });
+                }
+            }
+
             let prim_name = format!(
                 "{}_{}",
                 mesh.name().unwrap_or("mesh"),
@@ -248,6 +279,7 @@ pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
                 vertices,
                 indices,
                 material_index: prim.material().index(),
+                morph_targets,
             });
         }
     }
@@ -333,6 +365,7 @@ fn extract_gltf_clips(
                 rotations: Vec::new(),
                 scales: Vec::new(),
                 key_kinds: Vec::new(),
+                key_tangents: Vec::new(),
             });
 
             match outputs {
@@ -363,7 +396,7 @@ fn extract_gltf_clips(
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("Anim_{ai}")),
                 duration: max_time,
-                fps: 30.0,
+                fps: key_rate(&tracks),
                 tracks,
                 interpolation: if any_channel && all_step {
                     crate::clip::Interpolation::Step
@@ -375,6 +408,17 @@ fn extract_gltf_clips(
         }
     }
     clips
+}
+
+/// glTF does not say how many frames a second a clip has, but its keys lie on them. 30 when they do not tell.
+fn key_rate(tracks: &[Track]) -> f32 {
+    let step = tracks
+        .iter()
+        .flat_map(|t| t.key_times().windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>())
+        .filter(|&d| d > 1e-3)
+        .fold(f64::INFINITY, f64::min);
+    let usual = [24.0, 25.0, 30.0, 48.0, 50.0, 60.0, 120.0];
+    usual.into_iter().find(|fps| (step * fps - 1.0).abs() < 0.02).unwrap_or(30.0) as f32
 }
 
 fn sample_cubic_or_linear<T: Copy, U>(

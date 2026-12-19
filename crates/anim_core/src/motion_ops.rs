@@ -5,10 +5,11 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::clip::{sample_pose, slerp_shortest, Clip};
-use crate::ik::{auto_detect_two_bone_chain, solve_two_bone_ik};
+use crate::ik::{ik_joints, is_strict_descendant, BodyPartGroup};
 use crate::layer::LayerStack;
+use crate::limbs::{read_body, Body, Limb};
 use crate::mesh::{Material, MeshPrimitive, Model, SkinnedVertex};
-use crate::pose_tools::{apply_world_pin_to_range, find_pelvis_or_root_bone};
+use crate::pose_tools::{bake_limb_goal, character_forward, find_pelvis_or_root_bone, solid_subtree, PinResult};
 use crate::skeleton::{Bone, Skeleton, Transform};
 
 // ============================================================================
@@ -374,17 +375,26 @@ fn classify_finger_role(part_tokens: &[&str], side: Side) -> Option<&'static str
     }
 }
 
-/// Automatically maps bones between `src` and `dst` skeletons using canonical humanoid roles
-/// (Mixamo `mixamorig:*`, UE `*_l/*_r`, Unity/VRM `Left*/Right*`, Biped `Bip01 L/R`) as well as
-/// exact and namespace-stripped name matching.
+/// Automatically maps bones between `src` and `dst` skeletons: equal names first, then canonical humanoid roles
+/// (Mixamo `mixamorig:*`, UE `*_l/*_r`, Unity/VRM `Left*/Right*`, Biped `Bip01 L/R`), names without their
+/// namespace, and for what is left its place in the body.
 pub fn auto_map_skeletons(src: &Skeleton, dst: &Skeleton) -> Vec<BoneMapEntry> {
     let mut entries: Vec<BoneMapEntry> = Vec::new();
     let mut used_src: HashSet<usize> = HashSet::new();
     let mut used_dst: HashSet<usize> = HashSet::new();
 
+    // Pass 0: two rigs made alike. One of them can have a second bone for a role (spine_02 next to chest).
+    for (di, bone) in dst.bones.iter().enumerate() {
+        if let Some(si) = src.bones.iter().position(|b| b.name == bone.name).filter(|&si| used_src.insert(si)) {
+            used_dst.insert(di);
+            let role = classify_canonical_role(&bone.name).unwrap_or(&bone.name);
+            entries.push(BoneMapEntry { src_bone: si, dst_bone: di, role_label: role.to_string() });
+        }
+    }
+
     // Pass 1: Canonical humanoid role matching
     let mut src_roles: HashMap<&'static str, usize> = HashMap::new();
-    for (si, bone) in src.bones.iter().enumerate() {
+    for (si, bone) in src.bones.iter().enumerate().filter(|(si, _)| !used_src.contains(si)) {
         if let Some(role) = classify_canonical_role(&bone.name) {
             src_roles.entry(role).or_insert(si);
         }
@@ -406,14 +416,12 @@ pub fn auto_map_skeletons(src: &Skeleton, dst: &Skeleton) -> Vec<BoneMapEntry> {
         }
     }
 
-    // Pass 2: Exact and namespace-stripped case-insensitive name matching for remaining bones
-    let mut src_by_exact: HashMap<String, usize> = HashMap::new();
+    // Pass 2: Namespace-stripped case-insensitive name matching for remaining bones
     let mut src_by_stripped: HashMap<String, usize> = HashMap::new();
     for (si, bone) in src.bones.iter().enumerate() {
         if used_src.contains(&si) {
             continue;
         }
-        src_by_exact.entry(bone.name.clone()).or_insert(si);
         let stripped = strip_namespace(&bone.name).to_ascii_lowercase();
         src_by_stripped.entry(stripped).or_insert(si);
     }
@@ -423,11 +431,7 @@ pub fn auto_map_skeletons(src: &Skeleton, dst: &Skeleton) -> Vec<BoneMapEntry> {
             continue;
         }
         let stripped = strip_namespace(&bone.name).to_ascii_lowercase();
-        let matched = src_by_exact
-            .get(&bone.name)
-            .copied()
-            .or_else(|| src_by_stripped.get(&stripped).copied());
-        if let Some(si) = matched {
+        if let Some(si) = src_by_stripped.get(&stripped).copied() {
             if !used_src.contains(&si) {
                 used_src.insert(si);
                 used_dst.insert(di);
@@ -440,8 +444,96 @@ pub fn auto_map_skeletons(src: &Skeleton, dst: &Skeleton) -> Vec<BoneMapEntry> {
         }
     }
 
+    // Pass 3: animals share no common names, but legs are legs.
+    for (src_bone, dst_bone) in pairs_by_place(src, dst, &entries) {
+        entries.retain(|e| e.dst_bone != dst_bone);
+        let role_label = strip_namespace(&dst.bones[dst_bone].name).to_string();
+        entries.push(BoneMapEntry { src_bone, dst_bone, role_label });
+    }
+
     entries.sort_by_key(|e| e.dst_bone);
     entries
+}
+
+/// The body, the limbs and the tail, where the names paired none of their bones.
+fn pairs_by_place(src: &Skeleton, dst: &Skeleton, named: &[BoneMapEntry]) -> Vec<(usize, usize)> {
+    let (theirs, ours) = (read_body(src), read_body(dst));
+    let mut pairs = Vec::new();
+    // A rig without a pelvis hangs the body on its root, which then makes the moves of the pelvis and not of the root above that.
+    if let (Some(s), Some(d)) = (theirs.hub, ours.hub) {
+        let partner = named.iter().find(|e| e.dst_bone == d).map(|e| e.src_bone);
+        if named.iter().all(|e| e.src_bone != s) && partner.is_none_or(|p| is_strict_descendant(src, s, p)) {
+            pairs.push((s, d));
+        }
+    }
+    let places = |skel: &Skeleton| -> Vec<Vec3> {
+        skel.compute_world_matrices(&skel.rest_pose()).iter().map(|m| m.w_axis.truncate()).collect()
+    };
+    let (src_at, dst_at) = (places(src), places(dst));
+    let mut pair = |a: Vec<usize>, b: Vec<usize>| {
+        if a.len() > 1 && b.len() > 1 && named.iter().all(|e| !a.contains(&e.src_bone) && !b.contains(&e.dst_bone)) {
+            pairs.extend(pair_along((&a, &src_at), (&b, &dst_at)));
+        }
+    };
+    use BodyPartGroup::*;
+    let tail = |skel: &Skeleton, body: &Body| -> Vec<usize> {
+        let bones: Vec<usize> = (0..skel.bones.len()).filter(|&b| body.parts[b] == Tail && !body.hangs[b]).collect();
+        let one_chain = bones.windows(2).all(|w| skel.bones[w[1]].parent == Some(w[0]));
+        if one_chain { bones } else { Vec::new() }
+    };
+    pair(tail(src, &theirs), tail(dst, &ours));
+    if theirs.four_legged != ours.four_legged {
+        return pairs; // an arm is no front leg
+    }
+    for part in [LeftArm, RightArm, LeftLeg, RightLeg] {
+        // Front to back, for a spider's many legs.
+        let of_part = |skel: &Skeleton, body: &Body, at: &[Vec3]| -> Vec<Limb> {
+            let ahead = character_forward(skel, &skel.rest_pose());
+            let mut v: Vec<Limb> = body.limbs.iter().filter(|l| l.part == part).cloned().collect();
+            v.sort_by(|a, b| at[b.end()].dot(ahead).total_cmp(&at[a.end()].dot(ahead)));
+            v
+        };
+        let (a, b) = (of_part(src, &theirs, &src_at), of_part(dst, &ours, &dst_at));
+        if a.len() != b.len() {
+            continue;
+        }
+        for (a, b) in a.into_iter().zip(b) {
+            // The moves are taken from the rest pose, so a limb that hangs does not match one held out to the side.
+            let drop = |l: &Limb, at: &[Vec3]| (at[l.end()] - at[l.joints[0]]).normalize_or_zero().y;
+            if (drop(&a, &src_at) - drop(&b, &dst_at)).abs() < 0.5 {
+                let chain = |l: Limb| l.joints.into_iter().chain(l.tip).collect::<Vec<_>>();
+                pair(chain(a), chain(b));
+            }
+        }
+    }
+    pairs
+}
+
+/// Pairs two chains of joints from end to end. The longer one leaves out the joints that lie furthest from any partner.
+fn pair_along(a: (&[usize], &[Vec3]), b: (&[usize], &[Vec3])) -> Vec<(usize, usize)> {
+    if a.0.len() > b.0.len() {
+        return pair_along(b, a).into_iter().map(|(y, x)| (x, y)).collect();
+    }
+    // How far along its chain each joint lies: 0 at the first, 1 at the last.
+    let along = |(chain, at): (&[usize], &[Vec3])| -> Vec<f32> {
+        let mut far = vec![0.0];
+        for w in chain.windows(2) {
+            far.push(far[far.len() - 1] + at[w[0]].distance(at[w[1]]));
+        }
+        let all = far[far.len() - 1].max(1e-6);
+        far.iter().map(|f| f / all).collect()
+    };
+    let (few, many) = (along(a), along(b));
+    let mut next = 0;
+    (0..few.len())
+        .map(|i| {
+            let last = many.len() - (few.len() - i); // as many as the rest of the short chain needs stay free
+            let off = |k: usize| (many[k] - few[i]).abs();
+            let k = (next..=last).min_by(|&x, &y| off(x).total_cmp(&off(y))).unwrap_or(last);
+            next = k + 1;
+            (a.0[i], b.0[k])
+        })
+        .collect()
 }
 
 fn mat4_rot_quat(m: Mat4) -> Quat {
@@ -474,8 +566,28 @@ fn estimate_pelvis_height(skeleton: &Skeleton, rest_world: &[Mat4]) -> Option<f3
     (h > 1e-3 && h.is_finite()).then_some(h)
 }
 
+/// How much longer the target's steps are than the source's.
+fn stride_ratio(src: (&Skeleton, &[Mat4]), dst: (&Skeleton, &[Mat4])) -> Option<f32> {
+    let person = |skel: &Skeleton| {
+        let body = read_body(skel);
+        body.limbs.len() == 4 && body.feet().count() == 2
+    };
+    // An animal's pelvis bone can lie anywhere, on the floor even, so there the legs themselves are measured.
+    let legs = |(skel, world): (&Skeleton, &[Mat4])| {
+        let long = |l: &Limb| l.joints.windows(2).map(|j| world[j[0]].w_axis.distance(world[j[1]].w_axis)).sum::<f32>();
+        let all: Vec<f32> = read_body(skel).feet().map(long).collect();
+        (!all.is_empty()).then(|| all.iter().sum::<f32>() / all.len() as f32).filter(|l| *l > 1e-3)
+    };
+    let sizes = match (legs(src), legs(dst)) {
+        (Some(s), Some(d)) if !(person(src.0) && person(dst.0)) => (s, d),
+        _ => (estimate_pelvis_height(src.0, src.1)?, estimate_pelvis_height(dst.0, dst.1)?),
+    };
+    Some((sizes.1 / sizes.0).clamp(0.05, 20.0))
+}
+
 fn is_root_translation_bone(skeleton: &Skeleton, bone_idx: usize, pelvis_idx: Option<usize>) -> bool {
-    if Some(bone_idx) == pelvis_idx {
+    // With the bones above the pelvis: games read the path from the root.
+    if pelvis_idx.is_some_and(|p| p == bone_idx || is_strict_descendant(skeleton, p, bone_idx)) {
         return true;
     }
     let Some(bone) = skeleton.bones.get(bone_idx) else {
@@ -512,6 +624,7 @@ fn arm_rest_alignment(
     dst_skel: &Skeleton,
     dst_rest_world: &[Mat4],
     dst_to_src: &HashMap<usize, usize>,
+    turn: Quat,
 ) -> Vec<Quat> {
     let roles: Vec<Option<&'static str>> =
         dst_skel.bones.iter().map(|b| classify_canonical_role(&b.name)).collect();
@@ -526,7 +639,7 @@ fn arm_rest_alignment(
         let own = dst_to_src.get(&d).zip(roles[d].and_then(next_arm_role)).and_then(|(&s, next)| {
             let child = *by_role.get(next.as_str())?;
             let from = (pos(dst_rest_world, child) - pos(dst_rest_world, d)).try_normalize()?;
-            let to = (pos(src_rest_world, dst_to_src[&child]) - pos(src_rest_world, s)).try_normalize()?;
+            let to = turn * (pos(src_rest_world, dst_to_src[&child]) - pos(src_rest_world, s)).try_normalize()?;
             // Further apart than any rest pose: the rigs face different ways, and a turn would only add to it.
             (from.dot(to) > -0.5).then(|| Quat::from_rotation_arc(from, to))
         });
@@ -591,6 +704,18 @@ fn settle_on_ground(src: (&Skeleton, &Clip), dst_skel: &Skeleton, out: &mut Clip
 /// Retargets `src_clip` from `src_skel` onto `dst_skel` using bind-pose world rotation deltas
 /// (with the arms' rest directions aligned, so T-pose <-> A-pose rigs retarget cleanly), root/pelvis
 /// height-ratio translation scaling, and target bone-length preservation on non-root bones.
+/// Maps clips from `src_model` onto `dst_skel` using exact bone names when possible,
+/// falling back to automatic humanoid role mapping (`auto_map_skeletons`).
+pub fn retarget_clips_exact_or_auto(src_model: &Model, dst_skel: &Skeleton) -> Vec<Clip> {
+    let mapping = auto_map_skeletons(&src_model.skeleton, dst_skel);
+    let cfg = RetargetConfig::default();
+    src_model
+        .clips
+        .iter()
+        .map(|c| retarget_clip(&src_model.skeleton, c, dst_skel, &mapping, &cfg))
+        .collect()
+}
+
 pub fn retarget_clip(
     src_skel: &Skeleton,
     src_clip: &Clip,
@@ -599,7 +724,7 @@ pub fn retarget_clip(
     cfg: &RetargetConfig,
 ) -> Clip {
     let mut out = Clip::new_empty(
-        format!("{}_retargeted", src_clip.name),
+        src_clip.name.clone(),
         src_clip.duration.max(0.1),
         src_clip.fps.max(1.0),
     );
@@ -624,7 +749,11 @@ pub fn retarget_clip(
     let src_rest_world = src_skel.compute_world_matrices(&src_rest);
     let dst_rest_world = dst_skel.compute_world_matrices(&dst_rest);
     let src_rest_world_rots: Vec<Quat> = src_rest_world.iter().map(|&m| mat4_rot_quat(m)).collect();
-    let mut align = arm_rest_alignment(&src_rest_world, dst_skel, &dst_rest_world, &dst_to_src);
+    // A body that faces another way makes the same moves in its own frame, or it would walk sideways.
+    let (from, to) = (character_forward(src_skel, &src_rest), character_forward(dst_skel, &dst_rest));
+    let quarter = std::f32::consts::FRAC_PI_2;
+    let turn = Quat::from_rotation_y((from.cross(to).y.atan2(from.dot(to)) / quarter).round() * quarter);
+    let mut align = arm_rest_alignment(&src_rest_world, dst_skel, &dst_rest_world, &dst_to_src, turn);
     let heels = if cfg.flat_feet { standing_heel_lift(src_skel, src_clip).max(0.0) } else { 0.0 };
     if heels > 0.0 {
         for (foot, toe) in feet(dst_skel) {
@@ -641,13 +770,7 @@ pub fn retarget_clip(
     let root_scale = if let Some(override_s) = cfg.root_scale_override {
         override_s.max(1e-4)
     } else if cfg.scale_root_translation {
-        match (
-            estimate_pelvis_height(src_skel, &src_rest_world),
-            estimate_pelvis_height(dst_skel, &dst_rest_world),
-        ) {
-            (Some(sh), Some(dh)) if sh > 1e-4 => (dh / sh).clamp(0.05, 20.0),
-            _ => 1.0,
-        }
+        stride_ratio((src_skel, &src_rest_world), (dst_skel, &dst_rest_world)).unwrap_or(1.0)
     } else {
         1.0
     };
@@ -697,7 +820,7 @@ pub fn retarget_clip(
             // delta_w = R_src_world * R_src_rest_world^-1
             // R_dst_world = delta_w * R_dst_rest_world (arms already aligned to the source's rest)
             let src_rot_w = mat4_rot_quat(src_world[s]);
-            let delta_w = (src_rot_w * src_rest_world_rots[s].inverse()).normalize();
+            let delta_w = (turn * src_rot_w * src_rest_world_rots[s].inverse() * turn.inverse()).normalize();
             let target_dst_rot_w = (delta_w * dst_rest_world_rots[d]).normalize();
             let dst_local_rot = (parent_rot_w.inverse() * target_dst_rot_w).normalize();
 
@@ -706,7 +829,7 @@ pub fn retarget_clip(
                 let src_pos_w = src_world[s].transform_point3(Vec3::ZERO);
                 let src_rest_pos_w = src_rest_world[s].transform_point3(Vec3::ZERO);
                 let dst_rest_pos_w = dst_rest_world[d].transform_point3(Vec3::ZERO);
-                let target_pos_w = dst_rest_pos_w + (src_pos_w - src_rest_pos_w) * root_scale;
+                let target_pos_w = dst_rest_pos_w + turn * (src_pos_w - src_rest_pos_w) * root_scale;
                 let inv_parent = if parent_w.determinant().abs() > 1e-8 {
                     parent_w.inverse()
                 } else {
@@ -747,20 +870,71 @@ pub fn retarget_clip(
     out
 }
 
+/// A motion file without a character, saved in the middle of the motion, rests in one of its own frames, and nothing in it
+/// tells how the body really stands. The target can tell when it is the same rig. Returns what to say when nobody can.
+fn find_lost_rest(src: &mut Model, dst: &Skeleton, mapping: &[BoneMapEntry]) -> Option<String> {
+    let rest = src.skeleton.rest_pose();
+    let skel = &mut src.skeleton;
+    let is_rest = |pose: Vec<Transform>| pose.iter().zip(&rest).all(|(a, b)| a.rotation.dot(b.rotation).abs() > 0.99999);
+    let has_rest = !src.primitives.is_empty()
+        || !src.clips.iter().any(|c| c.all_key_times().into_iter().any(|t| is_rest(sample_pose(skel, c, t))));
+    if has_rest {
+        return None;
+    }
+    if same_build(skel, dst, mapping) {
+        let ours = dst.compute_world_matrices(&dst.rest_pose());
+        skel.rest_as_bound(&mapping.iter().map(|e| (e.src_bone, ours[e.dst_bone].inverse())).collect());
+        return None;
+    }
+    (!stands_even(skel)).then(|| "이 파일은 캐릭터 없이 동작 중간 자세로 저장돼 원본의 기본 자세를 알 수 없습니다. 몸이 비틀려 보이면 원본 캐릭터가 함께 든 파일로 다시 가져오세요.".to_string())
+}
+
+/// True when the two are one rig: the bones sit at the same places on their parents.
+fn same_build(src: &Skeleton, dst: &Skeleton, mapping: &[BoneMapEntry]) -> bool {
+    let partner: HashMap<usize, usize> = mapping.iter().map(|e| (e.src_bone, e.dst_bone)).collect();
+    let alike: Vec<bool> = mapping
+        .iter()
+        .filter_map(|e| {
+            let (s, d) = (&src.bones[e.src_bone], &dst.bones[e.dst_bone]);
+            let (a, b) = (s.rest_local.translation, d.rest_local.translation);
+            (partner.get(&s.parent?) == Some(&d.parent?)).then(|| a.distance(b) < 1e-3 + 0.01 * b.length())
+        })
+        .collect();
+    !alike.is_empty() && alike.iter().filter(|&&a| a).count() * 10 >= alike.len() * 9
+}
+
+/// True when both hands and both feet are level and side by side, as in a T-pose put in the first frame on purpose.
+fn stands_even(skel: &Skeleton) -> bool {
+    let (body, size) = (read_body(skel), crate::physics::char_scale(skel));
+    let world = skel.compute_world_matrices(&skel.rest_pose());
+    body.limbs.iter().filter_map(|l| Some((l.end(), body.mirror[l.end()]?))).all(|(a, b)| {
+        let apart = (world[a].w_axis - world[b].w_axis).truncate();
+        apart.reject_from_normalized(body.across).length() < 0.05 * size
+    })
+}
+
 /// Loads a source model and its clips from `path`, auto-maps skeletons to `dst_skel`, and retargets all clips.
-/// The last value is the largest [`standing_heel_lift`] among the source clips.
+/// The last value is what to tell the user: few bones have a counterpart, or the source stands on its toes.
 pub fn load_and_retarget_clips(
     path: &Path,
     dst_skel: &Skeleton,
     cfg: &RetargetConfig,
-) -> Result<(Vec<Clip>, Vec<BoneMapEntry>, f32), String> {
-    let src_model = crate::io::load_model(path).map_err(|e| e.to_string())?;
+) -> Result<(Vec<Clip>, Vec<BoneMapEntry>, Option<String>), String> {
+    let mut src_model = crate::io::load_model(path).map_err(|e| e.to_string())?;
+    crate::io::name_clips(&mut src_model.clips, path, true);
     let mapping = auto_map_skeletons(&src_model.skeleton, dst_skel);
-    if mapping.is_empty() {
-        return Err("소스 스켈레톤과 타깃 스켈레톤 사이에 매핑된 본이 없습니다.".to_string());
-    }
     if src_model.clips.is_empty() {
         return Err("소스 파일에 리타깃할 애니메이션 클립이 없습니다.".to_string());
+    }
+    let (theirs, ours) = (src_model.skeleton.bones.len(), dst_skel.bones.len());
+    let pairs = format!("원본 본 {theirs}개와 이 캐릭터 본 {ours}개 중 {}쌍만 짝이 맞", mapping.len());
+    if mapping.len() * 10 < theirs.min(ours) {
+        return Err(format!("{pairs}아 옮기지 않았습니다. 몸의 구조가 너무 다른 동작입니다."));
+    }
+    let mut notes = Vec::new();
+    notes.extend(find_lost_rest(&mut src_model, dst_skel, &mapping));
+    if mapping.len() * 2 < theirs.min(ours) {
+        notes.push(format!("{pairs}았습니다. 짝이 없는 본은 움직이지 않으니 결과를 눈으로 확인하세요."));
     }
     let clips = src_model
         .clips
@@ -768,7 +942,10 @@ pub fn load_and_retarget_clips(
         .map(|clip| retarget_clip(&src_model.skeleton, clip, dst_skel, &mapping, cfg))
         .collect();
     let heels = src_model.clips.iter().map(|c| standing_heel_lift(&src_model.skeleton, c)).fold(0.0, f32::max);
-    Ok((clips, mapping, heels))
+    if heels > 12.0 && !cfg.flat_feet {
+        notes.push(format!("원본이 발뒤꿈치를 {heels:.0}도 든 채(굽 높은 신발처럼) 서 있어 이 캐릭터도 까치발로 섭니다. 발바닥을 붙이려면 이 클립을 지우고 발바닥 붙이기(flat_feet)를 켜서 다시 가져오세요."));
+    }
+    Ok((clips, mapping, (!notes.is_empty()).then(|| notes.join(" "))))
 }
 
 // ============================================================================
@@ -913,11 +1090,12 @@ impl RigidMeshBuilder {
             vertices: self.vertices,
             indices: self.indices,
             material_index: Some(material_index),
+            morph_targets: Vec::new(),
         }
     }
 }
 
-fn rigid_prop_skeleton() -> Skeleton {
+pub(crate) fn rigid_prop_skeleton() -> Skeleton {
     Skeleton {
         bones: vec![Bone {
             name: "prop_root".to_string(),
@@ -946,21 +1124,9 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
                 "Sword".to_string(),
                 Vec3::new(0.0, -0.07, 0.0),
                 vec![
-                    Material {
-                        name: "SwordGrip".to_string(),
-                        base_color: [0.24, 0.16, 0.11, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "SwordGuard".to_string(),
-                        base_color: [0.76, 0.62, 0.30, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "SwordBlade".to_string(),
-                        base_color: [0.82, 0.85, 0.90, 1.0],
-                        base_color_texture: None,
-                    },
+                    Material::pbr("SwordGrip", [0.24, 0.16, 0.11, 1.0], 0.0, 0.78),
+                    Material::pbr("SwordGuard", [0.76, 0.62, 0.30, 1.0], 0.85, 0.30),
+                    Material::pbr("SwordBlade", [0.82, 0.85, 0.90, 1.0], 0.92, 0.22),
                 ],
             )
         }
@@ -975,21 +1141,9 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
                 "GreatSword".to_string(),
                 Vec3::new(0.0, -0.20, 0.0),
                 vec![
-                    Material {
-                        name: "GreatSwordGrip".to_string(),
-                        base_color: [0.20, 0.13, 0.10, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "GreatSwordGuard".to_string(),
-                        base_color: [0.58, 0.56, 0.52, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "GreatSwordBlade".to_string(),
-                        base_color: [0.78, 0.82, 0.88, 1.0],
-                        base_color_texture: None,
-                    },
+                    Material::pbr("GreatSwordGrip", [0.20, 0.13, 0.10, 1.0], 0.0, 0.80),
+                    Material::pbr("GreatSwordGuard", [0.58, 0.56, 0.52, 1.0], 0.80, 0.35),
+                    Material::pbr("GreatSwordBlade", [0.78, 0.82, 0.88, 1.0], 0.92, 0.24),
                 ],
             )
         }
@@ -1003,20 +1157,11 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
                 "Staff".to_string(),
                 Vec3::new(0.0, -0.35, 0.0),
                 vec![
+                    Material::pbr("StaffShaft", [0.34, 0.22, 0.12, 1.0], 0.0, 0.72),
+                    Material::pbr("StaffCollar", [0.74, 0.60, 0.28, 1.0], 0.85, 0.28),
                     Material {
-                        name: "StaffShaft".to_string(),
-                        base_color: [0.34, 0.22, 0.12, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "StaffCollar".to_string(),
-                        base_color: [0.74, 0.60, 0.28, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "StaffCrystal".to_string(),
-                        base_color: [0.30, 0.78, 0.96, 1.0],
-                        base_color_texture: None,
+                        emissive: [0.12, 0.35, 0.55],
+                        ..Material::pbr("StaffCrystal", [0.30, 0.78, 0.96, 1.0], 0.2, 0.15)
                     },
                 ],
             )
@@ -1033,21 +1178,9 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
                 "Shield".to_string(),
                 Vec3::ZERO,
                 vec![
-                    Material {
-                        name: "ShieldGrip".to_string(),
-                        base_color: [0.24, 0.16, 0.11, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "ShieldBoss".to_string(),
-                        base_color: [0.76, 0.62, 0.30, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "ShieldPlate".to_string(),
-                        base_color: [0.42, 0.50, 0.62, 1.0],
-                        base_color_texture: None,
-                    },
+                    Material::pbr("ShieldGrip", [0.24, 0.16, 0.11, 1.0], 0.0, 0.78),
+                    Material::pbr("ShieldBoss", [0.76, 0.62, 0.30, 1.0], 0.85, 0.30),
+                    Material::pbr("ShieldPlate", [0.42, 0.50, 0.62, 1.0], 0.75, 0.36),
                 ],
             )
         }
@@ -1065,21 +1198,9 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
                 "Gun".to_string(),
                 Vec3::new(0.0, 0.05, 0.25),
                 vec![
-                    Material {
-                        name: "GunGrip".to_string(),
-                        base_color: [0.14, 0.14, 0.15, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "GunStock".to_string(),
-                        base_color: [0.36, 0.24, 0.14, 1.0],
-                        base_color_texture: None,
-                    },
-                    Material {
-                        name: "GunMetal".to_string(),
-                        base_color: [0.34, 0.36, 0.40, 1.0],
-                        base_color_texture: None,
-                    },
+                    Material::pbr("GunGrip", [0.14, 0.14, 0.15, 1.0], 0.05, 0.75),
+                    Material::pbr("GunStock", [0.36, 0.24, 0.14, 1.0], 0.0, 0.68),
+                    Material::pbr("GunMetal", [0.34, 0.36, 0.40, 1.0], 0.85, 0.32),
                 ],
             )
         }
@@ -1319,7 +1440,10 @@ pub fn find_hand_pair(skeleton: &Skeleton) -> Option<(usize, usize)> {
         }
     }
 
-    match (hand_r, hand_l) {
+    // Creatures whose arms end in an unnamed claw.
+    let body = read_body(skeleton);
+    let arm_end = |part| body.limbs.iter().find(|l| l.part == part && !l.stands).map(|l| l.end());
+    match (hand_r.or_else(|| arm_end(BodyPartGroup::RightArm)), hand_l.or_else(|| arm_end(BodyPartGroup::LeftArm))) {
         (Some(r), Some(l)) if r != l => Some((r, l)),
         _ => None,
     }
@@ -1338,15 +1462,15 @@ pub fn bake_two_hand_grip_lock(
     end_time: f64,
     blend_time: f64,
     apply_limits: bool,
-) -> Result<usize, String> {
+) -> Result<PinResult, String> {
     if primary_hand >= skeleton.bones.len() || secondary_hand >= skeleton.bones.len() {
         return Err("유효하지 않은 손 본 인덱스입니다.".to_string());
     }
     if primary_hand == secondary_hand {
         return Err("주 손과 보조 손은 서로 다른 본이어야 합니다.".to_string());
     }
-    let (root_b, mid_b, _) = auto_detect_two_bone_chain(skeleton, secondary_hand)
-        .ok_or_else(|| "보조 손에 2-Bone 팔 사슬이 없습니다.".to_string())?;
+    let joints = ik_joints(skeleton, secondary_hand)
+        .ok_or_else(|| "보조 손 위에 굽힐 관절이 두 개 있어야 합니다.".to_string())?;
 
     let (t0, t1) = if start_time <= end_time {
         (start_time.max(0.0), end_time.max(0.0))
@@ -1369,46 +1493,9 @@ pub fn bake_two_hand_grip_lock(
         }
     };
 
-    let fps = stack.fps().max(1.0) as f64;
-    let span = (t1 - t0).max(0.0);
-    let steps = ((span * fps).round() as usize).max(1);
-    let blend = blend_time.max(0.0);
-    let mut keyed = 0;
-
-    let times: Vec<f64> = (0..=steps).map(|i| t0 + span * (i as f64 / steps as f64)).collect();
-    // Sample everything before writing: each written key changes how the next frame interpolates.
-    let source: Vec<Vec<Transform>> = times.iter().map(|&t| stack.evaluate(skeleton, t)).collect();
-    for (&t, cur_pose) in times.iter().zip(&source) {
-        let w = if blend > 1e-5 && span > 2e-5 {
-            let w_in = ((t - t0) / blend).clamp(0.0, 1.0);
-            let w_out = ((t1 - t) / blend).clamp(0.0, 1.0);
-            smoothstep(w_in.min(w_out) as f32)
-        } else {
-            1.0
-        };
-
-        let cur_world = skeleton.compute_world_matrices(cur_pose);
-        let target_world = cur_world[primary_hand].transform_point3(offset_local);
-
-        let solved = solve_two_bone_ik(
-            skeleton,
-            cur_pose,
-            root_b,
-            mid_b,
-            secondary_hand,
-            target_world,
-            None,
-            apply_limits,
-        );
-
-        for b in [root_b, mid_b] {
-            let desired = blend_transform(cur_pose[b], solved[b], w);
-            stack.set_bone_pose_at(skeleton, t, b, desired, 1e-3);
-        }
-        keyed += 1;
-    }
-
-    Ok(keyed)
+    Ok(bake_limb_goal(skeleton, stack, &joints, (t0, t1), blend_time, apply_limits, |world| {
+        (world[primary_hand].transform_point3(offset_local), None)
+    }))
 }
 
 // ============================================================================
@@ -1426,10 +1513,17 @@ pub struct AutoFootLockConfig {
 
 impl Default for AutoFootLockConfig {
     fn default() -> Self {
+        Self::for_size(1.0)
+    }
+}
+
+impl AutoFootLockConfig {
+    /// Settings for a body `scale` times the size of a person (see [`crate::physics::char_scale`]).
+    pub fn for_size(scale: f32) -> Self {
         Self {
             floor_y: 0.0,
-            height_threshold: 0.06,
-            speed_threshold: 0.22,
+            height_threshold: 0.06 * scale,
+            speed_threshold: 0.22 * scale,
             min_duration: 0.08,
             blend_time: 0.05,
         }
@@ -1445,41 +1539,25 @@ pub struct DetectedFootPlant {
     pub enabled: bool,
 }
 
-fn find_foot_bones(skeleton: &Skeleton) -> Vec<usize> {
-    let mut feet = Vec::new();
-    for (i, bone) in skeleton.bones.iter().enumerate() {
-        if matches!(classify_canonical_role(&bone.name), Some("Foot_L" | "Foot_R"))
-            && auto_detect_two_bone_chain(skeleton, i).is_some()
-        {
-            feet.push(i);
-        }
-    }
-    if !feet.is_empty() {
-        return feet;
-    }
-    for (i, bone) in skeleton.bones.iter().enumerate() {
-        let tokens = tokenize_bone_name(&bone.name);
-        if is_helper_or_twist_tokens(&tokens) {
-            continue;
-        }
-        if tokens.iter().any(|t| t == "foot" || t == "ankle")
-            && !tokens.iter().any(|t| t == "toe" || t == "toes" || t == "ball")
-            && auto_detect_two_bone_chain(skeleton, i).is_some()
-        {
-            feet.push(i);
-        }
-    }
-    feet
+/// How far the lowest skin of `foot` and its toes is below its joint in the rest pose.
+pub(crate) fn sole_below(skeleton: &Skeleton, rest_world: &[Mat4], bone_skin: &[Vec<Vec3>], foot: usize) -> Option<f32> {
+    let low = solid_subtree(skeleton, foot)
+        .into_iter()
+        .flat_map(|b| bone_skin.get(b).into_iter().flatten().map(move |&p| rest_world[b].transform_point3(p).y))
+        .fold(f32::INFINITY, f32::min);
+    low.is_finite().then(|| (rest_world[foot].w_axis.y - low).max(0.0))
 }
 
 /// Detects foot-plant intervals where a foot bone stays within `height_threshold` of the height it
 /// has when standing on `floor_y` (the joint is the ankle, not the sole) and moves slower than `speed_threshold` for at least `min_duration`.
+/// `bone_skin` (`Model::bone_local_skin`) tells how far the sole is below the joint.
 pub fn detect_foot_plants(
     skeleton: &Skeleton,
     stack: &LayerStack,
+    bone_skin: Option<&[Vec<Vec3>]>,
     cfg: &AutoFootLockConfig,
 ) -> Vec<DetectedFootPlant> {
-    let feet = find_foot_bones(skeleton);
+    let feet: Vec<usize> = read_body(skeleton).feet().map(|l| l.end()).collect();
     if feet.is_empty() {
         return Vec::new();
     }
@@ -1510,15 +1588,20 @@ pub fn detect_foot_plants(
         }
     }
 
-    let rest_y: Vec<f32> = skeleton.compute_world_matrices(&skeleton.rest_pose()).iter().map(|m| m.w_axis.y).collect();
-    let lowest = rest_y.iter().copied().fold(f32::INFINITY, f32::min);
+    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let lowest = rest_world.iter().map(|m| m.w_axis.y).fold(f32::INFINITY, f32::min);
+    // A rest pose in the air puts the feet far above the lowest bone, so the skin is asked first.
+    let above_sole = |foot: usize| {
+        let skin = bone_skin.and_then(|s| sole_below(skeleton, &rest_world, s, foot));
+        skin.unwrap_or(rest_world[foot].w_axis.y - lowest)
+    };
     let max_speed = cfg.speed_threshold.max(0.0);
     let min_dur = cfg.min_duration.max(0.0);
     let mut detected = Vec::new();
 
     for (fi, &bone_idx) in feet.iter().enumerate() {
         let pts = &foot_positions[fi];
-        let max_y = cfg.floor_y + (rest_y[bone_idx] - lowest) + cfg.height_threshold.max(0.0);
+        let max_y = cfg.floor_y + above_sole(bone_idx) + cfg.height_threshold.max(0.0);
         let mut planted_flags = vec![false; sample_count];
 
         for i in 0..sample_count {
@@ -1572,32 +1655,39 @@ pub fn detect_foot_plants(
     detected
 }
 
-/// Bakes all enabled `DetectedFootPlant` intervals into `stack` via 2-bone IK world pinning.
+/// Holds every enabled foot still while it stands. The foot keeps the turn the clip gives it, so a heel that comes up
+/// rolls over the ball instead of dragging it.
 pub fn bake_detected_foot_plants(
     skeleton: &Skeleton,
     stack: &mut LayerStack,
     plants: &[DetectedFootPlant],
     blend_time: f64,
     apply_limits: bool,
-) -> Result<usize, String> {
-    let mut total_keyed = 0;
-    for plant in plants {
-        if !plant.enabled {
-            continue;
-        }
-        let keyed = apply_world_pin_to_range(
-            skeleton,
-            stack,
-            plant.bone_index,
-            plant.start_time,
-            plant.end_time,
-            blend_time,
-            apply_limits,
-            false,
-        )?;
-        total_keyed += keyed;
+) -> Result<PinResult, String> {
+    let body = read_body(skeleton);
+    let at = |world: &[Mat4], b: usize| world[b].w_axis.truncate();
+    let mut total = PinResult::default();
+    for plant in plants.iter().filter(|p| p.enabled) {
+        let foot = plant.bone_index;
+        let limb = body.limb_ending_at(foot).ok_or_else(|| "발이 아닌 본입니다.".to_string())?;
+        let frames = (((plant.end_time - plant.start_time) * stack.fps() as f64).round() as usize).max(1);
+        let worlds: Vec<Vec<Mat4>> = (0..=frames)
+            .map(|i| plant.start_time + (plant.end_time - plant.start_time) * i as f64 / frames as f64)
+            .map(|t| skeleton.compute_world_matrices(&stack.evaluate(skeleton, t)))
+            .collect();
+        // The foot stands on whichever moves less: the ankle, or the ball when the heel comes up.
+        let path = |b: usize| worlds.windows(2).map(|w| at(&w[0], b).distance(at(&w[1], b))).sum::<f32>();
+        let sole = limb.tip.filter(|&toe| path(toe) < path(foot)).unwrap_or(foot);
+        let spot = at(&worlds[worlds.len() / 2], sole);
+        // It eases in and out around the step, in the air. Only at the ends of the clip is there no room for that.
+        let range = ((plant.start_time - blend_time).max(0.0), (plant.end_time + blend_time).min(stack.duration()));
+        let done = bake_limb_goal(skeleton, stack, &limb.joints, range, blend_time, apply_limits, |world| {
+            (spot + at(world, foot) - at(world, sole), Some(world[foot].to_scale_rotation_translation().1))
+        });
+        total.frames += done.frames;
+        total.miss = total.miss.max(done.miss);
     }
-    Ok(total_keyed)
+    Ok(total)
 }
 
 // ============================================================================
@@ -1669,8 +1759,15 @@ pub fn stitch_clips_crossfade(
         return out;
     }
 
-    let root_idx = find_pelvis_or_root_bone(skeleton);
-    let (pos_a_ref, pos_b_start, q_yaw_align) = if let Some(ri) = root_idx {
+    let hips = find_pelvis_or_root_bone(skeleton);
+    // What carries the body: the topmost bone above the hips that moves in either clip (a root with root motion).
+    let moves = |b: usize| {
+        [clip_a, clip_b].iter().flat_map(|c| &c.tracks).filter(|t| t.bone_index == b).any(|t| {
+            t.translations.iter().any(|k| k.1.distance(t.translations[0].1) > 1e-3)
+        })
+    };
+    let root_idx = std::iter::successors(hips, |&b| skeleton.bones[b].parent).filter(|&b| moves(b)).last().or(hips);
+    let (pos_a_ref, pos_b_start, q_yaw_align) = if let Some(ri) = hips {
         let pose_a_ref = sample_pose(skeleton, clip_a, t_cf_start);
         let pose_b_start = sample_pose(skeleton, clip_b, 0.0);
         let world_a = skeleton.compute_world_matrices(&pose_a_ref);
@@ -2143,7 +2240,7 @@ mod tests {
             false,
         )
         .expect("two-hand grip lock");
-        assert!(keyed >= 20);
+        assert!(keyed.frames >= 20);
 
         // Verify secondary hand tracks the grip point on primary hand at mid-swing
         let pose_mid = stack.evaluate(&skel, 0.5);
@@ -2214,26 +2311,62 @@ mod tests {
 
         let mut stack = LayerStack::from_base(base);
         let cfg = AutoFootLockConfig::default();
-        let plants = detect_foot_plants(&skel, &stack, &cfg);
+        let plants = detect_foot_plants(&skel, &stack, None, &cfg);
         assert!(
             !plants.is_empty(),
             "expected at least one detected foot plant"
         );
         assert_eq!(plants[0].bone_index, 3);
 
-        let start_foot_pos = skel.compute_world_matrices(&stack.evaluate(&skel, plants[0].start_time))
-            [3]
-            .transform_point3(Vec3::ZERO);
-
         let baked = bake_detected_foot_plants(&skel, &mut stack, &plants, 0.0, false)
             .expect("bake foot plants");
-        assert!(baked > 0);
+        assert!(baked.frames > 0 && baked.warning().is_none());
 
-        let mid_t = 0.5 * (plants[0].start_time + plants[0].end_time);
-        let mid_foot_pos = skel.compute_world_matrices(&stack.evaluate(&skel, mid_t))[3]
-            .transform_point3(Vec3::ZERO);
-        let drift = (mid_foot_pos - start_foot_pos).length();
+        let foot_at = |t: f64| skel.compute_world_matrices(&stack.evaluate(&skel, t))[3].transform_point3(Vec3::ZERO);
+        let (from, to) = (plants[0].start_time, plants[0].end_time);
+        let drift = foot_at(0.5 * (from + to)).distance(foot_at(from)).max(foot_at(to).distance(foot_at(from)));
         assert!(drift < 0.01, "foot still slid by {drift}m after lock");
+    }
+
+    /// When the heel comes up, the ball stays where it is and the ankle goes over it. Holding the ankle instead
+    /// would drag the sole along.
+    #[test]
+    fn foot_lock_holds_the_ball_of_a_rolling_foot() {
+        let at = |x, y, z| Transform::new(Vec3::new(x, y, z), Quat::IDENTITY, Vec3::ONE);
+        let skel = Skeleton {
+            bones: vec![
+                make_bone("pelvis", None, at(0.0, 0.9, 0.0)),
+                make_bone("thigh_l", Some(0), at(0.1, -0.05, 0.02)),
+                make_bone("calf_l", Some(1), at(0.0, -0.4, 0.03)),
+                make_bone("foot_l", Some(2), at(0.0, -0.38, -0.05)),
+                make_bone("ball_l", Some(3), at(0.0, -0.07, 0.14)),
+            ],
+        };
+        // The foot turns 25 degrees about its ball while the whole leg creeps forward by 3 cm.
+        let mut clip = Clip::new_empty("step", 0.5, 30.0);
+        for i in 0..=15 {
+            let k = i as f32 / 15.0;
+            let mut pose = skel.rest_pose();
+            let rest = skel.compute_world_matrices(&pose);
+            let (ankle, ball) = (rest[3].w_axis.truncate(), rest[4].w_axis.truncate() + Vec3::Z * 0.03 * k);
+            let turn = Quat::from_rotation_x(25.0_f32.to_radians() * k);
+            let goal = ball + turn * (ankle - rest[4].w_axis.truncate());
+            pose = crate::ik::solve_limb_ik(&skel, &pose, &[1, 2, 3], goal, None, None, false);
+            crate::pose_tools::set_world_rotation(&skel, &mut pose, 3, turn);
+            for b in 0..5 {
+                clip.set_bone_key(b, i as f64 / 30.0, pose[b], 1e-5);
+            }
+        }
+        let mut stack = LayerStack::from_base(clip);
+        let plant = DetectedFootPlant { bone_index: 3, bone_name: "foot_l".into(), start_time: 0.1, end_time: 0.4, enabled: true };
+        let ball_at = |st: &LayerStack, t: f64| skel.compute_world_matrices(&st.evaluate(&skel, t))[4].w_axis.truncate();
+        assert!(ball_at(&stack, 0.1).distance(ball_at(&stack, 0.4)) > 0.015);
+        let pin = bake_detected_foot_plants(&skel, &mut stack, &[plant], 0.05, true).unwrap();
+        assert!(pin.warning().is_none(), "{pin:?}");
+        let slid = ball_at(&stack, 0.1).distance(ball_at(&stack, 0.4));
+        assert!(slid < 1e-3, "the ball slid {slid} m");
+        let foot = |t: f64| skel.compute_world_matrices(&stack.evaluate(&skel, t))[3].to_scale_rotation_translation().1;
+        assert!(foot(0.4).angle_between(foot(0.1)).to_degrees() > 14.0, "the heel still comes up");
     }
 
     #[test]
@@ -2308,6 +2441,142 @@ mod tests {
             );
             prev_pos = cur_pos;
         }
+    }
+
+    /// The clip of a body that looks along +Z, on one that looks along +X: it still walks forward and lifts the
+    /// same arm to the front.
+    #[test]
+    fn retarget_turns_the_moves_to_where_the_body_looks() {
+        let src = crate::ik::tests::humanoid_skeleton();
+        let mut dst = src.clone();
+        let quarter = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        dst.bones[0].rest_local.rotation = quarter;
+        let (root, pelvis, arm, hand) = (1, 2, 9, 11);
+        let mut clip = Clip::new_empty("walk", 1.0, 30.0);
+        let (r, p, a) = (src.bones[root].rest_local, src.bones[pelvis].rest_local, src.bones[arm].rest_local);
+        clip.set_bone_key(root, 0.0, r, 1e-5);
+        clip.set_bone_key(root, 1.0, Transform { translation: r.translation + Vec3::Z * 1.5, ..r }, 1e-5);
+        clip.set_bone_key(pelvis, 0.0, p, 1e-5);
+        clip.set_bone_key(pelvis, 1.0, Transform { translation: p.translation + Vec3::Z * 0.5, ..p }, 1e-5);
+        clip.set_bone_key(arm, 0.0, a, 1e-5);
+        clip.set_bone_key(arm, 1.0, Transform { rotation: Quat::from_rotation_y(-1.2) * a.rotation, ..a }, 1e-5);
+        let map = auto_map_skeletons(&src, &dst);
+        let out = retarget_clip(&src, &clip, &dst, &map, &RetargetConfig::default());
+        let at = |s: &Skeleton, c: &Clip, b: usize| s.compute_world_matrices(&sample_pose(s, c, 1.0))[b].w_axis.truncate();
+        for b in [root, pelvis, hand] {
+            let (want, got) = (quarter * at(&src, &clip, b), at(&dst, &out, b));
+            assert!(want.distance(got) < 1e-3, "{}: {got} instead of {want}", src.bones[b].name);
+        }
+    }
+
+    #[test]
+    fn stitching_clips_with_root_motion_goes_on_from_where_the_root_was() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let (root, pelvis) = (1, 2);
+        let mut walk = Clip::new_empty("walk", 1.0, 30.0);
+        walk.set_bone_key_channels(root, 0.0, Some(Vec3::ZERO), None, None, 1e-5);
+        walk.set_bone_key_channels(root, 1.0, Some(Vec3::Z * 1.5), None, None, 1e-5);
+        let out = stitch_clips_crossfade(&skel, &walk, &walk, &CrossfadeConfig { crossfade_sec: 0.2, align_root_xz: true, align_root_yaw: true });
+        let at = |t: f64, b: usize| skel.compute_world_matrices(&sample_pose(&skel, &out, t))[b].w_axis.truncate();
+        for i in 1..=54 {
+            let (t0, t1) = ((i - 1) as f64 / 30.0, i as f64 / 30.0);
+            assert!((0.0..0.08).contains(&(at(t1, root).z - at(t0, root).z)), "root at {t1}: {}", at(t1, root));
+            assert!((at(t1, root).z - at(t1, pelvis).z).abs() < 1e-3, "the hips left the root at {t1}");
+        }
+        assert!((at(1.8, root).z - 2.7).abs() < 0.01, "{}", at(1.8, root));
+    }
+
+    /// The hound rig under names that say nothing.
+    fn nameless(mut skel: Skeleton) -> Skeleton {
+        for (i, b) in skel.bones.iter_mut().enumerate() {
+            b.name = format!("bone_{i}");
+        }
+        skel
+    }
+
+    #[test]
+    fn animals_pair_up_whatever_their_bones_are_called() {
+        let dog = crate::limbs::tests::rig(crate::limbs::tests::HOUND);
+        let map = auto_map_skeletons(&dog, &nameless(dog.clone()));
+        let wrong: Vec<_> = map.iter().filter(|e| e.src_bone != e.dst_bone).map(|e| (e.src_bone, e.dst_bone)).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        for limb in &read_body(&dog).limbs {
+            for j in &limb.joints {
+                assert!(map.iter().any(|e| e.dst_bone == *j), "{} stays still", dog.bones[*j].name);
+            }
+        }
+        // A person's arms are no front legs.
+        let person = crate::ik::tests::humanoid_skeleton();
+        let map = auto_map_skeletons(&person, &nameless(dog.clone()));
+        assert!(map.len() <= 1, "{map:?}");
+        // The joint in the middle of three goes to the one that lies nearest to the middle of five.
+        let at = [0.0, 0.1, 0.5, 0.9, 1.0].map(|y| Vec3::Y * y);
+        assert_eq!(pair_along((&[0, 2, 4], &at), (&[0, 1, 2, 3, 4], &at)), [(0, 0), (2, 2), (4, 4)]);
+        assert_eq!(pair_along((&[0, 1, 2, 3, 4], &at), (&[0, 2, 4], &at)), [(0, 0), (2, 2), (4, 4)]);
+    }
+
+    #[test]
+    fn a_body_hung_on_its_root_takes_the_moves_of_the_pelvis() {
+        let dog = crate::limbs::tests::rig(crate::limbs::tests::HOUND);
+        let rootless = crate::limbs::tests::rig(
+            &crate::limbs::tests::HOUND.lines().filter(|l| !l.trim().starts_with("pelvis")).map(|l| l.replace(" pelvis ", " root ")).collect::<Vec<_>>().join("\n"),
+        );
+        let mut clip = Clip::new_empty("lie down", 1.0, 30.0);
+        let rest = dog.bones[1].rest_local;
+        clip.set_bone_key(1, 0.0, rest, 1e-5);
+        clip.set_bone_key(1, 1.0, Transform { translation: rest.translation - Vec3::Y * 0.4, ..rest }, 1e-5);
+        let map = auto_map_skeletons(&dog, &rootless);
+        let out = retarget_clip(&dog, &clip, &rootless, &map, &RetargetConfig::default());
+        let spine = rootless.find_bone_by_name("spine_02").unwrap();
+        let y = |t: f64| rootless.compute_world_matrices(&sample_pose(&rootless, &out, t))[spine].w_axis.y;
+        assert!((y(0.0) - y(1.0) - 0.4).abs() < 1e-3, "went down {}", y(0.0) - y(1.0));
+    }
+
+    #[test]
+    fn an_animals_steps_follow_its_legs_and_not_its_pelvis_bone() {
+        let dog = crate::limbs::tests::rig(crate::limbs::tests::HOUND);
+        let mut big = dog.clone();
+        big.bones.iter_mut().for_each(|b| b.rest_local.translation *= 2.0);
+        // The same dog, with its pelvis bone lying on the floor.
+        let down = big.bones[1].rest_local.translation.y - 0.02;
+        for (i, b) in big.bones.iter_mut().enumerate() {
+            if i == 1 { b.rest_local.translation.y -= down } else if b.parent == Some(1) { b.rest_local.translation.y += down }
+        }
+        let mut clip = Clip::new_empty("walk", 1.0, 30.0);
+        clip.set_bone_key(0, 0.0, dog.bones[0].rest_local, 1e-5);
+        clip.set_bone_key(0, 1.0, Transform { translation: Vec3::Z, ..dog.bones[0].rest_local }, 1e-5);
+        let out = retarget_clip(&dog, &clip, &big, &auto_map_skeletons(&dog, &big), &RetargetConfig::default());
+        let z = sample_pose(&big, &out, 1.0)[0].translation.z;
+        assert!((z - 2.0).abs() < 1e-3, "a dog twice as big walks {z} m for 1 m");
+    }
+
+    #[test]
+    fn a_motion_file_without_a_character_takes_its_rest_from_the_same_rig() {
+        let body = crate::ik::tests::humanoid_skeleton();
+        let (arm, knee) = (9, body.find_bone_by_name("calf_l").unwrap());
+        let mut file = Model {
+            name: String::new(),
+            skeleton: body.clone(),
+            primitives: Vec::new(),
+            materials: Vec::new(),
+            clips: vec![Clip::new_empty("hit", 1.0, 30.0)],
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ZERO,
+        };
+        file.skeleton.bones[arm].rest_local.rotation *= Quat::from_rotation_z(0.9);
+        file.skeleton.bones[knee].rest_local.rotation *= Quat::from_rotation_x(0.8);
+        for (i, b) in file.skeleton.bones.iter().enumerate() {
+            file.clips[0].set_bone_key(i, 0.0, b.rest_local, 1e-5);
+        }
+        let map = auto_map_skeletons(&body, &body);
+        let mut other = body.clone();
+        other.bones.iter_mut().for_each(|b| b.rest_local.translation *= 1.3);
+        assert!(find_lost_rest(&mut file.clone(), &other, &map).is_some(), "another body cannot tell how this one stands");
+        assert!(find_lost_rest(&mut file, &body, &map).is_none());
+        let off = |a: &Skeleton| a.rest_pose().iter().zip(body.rest_pose()).map(|(a, b)| a.rotation.angle_between(b.rotation)).fold(0.0, f32::max);
+        assert!(off(&file.skeleton) < 1e-3, "{}", off(&file.skeleton));
+        // A T-pose that opens the clip is the rest pose, and needs no word.
+        assert!(find_lost_rest(&mut Model { clips: file.clips.iter().map(|_| { let mut c = Clip::new_empty("t", 1.0, 30.0); c.set_bone_key(arm, 0.0, body.bones[arm].rest_local, 1e-5); c }).collect(), ..file.clone() }, &other, &map).is_none());
     }
 
     #[test]

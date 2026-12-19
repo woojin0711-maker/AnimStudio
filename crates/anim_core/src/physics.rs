@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::clip::slerp_shortest;
 use crate::ik::{
     apply_world_rotation_delta, auto_detect_two_bone_chain, clamp_local_rotation,
-    detect_humanoid_chains, joint_limit_for, solve_two_bone_ik,
+    detect_humanoid_chains, joint_limit_for, solve_limb_ik, BodyPartGroup,
 };
 use crate::layer::{LayerMode, LayerStack};
+use crate::limbs::{read_body, Limb};
 use crate::pose_tools::{
     collect_subtree_bones, filter_leaf_selected_bones, find_pelvis_or_root_bone,
     set_world_rotation,
@@ -114,30 +115,34 @@ const COLLIDER_PUSH_MARGIN_M: f32 = 0.015;
 const REFERENCE_JOINT_SPAN_M: f32 = 1.55;
 
 /// Size of the character relative to a 1.7 m adult, from the rest pose (ankle joint to the
-/// highest joint). The fixed distances used by the solvers (margins, default radii, virtual tip
-/// lengths) are multiplied by it, so a 30 cm doll or a 5 m giant behaves like a person of
-/// normal size. Rigs without two legs (props, tails, partial rigs) keep 1.0.
+/// highest joint), or for other creatures the longest side of the body without wings and tail.
+/// The fixed distances used by the solvers (margins, default radii, virtual tip lengths) are
+/// multiplied by it, so a 30 cm doll or a 5 m giant behaves like a person of normal size.
+/// Rigs without limbs or a head (props, loose chains) keep 1.0.
 pub fn char_scale(skeleton: &Skeleton) -> f32 {
     let world = skeleton.compute_world_matrices(&skeleton.rest_pose());
     body_scale_from_rest(skeleton, &world)
 }
 
 fn body_scale_from_rest(skeleton: &Skeleton, world: &[Mat4]) -> f32 {
+    let at = |b: usize| world[b].w_axis.truncate();
     let chains = detect_humanoid_chains(skeleton);
-    let (Some(l), Some(r)) = (chains.left_leg, chains.right_leg) else {
-        return 1.0;
+    let span = if let (Some(l), Some(r)) = (chains.left_leg, chains.right_leg) {
+        let top = world.iter().map(|m| m.w_axis.y).filter(|y| y.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        top - at(l.end).y.min(at(r.end).y)
+    } else {
+        let body = read_body(skeleton);
+        if body.limbs.is_empty() && !body.parts.contains(&BodyPartGroup::Head) {
+            return 1.0;
+        }
+        use BodyPartGroup::*;
+        let solid = (0..world.len()).filter(|&b| {
+            matches!(body.parts[b], Torso | Head | LeftArm | RightArm | LeftLeg | RightLeg)
+                && body.hub.is_none_or(|h| ancestor_path(skeleton, b).contains(&h))
+        });
+        let (low, high) = solid.map(at).fold((Vec3::MAX, Vec3::MIN), |(l, h), p| (l.min(p), h.max(p)));
+        (high - low).max_element()
     };
-    let y_of = |b: usize| world.get(b).map(|m| m.transform_point3(Vec3::ZERO).y);
-    let (Some(fl), Some(fr)) = (y_of(l.end), y_of(r.end)) else {
-        return 1.0;
-    };
-    let foot = fl.min(fr);
-    let top = world
-        .iter()
-        .map(|m| m.transform_point3(Vec3::ZERO).y)
-        .filter(|y| y.is_finite())
-        .fold(f32::NEG_INFINITY, f32::max);
-    let span = top - foot;
     if !span.is_finite() || span < 1e-3 {
         return 1.0;
     }
@@ -235,6 +240,7 @@ impl SpringLiveState {
             colliders.iter().filter(|c| !active_set.contains(&c.bone_index)).cloned().collect();
 
         let anim_world = skeleton.compute_world_matrices(anim_pose);
+        let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
         let safe_dt = if dt.is_finite() && dt > 0.0 {
             dt.min(0.1)
         } else {
@@ -301,6 +307,14 @@ impl SpringLiveState {
             // scaled by the bone length too: the droop angle then no longer depends on length.
             let len_scale = bone_len / SPRING_REFERENCE_LENGTH_M;
 
+            // A tail was modelled and posed under gravity, so what holds it up is already in the pose and turns with
+            // the body the chain hangs from. It only takes away from gravity: standing, nothing sags, and a body on
+            // its side lets its tail down.
+            let body_turn = std::iter::successors(skeleton.bones[b].parent, |&p| skeleton.bones[p].parent)
+                .find(|p| !active_set.contains(p))
+                .map_or(Quat::IDENTITY, |p| world_rot_of(anim_world[p]) * world_rot_of(rest_world[p]).inverse());
+            let held_up = (anim_tip_vec / bone_len).cross(body_turn * Vec3::new(0.0, gravity_y.clamp(-9.81, 0.0), 0.0));
+
             let goal_pos = pivot + anim_tip_vec;
             let particle = self.particles.entry(b).or_insert(SpringParticle {
                 pos: goal_pos,
@@ -317,7 +331,9 @@ impl SpringLiveState {
                 for s in 0..substeps {
                     let t_sub = time_sec + (s as f64) * (sub_dt as f64);
                     let a_spring = (goal_pos - pos) * stiffness;
-                    let a_grav = Vec3::new(0.0, gravity_y * len_scale, 0.0);
+                    let along = (pos - pivot) / bone_len;
+                    let (axis, pull) = along.cross(Vec3::Y * gravity_y).normalize_and_length();
+                    let a_grav = axis.cross(along) * (pull - held_up.dot(axis).clamp(0.0, pull)) * len_scale;
                     let a_wind = if cfg.wind_strength.abs() > 1e-5 {
                         let phase = (t_sub as f32) * 3.7
                             + (b as f32) * 1.31
@@ -736,16 +752,7 @@ pub fn resolve_self_collision_pose(
             let target_world = p_b + push_accum * strength;
 
             if let Some((root_b, mid_b)) = two_bone_movers(skeleton, b) {
-                out = solve_two_bone_ik(
-                    skeleton,
-                    &out,
-                    root_b,
-                    mid_b,
-                    b,
-                    target_world,
-                    None,
-                    cfg.apply_joint_limits,
-                );
+                out = solve_limb_ik(skeleton, &out, &[root_b, mid_b, b], target_world, None, None, cfg.apply_joint_limits);
             } else if let Some(parent_idx) = skeleton.bones[b].parent {
                 let p_parent = world[parent_idx].transform_point3(Vec3::ZERO);
                 let cur_dir = (p_b - p_parent).normalize_or(Vec3::Y);
@@ -983,30 +990,14 @@ pub fn bake_ballistic_impact_to_layer(
         })
         .collect();
 
-    // Find foot IK chains for landing lock.
-    let mut foot_chains: Vec<(usize, usize, usize, Vec3)> = Vec::new();
-    if cfg.lock_feet_on_land {
-        for i in 0..n {
-            let nl = skeleton.bones[i].name.to_ascii_lowercase();
-            let is_foot = (nl.contains("foot") || nl.contains("ankle"))
-                && !nl.contains("toe")
-                && !nl.contains("ball");
-            if is_foot {
-                if let Some((root_b, mid_b, end_b)) = auto_detect_two_bone_chain(skeleton, i) {
-                    let foot_target = w_land[end_b].transform_point3(Vec3::ZERO);
-                    foot_chains.push((root_b, mid_b, end_b, foot_target));
-                }
-            }
-        }
-    }
+    // The legs to hold where they land.
+    let body = read_body(skeleton);
+    let legs: Vec<&Limb> = body.feet().filter(|_| cfg.lock_feet_on_land).collect();
 
     // Hips, to find which way the character faces on each frame (the lean axis is its left).
     let hips = {
-        let chains = detect_humanoid_chains(skeleton);
-        match (chains.left_leg, chains.right_leg) {
-            (Some(l), Some(r)) => Some((l.upper, r.upper)),
-            _ => None,
-        }
+        let hip = |part| body.limbs.iter().find(|l| l.part == part).map(|l| l.joints[0]);
+        hip(BodyPartGroup::LeftLeg).zip(hip(BodyPartGroup::RightLeg))
     };
 
     let mut affected_set = BTreeSet::new();
@@ -1014,11 +1005,7 @@ pub fn bake_ballistic_impact_to_layer(
     for &sb in &spine_bones {
         affected_set.insert(sb);
     }
-    for &(rb, mb, eb, _) in &foot_chains {
-        affected_set.insert(rb);
-        affected_set.insert(mb);
-        affected_set.insert(eb);
-    }
+    affected_set.extend(legs.iter().flat_map(|l| l.joints.iter().copied()));
     let affected_bones: Vec<usize> = affected_set.into_iter().collect();
 
     let mut sim_results: Vec<Vec<Transform>> = Vec::with_capacity(sim_times.len());
@@ -1071,22 +1058,12 @@ pub fn bake_ballistic_impact_to_layer(
                 }
             }
 
-            if cfg.lock_feet_on_land && !foot_chains.is_empty() {
-                for &(root_b, mid_b, end_b, foot_target) in &foot_chains {
-                    let foot_rot = world_rot_of(world[end_b]);
-                    pose = solve_two_bone_ik(
-                        skeleton,
-                        &pose,
-                        root_b,
-                        mid_b,
-                        end_b,
-                        foot_target,
-                        None,
-                        ik_limits,
-                    );
-                    // The bending knee must not tip the sole into the floor.
-                    set_world_rotation(skeleton, &mut pose, end_b, foot_rot);
-                }
+            for leg in &legs {
+                let foot_rot = world_rot_of(world[leg.end()]);
+                let target = w_land[leg.end()].w_axis.truncate();
+                pose = solve_limb_ik(skeleton, &pose, &leg.joints, target, None, None, ik_limits);
+                // The bending knee must not tip the sole into the floor.
+                set_world_rotation(skeleton, &mut pose, leg.end(), foot_rot);
             }
         }
 
@@ -2251,8 +2228,9 @@ mod tests {
         let mut live = SpringLiveState::default();
         let cfg = SpringChainConfig {
             stiffness: 14.0,
-            damping: 0.2,
+            damping: 1.0,
             gravity_y: -9.81,
+            gravity_scale: 2.0,
             wind_strength: 2.0,
             loop_warmup_passes: 2,
             ..SpringChainConfig::default()
@@ -2342,6 +2320,7 @@ mod tests {
             let cfg = SpringChainConfig {
                 stiffness: 40.0,
                 damping: 0.6,
+                gravity_scale: 2.0,
                 floor_y: None,
                 use_colliders: false,
                 ..SpringChainConfig::default()
@@ -2360,6 +2339,48 @@ mod tests {
         let long = droop_deg(0.5);
         assert!(short > 3.0 && long > 3.0, "no droop: {short} / {long}");
         assert!((short - long).abs() < 3.0, "droop differs by length: {short} vs {long}");
+    }
+
+    #[test]
+    fn a_level_tail_keeps_its_pose_until_the_body_leans_and_a_hanging_cape_always_hangs() {
+        // The chain runs along `dir` from the body, which leans by `lean`.
+        let settled = |dir: Vec3, lean: Quat| {
+            let bone = |name: &str, parent, at| Bone {
+                name: name.into(),
+                parent,
+                rest_local: Transform::new(at, Quat::IDENTITY, Vec3::ONE),
+                inverse_bind: Mat4::IDENTITY,
+            };
+            let skel = Skeleton {
+                bones: vec![
+                    bone("pelvis", None, Vec3::new(0.0, 1.5, 0.0)),
+                    bone("tail_01", Some(0), Vec3::ZERO),
+                    bone("tail_02", Some(1), dir * 0.3),
+                ],
+            };
+            let cfg = SpringChainConfig { damping: 0.8, floor_y: None, use_colliders: false, ..SpringChainConfig::default() };
+            let mut anim = skel.rest_pose();
+            anim[0].rotation = lean;
+            let mut live = SpringLiveState::default();
+            let mut pose = anim.clone();
+            for f in 0..240 {
+                pose = live.step(&skel, &anim, &[1], &cfg, &[], f as f64 / 60.0, 1.0 / 60.0);
+            }
+            let at = |p: &[Transform]| {
+                let w = skel.compute_world_matrices(p);
+                (w[2].w_axis - w[1].w_axis).truncate().normalize()
+            };
+            (at(&anim), at(&pose))
+        };
+        let turned = |(a, b): (Vec3, Vec3)| a.angle_between(b).to_degrees();
+        assert!(turned(settled(Vec3::X, Quat::IDENTITY)) < 0.1, "a level tail must not sag while the body stands");
+        assert!(turned(settled(Vec3::new(0.7, 0.7, 0.0), Quat::IDENTITY)) < 0.1, "nor a raised one");
+        assert!(turned(settled(Vec3::X, Quat::from_rotation_z(0.7))) < 0.1, "and gravity must never lift one");
+        let (_, hung) = settled(Vec3::X, Quat::from_rotation_x(1.5));
+        assert!(hung.y < -0.2, "a tail hangs when the body lies on its side: {hung}");
+        let (keyed, hung) = settled(Vec3::NEG_Y, Quat::from_rotation_z(0.7));
+        let (from, to) = (keyed.angle_between(Vec3::NEG_Y), hung.angle_between(Vec3::NEG_Y));
+        assert!(to < from * 0.8 && hung.x * keyed.x > 0.0, "a cape goes to the plumb line, not past it: {keyed} {hung}");
     }
 
     #[test]
@@ -2390,6 +2411,7 @@ mod tests {
             let cfg = SpringChainConfig {
                 stiffness: 30.0,
                 tip_stiffness_scale: tip_scale,
+                gravity_scale: 2.0,
                 floor_y: None,
                 ..SpringChainConfig::default()
             };

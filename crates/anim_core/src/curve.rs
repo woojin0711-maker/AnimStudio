@@ -3,13 +3,290 @@ use serde::{Deserialize, Serialize};
 
 use crate::clip::{dedup_sorted_times, sample_quat_looped, Interpolation, Track};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TangentMode {
+    #[default]
     Auto,
     Aligned,
     Free,
     Linear,
     Step,
+    Flat,
+}
+
+impl TangentMode {
+    pub const ALL: [TangentMode; 6] = [
+        TangentMode::Auto,
+        TangentMode::Flat,
+        TangentMode::Aligned,
+        TangentMode::Free,
+        TangentMode::Linear,
+        TangentMode::Step,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TangentMode::Auto => "Auto",
+            TangentMode::Flat => "Flat",
+            TangentMode::Aligned => "Aligned",
+            TangentMode::Free => "Free",
+            TangentMode::Linear => "Linear",
+            TangentMode::Step => "Step",
+        }
+    }
+}
+
+/// One-click timing / easing presets applied to an outgoing segment between two keys.
+/// Represented as a cubic Bezier easing curve `(x1, y1, x2, y2)` where `x` is normalized time
+/// in `[0, 1]` and `y` is normalized progress (may go `< 0` for anticipation or `> 1` for overshoot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EasePreset {
+    AutoSmooth,
+    Linear,
+    Step,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    SnappyStrike,
+    HeavyWeight,
+    Overshoot,
+    Anticipate,
+    Bounce,
+    MovingHold,
+}
+
+impl EasePreset {
+    pub const ALL: [EasePreset; 12] = [
+        EasePreset::AutoSmooth,
+        EasePreset::Linear,
+        EasePreset::Step,
+        EasePreset::EaseIn,
+        EasePreset::EaseOut,
+        EasePreset::EaseInOut,
+        EasePreset::SnappyStrike,
+        EasePreset::HeavyWeight,
+        EasePreset::Overshoot,
+        EasePreset::Anticipate,
+        EasePreset::Bounce,
+        EasePreset::MovingHold,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::AutoSmooth => "부드럽게 (Auto)",
+            Self::Linear => "일정 (Linear)",
+            Self::Step => "계단 (Step)",
+            Self::EaseIn => "천천히 출발 (Ease In)",
+            Self::EaseOut => "천천히 멈춤 (Ease Out)",
+            Self::EaseInOut => "부드러운 S (Ease In-Out)",
+            Self::SnappyStrike => "타격 스냅 (Snappy)",
+            Self::HeavyWeight => "묵직한 가속 (Heavy)",
+            Self::Overshoot => "반동 오버슈트 (Overshoot)",
+            Self::Anticipate => "예비동작 (Anticipate)",
+            Self::Bounce => "통통 튐 (Bounce)",
+            Self::MovingHold => "미세 유지 (Moving Hold)",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::AutoSmooth => "Auto Smooth",
+            Self::Linear => "Linear",
+            Self::Step => "Step",
+            Self::EaseIn => "Ease In",
+            Self::EaseOut => "Ease Out",
+            Self::EaseInOut => "Ease In-Out",
+            Self::SnappyStrike => "Snappy Strike",
+            Self::HeavyWeight => "Heavy Weight",
+            Self::Overshoot => "Overshoot",
+            Self::Anticipate => "Anticipate",
+            Self::Bounce => "Bounce",
+            Self::MovingHold => "Moving Hold",
+        }
+    }
+
+    /// Cubic Bezier control points `(x1, y1, x2, y2)` for segment time warping,
+    /// or `None` when handled specially (AutoSmooth, Step, Bounce).
+    pub fn bezier_points(self) -> Option<[f32; 4]> {
+        match self {
+            Self::AutoSmooth | Self::Step | Self::Bounce => None,
+            Self::Linear => Some([0.33, 0.33, 0.67, 0.67]),
+            Self::EaseIn => Some([0.55, 0.0, 0.85, 0.25]),
+            Self::EaseOut => Some([0.15, 0.75, 0.45, 1.0]),
+            Self::EaseInOut => Some([0.42, 0.0, 0.58, 1.0]),
+            Self::SnappyStrike => Some([0.08, 0.96, 0.18, 1.0]),
+            Self::HeavyWeight => Some([0.65, 0.02, 0.22, 1.0]),
+            Self::Overshoot => Some([0.34, 1.56, 0.64, 1.0]),
+            Self::Anticipate => Some([0.36, 0.0, 0.66, -0.56]),
+            Self::MovingHold => Some([0.12, 0.88, 0.88, 0.94]),
+        }
+    }
+
+    /// Evaluates normalized segment progress `y` for normalized time `u` in `[0, 1]`.
+    pub fn eval_progress(self, u: f32) -> f32 {
+        let u = u.clamp(0.0, 1.0);
+        match self {
+            Self::Step => if u >= 1.0 { 1.0 } else { 0.0 },
+            Self::Linear => u,
+            Self::AutoSmooth => u * u * (3.0 - 2.0 * u),
+            Self::Bounce => eval_bounce_out(u),
+            _ => {
+                if let Some([x1, y1, x2, y2]) = self.bezier_points() {
+                    eval_cubic_bezier_easing(u, x1, y1, x2, y2)
+                } else {
+                    u
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates a standard 1D cubic Bezier easing curve `(0,0) -> (x1,y1) -> (x2,y2) -> (1,1)`
+/// at normalized time `x` in `[0, 1]` using Newton-Raphson with bisection fallback.
+pub fn eval_cubic_bezier_easing(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let x1 = x1.clamp(0.0, 1.0);
+    let x2 = x2.clamp(0.0, 1.0);
+    let sample_x = |t: f32| -> f32 {
+        let omt = 1.0 - t;
+        3.0 * omt * omt * t * x1 + 3.0 * omt * t * t * x2 + t * t * t
+    };
+    let sample_dx = |t: f32| -> f32 {
+        let omt = 1.0 - t;
+        3.0 * omt * omt * x1 + 6.0 * omt * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
+    };
+    let sample_y = |t: f32| -> f32 {
+        let omt = 1.0 - t;
+        3.0 * omt * omt * t * y1 + 3.0 * omt * t * t * y2 + t * t * t
+    };
+
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut t = x;
+    for _ in 0..8 {
+        let err = sample_x(t) - x;
+        if err.abs() < 1e-5 {
+            break;
+        }
+        if err > 0.0 {
+            hi = t;
+        } else {
+            lo = t;
+        }
+        let d = sample_dx(t);
+        if d.abs() > 1e-5 {
+            let next = t - err / d;
+            t = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+        } else {
+            t = 0.5 * (lo + hi);
+        }
+    }
+    sample_y(t)
+}
+
+fn eval_bounce_out(u: f32) -> f32 {
+    let n1 = 7.5625;
+    let d1 = 2.75;
+    if u < 1.0 / d1 {
+        n1 * u * u
+    } else if u < 2.0 / d1 {
+        let t = u - 1.5 / d1;
+        n1 * t * t + 0.75
+    } else if u < 2.5 / d1 {
+        let t = u - 2.25 / d1;
+        n1 * t * t + 0.9375
+    } else {
+        let t = u - 2.625 / d1;
+        n1 * t * t + 0.984375
+    }
+}
+
+/// Per-key scalar tangent with weighted handles (`in_weight` / `out_weight` in `(0, 1]`, default `1/3`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ChannelTangent {
+    #[serde(default)]
+    pub mode: TangentMode,
+    #[serde(default)]
+    pub in_tangent: f32,
+    #[serde(default)]
+    pub out_tangent: f32,
+    #[serde(default = "default_handle_weight")]
+    pub in_weight: f32,
+    #[serde(default = "default_handle_weight")]
+    pub out_weight: f32,
+}
+
+fn default_handle_weight() -> f32 {
+    1.0 / 3.0
+}
+
+impl Default for ChannelTangent {
+    fn default() -> Self {
+        Self {
+            mode: TangentMode::Auto,
+            in_tangent: 0.0,
+            out_tangent: 0.0,
+            in_weight: 1.0 / 3.0,
+            out_weight: 1.0 / 3.0,
+        }
+    }
+}
+
+impl ChannelTangent {
+    pub fn with_mode(mode: TangentMode) -> Self {
+        Self { mode, ..Self::default() }
+    }
+
+    pub fn is_default_auto(&self) -> bool {
+        self.mode == TangentMode::Auto
+            && (self.in_weight - 1.0 / 3.0).abs() < 1e-4
+            && (self.out_weight - 1.0 / 3.0).abs() < 1e-4
+    }
+}
+
+/// Optional per-key curve tangent & segment easing metadata stored alongside a track's key times.
+/// Sparse: keys without custom tangents do not store an entry, keeping project files small and
+/// preserving 100% identical playback on existing clips.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct KeyTangentSet {
+    #[serde(default, skip_serializing_if = "is_all_none")]
+    pub t: [Option<ChannelTangent>; 3],
+    #[serde(default, skip_serializing_if = "is_all_none")]
+    pub r: [Option<ChannelTangent>; 3],
+    #[serde(default, skip_serializing_if = "is_all_none")]
+    pub s: [Option<ChannelTangent>; 3],
+    /// Outgoing segment easing preset (affects all channels on this key if no per-axis override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ease: Option<EasePreset>,
+    /// Custom outgoing cubic Bezier time-warp `(x1, y1, x2, y2)` overriding `ease` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_bezier: Option<[f32; 4]>,
+}
+
+fn is_all_none(arr: &[Option<ChannelTangent>; 3]) -> bool {
+    arr.iter().all(Option::is_none)
+}
+
+impl KeyTangentSet {
+    pub fn is_empty(&self) -> bool {
+        is_all_none(&self.t)
+            && is_all_none(&self.r)
+            && is_all_none(&self.s)
+            && self.ease.is_none()
+            && self.custom_bezier.is_none()
+    }
+
+    pub fn eval_segment_ease(&self, u: f32) -> Option<f32> {
+        if let Some([x1, y1, x2, y2]) = self.custom_bezier {
+            return Some(eval_cubic_bezier_easing(u, x1, y1, x2, y2));
+        }
+        self.ease.map(|e| e.eval_progress(u))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -19,6 +296,10 @@ pub struct CurveKey {
     pub in_tangent: f32,
     pub out_tangent: f32,
     pub mode: TangentMode,
+    #[serde(default = "default_handle_weight")]
+    pub in_weight: f32,
+    #[serde(default = "default_handle_weight")]
+    pub out_weight: f32,
 }
 
 impl CurveKey {
@@ -29,10 +310,36 @@ impl CurveKey {
             in_tangent: 0.0,
             out_tangent: 0.0,
             mode,
+            in_weight: 1.0 / 3.0,
+            out_weight: 1.0 / 3.0,
+        }
+    }
+
+    pub fn from_tangent(time: f64, value: f32, tan: ChannelTangent) -> Self {
+        Self {
+            time,
+            value,
+            in_tangent: tan.in_tangent,
+            out_tangent: tan.out_tangent,
+            mode: tan.mode,
+            in_weight: tan.in_weight.clamp(0.02, 0.95),
+            out_weight: tan.out_weight.clamp(0.02, 0.95),
+        }
+    }
+
+    pub fn to_channel_tangent(&self) -> ChannelTangent {
+        ChannelTangent {
+            mode: self.mode,
+            in_tangent: self.in_tangent,
+            out_tangent: self.out_tangent,
+            in_weight: self.in_weight.clamp(0.02, 0.95),
+            out_weight: self.out_weight.clamp(0.02, 0.95),
         }
     }
 }
 
+/// Evaluates a scalar curve with full support for weighted Bezier handles, Flat/Free/Aligned/
+/// Auto/Linear/Step tangent modes, and optional overshoot clamping on Auto keys.
 pub fn eval_curve(keys: &[CurveKey], time: f64, clamp_overshoot: bool) -> Option<f32> {
     if keys.is_empty() {
         return None;
@@ -59,18 +366,26 @@ pub fn eval_curve(keys: &[CurveKey], time: f64, clamp_overshoot: bool) -> Option
         TangentMode::Step => Some(k0.value),
         TangentMode::Linear => Some(k0.value + (k1.value - k0.value) * u),
         _ => {
-            let mut m0 = if k0.mode == TangentMode::Auto {
-                auto_slope(keys, i0)
-            } else {
-                k0.out_tangent
+            let mut m0 = match k0.mode {
+                TangentMode::Auto => auto_slope(keys, i0),
+                TangentMode::Flat => 0.0,
+                TangentMode::Linear => (k1.value - k0.value) / dt,
+                TangentMode::Step => 0.0,
+                TangentMode::Aligned | TangentMode::Free => k0.out_tangent,
             };
-            let mut m1 = if k1.mode == TangentMode::Auto {
-                auto_slope(keys, i1)
-            } else {
-                k1.in_tangent
+            let mut m1 = match k1.mode {
+                TangentMode::Auto => auto_slope(keys, i1),
+                TangentMode::Flat => 0.0,
+                TangentMode::Linear => (k1.value - k0.value) / dt,
+                TangentMode::Step => 0.0,
+                TangentMode::Aligned | TangentMode::Free => k1.in_tangent,
             };
 
-            if clamp_overshoot || k0.mode == TangentMode::Auto {
+            let custom_weights = (k0.out_weight - 1.0 / 3.0).abs() > 1e-3
+                || (k1.in_weight - 1.0 / 3.0).abs() > 1e-3;
+            let both_auto = k0.mode == TangentMode::Auto && k1.mode == TangentMode::Auto;
+
+            if (clamp_overshoot && both_auto) || (k0.mode == TangentMode::Auto && k1.mode == TangentMode::Auto && !custom_weights) {
                 let delta = (k1.value - k0.value) / dt;
                 if delta.abs() < 1e-6 {
                     m0 = 0.0;
@@ -93,18 +408,74 @@ pub fn eval_curve(keys: &[CurveKey], time: f64, clamp_overshoot: bool) -> Option
                 }
             }
 
-            let u2 = u * u;
-            let u3 = u2 * u;
-            let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
-            let h10 = u3 - 2.0 * u2 + u;
-            let h01 = -2.0 * u3 + 3.0 * u2;
-            let h11 = u3 - u2;
-            Some(h00 * k0.value + h10 * dt * m0 + h01 * k1.value + h11 * dt * m1)
+            if custom_weights {
+                // True 2D cubic Bezier `(t(s), v(s))` with weighted horizontal handle lengths.
+                let w0 = k0.out_weight.clamp(0.02, 0.95);
+                let w1 = k1.in_weight.clamp(0.02, 0.95);
+                let x1 = w0;
+                let x2 = 1.0 - w1;
+                let y0 = k0.value;
+                let y3 = k1.value;
+                let y1 = y0 + m0 * (w0 * dt);
+                let y2 = y3 - m1 * (w1 * dt);
+                let s = solve_bezier_x(u, x1, x2);
+                let oms = 1.0 - s;
+                Some(
+                    oms * oms * oms * y0
+                        + 3.0 * oms * oms * s * y1
+                        + 3.0 * oms * s * s * y2
+                        + s * s * s * y3,
+                )
+            } else {
+                let u2 = u * u;
+                let u3 = u2 * u;
+                let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                let h10 = u3 - 2.0 * u2 + u;
+                let h01 = -2.0 * u3 + 3.0 * u2;
+                let h11 = u3 - u2;
+                Some(h00 * k0.value + h10 * dt * m0 + h01 * k1.value + h11 * dt * m1)
+            }
         }
     }
 }
 
-fn auto_slope(keys: &[CurveKey], idx: usize) -> f32 {
+/// Evaluates the instantaneous velocity `dv/dt` of a curve at `time` via central difference.
+pub fn eval_curve_velocity(keys: &[CurveKey], time: f64, clamp_overshoot: bool) -> f32 {
+    let eps = 1e-3;
+    let a = eval_curve(keys, (time - eps).max(0.0), clamp_overshoot).unwrap_or(0.0);
+    let b = eval_curve(keys, time + eps, clamp_overshoot).unwrap_or(0.0);
+    let dt = ((time + eps) - (time - eps).max(0.0)).max(1e-6) as f32;
+    (b - a) / dt
+}
+
+fn solve_bezier_x(target_x: f32, x1: f32, x2: f32) -> f32 {
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut s = target_x;
+    for _ in 0..8 {
+        let oms = 1.0 - s;
+        let bx = 3.0 * oms * oms * s * x1 + 3.0 * oms * s * s * x2 + s * s * s;
+        let err = bx - target_x;
+        if err.abs() < 1e-5 {
+            break;
+        }
+        if err > 0.0 {
+            hi = s;
+        } else {
+            lo = s;
+        }
+        let dbx = 3.0 * oms * oms * x1 + 6.0 * oms * s * (x2 - x1) + 3.0 * s * s * (1.0 - x2);
+        if dbx.abs() > 1e-5 {
+            let next = s - err / dbx;
+            s = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+        } else {
+            s = 0.5 * (lo + hi);
+        }
+    }
+    s
+}
+
+pub fn auto_slope(keys: &[CurveKey], idx: usize) -> f32 {
     if keys.len() < 2 {
         return 0.0;
     }
@@ -154,8 +525,13 @@ pub fn extract_euler_curves(track: &Track) -> [Vec<CurveKey>; 3] {
             }
         }
         prev = deg;
+        let tset = track.key_tangent_at(t, 1e-3);
         for a in 0..3 {
-            out[a].push(CurveKey::new(t, deg[a], TangentMode::Auto));
+            let key = match tset.and_then(|ts| ts.r[a]) {
+                Some(ct) => CurveKey::from_tangent(t, deg[a], ct),
+                None => CurveKey::new(t, deg[a], TangentMode::Auto),
+            };
+            out[a].push(key);
         }
     }
     out
@@ -230,5 +606,32 @@ mod tests {
             let v = eval_curve(&keys, t, true).unwrap();
             assert!((-1e-4..=10.0 + 1e-4).contains(&v), "overshoot at t={t}: {v}");
         }
+    }
+
+    #[test]
+    fn overshoot_preset_exceeds_one_and_lands_at_one() {
+        let mid = EasePreset::Overshoot.eval_progress(0.65);
+        assert!(mid > 1.02, "expected overshoot > 1.02, got {mid}");
+        assert!((EasePreset::Overshoot.eval_progress(0.0)).abs() < 1e-5);
+        assert!((EasePreset::Overshoot.eval_progress(1.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn anticipate_preset_dips_below_zero_before_rising() {
+        let early = EasePreset::Anticipate.eval_progress(0.45);
+        assert!(early < 0.0, "expected anticipation dip < 0, got {early}");
+        assert!((EasePreset::Anticipate.eval_progress(1.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn weighted_free_tangent_allows_intentional_overshoot() {
+        let mut k0 = CurveKey::new(0.0, 0.0, TangentMode::Free);
+        k0.out_tangent = 30.0;
+        k0.out_weight = 0.6;
+        let mut k1 = CurveKey::new(1.0, 10.0, TangentMode::Free);
+        k1.in_tangent = -15.0;
+        k1.in_weight = 0.5;
+        let v = eval_curve(&[k0, k1], 0.5, true).unwrap();
+        assert!(v > 10.5, "weighted free handle should allow intentional overshoot, got {v}");
     }
 }

@@ -3,25 +3,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod constraints_ui;
+mod facial_audio_ui;
 mod features;
 mod gizmo;
+mod graph_editor;
 mod help;
 mod lang;
 mod physics_ui;
+mod picker_studio_ui;
+mod playblast;
 mod preset_drawer;
 mod production_ui;
 mod renderer;
 mod rig_ui;
 mod rpc;
 mod shortcuts;
+mod stage_tools_ui;
 mod undo;
 mod updater;
 
 use std::path::PathBuf;
 
 use anim_core::{
-    apply_bone_edits, character_forward, compute_prop_world_matrices, load_clips_for_skeleton,
-    load_model, load_project, sample_pose, view_yaw, OrbitCamera, PresetStore, Transform, TOP_PITCH,
+    character_forward, compute_prop_world_matrices, load_clips_for_skeleton,
+    load_model, load_project, locate, sample_pose, view_yaw, OrbitCamera, PresetStore, Transform, TOP_PITCH,
 };
 use eframe::egui;
 use eframe::egui_wgpu::wgpu;
@@ -128,17 +134,8 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
     };
     let mut extra = RenderOptions::default();
     let (model, poses, first_pose) = if let Some(proj_path) = &cli.project {
-        let proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
-        let mut mpath = PathBuf::from(&proj.model_path);
-        if mpath.is_relative() {
-            if let Some(dir) = proj_path.parent() {
-                mpath = dir.join(&mpath);
-            }
-        }
-        let mut model = load_model(&mpath).map_err(|e| format!("모델 로드 실패: {e}"))?;
-        // The saved clips use the edited bone indices, as the app and MCP session do.
-        apply_bone_edits(&mut model, &proj.bone_edits)
-            .map_err(|e| format!("본 편집 적용 실패: {e}"))?;
+        let mut proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
+        let model = proj.load_model(&locate(proj_path, &proj.model_path)).map_err(|e| format!("모델 로드 실패: {e}"))?;
         for sp in proj.props.iter().filter(|p| p.visible) {
             props.push(sp.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?);
         }

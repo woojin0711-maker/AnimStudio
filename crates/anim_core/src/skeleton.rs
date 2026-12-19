@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +84,35 @@ impl Skeleton {
         world
     }
 
+    /// Puts the skeleton at rest in the pose its skin was bound in, if it was saved in another one. Blender, Maya and Max
+    /// write the frame they stand at as the bones' own transforms, and only the skin still knows how the character stands.
+    /// A bone that is not in `inverse_binds`, such as a weapon, goes along with its parent.
+    pub fn rest_as_bound(&mut self, inverse_binds: &HashMap<usize, Mat4>) {
+        let bind: Vec<Option<Mat4>> = (0..self.bones.len()).map(|i| inverse_binds.get(&i).map(|m| m.inverse())).collect();
+        // Joint against joint, so a character that was moved as a whole after its skin was bound is not taken for a posed one.
+        let posed = self.bones.iter().zip(&bind).any(|(bone, at_bind)| {
+            let (Some(at_bind), Some(parent)) = (at_bind, bone.parent.and_then(|p| bind[p])) else { return false };
+            let saved = parent * bone.rest_local.to_mat4();
+            saved.w_axis.distance(at_bind.w_axis) > 1e-3
+                || (0..3).any(|k| saved.col(k).distance(at_bind.col(k)) > 0.01 * at_bind.col(k).length())
+        });
+        if !posed {
+            return;
+        }
+        let mut world: Vec<Mat4> = Vec::with_capacity(self.bones.len());
+        for (bone, at_bind) in self.bones.iter_mut().zip(bind) {
+            let parent = bone.parent.map_or(Mat4::IDENTITY, |p| world[p]);
+            if let Some(at_bind) = at_bind {
+                bone.rest_local = Transform::from_mat4_or_identity(parent.inverse() * at_bind);
+            }
+            let at_rest = parent * bone.rest_local.to_mat4();
+            if at_bind.is_none() {
+                bone.inverse_bind = at_rest.inverse();
+            }
+            world.push(at_rest);
+        }
+    }
+
     /// Computes `world[i] * inverse_bind[i]` for GPU skinning.
     pub fn compute_skin_matrices(&self, local_poses: &[Transform]) -> Vec<Mat4> {
         let world = self.compute_world_matrices(local_poses);
@@ -119,6 +150,37 @@ fn strip_bone_namespace(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skeleton_saved_in_a_motion_rests_as_its_skin_was_bound() {
+        let bone = |name: &str, parent, at: Vec3| Bone {
+            name: name.into(),
+            parent,
+            rest_local: Transform::new(at, Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let skel = Skeleton {
+            bones: vec![bone("root", None, Vec3::ZERO), bone("hip", Some(0), Vec3::Y), bone("hand", Some(1), Vec3::X), bone("sword", Some(2), Vec3::Z)],
+        };
+        let bound = skel.compute_world_matrices(&skel.rest_pose());
+        let binds: HashMap<usize, Mat4> = (0..3).map(|i| (i, bound[i].inverse())).collect();
+
+        let mut posed = skel.clone();
+        posed.bones[1].rest_local.rotation = Quat::from_rotation_z(1.0);
+        posed.bones[2].rest_local.rotation = Quat::from_rotation_x(0.5);
+        posed.rest_as_bound(&binds);
+        let world = posed.compute_world_matrices(&posed.rest_pose());
+        for (i, (got, want)) in world.iter().zip(&bound).enumerate() {
+            assert!(got.abs_diff_eq(*want, 1e-5), "{}: {got} instead of {want}", posed.bones[i].name);
+        }
+        assert!((world[3] * posed.bones[3].inverse_bind).abs_diff_eq(Mat4::IDENTITY, 1e-5), "the sword has to stay whole in the hand");
+
+        let mut moved = skel.clone();
+        moved.bones[0].rest_local.translation = Vec3::X * 3.0;
+        let before = moved.rest_pose();
+        moved.rest_as_bound(&binds);
+        assert_eq!(moved.rest_pose(), before, "a character that only stands elsewhere keeps its place");
+    }
 
     #[test]
     fn skeleton_fk_and_bind_identity() {

@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::clip::{sample_pose, slerp_shortest, Clip, Interpolation};
+use crate::constraints::{apply_constraints, RigConstraint};
 use crate::skeleton::{Skeleton, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,11 +75,14 @@ pub(crate) fn weight_curve_at(keys: &[(f64, f32)], t: f64) -> f32 {
     keys[keys.len() - 1].1.clamp(0.0, 1.0)
 }
 
-/// A named point in time on the timeline ("foot down", "hit"), kept sorted by time.
+/// A named point (or `[time, end_time]` range / NotifyState) on the timeline, kept sorted by time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
     pub time: f64,
     pub name: String,
+    /// Optional end time for range markers / engine AnimNotifyState (e.g. Hitbox Active window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +92,11 @@ pub struct LayerStack {
     pub active_layer: Option<usize>,
     #[serde(default)]
     pub markers: Vec<Marker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<RigConstraint>,
+    /// Keyframed morph target (blendshape / facial expression) weights by target name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub morph_tracks: BTreeMap<String, Vec<(f64, f32)>>,
 }
 
 impl LayerStack {
@@ -97,6 +106,8 @@ impl LayerStack {
             layers: Vec::new(),
             active_layer: None,
             markers: Vec::new(),
+            constraints: Vec::new(),
+            morph_tracks: BTreeMap::new(),
         }
     }
 
@@ -108,6 +119,23 @@ impl LayerStack {
             Marker {
                 time: time.max(0.0),
                 name: name.into(),
+                end_time: None,
+            },
+        );
+        pos
+    }
+
+    /// Inserts a range marker (NotifyState `[start, end]`) keeping time order.
+    pub fn add_range_marker(&mut self, start: f64, end: f64, name: impl Into<String>) -> usize {
+        let a = start.min(end).max(0.0);
+        let b = start.max(end).max(a);
+        let pos = self.markers.partition_point(|m| m.time <= a);
+        self.markers.insert(
+            pos,
+            Marker {
+                time: a,
+                name: name.into(),
+                end_time: (b > a + 1e-4).then_some(b),
             },
         );
         pos
@@ -245,8 +273,16 @@ impl LayerStack {
             })
     }
 
-    pub fn evaluate(&self, skeleton: &Skeleton, time_sec: f64) -> Vec<Transform> {
+    pub fn evaluate_layers_only(&self, skeleton: &Skeleton, time_sec: f64) -> Vec<Transform> {
         self.evaluate_up_to(skeleton, time_sec, self.layers.len())
+    }
+
+    pub fn evaluate(&self, skeleton: &Skeleton, time_sec: f64) -> Vec<Transform> {
+        let mut pose = self.evaluate_layers_only(skeleton, time_sec);
+        if !self.constraints.is_empty() {
+            apply_constraints(skeleton, &mut pose, &self.constraints, time_sec);
+        }
+        pose
     }
 
     /// Keys the active clip so that the whole stack, layers above included, shows `desired_local`.

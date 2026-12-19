@@ -74,11 +74,16 @@ impl RigUiState {
 
 pub enum RigUiAction {
     Template,
+    QuadrupedTemplate,
+    WingedTemplate,
+    ArachnidTemplate,
     Blank,
     EditCurrent,
     Apply,
     Cancel,
     DeleteJoint,
+    SmoothWeights,
+    MirrorWeightsLr,
 }
 
 pub fn draw_rig_panel(
@@ -166,6 +171,27 @@ pub fn draw_rig_panel(
                 action = Some(RigUiAction::Template);
             }
             if ui
+                .button("사족(동물)")
+                .on_hover_text("개·말·몬스터용 사족보행 + 꼬리 뼈대 템플릿을 넣습니다.")
+                .clicked()
+            {
+                action = Some(RigUiAction::QuadrupedTemplate);
+            }
+            if ui
+                .button("날개·꼬리")
+                .on_hover_text("사람 뼈대 + 3절 양날개 + 꼬리 템플릿을 넣습니다.")
+                .clicked()
+            {
+                action = Some(RigUiAction::WingedTemplate);
+            }
+            if ui
+                .button("거미(8족)")
+                .on_hover_text("흉부·복부 + 8개 관절 다리 보스 몬스터 템플릿을 넣습니다.")
+                .clicked()
+            {
+                action = Some(RigUiAction::ArachnidTemplate);
+            }
+            if ui
                 .button("빈 리그")
                 .on_hover_text("메시를 클릭해 관절을 하나씩 넣습니다. 첫 관절이 루트입니다.")
                 .clicked()
@@ -195,6 +221,22 @@ pub fn draw_rig_panel(
             });
             ui.add(egui::Slider::new(&mut st.brush_size, 0.01..=0.25).text("크기"));
             ui.add(egui::Slider::new(&mut st.brush_strength, 0.05..=1.0).text("세기"));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button("전체 가중치 부드럽게")
+                    .on_hover_text("인접 정점 가중치를 평균화해 접히는 경계를 매끄럽게 다듬습니다.")
+                    .clicked()
+                {
+                    action = Some(RigUiAction::SmoothWeights);
+                }
+                if ui
+                    .small_button("가중치 L→R 대칭 복사")
+                    .on_hover_text("왼쪽(+X) 가중치를 오른쪽(-X) 정점과 반대쪽 본에 거울 복사합니다.")
+                    .clicked()
+                {
+                    action = Some(RigUiAction::MirrorWeightsLr);
+                }
+            });
         }
     }
     if st.unsaved {

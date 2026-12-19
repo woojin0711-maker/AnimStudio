@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::layer::LayerStack;
+use crate::limbs::read_body;
 use crate::pose_tools::character_forward;
 use crate::motion_ops::bone_for_role;
 use crate::skeleton::Skeleton;
@@ -191,7 +192,7 @@ pub fn capture_overlay(skel: &Skeleton, stack: &LayerStack, weapon: Option<(usiz
 
     // ---- the enemy
     if let Some(target) = Target::read(&params["target"])? {
-        let pelvis = bone_for_role(skel, "Hips").ok_or("골반 본을 찾을 수 없습니다.")?;
+        let pelvis = bone_for_role(skel, "Hips").or(read_body(skel).hub).ok_or("골반 본을 찾을 수 없습니다.")?;
         let foot = target.foot(skel, world_at(0.0)[pelvis].w_axis.truncate());
         let red = [1.0, 0.25, 0.25, 0.95];
         let ring = |y: f32, k: usize| {

@@ -13,6 +13,7 @@ struct SceneUniforms {
     camera_pos: [f32; 4],
     flags: [f32; 4],
     tint_color: [f32; 4],
+    flags2: [f32; 4],
 }
 
 #[repr(C)]
@@ -20,6 +21,25 @@ struct SceneUniforms {
 struct MaterialUniforms {
     base_color: [f32; 4],
     flags: [f32; 4],
+    emissive: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShadingMode {
+    #[default]
+    Pbr,
+    MatCap,
+    Clay,
+}
+
+impl ShadingMode {
+    pub fn as_f32(self) -> f32 {
+        match self {
+            Self::Pbr => 0.0,
+            Self::MatCap => 1.0,
+            Self::Clay => 2.0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -55,6 +75,7 @@ pub struct RenderOptions {
     pub all_bones_selected: bool,
     pub ghost_poses: Vec<(Vec<Mat4>, [f32; 4])>,
     pub ghost_meshes: Vec<(Vec<Mat4>, [f32; 4])>,
+    pub ghost_props: Vec<(Vec<Option<Mat4>>, [f32; 4])>,
     pub ghost_bone_filter: Option<Vec<usize>>,
     pub motion_trail: Vec<Vec<Vec3>>,
     /// Lines a capture asked for: paths, the weapon at other moments, the enemy's place.
@@ -63,6 +84,16 @@ pub struct RenderOptions {
     pub prop_world_matrices: Vec<Option<Mat4>>,
     /// Weight painting: colour the mesh by this bone's skin weight instead of its material.
     pub weight_bone: Option<usize>,
+    /// Viewport shading style (PBR / Studio MatCap / Neutral Clay).
+    pub shading_mode: ShadingMode,
+    /// Project a soft planar floor contact shadow under character and props.
+    pub show_floor_shadow: bool,
+    /// Overlay mesh triangle edges in depth-tested wireframe.
+    pub show_wireframe: bool,
+    /// Use Dual Quaternion Skinning in the vertex shader to prevent twist candy-wrapping.
+    pub use_dqs: bool,
+    /// Height of the ground plane for contact shadow & ground AO.
+    pub floor_y: f32,
 }
 
 impl Default for RenderOptions {
@@ -77,11 +108,17 @@ impl Default for RenderOptions {
             all_bones_selected: false,
             ghost_poses: Vec::new(),
             ghost_meshes: Vec::new(),
+            ghost_props: Vec::new(),
             ghost_bone_filter: None,
             motion_trail: Vec::new(),
             overlay_lines: Vec::new(),
             prop_world_matrices: Vec::new(),
             weight_bone: None,
+            shading_mode: ShadingMode::Pbr,
+            show_floor_shadow: true,
+            show_wireframe: false,
+            use_dqs: false,
+            floor_y: 0.0,
         }
     }
 }
@@ -117,10 +154,12 @@ pub struct ViewportRenderer {
 
     mesh_pipeline: wgpu::RenderPipeline,
     ghost_mesh_pipeline: wgpu::RenderPipeline,
+    shadow_mesh_pipeline: wgpu::RenderPipeline,
     line_depth_pipeline: wgpu::RenderPipeline,
     line_xray_pipeline: wgpu::RenderPipeline,
 
     mesh_uniform_buffer: wgpu::Buffer,
+    shadow_uniform_buffer: wgpu::Buffer,
     mesh_group0_layout: wgpu::BindGroupLayout,
     tex_group1_layout: wgpu::BindGroupLayout,
     default_sampler: wgpu::Sampler,
@@ -327,6 +366,60 @@ impl ViewportRenderer {
             cache: None,
         });
 
+        let shadow_mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow_skinned_mesh_pipeline"),
+            layout: Some(&mesh_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SkinnedVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x2,
+                        3 => Uint32x4,
+                        4 => Float32x4,
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
         let line_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("line_group_layout"),
@@ -409,6 +502,19 @@ impl ViewportRenderer {
                 camera_pos: [0.0, 1.0, 3.0, 1.0],
                 flags: [0.0; 4],
                 tint_color: [1.0, 1.0, 1.0, 1.0],
+                flags2: [0.0; 4],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let shadow_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shadow_uniform_buffer"),
+            contents: bytemuck::bytes_of(&SceneUniforms {
+                view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                camera_pos: [0.0, 1.0, 3.0, 1.0],
+                flags: [0.0; 4],
+                tint_color: [0.0, 0.0, 0.0, 0.45],
+                flags2: [0.0, 0.0, 0.0, 1.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -449,6 +555,10 @@ impl ViewportRenderer {
             &[255, 255, 255, 255],
             [0.78, 0.78, 0.80, 1.0],
             false,
+            0.0,
+            0.55,
+            [0.0; 3],
+            0.0,
         );
 
         let grid_verts = build_grid_vertices(5, 0.5);
@@ -470,9 +580,11 @@ impl ViewportRenderer {
             depth_view,
             mesh_pipeline,
             ghost_mesh_pipeline,
+            shadow_mesh_pipeline,
             line_depth_pipeline,
             line_xray_pipeline,
             mesh_uniform_buffer,
+            shadow_uniform_buffer,
             mesh_group0_layout,
             tex_group1_layout,
             default_sampler,
@@ -551,6 +663,10 @@ impl ViewportRenderer {
                         &tex.rgba,
                         m.base_color,
                         true,
+                        m.metallic,
+                        m.roughness,
+                        m.emissive,
+                        m.alpha_cutoff,
                     )
                 } else {
                     create_material_bind_group(
@@ -563,6 +679,10 @@ impl ViewportRenderer {
                         &[255, 255, 255, 255],
                         m.base_color,
                         false,
+                        m.metallic,
+                        m.roughness,
+                        m.emissive,
+                        m.alpha_cutoff,
                     )
                 };
                 GpuMaterial { bind_group }
@@ -637,6 +757,7 @@ impl ViewportRenderer {
         skin_mats: &[Mat4],
         opts: &RenderOptions,
     ) {
+        let dqs_f = if opts.use_dqs { 1.0 } else { 0.0 };
         queue.write_buffer(
             &self.mesh_uniform_buffer,
             0,
@@ -650,6 +771,18 @@ impl ViewportRenderer {
                     opts.weight_bone.unwrap_or(0) as f32,
                 ],
                 tint_color: [1.0, 1.0, 1.0, 1.0],
+                flags2: [opts.shading_mode.as_f32(), dqs_f, opts.floor_y, 0.0],
+            }),
+        );
+        queue.write_buffer(
+            &self.shadow_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&SceneUniforms {
+                view_proj: view_proj.to_cols_array_2d(),
+                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+                flags: [0.0; 4],
+                tint_color: [0.0, 0.0, 0.0, 0.45],
+                flags2: [0.0, dqs_f, opts.floor_y, 1.0],
             }),
         );
         queue.write_buffer(
@@ -689,6 +822,7 @@ impl ViewportRenderer {
                                 camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
                                 flags: [0.0, 0.72, 0.0, 0.0],
                                 tint_color: *g_col,
+                                flags2: [opts.shading_mode.as_f32(), dqs_f, opts.floor_y, 0.0],
                             }),
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
@@ -724,6 +858,128 @@ impl ViewportRenderer {
             }
         } else {
             Vec::new()
+        };
+
+        let ghost_prop_bgs: Vec<(usize, wgpu::BindGroup)> = if opts.show_mesh
+            && opts.weight_bone.is_none()
+            && !opts.ghost_props.is_empty()
+            && !self.prop_gpus.is_empty()
+        {
+            let mut out = Vec::new();
+            for (prop_mats_opt, g_col) in &opts.ghost_props {
+                let g_uni = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("ghost_prop_scene_uniform"),
+                    contents: bytemuck::bytes_of(&SceneUniforms {
+                        view_proj: view_proj.to_cols_array_2d(),
+                        camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+                        flags: [0.0, 0.72, 0.0, 0.0],
+                        tint_color: *g_col,
+                        flags2: [opts.shading_mode.as_f32(), 0.0, opts.floor_y, 0.0],
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                for ((prop_idx, prop_gpu), prop_m) in
+                    self.prop_gpus.iter().enumerate().zip(prop_mats_opt)
+                {
+                    let Some(prop_m) = prop_m else { continue };
+                    let g_mats = vec![prop_m.to_cols_array_2d(); prop_gpu.bone_count];
+                    let g_skin_buf =
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("ghost_prop_skin_buffer"),
+                            contents: bytemuck::cast_slice(&g_mats),
+                            usage: wgpu::BufferUsages::STORAGE,
+                        });
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ghost_prop_group0_bind_group"),
+                        layout: &self.mesh_group0_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: g_uni.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: g_skin_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    out.push((prop_idx, bg));
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let shadow_model_bg = if opts.show_mesh && opts.show_floor_shadow && opts.weight_bone.is_none() {
+            self.gpu_model.as_ref().map(|gm| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shadow_model_bg"),
+                    layout: &self.mesh_group0_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.shadow_uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: gm.skin_buffer.as_entire_binding(),
+                        },
+                    ],
+                })
+            })
+        } else {
+            None
+        };
+        let shadow_prop_bgs: Vec<(usize, wgpu::BindGroup)> =
+            if opts.show_mesh && opts.show_floor_shadow && opts.weight_bone.is_none() {
+                self.prop_gpus
+                    .iter()
+                    .enumerate()
+                    .zip(&opts.prop_world_matrices)
+                    .filter_map(|((pi, pg), m)| {
+                        m.as_ref()?;
+                        Some((
+                            pi,
+                            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("shadow_prop_bg"),
+                                layout: &self.mesh_group0_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: self.shadow_uniform_buffer.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: pg.skin_buffer.as_entire_binding(),
+                                    },
+                                ],
+                            }),
+                        ))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        let wire_vb = if opts.show_mesh && opts.show_wireframe {
+            model.and_then(|m| {
+                let verts = build_wireframe_lines(m, skin_mats);
+                if verts.is_empty() {
+                    None
+                } else {
+                    Some((
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("wireframe_vb"),
+                            contents: bytemuck::cast_slice(&verts),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        }),
+                        verts.len() as u32,
+                    ))
+                }
+            })
+        } else {
+            None
         };
 
         let bone_vb = model.and_then(|m| {
@@ -819,41 +1075,25 @@ impl ViewportRenderer {
             }
 
             if opts.show_mesh {
+                // Soft planar floor contact shadows (drawn after grid, before opaque body & props)
+                if shadow_model_bg.is_some() || !shadow_prop_bgs.is_empty() {
+                    pass.set_pipeline(&self.shadow_mesh_pipeline);
+                    if let (Some(gpu_model), Some(s_bg)) = (&self.gpu_model, &shadow_model_bg) {
+                        pass.set_bind_group(0, s_bg, &[]);
+                        draw_gpu_primitives(&mut pass, gpu_model, &self.fallback_tex_bind_group);
+                    }
+                    for (pi, s_bg) in &shadow_prop_bgs {
+                        let prop_gpu = &self.prop_gpus[*pi];
+                        pass.set_bind_group(0, s_bg, &[]);
+                        draw_gpu_primitives(&mut pass, prop_gpu, &self.fallback_tex_bind_group);
+                    }
+                }
+
+                // Draw all opaque geometry first so transparent ghosts depth-test against both body and props.
                 if let Some(gpu_model) = &self.gpu_model {
                     pass.set_pipeline(&self.mesh_pipeline);
                     pass.set_bind_group(0, &gpu_model.mesh_bind_group, &[]);
-                    for prim in &gpu_model.primitives {
-                        let tex_bg = prim
-                            .material_index
-                            .and_then(|idx| gpu_model.materials.get(idx))
-                            .map(|m| &m.bind_group)
-                            .unwrap_or(&self.fallback_tex_bind_group);
-                        pass.set_bind_group(1, tex_bg, &[]);
-                        pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
-                        pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..prim.index_count, 0, 0..1);
-                    }
-
-                    if !ghost_mesh_bgs.is_empty() {
-                        pass.set_pipeline(&self.ghost_mesh_pipeline);
-                        for g_bg in &ghost_mesh_bgs {
-                            pass.set_bind_group(0, g_bg, &[]);
-                            for prim in &gpu_model.primitives {
-                                let tex_bg = prim
-                                    .material_index
-                                    .and_then(|idx| gpu_model.materials.get(idx))
-                                    .map(|m| &m.bind_group)
-                                    .unwrap_or(&self.fallback_tex_bind_group);
-                                pass.set_bind_group(1, tex_bg, &[]);
-                                pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
-                                pass.set_index_buffer(
-                                    prim.index_buffer.slice(..),
-                                    wgpu::IndexFormat::Uint32,
-                                );
-                                pass.draw_indexed(0..prim.index_count, 0, 0..1);
-                            }
-                        }
-                    }
+                    draw_gpu_primitives(&mut pass, gpu_model, &self.fallback_tex_bind_group);
                 }
 
                 // Props share the scene uniform, so they would show weight colours too.
@@ -861,19 +1101,28 @@ impl ViewportRenderer {
                 for (prop_gpu, _) in shown.filter(|(_, m)| m.is_some() && opts.weight_bone.is_none()) {
                     pass.set_pipeline(&self.mesh_pipeline);
                     pass.set_bind_group(0, &prop_gpu.mesh_bind_group, &[]);
-                    for prim in &prop_gpu.primitives {
-                        let tex_bg = prim
-                            .material_index
-                            .and_then(|idx| prop_gpu.materials.get(idx))
-                            .map(|m| &m.bind_group)
-                            .unwrap_or(&self.fallback_tex_bind_group);
-                        pass.set_bind_group(1, tex_bg, &[]);
-                        pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            prim.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..prim.index_count, 0, 0..1);
+                    draw_gpu_primitives(&mut pass, prop_gpu, &self.fallback_tex_bind_group);
+                }
+
+                if let Some((wvb, wcount)) = &wire_vb {
+                    pass.set_pipeline(&self.line_depth_pipeline);
+                    pass.set_bind_group(0, &self.line_bind_group, &[]);
+                    pass.set_vertex_buffer(0, wvb.slice(..));
+                    pass.draw(0..*wcount, 0..1);
+                }
+
+                if !ghost_mesh_bgs.is_empty() || !ghost_prop_bgs.is_empty() {
+                    pass.set_pipeline(&self.ghost_mesh_pipeline);
+                    if let Some(gpu_model) = &self.gpu_model {
+                        for g_bg in &ghost_mesh_bgs {
+                            pass.set_bind_group(0, g_bg, &[]);
+                            draw_gpu_primitives(&mut pass, gpu_model, &self.fallback_tex_bind_group);
+                        }
+                    }
+                    for (prop_idx, g_bg) in &ghost_prop_bgs {
+                        let prop_gpu = &self.prop_gpus[*prop_idx];
+                        pass.set_bind_group(0, g_bg, &[]);
+                        draw_gpu_primitives(&mut pass, prop_gpu, &self.fallback_tex_bind_group);
                     }
                 }
             }
@@ -1025,6 +1274,10 @@ fn create_material_bind_group(
     rgba: &[u8],
     base_color: [f32; 4],
     has_texture: bool,
+    metallic: f32,
+    roughness: f32,
+    emissive: [f32; 3],
+    alpha_cutoff: f32,
 ) -> wgpu::BindGroup {
     const WHITE: [u8; 4] = [255; 4];
     // Textures above the GPU limit (16K maps) are scaled down, and a pixel buffer that does not
@@ -1086,7 +1339,13 @@ fn create_material_bind_group(
         label: Some("material_uniforms"),
         contents: bytemuck::bytes_of(&MaterialUniforms {
             base_color,
-            flags: [if has_texture { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            flags: [
+                if has_texture { 1.0 } else { 0.0 },
+                metallic,
+                roughness,
+                alpha_cutoff,
+            ],
+            emissive: [emissive[0], emissive[1], emissive[2], 0.0],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -1272,4 +1531,209 @@ pub fn contact_sheet(frames: &[Vec<u8>], w: u32, h: u32, cols: u32) -> Vec<u8> {
 /// Sheet size for `n` frames: about square, never wider than 4.
 pub fn sheet_cols(n: usize) -> u32 {
     ((n as f32).sqrt().ceil() as u32).clamp(1, 4)
+}
+
+fn build_wireframe_lines(model: &Model, skin_mats: &[Mat4]) -> Vec<LineVertex> {
+    let mut verts = Vec::new();
+    let col = [0.08, 0.12, 0.18, 0.55];
+    for prim in &model.primitives {
+        let mut skinned: Vec<Vec3> = Vec::with_capacity(prim.vertices.len());
+        for v in &prim.vertices {
+            let p = Vec3::from(v.position);
+            let mut out = Vec3::ZERO;
+            let mut wsum = 0.0_f32;
+            for k in 0..4 {
+                let w = v.weights[k];
+                if w > 0.0 {
+                    let m = skin_mats.get(v.joints[k] as usize).copied().unwrap_or(Mat4::IDENTITY);
+                    out += m.transform_point3(p) * w;
+                    wsum += w;
+                }
+            }
+            skinned.push(if wsum > 1e-6 { out } else { p });
+        }
+        // Cap extreme dense meshes to keep interactive viewport smooth.
+        let step = (prim.indices.len() / 3 / 40_000).max(1);
+        for tri in prim.indices.chunks_exact(3).step_by(step) {
+            let (Some(&a), Some(&b), Some(&c)) = (
+                skinned.get(tri[0] as usize),
+                skinned.get(tri[1] as usize),
+                skinned.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            for (p0, p1) in [(a, b), (b, c), (c, a)] {
+                verts.push(LineVertex { position: p0.to_array(), color: col });
+                verts.push(LineVertex { position: p1.to_array(), color: col });
+            }
+        }
+    }
+    verts
+}
+
+fn draw_gpu_primitives<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    gpu: &'a GpuModel,
+    fallback: &'a wgpu::BindGroup,
+) {
+    for prim in &gpu.primitives {
+        let tex_bg = prim
+            .material_index
+            .and_then(|idx| gpu.materials.get(idx))
+            .map(|m| &m.bind_group)
+            .unwrap_or(fallback);
+        pass.set_bind_group(1, tex_bg, &[]);
+        pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
+        pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..prim.index_count, 0, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anim_core::{create_builtin_weapon_prop, BuiltinPropKind, OrbitCamera};
+
+    #[test]
+    fn ghost_props_render_and_hide_in_weight_view() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ghost_prop_test_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: Default::default(),
+            trace: Default::default(),
+            experimental_features: Default::default(),
+        })) else {
+            return;
+        };
+
+        let prop = create_builtin_weapon_prop(BuiltinPropKind::Sword, 0);
+        let mut renderer = ViewportRenderer::new(&device, &queue, 128, 128);
+        renderer.upload_props(&device, &queue, &[prop]);
+
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::new(0.2, 0.35, 0.0);
+        cam.distance = 1.6;
+        cam.yaw = 0.0;
+        cam.pitch = 0.05;
+        let vp = cam.view_proj(1.0);
+        let eye = cam.eye();
+
+        let base_opts = RenderOptions {
+            show_mesh: true,
+            show_bones: false,
+            show_grid: false,
+            prop_world_matrices: vec![Some(Mat4::IDENTITY)],
+            ..Default::default()
+        };
+        renderer.render(&device, &queue, vp, eye, None, &[], &[], &base_opts);
+        let base_rgba = renderer.readback_rgba(&device, &queue);
+
+        let mut ghost_opts = RenderOptions {
+            show_mesh: true,
+            show_bones: false,
+            show_grid: false,
+            prop_world_matrices: vec![Some(Mat4::IDENTITY)],
+            ghost_props: vec![(
+                vec![Some(Mat4::from_translation(Vec3::new(0.35, 0.0, 0.0)))],
+                [0.15, 0.55, 1.0, 0.55],
+            )],
+            ..Default::default()
+        };
+        renderer.render(&device, &queue, vp, eye, None, &[], &[], &ghost_opts);
+        let ghost_rgba = renderer.readback_rgba(&device, &queue);
+
+        let blue_shifted_pixels = base_rgba
+            .chunks_exact(4)
+            .zip(ghost_rgba.chunks_exact(4))
+            .filter(|(a, b)| b[2] > a[2].saturating_add(15))
+            .count();
+        assert!(
+            blue_shifted_pixels > 20,
+            "expected tinted ghost prop pixels, found {blue_shifted_pixels}"
+        );
+
+        // Weight painting hides props and their ghosts alike.
+        ghost_opts.weight_bone = Some(0);
+        renderer.render(&device, &queue, vp, eye, None, &[], &[], &ghost_opts);
+        let weight_rgba = renderer.readback_rgba(&device, &queue);
+        let non_bg = weight_rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] != 30 || px[1] != 33 || px[2] != 40)
+            .count();
+        assert_eq!(non_bg, 0, "props and prop ghosts must be hidden in weight view");
+    }
+
+    #[test]
+    fn floor_shadow_matcap_and_dqs_render() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+            .ok()
+        else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("shadow_test_device"),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let prop = create_builtin_weapon_prop(BuiltinPropKind::Shield, 0);
+        let mut renderer = ViewportRenderer::new(&device, &queue, 128, 128);
+        renderer.upload_props(&device, &queue, &[prop]);
+
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::new(0.0, 0.3, 0.0);
+        cam.distance = 2.6;
+        cam.pitch = 0.55;
+        let vp = cam.view_proj(1.0);
+        let eye = cam.eye();
+
+        let elevated = Mat4::from_translation(Vec3::new(0.0, 0.7, 0.0));
+        let no_shadow = RenderOptions {
+            show_grid: false,
+            show_bones: false,
+            show_floor_shadow: false,
+            prop_world_matrices: vec![Some(elevated)],
+            ..Default::default()
+        };
+        renderer.render(&device, &queue, vp, eye, None, &[], &[], &no_shadow);
+        let plain_rgba = renderer.readback_rgba(&device, &queue);
+
+        let with_shadow = RenderOptions {
+            show_floor_shadow: true,
+            shading_mode: ShadingMode::MatCap,
+            use_dqs: true,
+            ..no_shadow
+        };
+        renderer.render(&device, &queue, vp, eye, None, &[], &[], &with_shadow);
+        let shadow_rgba = renderer.readback_rgba(&device, &queue);
+
+        // Floor shadow darkens background pixels below the floating shield.
+        let darkened_bg = plain_rgba
+            .chunks_exact(4)
+            .zip(shadow_rgba.chunks_exact(4))
+            .filter(|(a, b)| a[0] == 30 && a[1] == 33 && a[2] == 40 && b[2] + 4 < a[2])
+            .count();
+        assert!(
+            darkened_bg > 15,
+            "expected planar floor shadow pixels darkening background, found {darkened_bg}"
+        );
+    }
 }
