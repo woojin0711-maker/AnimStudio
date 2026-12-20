@@ -1,4 +1,4 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -251,7 +251,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_bone_pose",
-            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다. rotate_by_deg는 지금 회전에 더하는 상대 회전이며, space가 character면 캐릭터가 보는 방향 기준으로 x+ 앞으로 숙임, y+ 왼쪽으로 돎, z+ 오른쪽으로 기욺입니다(world, local도 가능). move_by_world는 지금 위치에서 월드 기준으로 옮길 거리(m)입니다.",
+            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다. rotate_by_deg는 지금 회전에 더하는 상대 회전이며, space가 character면 캐릭터가 보는 방향 기준으로 x+ 앞으로 숙임, y+ 왼쪽으로 돎, z+ 오른쪽으로 기욺입니다(world, local도 가능). move_by_world는 지금 위치에서 월드 기준으로 옮길 거리(m)입니다. apply_limits(기본은 화면의 관절 제한 스위치, 처음엔 켜짐)가 켜져 있으면 실제 몸으로 안 되는 쪽으로는 돌지 않습니다: 무릎·팔꿈치는 반대로 5도까지만, 굽힘은 무릎 150도·팔꿈치 160도까지, 목·허리·어깨·고관절·발목·손가락은 사람 범위까지, 동물 다리는 반대로만 막고, 손목은 막지 않습니다. 본에 직접 넣은 관절 각도 제한이 늘 먼저이고, 이미 범위를 넘은 자세는 그대로 두고 더 나빠지지만 않게 합니다. 막혔으면 답의 clamped에 [{bone, reason, limit_deg(멈춘 각도), attempted_deg(돌리려던 각도)}]가 들어 있습니다. 로봇이나 괴물처럼 일부러 반대로 꺾을 때는 apply_limits:false로 쓰세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -263,7 +263,8 @@ fn tool_definitions() -> Value {
                     "rotate_by_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "space": { "type": "string", "enum": ["local", "world", "character"] },
                     "move_by_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "apply_limits": { "type": "boolean" }
                 },
                 "required": ["bone"]
             }
@@ -415,6 +416,27 @@ fn tool_definitions() -> Value {
         {
             "name": "fix_flips",
             "description": "쿼터니언 부호 플립을 자동 정리합니다.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "set_auto_fix",
+            "description": "활성 클립의 자동 보정을 켜고 끄거나 항목을 고릅니다. 켜면 원본 키는 그대로 두고 맨 위 '자동 보정' 덮어쓰기 레이어에만 회전 튐, 바닥 뚫림, 발 미끄러짐, 몸 뚫림(충돌 캡슐이 있을 때) 보정을 넣고, 그 뒤 MCP로 고칠 때마다 다시 계산합니다. 끄면 레이어가 사라져 원래 동작이 그대로 나옵니다. 처음 값은 꺼짐이고 프로젝트에 저장됩니다. detach: true면 지금 레이어를 직접 고칠 수 있는 일반 레이어('자동 보정 (편집용)')로 떼어 내고 자동 보정을 끕니다. 답의 summary에 고친 것(예: '바닥 뚫림 5프레임, 발 미끄러짐 2곳')이 나옵니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "fix_flips": { "type": "boolean" },
+                    "fix_floor": { "type": "boolean" },
+                    "fix_foot_slide": { "type": "boolean" },
+                    "fix_self_collision": { "type": "boolean" },
+                    "floor_y": { "type": "number", "description": "바닥 높이(m). 기본 0" },
+                    "detach": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "get_auto_fix",
+            "description": "활성 클립의 자동 보정 설정(config)과 '자동 보정' 레이어가 있는지(layer_present)를 돌려줍니다.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -1067,6 +1089,28 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "set_main_joint",
+            "description": "본의 점을 뷰포트에서 주요 관절로 보일지(main), 보조 본으로 숨길지(aux), 자동 판정으로 돌릴지(auto) 정합니다. 보이기와 고르기만 바뀌고 움직임·IK·관절 제한은 그대로입니다. mirror가 true면 반대쪽 본도 같이 바뀝니다. 프로젝트에 저장됩니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bones": { "type": "array", "minItems": 1, "description": "본 이름 또는 인덱스 목록" },
+                    "bone": { "description": "본 하나(이름 또는 인덱스). bones가 없을 때 씁니다." },
+                    "mode": { "type": "string", "enum": ["main", "aux", "auto"] },
+                    "mirror": { "type": "boolean" }
+                },
+                "required": ["mode"]
+            }
+        },
+        {
+            "name": "get_main_joints",
+            "description": "지금 모델에서 주요 관절로 보이는 본 목록(main_bones)과 사용자가 직접 정한 값(overrides)을 읽습니다. all이 true면 본마다 자동 판정(auto_main)과 최종 판정(effective_main)을 함께 줍니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "all": { "type": "boolean" } }
+            }
+        },
+        {
             "name": "apply_finger_grip",
             "description": "손가락 그립 프리셋(open, relaxed, fist, sword, trigger, point, peace)과 개별 손가락 굽힘·벌림을 활성 레이어에 키로 찍습니다.",
             "inputSchema": {
@@ -1556,8 +1600,8 @@ mod tests {
                 bone("Forearm_R", Some(5), 0.0, 0.28),   // 6
                 bone("Forearm_Twist_R", Some(6), 0.0, 0.14), // 7
                 bone("Hand_R", Some(6), 0.0, 0.26),      // 8
-                bone("Index1_R", Some(8), 0.0, 0.06),    // 9
-                bone("Thumb1_R", Some(8), -0.02, 0.04),  // 10
+                bone("index_metacarpal_r", Some(8), 0.0, 0.03), // 9
+                bone("thumb_01_r", Some(8), -0.02, 0.04), // 10
                 bone("UpperLeg_L", Some(0), -0.1, -0.1), // 11
                 bone("LowerLeg_L", Some(11), -0.45, 0.0),// 12
                 bone("Foot_L", Some(12), -0.45, 0.0),    // 13
@@ -1565,6 +1609,11 @@ mod tests {
                 bone("UpperLeg_R", Some(0), -0.1, 0.1),  // 15
                 bone("LowerLeg_R", Some(15), -0.45, 0.0),// 16
                 bone("Foot_R", Some(16), -0.45, 0.0),    // 17
+                bone("index_01_r", Some(9), 0.03, 0.05), // 18
+                bone("index_02_r", Some(18), 0.0, 0.03), // 19
+                bone("pinky_01_r", Some(8), -0.03, 0.07), // 20
+                bone("pinky_02_r", Some(20), 0.0, 0.025), // 21
+                bone("thumb_02_r", Some(10), -0.01, 0.03), // 22
             ],
         };
 
@@ -1683,7 +1732,29 @@ mod tests {
         assert!(call_ok("auto_lipsync", json!({ "wav_path": wav_path.display().to_string() }))["written_keys"].as_u64().unwrap() > 0);
 
         // M6: Finger grip & chain curve
-        assert!(call_ok("apply_finger_grip", json!({ "hand": "right", "preset": "sword", "time": 0.1 }))["keyed_bones"].as_u64().unwrap() >= 2);
+        let grip_bones = ["index_metacarpal_r", "index_01_r", "index_02_r", "pinky_01_r", "thumb_01_r"];
+        call_ok("set_time", json!({ "time": 0.1 }));
+        let before: Vec<Value> = grip_bones.iter().map(|b| call_ok("get_bone_pose", json!({ "bone": b }))["rotation_quat"].clone()).collect();
+        let grip = call_ok("apply_finger_grip", json!({ "hand": "right", "preset": "sword", "time": 0.1 }));
+        assert!(grip["keyed_bones"].as_u64().unwrap() >= 5, "{grip}");
+        let after: Vec<Value> = grip_bones.iter().map(|b| call_ok("get_bone_pose", json!({ "bone": b }))["rotation_quat"].clone()).collect();
+        let quat = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+        let turned = |i: usize| quat(&before[i]).iter().zip(quat(&after[i])).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) > 1e-3;
+        assert!(!turned(0), "the metacarpal must stay: {:?} -> {:?}", before[0], after[0]);
+        for i in 1..grip_bones.len() {
+            assert!(turned(i), "{} did not curl", grip_bones[i]);
+        }
+
+        // Main joints shown by hand: a finger joins, comes back to auto, and is saved with the project.
+        let set = call_ok("set_main_joint", json!({ "bones": ["pinky_01_r"], "mode": "main" }));
+        assert_eq!(set["changed"], json!(["pinky_01_r"]));
+        let read = call_ok("get_main_joints", json!({ "all": true }));
+        assert!(read["main_bones"].as_array().unwrap().contains(&json!("pinky_01_r")), "{read}");
+        assert!(!read["main_bones"].as_array().unwrap().contains(&json!("index_01_r")), "{read}");
+        assert_eq!(read["overrides"]["pinky_01_r"], true);
+        call_ok("set_main_joint", json!({ "bone": "pinky_01_r", "mode": "auto" }));
+        assert_eq!(call_ok("get_main_joints", json!({}))["overrides"], json!({}));
+        call_ok("set_main_joint", json!({ "bone": "Forearm_Twist_R", "mode": "aux" }));
         assert!(call_ok("apply_chain_curve", json!({ "bones": ["Spine", "Chest", "Head"], "pitch_deg": 18.0, "s_curve_deg": 10.0, "time": 0.3 }))["keyed_bones"].as_u64().unwrap() == 3);
 
         // M7: Range marker & engine notifies JSON
@@ -1767,7 +1838,7 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 87, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 91, "unexpected MCP tool count: {}", arr.len());
         for t in arr {
             let name = t["name"].as_str().unwrap();
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {

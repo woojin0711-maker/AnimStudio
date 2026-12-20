@@ -94,6 +94,8 @@ pub struct RenderOptions {
     pub use_dqs: bool,
     /// Height of the ground plane for contact shadow & ground AO.
     pub floor_y: f32,
+    /// Bones whose cross and line the viewport draws; `None` (captures, snapshots) draws every bone.
+    pub visible_bones: Option<Vec<bool>>,
 }
 
 impl Default for RenderOptions {
@@ -119,6 +121,7 @@ impl Default for RenderOptions {
             show_wireframe: false,
             use_dqs: false,
             floor_y: 0.0,
+            visible_bones: None,
         }
     }
 }
@@ -994,6 +997,7 @@ impl ViewportRenderer {
                     *g_col,
                     *g_col,
                     opts.ghost_bone_filter.as_deref(),
+                    None,
                 ));
             }
             verts.extend_from_slice(&opts.overlay_lines);
@@ -1019,6 +1023,7 @@ impl ViewportRenderer {
                     opts.selected_bone,
                     &opts.selected_bones,
                     opts.all_bones_selected,
+                    opts.visible_bones.as_deref(),
                 ));
             }
             if verts.is_empty() {
@@ -1426,6 +1431,7 @@ fn build_bone_lines(
     selected_bone: Option<usize>,
     selected_bones: &[usize],
     all_bones_selected: bool,
+    visible: Option<&[bool]>,
 ) -> Vec<LineVertex> {
     let normal_col = if all_bones_selected {
         [1.0, 0.72, 0.20, 0.98]
@@ -1441,6 +1447,7 @@ fn build_bone_lines(
         [1.0, 0.65, 0.12, 1.0],
         [1.0, 0.78, 0.25, 0.98],
         None,
+        visible,
     )
 }
 
@@ -1454,6 +1461,7 @@ fn build_bone_lines_colored(
     active_col: [f32; 4],
     secondary_col: [f32; 4],
     bone_filter: Option<&[usize]>,
+    visible: Option<&[bool]>,
 ) -> Vec<LineVertex> {
     let mut verts = Vec::new();
 
@@ -1462,6 +1470,9 @@ fn build_bone_lines_colored(
             if !filter.contains(&i) {
                 continue;
             }
+        }
+        if visible.is_some_and(|v| !v.get(i).copied().unwrap_or(true)) {
+            continue;
         }
         let Some(pos) = world_mats.get(i).map(|m| m.transform_point3(Vec3::ZERO)) else {
             continue;
@@ -1476,7 +1487,12 @@ fn build_bone_lines_colored(
             normal_col
         };
 
-        if let Some(p) = bone.parent {
+        // Across hidden bones the line reaches the nearest drawn one, so it does not end in the air.
+        let parent = match visible {
+            Some(v) => anim_core::visible_parent_bone(&model.skeleton, i, v),
+            None => bone.parent,
+        };
+        if let Some(p) = parent {
             if let Some(p_pos) = world_mats.get(p).map(|m| m.transform_point3(Vec3::ZERO)) {
                 verts.push(LineVertex {
                     position: p_pos.to_array(),
@@ -1735,5 +1751,32 @@ mod tests {
             darkened_bg > 15,
             "expected planar floor shadow pixels darkening background, found {darkened_bg}"
         );
+    }
+
+    #[test]
+    fn hidden_bones_lose_their_cross_and_the_line_reaches_the_nearest_shown_bone() {
+        let bone = |name: &str, parent| anim_core::Bone {
+            name: name.into(),
+            parent,
+            rest_local: anim_core::Transform::IDENTITY,
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let model = Model {
+            name: "chain".into(),
+            skeleton: anim_core::Skeleton { bones: vec![bone("root", None), bone("twist", Some(0)), bone("hand", Some(1))] },
+            primitives: Vec::new(),
+            materials: Vec::new(),
+            clips: Vec::new(),
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ONE,
+        };
+        let world: Vec<Mat4> = (0..3).map(|i| Mat4::from_translation(Vec3::Y * i as f32)).collect();
+        // Every bone: 3 crosses of 6 points and 2 lines of 2.
+        assert_eq!(build_bone_lines(&model, &world, None, &[], false, None).len(), 22);
+        let lines = build_bone_lines(&model, &world, None, &[], false, Some(&[true, false, true]));
+        // root's cross, then hand: one line from root to hand and its cross. Nothing at the twist bone.
+        assert_eq!(lines.len(), 14);
+        assert_eq!((lines[6].position, lines[7].position), ([0.0, 0.0, 0.0], [0.0, 2.0, 0.0]));
+        assert!(lines.iter().all(|v| (v.position[1] - 1.0).abs() > 0.1), "nothing drawn at the hidden bone");
     }
 }

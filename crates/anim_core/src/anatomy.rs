@@ -7,14 +7,16 @@
 
 use std::collections::BTreeMap;
 use std::f32::consts::FRAC_PI_2;
+use std::rc::Rc;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::compose::Weapon;
-use crate::ik::apply_world_rotation_delta;
+use crate::ik::{anatomical_limit_overrides, apply_world_rotation_delta, joint_limit_overrides, AnatomicalJointLimit, JointLimit, SURE_FOLD};
 use crate::layer::LayerStack;
+use crate::limbs::read_body;
 use crate::motion_ops::bone_for_role;
 use crate::skeleton::{Skeleton, Transform};
 
@@ -62,6 +64,10 @@ pub struct BodyLimits {
     pub knee: JointLimits,
     /// [toes up with the knee bent, toes out, toes down, toes in]; twist [sole in, sole out].
     pub ankle: JointLimits,
+    /// A finger's knuckles: [curl toward the palm, sideways, bend back, sideways]. A proposal, not
+    /// a measurement; only the joint-limit clamp reads it.
+    #[serde(default = "finger_limits")]
+    pub finger: JointLimits,
     /// Wrist `swing` while the hand holds a weapon firmly.
     pub wrist_grip: [f32; 4],
     /// Hip forward lean with the knee straight: the hamstrings run out.
@@ -118,6 +124,7 @@ impl Default for BodyLimits {
             hip: j([125.0, 40.0, 15.0, 25.0], [35.0, 40.0], [1000.0, 0.0], [0.0, 0.0]),
             knee: j([5.0, 10.0, 140.0, 10.0], [20.0, 30.0], [2050.0, 0.0], [0.0, 0.0]),
             ankle: j([40.0, 30.0, 50.0, 30.0], [30.0, 20.0], [1300.0, 0.0], [0.0, 0.0]),
+            finger: finger_limits(),
             wrist_grip: [40.0, 20.0, 45.0, 27.0],
             hip_front_knee_straight: 80.0,
             ankle_front_knee_straight: 25.0,
@@ -129,6 +136,10 @@ impl Default for BodyLimits {
             bone_stretch: 0.02,
         }
     }
+}
+
+fn finger_limits() -> JointLimits {
+    JointLimits { swing: [100.0, 20.0, 10.0, 20.0], twist: [0.0, 0.0], speed: [0.0, 0.0], torque: [0.0, 0.0] }
 }
 
 impl BodyLimits {
@@ -168,6 +179,7 @@ impl BodyLimits {
             Kind::Hip => self.hip,
             Kind::Knee => self.knee,
             Kind::Ankle => self.ankle,
+            Kind::Finger => self.finger,
         }
     }
 }
@@ -183,6 +195,8 @@ enum Kind {
     Hip,
     Knee,
     Ankle,
+    /// Only the joint-limit clamp binds these, see [`finger_joints`].
+    Finger,
 }
 
 impl Kind {
@@ -202,6 +216,7 @@ impl Kind {
             Kind::Hip => ("고관절", ["앞으로 듦", "옆으로 벌림", "뒤로 뻗음", "안쪽으로 모음"], ROLL),
             Kind::Knee => ("무릎", ["앞으로 꺾임", "옆으로 꺾임", "굽힘", "옆으로 꺾임"], ROLL),
             Kind::Ankle => ("발목", ["발등 쪽으로 당김", "발끝 바깥으로", "발바닥 쪽으로 폄", "발끝 안으로"], ["발바닥 안쪽으로", "발바닥 바깥쪽으로"]),
+            Kind::Finger => ("손가락", ["굽힘", "옆으로 꺾임", "뒤로 꺾임", "옆으로 꺾임"], ROLL),
         }
     }
 
@@ -213,7 +228,7 @@ impl Kind {
         match self {
             Kind::Spine | Kind::Neck => ([true; 4], true),
             Kind::Shoulder | Kind::Hip | Kind::Wrist => ([true; 4], false),
-            Kind::Elbow => ([true, false, false, false], false),
+            Kind::Elbow | Kind::Finger => ([true, false, false, false], false),
             Kind::Knee => ([false, false, true, false], false),
             Kind::Ankle => ([true, false, true, false], true),
             Kind::Clavicle => ([false; 4], false),
@@ -302,7 +317,7 @@ impl Joint {
     }
 
     fn hinge(&self) -> bool {
-        matches!(self.kind, Kind::Elbow | Kind::Knee)
+        matches!(self.kind, Kind::Elbow | Kind::Knee | Kind::Finger)
     }
 
     /// A hinge's bend in its own plane (toward front positive) and its slant out of that plane
@@ -318,7 +333,7 @@ impl Joint {
         let mut out = [0.0; 4];
         let (lean, toward) = (self.axis.angle_between(d).to_degrees(), d.dot(self.out).atan2(d.dot(self.front)).to_degrees());
         let (bend, slant) = match self.kind {
-            Kind::Elbow | Kind::Knee => self.hinge_angles(d),
+            Kind::Elbow | Kind::Knee | Kind::Finger => self.hinge_angles(d),
             Kind::Ankle => {
                 // Lifting the toes is read against the shin itself, which no roll of the shin bone
                 // changes; turning them about the shin is what such a roll shows up as.
@@ -690,6 +705,411 @@ impl Body {
             .map(|p| p * self.unit)
             .collect()
     }
+}
+
+/// One joint [`clamp_pose_to_joint_limits`] stopped, in words a person reads at a glance.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JointClampHit {
+    pub bone: usize,
+    pub bone_name: String,
+    /// "오른 무릎은 반대로 굽지 않습니다."
+    pub reason: String,
+    /// Where it stopped and where it was turned to, in degrees the same way round.
+    pub limit_deg: f32,
+    pub attempted_deg: f32,
+}
+
+/// What holds one bone and why, for a panel or a diagnosis.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JointLimitInfo {
+    pub bone: usize,
+    pub bone_name: String,
+    /// "오른 무릎" for a joint of the body, the bone's name otherwise.
+    pub joint: String,
+    /// "user" (the user's own bend·reverse·side·twist or X·Y·Z angles), "body" (a person's range), "leg" (an animal's leg,
+    /// which only stops folding the wrong way) or "none".
+    pub source: &'static str,
+    /// A hinge: degrees it folds its own way, and the wrong way. `None` is not held.
+    pub bend_deg: Option<f32>,
+    pub reverse_deg: Option<f32>,
+    /// Any other joint: degrees toward [front, outside, back, inside], 180 free.
+    pub swing_deg: Option<[f32; 4]>,
+    /// Degrees of twist [one way, the other], when held.
+    pub twist_deg: Option<[f32; 2]>,
+    pub user_limit: Option<JointLimit>,
+    /// The user's own bend·reverse·side·twist range for this bone, as set.
+    pub anatomical_limit: Option<AnatomicalJointLimit>,
+    pub reason: String,
+}
+
+/// What holds one bone.
+enum Hold<'a> {
+    User(JointLimit),
+    /// The bend toward the joint's front, from `lo` to `hi`; true when front is the wrong way.
+    Hinge(&'a Joint, f32, f32, bool),
+    Ball(&'a Joint, [f32; 4], Option<[f32; 2]>),
+    /// An animal's leg joint `mid` folding about `hinge` (in the frame of the joint `above` it at rest), held
+    /// between `lo` (the wrong way) and `hi` degrees.
+    Leg { above: usize, mid: usize, next: usize, hinge: Vec3, lo: f32, hi: f32 },
+    Free(String),
+}
+
+/// Everything that holds the bones of one skeleton.
+struct Limiter {
+    lim: BodyLimits,
+    body: Option<Body>,
+    fingers: Vec<Joint>,
+    users: BTreeMap<String, JointLimit>,
+    anat: BTreeMap<String, AnatomicalJointLimit>,
+    legs: Rc<crate::limbs::Body>,
+}
+
+/// The wrong way a knee, an elbow or an animal's leg may still fold. Captured people never do.
+const REVERSE_DEG: f32 = 5.0;
+
+impl Limiter {
+    fn new(skel: &Skeleton) -> Self {
+        let lim = BodyLimits::default();
+        let body = Body::bind(skel, None, &lim).ok();
+        let fingers = if body.is_some() { finger_joints(skel) } else { Vec::new() };
+        Self { lim, body, fingers, users: joint_limit_overrides(), anat: anatomical_limit_overrides(), legs: read_body(skel) }
+    }
+
+    /// The user's bend·reverse·side·twist range, when this bone has one and it is known which way it bends.
+    fn user_hold(&self, skel: &Skeleton, b: usize) -> Option<Hold<'_>> {
+        let a = *self.anat.get(&skel.bones[b].name)?;
+        if a.is_free() {
+            return Some(Hold::Free("직접 제한 없음으로 풀었습니다.".into()));
+        }
+        let (bend, reverse, swing, twist) = (a.bend_deg, a.reverse_deg, a.swing_deg, a.twist_deg);
+        if let Some(body) = &self.body {
+            let j = body.joints.iter().chain(&self.fingers).find(|j| j.chain.contains(&b))?;
+            return Some(match j.kind {
+                Kind::Knee => Hold::Hinge(j, -bend, reverse, true),
+                Kind::Elbow | Kind::Finger => Hold::Hinge(j, -reverse, bend, false),
+                _ => Hold::Ball(j, [bend, swing, reverse, swing], (twist < 180.0).then_some([twist, twist])),
+            });
+        }
+        match self.leg_hold(b)? {
+            Hold::Leg { above, mid, next, hinge, .. } => Some(Hold::Leg { above, mid, next, hinge, lo: -reverse, hi: bend }),
+            _ => None,
+        }
+    }
+
+    /// An animal's leg joint, or why it is not held.
+    fn leg_hold(&self, b: usize) -> Option<Hold<'_>> {
+        for l in self.legs.limbs.iter().filter(|l| l.stands) {
+            if let Some(k) = (0..l.folds.len()).find(|&k| l.joints[k + 1] == b) {
+                let fold = l.folds[k];
+                if fold.length() < SURE_FOLD {
+                    return Some(Hold::Free(format!(
+                        "기본 자세에서 이 다리가 거의 펴져 있어({:.0}도) 어느 쪽으로 접히는지 몰라 막지 않습니다. 막으려면 각도 제한을 직접 넣으세요.",
+                        fold.length().to_degrees()
+                    )));
+                }
+                return Some(Hold::Leg { above: l.joints[k], mid: b, next: l.joints[k + 2], hinge: fold.normalize(), lo: -REVERSE_DEG, hi: f32::INFINITY });
+            }
+        }
+        None
+    }
+
+    fn hold(&self, skel: &Skeleton, b: usize) -> Hold<'_> {
+        if let Some(h) = self.user_hold(skel, b) {
+            return h;
+        }
+        if let Some(l) = self.users.get(&skel.bones[b].name) {
+            return Hold::User(*l);
+        }
+        let (lim, slack) = (&self.lim, self.lim.slack_deg);
+        if let Some(body) = &self.body {
+            let Some(j) = body.joints.iter().chain(&self.fingers).find(|j| j.chain.contains(&b)) else {
+                return Hold::Free("사람 몸의 주요 관절이 아니라 막지 않습니다.".into());
+            };
+            let (swing, twist) = (lim.of(j.kind).swing.map(|v| v + slack), lim.of(j.kind).twist.map(|v| v + slack));
+            return match j.kind {
+                Kind::Knee => Hold::Hinge(j, -swing[2], lim.knee.swing[0], true),
+                // Captured elbows fold up to 156 degrees: 145 and the usual slack is not enough.
+                Kind::Elbow => Hold::Hinge(j, -lim.elbow.swing[2], swing[0] + 5.0, false),
+                // A captured hand holding a sword curls its index finger 113 degrees.
+                Kind::Finger => Hold::Hinge(j, -lim.finger.swing[2], swing[0] + 10.0, false),
+                Kind::Wrist => Hold::Free("손목은 정상 공격 동작도 걸려서 자동으로 막지 않습니다. 막으려면 이 본에 각도 제한을 직접 넣으세요.".into()),
+                Kind::Clavicle => Hold::Free("쇄골은 리그마다 뼈를 굴린 방식이 달라 막지 않습니다.".into()),
+                Kind::Spine | Kind::Neck => Hold::Ball(j, swing, Some(twist)),
+                Kind::Shoulder | Kind::Hip | Kind::Ankle => Hold::Ball(j, swing, None),
+            };
+        }
+        self.leg_hold(b).unwrap_or_else(|| Hold::Free("다리 관절로 읽히지 않아 막지 않습니다.".into()))
+    }
+}
+
+/// The joints between finger bones, read like an elbow: curling toward the palm is the front.
+fn finger_joints(skel: &Skeleton) -> Vec<Joint> {
+    let world = skel.compute_world_matrices(&skel.rest_pose());
+    let pos = |b: usize| world[b].w_axis.truncate();
+    let mut out = Vec::new();
+    for (s, word) in [("L", "왼 "), ("R", "오른 ")] {
+        let role = |f: &str, n: usize| bone_for_role(skel, &format!("{f}{n}_{s}"));
+        let (Some(hand), Some(index), Some(pinky)) = (bone_for_role(skel, &format!("Hand_{s}")), role("Index", 1), role("Pinky", 1)) else { continue };
+        let reach = (pos(index) + pos(pinky)) * 0.5 - pos(hand);
+        let Some(fingers) = reach.try_normalize() else { continue };
+        let Some(thumb_side) = (pos(index) - pos(pinky)).reject_from_normalized(fingers).try_normalize() else { continue };
+        // The same palm `finger_pose` curls a fist toward; the thumb comes round over the index finger.
+        let palm = if s == "R" { thumb_side.cross(fingers) } else { fingers.cross(thumb_side) };
+        for (f, name) in [("Thumb", "엄지"), ("Index", "검지"), ("Middle", "중지"), ("Ring", "약지"), ("Pinky", "새끼손가락")] {
+            let toward = if f == "Thumb" { role(f, 1).map_or(palm, |t| pos(index) + palm * 0.5 * reach.length() - pos(t)) } else { palm };
+            for n in 1..=3 {
+                let Some(b) = role(f, n) else { continue };
+                let Some(parent) = skel.bones[b].parent else { continue };
+                let next = role(f, n + 1).or_else(|| skel.bones.iter().position(|c| c.parent == Some(b)));
+                let along = next.map(|c| pos(c) - pos(b)).filter(|v| v.length() > 1e-6).unwrap_or(pos(b) - pos(parent));
+                let axis = along.try_normalize().unwrap_or(fingers);
+                let front = (toward - axis * toward.dot(axis)).try_normalize().unwrap_or_else(|| axis.any_orthonormal_vector());
+                out.push(Joint {
+                    kind: Kind::Finger,
+                    name: format!("{word}{name} {n}마디"),
+                    side: if s == "R" { -1.0 } else { 1.0 },
+                    parent,
+                    chain: vec![b],
+                    axis,
+                    front,
+                    out: axis.cross(front),
+                    to_neutral: Quat::IDENTITY,
+                    rest: (rot(&world[parent]), rot(&world[b])),
+                    grips: false,
+                    twist_rest: 0.0,
+                    shin: Vec3::ZERO,
+                    load: Vec::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// "은" or "는" after `word`.
+fn topic(word: &str) -> &'static str {
+    match word.chars().last() {
+        Some(c @ '가'..='힣') if (c as u32 - 0xAC00) % 28 != 0 => "은",
+        Some('가'..='힣') => "는",
+        _ => "은(는)",
+    }
+}
+
+/// `deg` brought within half a turn of zero.
+fn wrap(deg: f32) -> f32 {
+    (deg + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Holds a bend read by `bend` (degrees, and the world axis turning `bone` by which adds to it)
+/// between `lo` and `hi`, widened to wherever `before` already was. Read on from `before`, so a
+/// joint turned round and round stays on the side it came from. (stopped at, asked for, held to
+/// where it already was) when it had to stop.
+fn hold_bend(skel: &Skeleton, before: &[Transform], pose: &mut [Transform], bone: usize, lo: f32, hi: f32, bend: impl Fn(&[Mat4]) -> (f32, Vec3)) -> Option<(f32, f32, bool)> {
+    let was = bend(&skel.compute_world_matrices(before)).0;
+    let (now, axis) = bend(&skel.compute_world_matrices(pose));
+    let asked = was + wrap(now - was);
+    let stop = asked.clamp(lo.min(was), hi.max(was));
+    if (stop - asked).abs() < 1e-3 {
+        return None;
+    }
+    apply_world_rotation_delta(skel, pose, bone, Quat::from_axis_angle(axis, (stop - asked).to_radians()), false);
+    Some((stop, asked, !(lo..=hi).contains(&stop)))
+}
+
+/// Turns `bones` of `pose` back inside the joint ranges a body has, and says which had to stop.
+///
+/// - The user's own ranges come first: bend·reverse·side·twist (`anatomical_limit_overrides`) where it is
+///   known which way the bone bends, then X·Y·Z (`joint_limit_overrides`, older projects) for any bone.
+/// - A person's knees and elbows only stop folding the wrong way (5 degrees) and folding too far;
+///   their slant and the roll of the bone stay as they are, since captured motion breaks those
+///   freely. Fingers likewise (100 degrees, 10 the wrong way). The neck, waist, shoulders, hips
+///   and ankles keep to [`BodyLimits`] with its slack. The wrist is left free unless the user set
+///   its angles: normal attacks pass its range.
+/// - An animal's leg (see [`crate::limbs::Limb::folds`]) only stops folding the wrong way, and
+///   not at all when its rest pose is too straight to show which way that is.
+///
+/// A joint `before` already had past its range is left there: it only stops getting worse. Each
+/// is read on from `before`, so a joint turned past half a turn does not come out on the other side.
+pub fn clamp_pose_to_joint_limits(skel: &Skeleton, before: &[Transform], pose: &mut [Transform], bones: &[usize]) -> Vec<JointClampHit> {
+    let n = skel.bones.len();
+    if before.len() < n || pose.len() < n {
+        return Vec::new();
+    }
+    let limiter = Limiter::new(skel);
+    let mut hits = Vec::new();
+    let mut seen = Vec::new();
+    for &b in bones {
+        if b >= n || seen.contains(&b) {
+            continue;
+        }
+        seen.push(b);
+        let bone_name = skel.bones[b].name.clone();
+        let hit = |reason: String, limit_deg: f32, attempted_deg: f32| JointClampHit { bone: b, bone_name: bone_name.clone(), reason, limit_deg, attempted_deg };
+        let worse = |name: &str| format!("{name}{} 이미 범위를 넘어 있어 더 나빠지지 않게 멈췄습니다.", topic(name));
+        match limiter.hold(skel, b) {
+            Hold::Free(_) => {}
+            Hold::User(l) => {
+                let rest = skel.bones[b].rest_local.rotation;
+                let euler = |q: Quat| {
+                    let (x, y, z) = (rest.inverse() * q).normalize().to_euler(EulerRot::XYZ);
+                    Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI)
+                };
+                let (was, now) = (euler(before[b].rotation), euler(pose[b].rotation));
+                let asked = was + Vec3::from_array((now - was).to_array().map(wrap));
+                let stop = asked.clamp(l.min_deg.min(was), l.max_deg.max(was));
+                let off = (stop - asked).abs();
+                if off.max_element() < 1e-3 {
+                    continue;
+                }
+                let r = stop * (std::f32::consts::PI / 180.0);
+                pose[b].rotation = (rest * Quat::from_euler(EulerRot::XYZ, r.x, r.y, r.z)).normalize();
+                let i = (0..3).max_by(|&a, &c| off[a].total_cmp(&off[c])).unwrap_or(0);
+                let reason = if l.min_deg[i] <= stop[i] && stop[i] <= l.max_deg[i] {
+                    format!("{bone_name}{} 직접 정한 범위({} {:.0}~{:.0}도) 밖으로 돌지 않습니다.", topic(&bone_name), ["X", "Y", "Z"][i], l.min_deg[i], l.max_deg[i])
+                } else {
+                    worse(&bone_name)
+                };
+                hits.push(hit(reason, stop[i], asked[i]));
+            }
+            Hold::Hinge(j, lo, hi, front_is_wrong) => {
+                let bend = |world: &[Mat4]| {
+                    let r = j.read(world);
+                    (j.hinge_angles(r.d).0, (r.parent_turn * j.axis.cross(j.front)).normalize())
+                };
+                if let Some((stop, asked, held)) = hold_bend(skel, before, pose, b, lo, hi, bend) {
+                    let reason = if held {
+                        worse(&j.name)
+                    } else if (stop > 0.0) == front_is_wrong {
+                        format!("{}{} 반대로 굽지 않습니다.", j.name, topic(&j.name))
+                    } else {
+                        format!("{}{} {:.0}도보다 더 굽지 않습니다.", j.name, topic(&j.name), stop.abs())
+                    };
+                    hits.push(hit(reason, stop.abs(), asked.abs()));
+                }
+            }
+            Hold::Leg { above, mid, next, hinge, lo, hi } => {
+                let bend = |world: &[Mat4]| {
+                    let h = (rot(&world[above]) * hinge).normalize();
+                    let at = |b: usize| world[b].w_axis.truncate();
+                    let flat = |v: Vec3| v - h * v.dot(h);
+                    let (u, v) = (flat(at(mid) - at(above)), flat(at(next) - at(mid)));
+                    (h.dot(u.cross(v)).atan2(u.dot(v)).to_degrees(), h)
+                };
+                if let Some((stop, asked, held)) = hold_bend(skel, before, pose, mid, lo, hi, bend) {
+                    let reason = if held {
+                        worse(&bone_name)
+                    } else if stop < 0.0 {
+                        format!("{bone_name}{} 반대로 굽지 않습니다.", topic(&bone_name))
+                    } else {
+                        format!("{bone_name}{} {stop:.0}도보다 더 굽지 않습니다.", topic(&bone_name))
+                    };
+                    hits.push(hit(reason, stop.abs(), asked.abs()));
+                }
+            }
+            Hold::Ball(j, swing, twist) => {
+                let over = |pose: &[Transform]| {
+                    let r = j.read(&skel.compute_world_matrices(pose));
+                    let (o, _) = j.pull_in(j.firm_swing(swing), r.d);
+                    // Past 150 degrees of lean the split between lean and twist means nothing.
+                    let t = twist.filter(|_| r.lean <= 150.0).map_or(0.0, |[a, c]| (r.twist - a).max(-r.twist - c).max(0.0));
+                    (o, t, r)
+                };
+                let (o0, t0, _) = over(before);
+                let ok = |o: f32, t: f32| o <= o0 + 1e-3 && t <= t0 + 0.25;
+                let (oa, ta, asked) = over(pose);
+                if ok(oa, ta) {
+                    continue;
+                }
+                // Back along the turn from where it was, to the furthest point that is still fine.
+                let (from, to) = (before[b].rotation, pose[b].rotation);
+                let (mut good, mut bad) = (0.0_f32, 1.0_f32);
+                for _ in 0..20 {
+                    let mid = 0.5 * (good + bad);
+                    pose[b].rotation = from.slerp(to, mid).normalize();
+                    let (o, t, _) = over(pose);
+                    if ok(o, t) { good = mid } else { bad = mid }
+                }
+                pose[b].rotation = from.slerp(to, good).normalize();
+                let (_, _, got) = over(pose);
+                let (_, ways, turns) = j.kind.words();
+                let ((way, limit, tried), held) = if ta - t0.max(0.0) > oa - o0.max(0.0) {
+                    let side = usize::from(asked.twist < 0.0);
+                    ((turns[side], got.twist.abs(), asked.twist.abs()), t0 > 0.25)
+                } else {
+                    ((ways[Joint::way(asked.toward)], got.lean, asked.lean), o0 > 0.0)
+                };
+                let reason = if held { worse(&j.name) } else { format!("{}{} {way} {limit:.0}도까지만 됩니다.", j.name, topic(&j.name)) };
+                hits.push(hit(reason, limit, tried));
+            }
+        }
+    }
+    hits
+}
+
+/// What holds `bone` when [`clamp_pose_to_joint_limits`] turns it, and why.
+pub fn joint_limit_info(skel: &Skeleton, bone: usize) -> JointLimitInfo {
+    let bone_name = skel.bones.get(bone).map_or_else(String::new, |b| b.name.clone());
+    let mut info = JointLimitInfo {
+        bone,
+        joint: bone_name.clone(),
+        bone_name,
+        source: "none",
+        bend_deg: None,
+        reverse_deg: None,
+        swing_deg: None,
+        twist_deg: None,
+        user_limit: None,
+        anatomical_limit: None,
+        reason: "없는 본입니다.".into(),
+    };
+    if bone >= skel.bones.len() {
+        return info;
+    }
+    let limiter = Limiter::new(skel);
+    match limiter.hold(skel, bone) {
+        Hold::Free(why) => info.reason = why,
+        Hold::User(l) => {
+            info.source = "user";
+            info.user_limit = Some(l);
+            info.reason = "직접 넣은 X·Y·Z 각도 제한을 씁니다.".into();
+        }
+        Hold::Hinge(j, lo, hi, front_is_wrong) => {
+            let (bend, reverse) = if front_is_wrong { (-lo, hi) } else { (hi, -lo) };
+            info.joint = j.name.clone();
+            info.source = "body";
+            (info.bend_deg, info.reverse_deg) = (Some(bend), Some(reverse));
+            info.reason = format!("{}{} {bend:.0}도까지 굽고, 반대로는 {reverse:.0}도까지만 됩니다. 옆 꺾임과 뼈 비틀림은 막지 않습니다.", j.name, topic(&j.name));
+        }
+        Hold::Leg { .. } => {
+            info.source = "leg";
+            info.reverse_deg = Some(REVERSE_DEG);
+            info.reason = format!("동물 다리라 반대로 {REVERSE_DEG:.0}도 넘게 꺾이지 않게만 막습니다. 굽는 최대 각도는 동물마다 달라 막지 않습니다.");
+        }
+        Hold::Ball(j, swing, twist) => {
+            info.joint = j.name.clone();
+            info.source = "body";
+            info.swing_deg = Some(j.firm_swing(swing));
+            info.twist_deg = twist;
+            info.reason = format!("{}{} 사람이 움직일 수 있는 범위에 여유 {:.0}도를 더한 만큼 돌아갑니다.", j.name, topic(&j.name), limiter.lim.slack_deg);
+        }
+    }
+    if let Some(a) = limiter.anat.get(&info.bone_name).copied() {
+        info.anatomical_limit = Some(a);
+        if limiter.user_hold(skel, bone).is_some() {
+            info.source = "user";
+            (info.bend_deg, info.reverse_deg) = (Some(a.bend_deg), Some(a.reverse_deg));
+            info.swing_deg = Some([a.bend_deg, a.swing_deg, a.reverse_deg, a.swing_deg]);
+            info.twist_deg = Some([a.twist_deg; 2]);
+            info.reason = if a.is_free() {
+                "직접 제한 없음으로 풀었습니다.".into()
+            } else {
+                format!("직접 넣은 범위: 굽힘 {:.0}도, 반대로 {:.0}도, 옆 {:.0}도, 돌림 {:.0}도.", a.bend_deg, a.reverse_deg, a.swing_deg, a.twist_deg)
+            };
+        } else {
+            info.reason += " 직접 넣은 굽힘·반대쪽 값은 이 본이 어느 쪽으로 굽는지 몰라 쓰지 못했습니다.";
+        }
+    }
+    info
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1175,5 +1595,392 @@ mod tests {
         assert_eq!(lim.strength, 1.5);
         assert!(BodyLimits::with_overrides(&json!({ "wirst": {} })).is_err());
         assert_eq!(BodyLimits::with_overrides(&Value::Null).unwrap(), base);
+    }
+
+    // ---- clamp_pose_to_joint_limits ----
+
+    const KNIGHT: &str = r"C:\Users\jin\Documents\DoM_SourceArt\Monster\D1_Knight_v3\out\SK_DOM_KnightV3.fbx";
+    const MOCAP: &str = r"C:\Users\jin\Documents\DoM_SourceArt\Monster\D1_Knight_v3\anim_mixamo";
+    const HOUND_V2: &str = r"C:\Users\jin\Documents\DoM_SourceArt\Monster\D1_Hound_v2\out\SK_DOM_HoundV2.fbx";
+
+    fn load(path: &str) -> Option<crate::Model> {
+        let p = std::path::Path::new(path);
+        if !p.exists() {
+            eprintln!("skipped: {path} is not on this machine");
+            return None;
+        }
+        Some(crate::io::load_model(p).unwrap())
+    }
+
+    /// A knee or an elbow and the world axis that folds it its own way.
+    struct Hinge {
+        name: &'static str,
+        upper: usize,
+        mid: usize,
+        end: usize,
+        axis: Vec3,
+    }
+
+    fn hinges(skel: &Skeleton) -> Vec<Hinge> {
+        let w = skel.compute_world_matrices(&skel.rest_pose());
+        let role = |r: &str| bone_for_role(skel, r).unwrap_or_else(|| panic!("{r}"));
+        let at = |r: &str| w[role(r)].w_axis.truncate();
+        let fwd = Vec3::Y.cross(at("Hand_R") - at("Hand_L"));
+        let fwd = Vec3::new(fwd.x, 0.0, fwd.z).normalize();
+        // Knees fold the shin back, elbows the forearm forward.
+        [("UpperLeg_L", "LowerLeg_L", "Foot_L", -fwd), ("UpperLeg_R", "LowerLeg_R", "Foot_R", -fwd), ("UpperArm_L", "LowerArm_L", "Hand_L", fwd), ("UpperArm_R", "LowerArm_R", "Hand_R", fwd)]
+            .into_iter()
+            .map(|(upper, mid, end, toward)| Hinge { name: mid, upper: role(upper), mid: role(mid), end: role(end), axis: (at(mid) - at(upper)).normalize().cross(toward).normalize() })
+            .collect()
+    }
+
+    fn turn(skel: &Skeleton, pose: &mut [Transform], bone: usize, axis: Vec3, deg: f32) {
+        apply_world_rotation_delta(skel, pose, bone, Quat::from_axis_angle(axis, deg.to_radians()), false);
+    }
+
+    /// How far the hinge is folded its own way from straight, negative the wrong way.
+    fn folded(skel: &Skeleton, pose: &[Transform], h: &Hinge) -> f32 {
+        let w = skel.compute_world_matrices(pose);
+        let d = |a: usize, b: usize| (w[b].w_axis - w[a].w_axis).truncate();
+        let flat = |v: Vec3| v - h.axis * v.dot(h.axis);
+        let (a, b) = (flat(d(h.upper, h.mid)), flat(d(h.mid, h.end)));
+        h.axis.dot(a.cross(b)).atan2(a.dot(b)).to_degrees()
+    }
+
+    /// Degrees between two rotations, exact near zero where `angle_between` reads float noise.
+    fn moved(a: Quat, b: Quat) -> f32 {
+        let d = a.inverse() * b;
+        2.0 * Vec3::new(d.x, d.y, d.z).length().min(1.0).asin().to_degrees()
+    }
+
+    /// For each hinge: (name, how far it turned when asked 70 its own way, and when asked 70 the wrong way, why).
+    fn seventy_each_way(skel: &Skeleton) -> Vec<(&'static str, f32, f32, String)> {
+        let rest = skel.rest_pose();
+        hinges(skel)
+            .into_iter()
+            .map(|h| {
+                let try_it = |deg: f32| {
+                    let mut p = rest.clone();
+                    turn(skel, &mut p, h.mid, h.axis, deg);
+                    let hits = clamp_pose_to_joint_limits(skel, &rest, &mut p, &[h.mid]);
+                    (folded(skel, &p, &h) - folded(skel, &rest, &h), hits.first().map(|x| x.reason.clone()).unwrap_or_default())
+                };
+                let ((good, _), (bad, why)) = (try_it(70.0), try_it(-70.0));
+                (h.name, good, bad, why)
+            })
+            .collect()
+    }
+
+    fn assert_seventy(skel: &Skeleton) {
+        let rest = skel.rest_pose();
+        for ((name, good, bad, why), h) in seventy_each_way(skel).into_iter().zip(hinges(skel)) {
+            let (from, to) = (folded(skel, &rest, &h), folded(skel, &rest, &h) + bad);
+            eprintln!("{name}: rest {from:.1} from straight; 70 its own way turns {good:.1}, 70 the wrong way turns {bad:.1} and ends {to:.1} ({why})");
+            assert!((good - 70.0).abs() < 0.5, "{name} own way {good}");
+            assert!((to + 5.0).abs() < 0.05, "{name} wrong way ends at {to}");
+            assert!(why.contains("반대로 굽지 않습니다"), "{why}");
+        }
+    }
+
+    /// Turns each hinge 30 degrees at a time to 400, both ways; returns the extremes reached.
+    fn round_and_round(skel: &Skeleton) -> Vec<(&'static str, f32, f32)> {
+        hinges(skel)
+            .into_iter()
+            .map(|h| {
+                let mut ends = [0.0; 2];
+                for (k, sign) in [1.0, -1.0].into_iter().enumerate() {
+                    let mut p = skel.rest_pose();
+                    let mut total = 0.0_f32;
+                    while total < 400.0 {
+                        let step = (400.0 - total).min(30.0);
+                        total += step;
+                        let before = p.clone();
+                        turn(skel, &mut p, h.mid, h.axis, sign * step);
+                        clamp_pose_to_joint_limits(skel, &before, &mut p, &[h.mid]);
+                        let now = folded(skel, &p, &h);
+                        assert!(now >= -5.05, "{} jumped to the wrong side at {total}: {now}", h.name);
+                    }
+                    ends[k] = folded(skel, &p, &h);
+                }
+                (h.name, ends[0], ends[1])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn knees_and_elbows_fold_their_own_way_and_stop_the_wrong_way() {
+        let skel = humanoid_skeleton();
+        assert_seventy(&skel);
+        for (name, own, wrong) in round_and_round(&skel) {
+            assert!((own - if name.contains("Leg") { 150.0 } else { 160.0 }).abs() < 0.5, "{name} {own}");
+            assert!((wrong + 5.0).abs() < 0.05, "{name} {wrong}");
+        }
+        let knee = skel.find_bone_by_name("calf_r").unwrap();
+        let info = joint_limit_info(&skel, knee);
+        assert_eq!((info.joint.as_str(), info.source, info.bend_deg, info.reverse_deg), ("오른 무릎", "body", Some(150.0), Some(5.0)));
+    }
+
+    #[test]
+    fn a_hinge_keeps_its_slant_and_roll() {
+        let skel = humanoid_skeleton();
+        let rest = skel.rest_pose();
+        let calf = skel.find_bone_by_name("calf_l").unwrap();
+        // Rolled 60 about the shin and slanted 40 out: neither is a fold, neither is touched.
+        let shin = (skel.compute_world_matrices(&rest)[skel.find_bone_by_name("foot_l").unwrap()].w_axis - skel.compute_world_matrices(&rest)[calf].w_axis).truncate().normalize();
+        let mut p = rest.clone();
+        turn(&skel, &mut p, calf, shin, 60.0);
+        turn(&skel, &mut p, calf, Vec3::Z, 40.0);
+        let want = p.clone();
+        assert!(clamp_pose_to_joint_limits(&skel, &rest, &mut p, &[calf]).is_empty());
+        assert_eq!(p, want);
+    }
+
+    #[test]
+    fn a_joint_already_past_its_range_is_left_there_and_only_stopped_getting_worse() {
+        let skel = humanoid_skeleton();
+        past_range_is_kept(&skel);
+    }
+
+    fn past_range_is_kept(skel: &Skeleton) {
+        let h = hinges(skel).into_iter().find(|h| h.name == "LowerLeg_R").unwrap();
+        let arm = bone_for_role(skel, "UpperArm_L").unwrap();
+        let mut bent = skel.rest_pose();
+        let rest_fold = folded(skel, &bent, &h);
+        turn(skel, &mut bent, h.mid, h.axis, -40.0 - rest_fold);
+        // Another bone moves: the knee stays bent the wrong way.
+        let mut p = bent.clone();
+        turn(skel, &mut p, arm, Vec3::Z, 20.0);
+        assert!(clamp_pose_to_joint_limits(skel, &bent, &mut p, &[arm, h.mid]).is_empty());
+        assert!((folded(skel, &p, &h) + 40.0).abs() < 0.05);
+        // Worse is stopped where it was, better goes through.
+        let mut worse = bent.clone();
+        turn(skel, &mut worse, h.mid, h.axis, -10.0);
+        let hits = clamp_pose_to_joint_limits(skel, &bent, &mut worse, &[h.mid]);
+        eprintln!("knee bent back 40, asked 50: now {:.2} {:?}", folded(skel, &worse, &h), hits);
+        assert!((folded(skel, &worse, &h) + 40.0).abs() < 0.05);
+        assert_eq!(hits.len(), 1);
+        assert!((hits[0].limit_deg - 40.0).abs() < 0.05 && (hits[0].attempted_deg - 50.0).abs() < 0.05, "{hits:?}");
+        assert!(hits[0].reason.contains("이미 범위를 넘어"), "{}", hits[0].reason);
+        let mut better = bent.clone();
+        turn(skel, &mut better, h.mid, h.axis, 10.0);
+        assert!(clamp_pose_to_joint_limits(skel, &bent, &mut better, &[h.mid]).is_empty());
+    }
+
+    #[test]
+    fn the_users_own_angles_come_first() {
+        let _maps = crate::ik::tests::LIMIT_MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        // Overrides are shared by every test running at once: this name is only used here.
+        let mut skel = humanoid_skeleton();
+        let calf = skel.find_bone_by_name("calf_l").unwrap();
+        skel.bones[calf].name = "Calf_L".into();
+        let h = hinges(&skel).into_iter().find(|h| h.name == "LowerLeg_L").unwrap();
+        let name = skel.bones[h.mid].name.clone();
+        // A creature knee set free by hand folds the wrong way.
+        crate::ik::set_joint_limit_override(&name, Some(JointLimit { min_deg: Vec3::splat(-180.0), max_deg: Vec3::splat(180.0) }));
+        let rest = skel.rest_pose();
+        let mut p = rest.clone();
+        turn(&skel, &mut p, h.mid, h.axis, -60.0 - folded(&skel, &rest, &h));
+        let free = clamp_pose_to_joint_limits(&skel, &rest, &mut p, &[h.mid]);
+        assert_eq!(joint_limit_info(&skel, h.mid).source, "user");
+        // And held tighter than a person.
+        crate::ik::set_joint_limit_override(&name, Some(JointLimit { min_deg: Vec3::splat(-20.0), max_deg: Vec3::splat(20.0) }));
+        let mut q = rest.clone();
+        turn(&skel, &mut q, h.mid, Vec3::X, 50.0);
+        let held = clamp_pose_to_joint_limits(&skel, &rest, &mut q, &[h.mid]);
+        crate::ik::set_joint_limit_override(&name, None);
+        assert!(free.is_empty() && (folded(&skel, &p, &h) + 60.0).abs() < 0.1);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!((held[0].limit_deg - 20.0).abs() < 0.1 && held[0].reason.contains("직접 정한 범위"), "{held:?}");
+        assert!(q[h.mid].rotation.angle_between(rest[h.mid].rotation).to_degrees() < 20.5);
+    }
+
+    #[test]
+    fn the_users_bend_and_reverse_come_before_xyz_and_the_body() {
+        let _maps = crate::ik::tests::LIMIT_MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        // Overrides are shared by every test running at once: this name is only used here.
+        let mut skel = humanoid_skeleton();
+        let calf = skel.find_bone_by_name("calf_r").unwrap();
+        skel.bones[calf].name = "Calf_R".into();
+        let h = hinges(&skel).into_iter().find(|h| h.name == "LowerLeg_R").unwrap();
+        let rest = skel.rest_pose();
+        let rest_fold = folded(&skel, &rest, &h);
+        let bend_to = |deg: f32| {
+            let mut p = rest.clone();
+            turn(&skel, &mut p, h.mid, h.axis, deg - rest_fold);
+            let hits = clamp_pose_to_joint_limits(&skel, &rest, &mut p, &[h.mid]);
+            (folded(&skel, &p, &h), hits)
+        };
+        let lim = AnatomicalJointLimit { bend_deg: 90.0, reverse_deg: 20.0, swing_deg: 180.0, twist_deg: 180.0 };
+        // An older X·Y·Z range on the same bone is passed over.
+        crate::ik::set_joint_limit_override("Calf_R", Some(JointLimit { min_deg: Vec3::splat(-1.0), max_deg: Vec3::splat(1.0) }));
+        crate::ik::set_anatomical_limit_override("Calf_R", Some(lim));
+        let ((wrong, wrong_hits), (own, _), (fine, fine_hits)) = (bend_to(-60.0), bend_to(120.0), bend_to(-15.0));
+        let info = joint_limit_info(&skel, h.mid);
+        crate::ik::set_anatomical_limit_override("Calf_R", Some(AnatomicalJointLimit { bend_deg: 180.0, reverse_deg: 180.0, swing_deg: 180.0, twist_deg: 180.0 }));
+        let (free, free_hits) = bend_to(-60.0);
+        let free_info = joint_limit_info(&skel, h.mid);
+        crate::ik::set_anatomical_limit_override("Calf_R", None);
+        crate::ik::set_joint_limit_override("Calf_R", None);
+        eprintln!("user knee: asked -60 ends {wrong:.1}, asked 120 ends {own:.1}, asked -15 ends {fine:.1}, freed -60 ends {free:.1}");
+        assert!((wrong + 20.0).abs() < 0.1 && wrong_hits[0].reason.contains("반대로 굽지 않습니다"), "{wrong} {wrong_hits:?}");
+        assert!((own - 90.0).abs() < 0.1, "{own}");
+        assert!((fine + 15.0).abs() < 0.1 && fine_hits.is_empty());
+        assert_eq!((info.source, info.bend_deg, info.reverse_deg, info.anatomical_limit), ("user", Some(90.0), Some(20.0), Some(lim)));
+        assert_eq!((info.swing_deg, info.twist_deg, info.joint.as_str()), (Some([90.0, 180.0, 20.0, 180.0]), Some([180.0; 2]), "오른 무릎"));
+        assert!((free + 60.0).abs() < 0.1 && free_hits.is_empty(), "{free}");
+        assert_eq!(free_info.source, "user");
+    }
+
+    #[test]
+    fn the_wrist_is_free_and_the_neck_stops_at_its_range() {
+        let skel = humanoid_skeleton();
+        let rest = skel.rest_pose();
+        let hand = skel.find_bone_by_name("hand_r").unwrap();
+        let mut p = rest.clone();
+        turn(&skel, &mut p, hand, Vec3::Y, 120.0);
+        assert!(clamp_pose_to_joint_limits(&skel, &rest, &mut p, &[hand]).is_empty());
+        assert_eq!(joint_limit_info(&skel, hand).source, "none");
+        let head = skel.find_bone_by_name("head").unwrap();
+        let mut p = rest.clone();
+        turn(&skel, &mut p, head, Vec3::Y, 120.0);
+        let hits = clamp_pose_to_joint_limits(&skel, &rest, &mut p, &[head]);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!((hits[0].limit_deg - 80.0).abs() < 1.0 && hits[0].reason.starts_with("목은"), "{hits:?}");
+        let r = check(&skel, &[p], &BodyLimits::default(), None);
+        assert!(!r.findings.iter().any(|f| f.joint == "목" && f.kind == "range"), "{:?}", r.findings);
+    }
+
+    #[test]
+    fn a_dogs_leg_only_stops_folding_the_wrong_way() {
+        let skel = crate::limbs::tests::rig(crate::limbs::tests::HOUND);
+        dog_legs(&skel);
+    }
+
+    /// Every standing leg joint: folded 40 more its own way passes, the wrong way stops at 5.
+    /// Returns how many joints were held and how many were left free.
+    fn dog_legs(skel: &Skeleton) -> (usize, usize) {
+        let rest = skel.rest_pose();
+        let w = skel.compute_world_matrices(&rest);
+        let body = read_body(skel);
+        let (mut held, mut free) = (0, 0);
+        for l in body.limbs.iter().filter(|l| l.stands) {
+            for (k, fold) in l.folds.iter().enumerate() {
+                let (above, mid) = (l.joints[k], l.joints[k + 1]);
+                let info = joint_limit_info(skel, mid);
+                eprintln!("{}: {} {:.1}도 - {}", info.bone_name, info.source, fold.length().to_degrees(), info.reason);
+                if fold.length() < SURE_FOLD {
+                    assert_eq!(info.source, "none");
+                    assert!(info.reason.contains("거의 펴져"));
+                    free += 1;
+                    continue;
+                }
+                assert_eq!(info.source, "leg");
+                let h = (rot(&w[above]) * fold.normalize()).normalize();
+                let rest_fold = fold.length().to_degrees();
+                let mut good = rest.clone();
+                turn(skel, &mut good, mid, h, 40.0);
+                assert!(clamp_pose_to_joint_limits(skel, &rest, &mut good, &[mid]).is_empty());
+                let mut bad = rest.clone();
+                turn(skel, &mut bad, mid, h, -(rest_fold + 40.0));
+                let hits = clamp_pose_to_joint_limits(skel, &rest, &mut bad, &[mid]);
+                assert_eq!(hits.len(), 1, "{}", info.bone_name);
+                assert!((hits[0].limit_deg - 5.0).abs() < 0.05 && (hits[0].attempted_deg - 40.0).abs() < 0.1, "{hits:?}");
+                assert!((bad[mid].rotation.angle_between(rest[mid].rotation).to_degrees() - (rest_fold + 5.0)).abs() < 0.1);
+                held += 1;
+            }
+        }
+        (held, free)
+    }
+
+    #[test]
+    fn fabrik_with_limits_keeps_a_knee_from_folding_the_wrong_way() {
+        let skel = humanoid_skeleton();
+        let rest = skel.rest_pose();
+        for name in ["LowerLeg_L", "LowerArm_R"] {
+            let h = hinges(&skel).into_iter().find(|h| h.name == name).unwrap();
+            let w = skel.compute_world_matrices(&rest);
+            let at = |b: usize| w[b].w_axis.truncate();
+            // The end pulled in toward the root, along the line the chain would fold the wrong way.
+            let wrong = h.axis.cross(at(h.mid) - at(h.upper)).normalize() * -1.0;
+            let target = at(h.upper) + (at(h.end) - at(h.upper)) * 0.6 + wrong * 0.1;
+            let chain = [h.upper, h.mid, h.end];
+            let free = crate::ik::solve_fabrik(&skel, &rest, &chain, target, 16, 1e-4, false);
+            let held = crate::ik::solve_fabrik(&skel, &rest, &chain, target, 16, 1e-4, true);
+            eprintln!("{name}: FABRIK folds {:.1} without limits, {:.1} with", folded(&skel, &free, &h), folded(&skel, &held, &h));
+            assert!(folded(&skel, &free, &h) < -5.05, "the case does not fold the wrong way");
+            assert!(folded(&skel, &held, &h) >= -5.05);
+        }
+    }
+
+    #[test]
+    fn knight_knees_and_elbows_stop_the_wrong_way() {
+        let Some(m) = load(KNIGHT) else { return };
+        let skel = &m.skeleton;
+        assert_seventy(skel);
+        for (name, own, wrong) in round_and_round(skel) {
+            eprintln!("{name}: 400 degrees its own way ends at {own:.1}, the wrong way at {wrong:.1}");
+            assert!((wrong + 5.0).abs() < 0.05, "{name} {wrong}");
+            assert!(own > 140.0, "{name} {own}");
+        }
+        past_range_is_kept(skel);
+    }
+
+    #[test]
+    fn captured_motion_keeps_its_knees_and_elbows() {
+        let dir = std::path::Path::new(MOCAP);
+        if !dir.exists() {
+            eprintln!("skipped: {MOCAP} is not on this machine");
+            return;
+        }
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx"))).collect();
+        files.sort();
+        assert!(files.len() >= 9, "{files:?}");
+        let mut worst = 0.0_f32;
+        for path in &files {
+            let m = crate::io::load_model(path).unwrap();
+            let skel = &m.skeleton;
+            let rest = skel.rest_pose();
+            let all: Vec<usize> = (0..skel.bones.len()).collect();
+            let watched: Vec<usize> = ["LowerLeg_L", "LowerLeg_R", "LowerArm_L", "LowerArm_R"].iter().map(|r| bone_for_role(skel, r).unwrap()).collect();
+            let (mut frames, mut most, mut others) = (0, 0.0_f32, BTreeMap::<String, usize>::new());
+            for clip in &m.clips {
+                let steps = (clip.duration * clip.fps as f64).round() as usize;
+                for f in 0..=steps {
+                    let pose = crate::clip::sample_pose(skel, clip, f as f64 / clip.fps as f64);
+                    let mut held = pose.clone();
+                    for h in clamp_pose_to_joint_limits(skel, &rest, &mut held, &all) {
+                        *others.entry(h.bone_name).or_default() += 1;
+                    }
+                    for &b in &watched {
+                        most = most.max(moved(held[b].rotation, pose[b].rotation));
+                    }
+                    frames += 1;
+                }
+            }
+            eprintln!("{}: {frames} frames, knees and elbows moved at most {most:.4} deg; other stops {others:?}", path.file_name().unwrap().to_string_lossy());
+            worst = worst.max(most);
+        }
+        assert!(worst < 0.5, "{worst}");
+    }
+
+    #[test]
+    fn a_mixamo_rig_stops_the_wrong_way_too() {
+        let Some(m) = load(&format!(r"{MOCAP}\Idle.fbx")) else { return };
+        let skel = &m.skeleton;
+        assert!(skel.find_bone_by_name("mixamorig:LeftLeg").or_else(|| skel.bones.iter().position(|b| b.name.ends_with("LeftLeg"))).is_some());
+        assert_seventy(skel);
+        for (name, _, wrong) in round_and_round(skel) {
+            assert!((wrong + 5.0).abs() < 0.05, "{name} {wrong}");
+        }
+    }
+
+    #[test]
+    fn the_hound_holds_its_legs_or_says_why_not() {
+        let Some(m) = load(HOUND_V2) else { return };
+        let skel = &m.skeleton;
+        assert!(Body::bind(skel, None, &BodyLimits::default()).is_err(), "the hound read as a person");
+        let (held, free) = dog_legs(skel);
+        eprintln!("hound: {held} leg joints held, {free} left free");
+        assert!(held + free > 0);
     }
 }

@@ -103,23 +103,23 @@ pub fn draw_rig_panel(
         ui.label(format!("관절 {}개 배치 중", draft.joints.len()));
         ui.small("관절 점을 끌어서 옮깁니다. 옆 보기로 돌려 깊이도 맞추세요. 카메라는 가운데 버튼이나 Alt 드래그입니다.");
         ui.checkbox(&mut st.mirror, "좌우 대칭으로 움직이기")
-            .on_hover_text("_l/_r 짝 관절이 거울처럼 같이 움직입니다.");
+            .on_hover_text("켜면 왼쪽 관절을 옮길 때 짝이 되는 오른쪽 관절도 거울처럼 같이 움직입니다(이름 끝이 _l, _r인 관절). 팔다리를 양쪽에 똑같이 맞출 때 씁니다.");
         ui.horizontal(|ui| {
             ui.checkbox(&mut st.chain_mode, "클릭으로 관절 추가").on_hover_text(
-                "메시를 클릭하면 선택한 관절 아래로 관절이 이어집니다. 꼬리, 머리카락, 무기에 씁니다.",
+                "켜면 모델을 누를 때마다 고른 관절 아래로 새 관절이 줄줄이 이어집니다. 꼬리, 머리카락, 무기처럼 길게 이어진 부분에 씁니다.",
             );
             ui.add(
                 egui::TextEdit::singleline(&mut st.chain_name)
                     .desired_width(70.0)
                     .hint_text("이름"),
             )
-            .on_hover_text("새 관절 이름 앞부분입니다. tail이면 tail_01, tail_02 …");
+            .on_hover_text("새로 넣을 관절 이름의 앞부분입니다. tail이라고 쓰면 tail_01, tail_02 … 순서로 붙습니다.");
         });
         match st.selected.and_then(|i| draft.joints.get(i)) {
             Some(j) => {
                 ui.horizontal(|ui| {
                     ui.label(format!("선택: {}", j.name));
-                    if ui.button("관절 삭제").clicked() {
+                    if ui.button("관절 삭제").on_hover_text("고른 관절을 지웁니다. 그 아래 관절은 위 관절에 이어집니다.").clicked() {
                         action = Some(RigUiAction::DeleteJoint);
                     }
                 });
@@ -135,10 +135,10 @@ pub fn draw_rig_panel(
                 format!("적용하면 애니메이션 클립 {clip_count}개가 지워집니다. 옛 본에 맞춘 키이기 때문입니다."),
             );
             ui.horizontal(|ui| {
-                if ui.button("적용").clicked() {
+                if ui.button("적용").on_hover_text("관절로 본을 만들어 모델에 붙입니다. 위에 적힌 동작들은 지워집니다.").clicked() {
                     action = Some(RigUiAction::Apply);
                 }
-                if ui.button("취소").clicked() {
+                if ui.button("취소").on_hover_text("적용하지 않고 관절 배치로 돌아갑니다.").clicked() {
                     st.apply_confirm = false;
                 }
             });
@@ -146,7 +146,7 @@ pub fn draw_rig_panel(
             ui.horizontal(|ui| {
                 if ui
                     .button("자동 가중치로 적용")
-                    .on_hover_text("관절로 본을 만들고, 메시를 가까운 본에 자동으로 붙입니다.")
+                    .on_hover_text("놓은 관절로 본을 만들고, 모델 표면을 가까운 본에 알아서 붙여 함께 움직이게 합니다. 관절 배치를 마쳤을 때 누릅니다.")
                     .clicked()
                 {
                     if clip_count > 0 {
@@ -155,7 +155,7 @@ pub fn draw_rig_panel(
                         action = Some(RigUiAction::Apply);
                     }
                 }
-                if ui.button("취소").clicked() {
+                if ui.button("취소").on_hover_text("놓은 관절을 모두 버리고 원래대로 돌아갑니다.").clicked() {
                     action = Some(RigUiAction::Cancel);
                 }
             });
@@ -172,35 +172,35 @@ pub fn draw_rig_panel(
             }
             if ui
                 .button("사족(동물)")
-                .on_hover_text("개·말·몬스터용 사족보행 + 꼬리 뼈대 템플릿을 넣습니다.")
+                .on_hover_text("개, 말, 네 발 몬스터에 맞는 네 다리와 꼬리 뼈대를 모델 크기에 맞춰 넣습니다.")
                 .clicked()
             {
                 action = Some(RigUiAction::QuadrupedTemplate);
             }
             if ui
                 .button("날개·꼬리")
-                .on_hover_text("사람 뼈대 + 3절 양날개 + 꼬리 템플릿을 넣습니다.")
+                .on_hover_text("사람 뼈대에 세 마디짜리 양 날개와 꼬리를 더한 뼈대를 넣습니다. 날개 달린 캐릭터에 씁니다.")
                 .clicked()
             {
                 action = Some(RigUiAction::WingedTemplate);
             }
             if ui
                 .button("거미(8족)")
-                .on_hover_text("흉부·복부 + 8개 관절 다리 보스 몬스터 템플릿을 넣습니다.")
+                .on_hover_text("가슴, 배, 다리 여덟 개로 된 거미형 뼈대를 넣습니다. 다리 많은 몬스터에 씁니다.")
                 .clicked()
             {
                 action = Some(RigUiAction::ArachnidTemplate);
             }
             if ui
                 .button("빈 리그")
-                .on_hover_text("메시를 클릭해 관절을 하나씩 넣습니다. 첫 관절이 루트입니다.")
+                .on_hover_text("빈 상태에서 시작해 모델을 눌러 관절을 하나씩 넣습니다. 처음 넣은 관절이 몸 전체의 뿌리(루트)가 됩니다. 틀에 안 맞는 모양에 씁니다.")
                 .clicked()
             {
                 action = Some(RigUiAction::Blank);
             }
             if ui
                 .button("지금 본 고치기")
-                .on_hover_text("지금 본 위치를 관절로 불러와 옮깁니다. 적용하면 가중치를 새로 계산합니다.")
+                .on_hover_text("이미 있는 본을 관절 점으로 불러와 자리를 고칩니다. 적용하면 모델이 본을 따라가는 정도를 새로 계산합니다.")
                 .clicked()
             {
                 action = Some(RigUiAction::EditCurrent);
@@ -208,34 +208,34 @@ pub fn draw_rig_panel(
         });
         ui.separator();
         ui.checkbox(&mut st.paint, "가중치 칠하기")
-            .on_hover_text("고른 본의 영향을 메시에 칠합니다. 빨강이 1, 파랑이 0입니다.");
+            .on_hover_text("켜면 모델 표면을 붓으로 칠해 고른 본을 얼마나 따라 움직일지 정합니다. 빨강은 완전히 따라가고 파랑은 안 따라갑니다. 관절이 이상하게 접힐 때 씁니다.");
         if st.paint {
             match paint_bone {
                 Some(n) => ui.label(format!("칠할 본: {n}")),
-                None => ui.colored_label(WARN, "왼쪽 스켈레톤 목록에서 칠할 본을 고르세요."),
+                None => ui.colored_label(WARN, "왼쪽 본 목록에서 칠할 본을 고르세요."),
             };
             ui.small("포즈를 잡은 채로 칠하면 접히는 곳을 보면서 고칠 수 있습니다.");
             ui.horizontal(|ui| {
                 ui.radio_value(&mut st.brush_subtract, false, "더하기")
-                    .on_hover_text("칠한 정점에 현재 선택한 본의 영향력(가중치)을 더합니다.");
+                    .on_hover_text("칠한 곳이 고른 본을 더 많이 따라가게 합니다.");
                 ui.radio_value(&mut st.brush_subtract, true, "빼기")
-                    .on_hover_text("칠한 정점에서 현재 선택한 본의 영향력(가중치)을 뺍니다.");
+                    .on_hover_text("칠한 곳이 고른 본을 덜 따라가게 합니다.");
             });
             ui.add(egui::Slider::new(&mut st.brush_size, 0.01..=0.25).text("크기"))
-                .on_hover_text("가중치 브러시의 반지름 크기(m)입니다.");
+                .on_hover_text("붓의 크기(반지름, m)입니다.");
             ui.add(egui::Slider::new(&mut st.brush_strength, 0.05..=1.0).text("세기"))
-                .on_hover_text("한 번 칠할 때 가중치가 바뀌는 강도입니다.");
+                .on_hover_text("한 번 칠할 때 얼마나 많이 바뀌는지입니다.");
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .small_button("전체 가중치 부드럽게")
-                    .on_hover_text("인접 정점 가중치를 평균화해 접히는 경계를 매끄럽게 다듬습니다.")
+                    .on_hover_text("본을 따라가는 정도를 이웃끼리 고르게 섞습니다. 관절에서 살이 각지게 접힐 때 씁니다.")
                     .clicked()
                 {
                     action = Some(RigUiAction::SmoothWeights);
                 }
                 if ui
                     .small_button("가중치 L→R 대칭 복사")
-                    .on_hover_text("왼쪽(+X) 가중치를 오른쪽(-X) 정점과 반대쪽 본에 거울 복사합니다.")
+                    .on_hover_text("왼쪽(+X)에 칠한 것을 오른쪽에 거울처럼 똑같이 옮깁니다. 한쪽만 칠하고 맞출 때 씁니다.")
                     .clicked()
                 {
                     action = Some(RigUiAction::MirrorWeightsLr);

@@ -10,7 +10,7 @@ use anim_core::{
 use eframe::egui;
 use glam::{Mat4, Vec2, Vec3};
 
-use crate::lang::t;
+use crate::lang::{grid_slider, t};
 
 const KEY_EPS: f64 = 1e-3;
 
@@ -65,21 +65,22 @@ impl ConstraintsUiState {
         play_time: f64,
     ) -> ConstraintsUiResult {
         let mut res = ConstraintsUiResult::default();
-        let collapsing = ui.collapsing(
-            format!(
-                "{} ({})",
-                t("실시간 컨스트레인트 (IK · 폴 · 풋롤 · 스페이스)", "Live Constraints (IK · Pole · FootRoll · Space)"),
-                stack.constraints.len()
-            ),
-            |ui| {
+        let collapsing = egui::CollapsingHeader::new(format!(
+            "{} ({})",
+            t("실시간 따라가기 · 고정", "Live Constraints"),
+            stack.constraints.len()
+        ))
+        .id_salt("live_constraints_section")
+        .default_open(true)
+        .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.show_handles, t("3D 핸들 보기", "3D Handles"))
-                        .on_hover_text("뷰포트에 IK 타깃(청록), 폴 벡터(보라), 시선 타깃(주황) 3D 드래그 핸들을 표시합니다.");
+                    ui.checkbox(&mut self.show_handles, t("3D 손잡이 보기", "3D Handles"))
+                        .on_hover_text("화면에 목표 지점(하늘색), 방향 점(보라색), 바라볼 점(주황색)을 띄워 마우스로 끌 수 있게 합니다.");
                     let has_bone = selected_bone.is_some();
                     if ui
-                        .add_enabled(has_bone, egui::Button::new(t("+ IK 타깃", "+ IK Target")).small())
-                        .on_hover_text("선택한 손/발 본에 키프레임 가능한 실시간 IK 타깃과 폴 벡터를 추가합니다.")
-                        .on_disabled_hover_text("선택한 손/발 본에 실시간 IK 타깃과 폴 벡터를 추가합니다. 먼저 본을 선택하세요.")
+                        .add_enabled(has_bone, egui::Button::new(t("+ 손·발 목표점", "+ IK Target")).small())
+                        .on_hover_text("손이나 발이 따라갈 점을 만듭니다. 그 점을 옮기면 팔다리가 따라오고, 두 번째 점으로 팔꿈치나 무릎이 향할 쪽을 정합니다.")
+                        .on_disabled_hover_text("먼저 목표점을 붙일 손이나 발 본을 고르세요.")
                         .clicked()
                     {
                         if let Some(bi) = selected_bone {
@@ -88,14 +89,14 @@ impl ConstraintsUiState {
                                 name, skeleton, working_pose, bi, play_time,
                             ));
                             res.edited = true;
-                            res.undo_label = Some("실시간 IK 타깃 추가");
-                            res.status_msg = Some("실시간 IK 타깃 + 폴 벡터 추가됨 (3D 뷰포트에서 드래그 가능)".into());
+                            res.undo_label = Some("실시간 목표점 추가");
+                            res.status_msg = Some("손·발 목표점과 방향 점을 추가했습니다 (화면에서 끌어 옮길 수 있습니다).".into());
                         }
                     }
                     if ui
-                        .add_enabled(has_bone, egui::Button::new(t("+ 풋 롤", "+ Foot Roll")).small())
-                        .on_hover_text("선택한 발 본에 뒤꿈치→발볼→발끝 역방향 풋 롤 컨트롤을 추가합니다.")
-                        .on_disabled_hover_text("선택한 발 본에 뒤꿈치·발볼·발끝 역방향 풋 롤 컨트롤을 추가합니다. 먼저 발 본을 선택하세요.")
+                        .add_enabled(has_bone, egui::Button::new(t("+ 발 구르기", "+ Foot Roll")).small())
+                        .on_hover_text("발이 뒤꿈치, 발볼, 발끝 순서로 바닥을 구르게 하는 조절 막대를 붙입니다. 걸을 때 발이 땅을 차고 나가는 모습을 만들 때 씁니다.")
+                        .on_disabled_hover_text("먼저 발 본을 고르세요.")
                         .clicked()
                     {
                         if let Some(bi) = selected_bone {
@@ -106,13 +107,13 @@ impl ConstraintsUiState {
                             let name = format!("FootRoll: {}", skeleton.bones[bi].name);
                             stack.constraints.push(RigConstraint::new_foot_roll(name, bi, toe, play_time));
                             res.edited = true;
-                            res.undo_label = Some("풋 롤 추가");
+                            res.undo_label = Some("발 구르기 추가");
                         }
                     }
                     if ui
-                        .add_enabled(has_bone, egui::Button::new(t("+ 시선/Aim", "+ Aim")).small())
-                        .on_hover_text("선택한 머리/눈/무기 본이 3D 목표 지점을 바라보게 합니다.")
-                        .on_disabled_hover_text("선택한 머리/눈/무기 본이 3D 목표 지점을 바라보게 합니다. 먼저 본을 선택하세요.")
+                        .add_enabled(has_bone, egui::Button::new(t("+ 바라보기", "+ Aim")).small())
+                        .on_hover_text("머리·눈·무기가 화면의 주황색 점을 계속 바라보게 합니다. 시선 추적이나 조준 동작에 씁니다.")
+                        .on_disabled_hover_text("먼저 대상을 바라보게 할 본을 고르세요.")
                         .clicked()
                     {
                         if let Some(bi) = selected_bone {
@@ -121,13 +122,13 @@ impl ConstraintsUiState {
                             let name = format!("Aim: {}", skeleton.bones[bi].name);
                             stack.constraints.push(RigConstraint::new_aim(name, bi, pos, play_time));
                             res.edited = true;
-                            res.undo_label = Some("Aim 컨스트레인트 추가");
+                            res.undo_label = Some("바라보기 추가");
                         }
                     }
                     if ui
-                        .add_enabled(has_bone, egui::Button::new(t("+ 스페이스 전환", "+ Space Switch")).small())
-                        .on_hover_text("선택한 본(무기/손 등)을 월드 또는 다른 본으로 동적 부모 전환합니다.")
-                        .on_disabled_hover_text("선택한 본(무기/손 등)의 기준 부모를 월드나 다른 본으로 전환합니다. 먼저 본을 선택하세요.")
+                        .add_enabled(has_bone, egui::Button::new(t("+ 따라갈 대상 바꾸기", "+ Space Switch")).small())
+                        .on_hover_text("동작 중간에 손이나 무기가 따라갈 기준을 바닥(공간)이나 다른 본으로 바꿉니다. 칼을 왼손에서 오른손으로 넘기거나 벽을 짚을 때 씁니다.")
+                        .on_disabled_hover_text("먼저 따라갈 기준을 바꿀 본을 고르세요.")
                         .clicked()
                     {
                         if let Some(bi) = selected_bone {
@@ -136,7 +137,7 @@ impl ConstraintsUiState {
                                 name, skeleton, working_pose, bi, None, play_time,
                             ));
                             res.edited = true;
-                            res.undo_label = Some("스페이스 전환 추가");
+                            res.undo_label = Some("따라갈 대상 바꾸기 추가");
                         }
                     }
                 });
@@ -148,29 +149,42 @@ impl ConstraintsUiState {
                         ui.horizontal(|ui| {
                             if ui
                                 .checkbox(&mut c.enabled, "")
-                                .on_hover_text("이 컨스트레인트 적용을 켜거나 끕니다.")
+                                .on_hover_text("이 규칙을 켜거나 끕니다.")
                                 .changed()
                             {
                                 res.edited = true;
-                                res.undo_label = Some("컨스트레인트 토글");
+                                res.undo_label = Some("규칙 켜기·끄기");
                             }
                             ui.strong(&c.name);
                             if ui
                                 .small_button("×")
-                                .on_hover_text("이 컨스트레인트를 삭제합니다.")
+                                .on_hover_text("이 규칙을 지웁니다.")
                                 .clicked()
                             {
                                 remove_idx = Some(ci);
                             }
                         });
-                        if ui
-                            .add(egui::Slider::new(&mut c.weight, 0.0..=1.0).text(t("세기", "Weight")))
-                            .on_hover_text("컨스트레인트 영향 강도(0 = 원본 FK, 1 = 컨스트레인트 100%).")
-                            .changed()
-                        {
-                            res.edited = true;
-                            res.undo_label = Some("컨스트레인트 세기");
-                        }
+                        egui::Grid::new(("constraint_grid", ci))
+                            .num_columns(3)
+                            .spacing([6.0, 3.0])
+                            .show(ui, |ui| {
+                                if grid_slider(
+                                    ui,
+                                    t("세기", "Weight"),
+                                    &mut c.weight,
+                                    0.0..=1.0,
+                                    egui::SliderClamping::Always,
+                                    Some(2),
+                                    false,
+                                    "",
+                                    "0이면 원래 동작 그대로이고, 1이면 이 규칙대로 100% 따라갑니다.",
+                                )
+                                .changed()
+                                {
+                                    res.edited = true;
+                                    res.undo_label = Some("규칙 세기");
+                                }
+                            });
 
                         let mut snap_ik_clicked = false;
                         match &mut c.kind {
@@ -182,21 +196,21 @@ impl ConstraintsUiState {
                             } => {
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
-                                        .checkbox(lock_rotation, t("회전 고정", "Lock Rot"))
-                                        .on_hover_text("손목·발목의 월드 방향을 IK 타깃 키에 기록된 회전으로 고정합니다.")
+                                        .checkbox(lock_rotation, t("방향도 고정", "Lock Rot"))
+                                        .on_hover_text("손목이나 발목의 기울어진 방향까지 목표점에 맞춰 고정합니다.")
                                         .changed()
                                     {
                                         res.edited = true;
-                                        res.undo_label = Some("IK 회전 고정");
+                                        res.undo_label = Some("목표점 방향 고정");
                                     }
                                     if ui
-                                        .small_button(t("FK→IK 스냅", "Snap IK=FK"))
-                                        .on_hover_text("현재 시간의 FK 포즈에 맞춰 IK 타깃과 폴 벡터 키를 즉시 맞춥니다.")
+                                        .small_button(t("지금 자세에 맞추기", "Snap to Pose"))
+                                        .on_hover_text("목표점과 방향 점을 지금 손·발이 있는 자리로 즉시 옮겨 맞춥니다.")
                                         .clicked()
                                     {
                                         snap_ik_clicked = true;
                                     }
-                                    ui.label(format!("T:{} P:{}", target_keys.len(), pole_keys.len()));
+                                    ui.small(format!("목표 {} · 방향 {}", target_keys.len(), pole_keys.len()));
                                 });
                             }
                             ConstraintKind::FootRoll {
@@ -206,46 +220,80 @@ impl ConstraintsUiState {
                             } => {
                                 let mut roll = sample_f32_ui(roll_keys, play_time);
                                 let mut bank = sample_f32_ui(bank_keys, play_time);
-                                if ui
-                                    .add(egui::Slider::new(&mut roll, -45.0..=90.0).text(t("롤 (°)", "Roll")))
-                                    .on_hover_text("음수 = 뒤꿈치 피벗(발끝 들기), 0~45 = 발볼 피벗(뒤꿈치 들기), 45~90 = 발끝 서기")
-                                    .changed()
-                                {
-                                    upsert_sorted(roll_keys, play_time, roll, KEY_EPS);
-                                    res.edited = true;
-                                    res.undo_label = Some("풋 롤 편집");
-                                }
-                                if ui
-                                    .add(egui::Slider::new(&mut bank, -40.0..=40.0).text(t("좌우 기울기 (°)", "Bank")))
-                                    .on_hover_text("발목의 안쪽·바깥쪽 기울기(Bank)를 현재 프레임에 키로 찍습니다.")
-                                    .changed()
-                                {
-                                    upsert_sorted(bank_keys, play_time, bank, KEY_EPS);
-                                    res.edited = true;
-                                    res.undo_label = Some("풋 뱅크 편집");
-                                }
+                                egui::Grid::new(("footroll_grid", ci))
+                                    .num_columns(3)
+                                    .spacing([6.0, 3.0])
+                                    .show(ui, |ui| {
+                                        if grid_slider(
+                                            ui,
+                                            t("구르기", "Roll"),
+                                            &mut roll,
+                                            -45.0..=90.0,
+                                            egui::SliderClamping::Always,
+                                            Some(1),
+                                            false,
+                                            "°",
+                                            "음수면 발끝이 들리고, 0~45면 뒤꿈치가 들리며, 45 이상이면 발끝으로 섭니다.",
+                                        )
+                                        .changed()
+                                        {
+                                            upsert_sorted(roll_keys, play_time, roll, KEY_EPS);
+                                            res.edited = true;
+                                            res.undo_label = Some("발 구르기 편집");
+                                        }
+                                        if grid_slider(
+                                            ui,
+                                            t("좌우 기울기", "Bank"),
+                                            &mut bank,
+                                            -40.0..=40.0,
+                                            egui::SliderClamping::Always,
+                                            Some(1),
+                                            false,
+                                            "°",
+                                            "발을 안쪽이나 바깥쪽 모서리로 기울여 지금 프레임에 기록합니다.",
+                                        )
+                                        .changed()
+                                        {
+                                            upsert_sorted(bank_keys, play_time, bank, KEY_EPS);
+                                            res.edited = true;
+                                            res.undo_label = Some("발 기울기 편집");
+                                        }
+                                    });
                             }
                             ConstraintKind::AimLookAt {
                                 max_angle_deg,
                                 target_keys,
                                 ..
                             } => {
-                                if ui
-                                    .add(egui::Slider::new(max_angle_deg, 10.0..=180.0).text(t("최대 각도", "Max°")))
-                                    .on_hover_text("본이 목표를 향해 돌아갈 수 있는 최대 허용 각도(도)를 제한합니다.")
-                                    .changed()
-                                {
-                                    res.edited = true;
-                                    res.undo_label = Some("Aim 각도 제한");
-                                }
-                                ui.label(format!("타깃 키 {}개 (3D 주황 다이아 드래그)", target_keys.len()));
+                                egui::Grid::new(("aim_grid", ci))
+                                    .num_columns(3)
+                                    .spacing([6.0, 3.0])
+                                    .show(ui, |ui| {
+                                        if grid_slider(
+                                            ui,
+                                            t("최대 각도", "Max"),
+                                            max_angle_deg,
+                                            10.0..=180.0,
+                                            egui::SliderClamping::Always,
+                                            Some(0),
+                                            false,
+                                            "°",
+                                            "목표를 보려고 고개나 눈이 돌아갈 수 있는 최대 각도입니다.",
+                                        )
+                                        .changed()
+                                        {
+                                            res.edited = true;
+                                            res.undo_label = Some("바라보기 최대 각도");
+                                        }
+                                    });
+                                ui.small(format!("목표 점 {}개 (화면의 주황 마름모를 끌어 옮기세요)", target_keys.len()));
                             }
                             ConstraintKind::SpaceSwitch { child_bone, switches } => {
                                 let cb = *child_bone;
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
-                                        .small_button(t("월드 고정 전환", "→ World"))
-                                        .on_hover_text("현재 프레임부터 이 본을 월드 공간에 고정하는 스페이스 전환 키를 찍습니다(포즈 튀김 없음).")
+                                        .small_button(t("공간에 고정", "→ World"))
+                                        .on_hover_text("지금 프레임부터 이 본이 몸을 따라가지 않고 그 자리에 머물게 합니다. 바뀌는 순간에도 자세가 튀지 않습니다. 물건을 내려놓거나 벽을 짚을 때 씁니다.")
                                         .clicked()
                                     {
                                         let off = capture_space_offset(skeleton, working_pose, cb, None);
@@ -258,12 +306,12 @@ impl ConstraintsUiState {
                                         });
                                         switches.sort_by(|a, b| a.time.total_cmp(&b.time));
                                         res.edited = true;
-                                        res.undo_label = Some("스페이스→월드 전환");
+                                        res.undo_label = Some("공간 고정 전환");
                                     }
                                     if let Some(sb) = selected_bone.filter(|&b| b != cb) {
                                         if ui
                                             .small_button(format!("→ {}", skeleton.bones[sb].name))
-                                            .on_hover_text("현재 선택한 본으로 부모 스페이스를 무손실 전환합니다.")
+                                            .on_hover_text("지금 프레임부터 이 본이 버튼에 적힌 본을 따라 움직이게 바꿉니다. 바뀌는 순간에도 자세가 튀지 않습니다. 무기를 다른 손으로 넘길 때 씁니다.")
                                             .clicked()
                                         {
                                             let off = capture_space_offset(skeleton, working_pose, cb, Some(sb));
@@ -276,18 +324,18 @@ impl ConstraintsUiState {
                                             });
                                             switches.sort_by(|a, b| a.time.total_cmp(&b.time));
                                             res.edited = true;
-                                            res.undo_label = Some("스페이스→본 전환");
+                                            res.undo_label = Some("따라갈 본 전환");
                                         }
                                     }
                                 });
-                                ui.label(format!("전환 키 {}개", switches.len()));
+                                ui.small(format!("전환 지점 {}개", switches.len()));
                             }
                         }
                         if snap_ik_clicked {
                             c.snap_ik_to_fk(skeleton, working_pose, play_time, KEY_EPS);
                             res.edited = true;
-                            res.undo_label = Some("IK=FK 스냅");
-                            res.status_msg = Some("현재 FK 포즈로 IK 타깃·폴 스냅 완료".into());
+                            res.undo_label = Some("목표점 자세 맞춤");
+                            res.status_msg = Some("목표점과 방향 점을 지금 자세에 맞췄습니다.".into());
                         }
                     });
                 }
@@ -295,26 +343,27 @@ impl ConstraintsUiState {
                 if let Some(ri) = remove_idx {
                     stack.constraints.remove(ri);
                     res.edited = true;
-                    res.undo_label = Some("컨스트레인트 삭제");
+                    res.undo_label = Some("규칙 삭제");
                 }
 
                 if !stack.constraints.is_empty() {
+                    ui.add_space(4.0);
                     if ui
-                        .button(t("컨스트레인트 레이어로 굳히기 (Bake)", "Bake Constraints to Layer"))
-                        .on_hover_text("활성 컨스트레인트 결과를 덮어쓰기 레이어 키로 굽고 컨스트레인트를 끕니다.")
+                        .button(t("레이어로 굳히기", "Bake to Layer"))
+                        .on_hover_text("지금 켜진 따라가기·고정 규칙이 만든 움직임을 레이어의 키로 저장하고 규칙은 끕니다. 내보내기 전이나 작업을 마무리할 때 씁니다.")
                         .clicked()
                     {
                         let n = bake_constraints_to_layer(skeleton, stack, KEY_EPS);
                         res.edited = true;
-                        res.undo_label = Some("컨스트레인트 굳히기");
-                        res.status_msg = Some(format!("컨스트레인트 굳히기 완료 (키 {n}개)"));
+                        res.undo_label = Some("고정 규칙 굳히기");
+                        res.status_msg = Some(format!("고정 규칙을 레이어로 굳혔습니다 (키 {n}개)."));
                     }
                 }
             },
         );
         collapsing
             .header_response
-            .on_hover_text("원본 키를 건드리지 않고 실시간 IK 타깃·폴 벡터·풋 롤·시선 추적·부모 공간 전환을 비파괴로 적용합니다.");
+            .on_hover_text("손발이 점을 따라가게 하기, 발 구르기, 한 점 바라보기, 따라갈 본 바꾸기 같은 규칙을 겁니다. 원래 키는 건드리지 않고 재생할 때마다 바로 계산됩니다.");
         res
     }
 

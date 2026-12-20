@@ -14,7 +14,7 @@ use eframe::egui;
 use eframe::egui_wgpu;
 use glam::{Mat4, Vec3};
 
-use crate::lang::t;
+use crate::lang::{grid_slider, t};
 use crate::renderer::{RenderOptions, ViewportRenderer};
 
 #[derive(Debug, Clone)]
@@ -96,20 +96,20 @@ impl Default for StageToolsUiState {
 
 impl StageToolsUiState {
     pub fn draw_viewport_bar_toggles(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.grease_enabled, t("펜슬", "Draw"))
-            .on_hover_text("그리스 펜슬: 3D 뷰포트 위에 프레임별 2D 아크·실루엣 주석 그리기");
-        ui.checkbox(&mut self.show_game_cam, t("게임뷰", "GameCam"))
-            .on_hover_text("2분할 게임 카메라 미리보기 창(3인칭/쿼터뷰/탑다운/횡스크롤/시네캠)");
+        ui.checkbox(&mut self.grease_enabled, t("그리기", "Draw"))
+            .on_hover_text("켜면 가운데 화면 위에 마우스로 선을 그릴 수 있습니다. 선은 그 프레임에만 남습니다. 손이 지나갈 호나 원하는 자세의 윤곽을 미리 그려 두고 맞출 때 씁니다.");
+        ui.checkbox(&mut self.show_game_cam, t("게임 화면", "GameCam"))
+            .on_hover_text("화면 구석에 게임 카메라로 본 작은 화면을 띄웁니다. 3인칭, 비스듬히 위, 위에서, 옆에서 보기 중에 고릅니다. 게임에서 동작이 어떻게 보일지 확인할 때 씁니다.");
         if ui
-            .small_button(t("NLA·블렌드", "NLA/BS"))
-            .on_hover_text("비선형 시퀀서(NLA) 및 2D 게임 블렌드 스페이스(WASD 전환 테스트) 창 열기")
+            .small_button(t("NLA·동작 섞기", "NLA/BS"))
+            .on_hover_text("여러 동작을 차례로 이어 붙여 보는 창(NLA)과, WASD로 걷기·달리기 같은 동작을 섞어 보는 창을 엽니다. 게임에서 동작이 자연스럽게 바뀌는지 시험할 때 씁니다.")
             .clicked()
         {
             self.show_nla_window = !self.show_nla_window;
         }
         if ui
-            .small_button(t("레퍼런스", "Ref"))
-            .on_hover_text("레퍼런스 이미지(PNG/JPG) 불러오기 및 오버레이 토글")
+            .small_button(t("참고 그림", "Ref"))
+            .on_hover_text("참고할 그림(PNG/JPG)을 불러와 화면 구석에 띄우거나 숨깁니다. 원화나 사진을 보며 자세를 잡을 때 씁니다.")
             .clicked()
         {
             if self.ref_tex.is_none() {
@@ -203,20 +203,20 @@ impl StageToolsUiState {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("✏");
-                        for (lbl, c) in [("빨강", [255, 85, 95]), ("노랑", [255, 220, 75]), ("청록", [70, 230, 245]), ("흰색", [245, 245, 245])] {
+                        for (lbl, c) in [(t("빨강", "Red"), [255, 85, 95]), (t("노랑", "Yellow"), [255, 220, 75]), (t("청록", "Cyan"), [70, 230, 245]), (t("흰색", "White"), [245, 245, 245])] {
                             if ui
                                 .selectable_label(self.grease_color == c, lbl)
-                                .on_hover_text(format!("그리스 펜슬 선 색상을 {lbl}으로 바꿉니다."))
+                                .on_hover_text(format!("그리는 선의 색을 {lbl}(으)로 바꿉니다."))
                                 .clicked()
                             {
                                 self.grease_color = c;
                             }
                         }
-                        ui.checkbox(&mut self.grease_onion, "잔상")
-                            .on_hover_text("앞뒤 2프레임에 그린 펜슬 주석을 반투명(파랑/초록) 잔상으로 함께 봅니다.");
+                        ui.checkbox(&mut self.grease_onion, t("잔상", "Onion"))
+                            .on_hover_text("앞뒤 2프레임에 그린 선을 흐린 파랑·초록으로 함께 보여 줍니다. 선이 프레임마다 어떻게 이어지는지 볼 때 씁니다.");
                         if ui
-                            .small_button("현재 프레임 지우기")
-                            .on_hover_text("지금 보고 있는 프레임의 그리스 펜슬 선을 모두 지웁니다.")
+                            .small_button(t("이 프레임 지우기", "Clear Frame"))
+                            .on_hover_text("지금 프레임에 그린 선을 모두 지웁니다. 다른 프레임의 선은 남습니다.")
                             .clicked()
                         {
                             self.grease_frames.remove(&cur_frame);
@@ -278,10 +278,10 @@ impl StageToolsUiState {
                     ui.horizontal(|ui| {
                         ui.small(format!("🖼 {}", self.ref_name));
                         ui.add(egui::Slider::new(&mut self.ref_opacity, 0.1..=1.0).show_value(false))
-                            .on_hover_text("레퍼런스 이미지 투명도를 조절합니다.");
-                        ui.checkbox(&mut self.ref_flip_x, "반전")
-                            .on_hover_text("레퍼런스 이미지를 좌우로 뒤집어 봅니다.");
-                        if ui.small_button("×").on_hover_text("레퍼런스 오버레이를 숨깁니다.").clicked() {
+                            .on_hover_text("참고 그림을 얼마나 진하게 보일지 정합니다. 왼쪽으로 끌면 흐려집니다.");
+                        ui.checkbox(&mut self.ref_flip_x, t("좌우 뒤집기", "Flip"))
+                            .on_hover_text("참고 그림을 좌우로 뒤집어 보여 줍니다. 그림과 캐릭터가 반대쪽을 볼 때 씁니다.");
+                        if ui.small_button("×").on_hover_text("참고 그림을 숨깁니다. 위의 '참고 그림' 버튼으로 다시 띄울 수 있습니다.").clicked() {
                             self.ref_show = false;
                         }
                     });
@@ -404,16 +404,16 @@ impl StageToolsUiState {
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("game_cam_preset_cb")
-                                .selected_text(self.game_cam_preset.label())
-                                .width(130.0)
+                            crate::lang::sticky_combo("game_cam_preset_cb", self.game_cam_preset.label(), 130.0)
                                 .show_ui(ui, |ui| {
                                     for p in GameCameraPreset::ALL {
                                         ui.selectable_value(&mut self.game_cam_preset, p, p.label());
                                     }
-                                });
+                                })
+                                .response
+                                .on_hover_text("작은 화면의 카메라 위치를 고릅니다. 만들 게임과 같은 시점으로 맞춰 동작이 잘 보이는지 봅니다.");
                             if self.game_cam_preset == GameCameraPreset::CineTrack
-                                && ui.small_button("◆ 캠 키").on_hover_text("현재 메인 카메라를 시네캠 키로 기록").clicked()
+                                && ui.small_button(t("◆ 카메라 키", "◆ Cam Key")).on_hover_text("지금 가운데 화면의 카메라 위치를 이 시각의 키로 저장합니다. 키를 여러 개 찍으면 작은 화면의 카메라가 그 사이를 따라 움직입니다.").clicked()
                             {
                                 self.camera_track.upsert(
                                     CameraKeyframe {
@@ -427,7 +427,7 @@ impl StageToolsUiState {
                                     1e-3,
                                 );
                             }
-                            if ui.small_button("×").on_hover_text("게임 카메라 미리보기 창을 닫습니다.").clicked() {
+                            if ui.small_button("×").on_hover_text("게임 카메라로 본 작은 화면을 닫습니다.").clicked() {
                                 self.show_game_cam = false;
                             }
                         });
@@ -453,7 +453,7 @@ impl StageToolsUiState {
         }
 
         let mut open = self.show_nla_window;
-        egui::Window::new(t("NLA 비선형 시퀀서 & 2D 블렌드 스페이스", "NLA Sequencer & 2D Blend Space"))
+        egui::Window::new(t("NLA 동작 잇기 · 2D 동작 섞기", "NLA Sequencer & 2D Blend Space"))
             .open(&mut open)
             .default_width(380.0)
             .show(ctx, |ui| {
@@ -463,13 +463,13 @@ impl StageToolsUiState {
                 };
 
                 // --- 2D Interactive Blend Space (WASD / Joystick) ---
-                ui.strong(t("2D 블렌드 스페이스 (WASD / 드래그 전환 테스트)", "2D Blend Space (WASD / Drag)"));
+                ui.strong(t("2D 동작 섞기 (WASD나 끌기로 시험)", "2D Blend Space (WASD / Drag)"));
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.bs_active, t("블렌드 스페이스 미리보기 켜기", "Live Preview"))
-                        .on_hover_text("켜면 뷰포트에서 WASD 키나 아래 2D 패드 드래그로 여러 클립 간 실시간 블렌딩을 테스트합니다.");
+                    ui.checkbox(&mut self.bs_active, t("동작 섞기 미리보기 켜기", "Live Preview"))
+                        .on_hover_text("켜면 WASD를 누르거나 아래 네모 판을 끌 때 그 방향에 맞는 동작들이 섞여 재생됩니다. 게임에서 걷다가 달리거나 옆으로 갈 때 자연스럽게 바뀌는지 볼 때 씁니다.");
                     if ui
-                        .small_button(t("자동 배치 (현재 클립들)", "Auto-Place Clips"))
-                        .on_hover_text("열려 있는 클립들을 대기·걷기·달리기·좌우 이동 위치에 자동으로 배치합니다.")
+                        .small_button(t("동작 알아서 놓기", "Auto-Place Clips"))
+                        .on_hover_text("동작 목록의 앞에서부터 다섯 개를 판 위의 대기, 걷기, 달리기, 왼쪽 옆걸음, 오른쪽 옆걸음 자리에 차례로 놓습니다. 동작 순서를 그렇게 맞춰 두고 누르면 됩니다.")
                         .clicked()
                     {
                         self.blend_space.nodes.clear();
@@ -520,7 +520,7 @@ impl StageToolsUiState {
                     let cx = pad.min.x + (self.bs_cursor[0] * 0.5 + 0.5) * pad.width();
                     let cy = pad.min.y + (0.5 - self.bs_cursor[1] * 0.5) * pad.height();
                     p.circle_filled(egui::pos2(cx, cy), 6.0, egui::Color32::from_rgb(255, 195, 50));
-                    resp.on_hover_text("마우스로 드래그하거나 WASD 키를 눌러 2D 공간의 클립 전환을 실시간으로 확인합니다.");
+                    resp.on_hover_text("점을 끌거나 WASD를 누르면 점과 가까운 자리의 동작들이 섞여 재생됩니다.");
 
                     override_pose = Some(self.blend_space.evaluate(
                         &model.skeleton,
@@ -535,11 +535,11 @@ impl StageToolsUiState {
                 ui.separator();
 
                 // --- Non-Linear Animation Sequencer (NLA) ---
-                ui.strong(t("NLA 시퀀서 (비파괴 클립 조립)", "NLA Sequencer"));
+                ui.strong(t("NLA 동작 잇기 (원래 동작은 그대로)", "NLA Sequencer"));
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button(if self.nla_playing { "■ 정지" } else { "▶ NLA 재생" })
-                        .on_hover_text("아래에 이어 붙인 NLA 클립 스트립들을 순서대로 재생·미리보기합니다.")
+                        .small_button(if self.nla_playing { t("■ 정지", "■ Stop") } else { t("▶ 이어서 재생", "▶ Play NLA") })
+                        .on_hover_text("아래에 이어 붙인 동작들을 차례대로 재생해 봅니다. 동작이 매끄럽게 넘어가는지 볼 때 씁니다.")
                         .clicked()
                     {
                         self.nla_playing = !self.nla_playing;
@@ -548,8 +548,8 @@ impl StageToolsUiState {
                         }
                     }
                     if ui
-                        .small_button(t("+ 클립 스트립 추가", "+ Add Strip"))
-                        .on_hover_text("NLA 시퀀서에 새 클립 스트립을 추가해 크로스페이드로 이어 붙입니다.")
+                        .small_button(t("+ 동작 칸 더하기", "+ Add Strip"))
+                        .on_hover_text("맨 끝에 동작 칸을 하나 더합니다. 앞 동작과 조금 겹쳐 부드럽게 이어집니다.")
                         .clicked()
                         && !stacks.is_empty()
                     {
@@ -568,8 +568,8 @@ impl StageToolsUiState {
                     }
                     if !self.nla.strips.is_empty()
                         && ui
-                            .small_button(t("새 클립으로 굽기", "Bake to Clip"))
-                            .on_hover_text("조립한 NLA 시퀀스를 하나의 새 애니메이션 클립(NLA_Baked)으로 구워 추가합니다.")
+                            .small_button(t("새 클립으로 합치기", "Bake to Clip"))
+                            .on_hover_text("이어 붙인 동작들을 하나의 새 동작으로 합쳐 목록에 더합니다. 원래 동작들은 그대로 남습니다. 내보내거나 더 고칠 때 씁니다.")
                             .clicked()
                     {
                         baked_clip = Some(self.nla.bake_to_clip("NLA_Baked", &model.skeleton, stacks, 30.0));
@@ -578,25 +578,59 @@ impl StageToolsUiState {
 
                 let mut rem = None;
                 for (si, stp) in self.nla.strips.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        let cname = stacks.get(stp.clip_index).map(|s| s.base.name.as_str()).unwrap_or("?");
-                        egui::ComboBox::from_id_salt(("nla_clip", si))
-                            .selected_text(cname)
-                            .width(95.0)
-                            .show_ui(ui, |ui| {
-                                for (i, s) in stacks.iter().enumerate() {
-                                    ui.selectable_value(&mut stp.clip_index, i, &s.base.name);
-                                }
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            let cname = stacks.get(stp.clip_index).map(|s| s.base.name.as_str()).unwrap_or("?");
+                            crate::lang::sticky_combo(("nla_clip", si), cname, 130.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, s) in stacks.iter().enumerate() {
+                                        ui.selectable_value(&mut stp.clip_index, i, &s.base.name);
+                                    }
+                                })
+                                .response
+                                .on_hover_text("이 구간에 재생할 클립을 고릅니다.");
+                            if ui.small_button("×").on_hover_text("이 클립 구간을 목록에서 뺍니다.").clicked() {
+                                rem = Some(si);
+                            }
+                        });
+                        egui::Grid::new(("nla_strip_grid", si))
+                            .num_columns(3)
+                            .spacing([6.0, 3.0])
+                            .show(ui, |ui| {
+                                grid_slider(
+                                    ui,
+                                    t("시작", "Start"),
+                                    &mut stp.start_time,
+                                    0.0..=60.0,
+                                    egui::SliderClamping::Never,
+                                    Some(2),
+                                    false,
+                                    "s",
+                                    "이 동작이 몇 초부터 재생될지 정합니다.",
+                                );
+                                grid_slider(
+                                    ui,
+                                    t("겹치는 길이", "Blend"),
+                                    &mut stp.blend_in,
+                                    0.0..=2.0,
+                                    egui::SliderClamping::Always,
+                                    Some(2),
+                                    false,
+                                    "s",
+                                    "앞 동작에서 이 동작으로 부드럽게 넘어가는 시간입니다.",
+                                );
+                                grid_slider(
+                                    ui,
+                                    t("빠르기", "Speed"),
+                                    &mut stp.speed,
+                                    0.2..=4.0,
+                                    egui::SliderClamping::Always,
+                                    Some(2),
+                                    false,
+                                    "x",
+                                    "이 동작의 재생 배속입니다. 1.0이면 원래 속도입니다.",
+                                );
                             });
-                        ui.add(egui::DragValue::new(&mut stp.start_time).speed(0.05).range(0.0..=60.0).prefix("시작 ").suffix("s"))
-                            .on_hover_text("이 스트립이 시작되는 NLA 타임라인 시각(초)입니다.");
-                        ui.add(egui::DragValue::new(&mut stp.blend_in).speed(0.02).range(0.0..=2.0).prefix("이음 "))
-                            .on_hover_text("앞 스트립에서 이 스트립으로 부드럽게 넘어가는 크로스페이드 시간(초)입니다.");
-                        ui.add(egui::DragValue::new(&mut stp.speed).speed(0.05).range(0.2..=4.0).suffix("x"))
-                            .on_hover_text("이 스트립의 재생 배속입니다(1.0x = 원속).");
-                        if ui.small_button("×").on_hover_text("이 스트립을 NLA 시퀀서에서 제거합니다.").clicked() {
-                            rem = Some(si);
-                        }
                     });
                 }
                 if let Some(ri) = rem {

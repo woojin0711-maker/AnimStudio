@@ -4,6 +4,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::clip::{sample_pose, slerp_shortest, Clip, Interpolation};
+use crate::auto_fix::{AutoFixConfig, AUTO_FIX_LAYER_NAME};
 use crate::constraints::{apply_constraints, RigConstraint};
 use crate::skeleton::{Skeleton, Transform};
 
@@ -30,6 +31,9 @@ pub struct AnimLayer {
     /// before the first and after the last. Empty means a constant `weight`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_keys: Vec<(f64, f32)>,
+    /// The `자동 보정` layer that `refresh_auto_fix` rewrites; not for editing by hand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_auto_fix: bool,
 }
 
 impl AnimLayer {
@@ -97,6 +101,8 @@ pub struct LayerStack {
     /// Keyframed morph target (blendshape / facial expression) weights by target name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub morph_tracks: BTreeMap<String, Vec<(f64, f32)>>,
+    #[serde(default)]
+    pub auto_fix: AutoFixConfig,
 }
 
 impl LayerStack {
@@ -108,6 +114,35 @@ impl LayerStack {
             markers: Vec::new(),
             constraints: Vec::new(),
             morph_tracks: BTreeMap::new(),
+            auto_fix: AutoFixConfig::default(),
+        }
+    }
+
+    pub fn auto_fix_layer_index(&self) -> Option<usize> {
+        self.layers.iter().position(|l| l.is_auto_fix)
+    }
+
+    pub fn is_layer_auto_fix(&self, idx: usize) -> bool {
+        self.layers.get(idx).is_some_and(|l| l.is_auto_fix)
+    }
+
+    /// Turns the `자동 보정` layer into a plain override layer the user can edit, and stops
+    /// recomputing it. False when there is no such layer.
+    pub fn detach_auto_fix_layer(&mut self) -> bool {
+        let Some(i) = self.auto_fix_layer_index() else {
+            return false;
+        };
+        let layer = &mut self.layers[i];
+        layer.is_auto_fix = false;
+        layer.name = format!("{AUTO_FIX_LAYER_NAME} (편집용)");
+        self.auto_fix.enabled = false;
+        true
+    }
+
+    /// Hides the `자동 보정` layer while an edit is made, so it does not cover the new keys.
+    pub fn set_auto_fix_muted(&mut self, muted: bool) {
+        if let Some(i) = self.auto_fix_layer_index() {
+            self.layers[i].enabled = !muted;
         }
     }
 
@@ -165,6 +200,7 @@ impl LayerStack {
             bone_mask: Vec::new(),
             active_range: None,
             weight_keys: Vec::new(),
+            is_auto_fix: false,
         };
         self.layers.push(layer);
         let idx = self.layers.len() - 1;

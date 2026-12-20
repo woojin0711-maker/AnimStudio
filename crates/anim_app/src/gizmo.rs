@@ -1,4 +1,6 @@
-use anim_core::{filter_top_selected_bones, project_point, read_body, screen_ray, Skeleton, Transform};
+use std::collections::BTreeMap;
+
+use anim_core::{filter_top_selected_bones, is_main_joint_effective, project_point, read_body, screen_ray, Skeleton, Transform};
 use eframe::egui;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 
@@ -96,6 +98,8 @@ pub struct GizmoState {
     pub mode: GizmoMode,
     pub space: GizmoSpace,
     pub active_drag: Option<ActiveDrag>,
+    /// A joint limit stopped the turn on the last frame of this drag: the rings show red.
+    pub limit_hit: bool,
 }
 
 impl Default for GizmoState {
@@ -104,6 +108,7 @@ impl Default for GizmoState {
             mode: GizmoMode::Rotate,
             space: GizmoSpace::Local,
             active_drag: None,
+            limit_hit: false,
         }
     }
 }
@@ -125,12 +130,17 @@ pub fn draw_control_points(
     selected_bones: &[usize],
     all_selected: bool,
     marquee_rect: Option<egui::Rect>,
+    visible: &[bool],
+    main_overrides: &BTreeMap<String, bool>,
 ) {
     let rmin = Vec2::new(viewport_rect.min.x, viewport_rect.min.y);
     let rsize = Vec2::new(viewport_rect.width(), viewport_rect.height());
     let body = read_body(skeleton);
 
     for (i, wm) in world_mats.iter().enumerate().take(skeleton.bones.len()) {
+        if !visible.get(i).copied().unwrap_or(true) {
+            continue;
+        }
         let pos = wm.transform_point3(Vec3::ZERO);
         let Some((sp, _)) = project_point(pos, view_proj, rmin, rsize) else {
             continue;
@@ -142,7 +152,7 @@ pub fn draw_control_points(
         let is_active = active_bone == Some(i);
         let is_sel = !is_active && selected_bones.contains(&i);
         let in_marquee = marquee_rect.is_some_and(|r| r.contains(center));
-        let major = body.is_main_joint(skeleton, i);
+        let major = is_main_joint_effective(skeleton, &body, i, main_overrides);
         if is_active {
             painter.circle_filled(center, 7.0, egui::Color32::from_rgb(255, 168, 38));
             painter.circle_stroke(
@@ -304,6 +314,7 @@ pub fn draw_and_interact_gizmo(
                 gizmo_scale,
                 &axes,
                 None,
+                false,
                 view_proj,
                 rmin,
                 rsize,
@@ -320,6 +331,7 @@ pub fn draw_and_interact_gizmo(
                 gizmo_scale,
                 &axes,
                 None,
+                false,
                 view_proj,
                 rmin,
                 rsize,
@@ -338,6 +350,7 @@ pub fn draw_and_interact_gizmo(
             gizmo_scale,
             &axes,
             Some(drag.axis),
+            state.limit_hit,
             view_proj,
             rmin,
             rsize,
@@ -466,6 +479,7 @@ pub fn draw_and_interact_gizmo(
         gizmo_scale,
         &axes,
         hovered_axis,
+        false,
         view_proj,
         rmin,
         rsize,
@@ -522,6 +536,7 @@ fn draw_gizmo_visuals(
     scale: f32,
     axes: &[(GizmoAxis, Vec3); 3],
     active_axis: Option<GizmoAxis>,
+    limit_hit: bool,
     view_proj: Mat4,
     rmin: Vec2,
     rsize: Vec2,
@@ -531,7 +546,7 @@ fn draw_gizmo_visuals(
             const SEGMENTS: usize = 48;
             for &(axis, dir) in axes {
                 let is_active = active_axis == Some(axis);
-                let col = axis.base_color(is_active);
+                let col = if limit_hit { egui::Color32::from_rgb(255, 40, 40) } else { axis.base_color(is_active) };
                 let stroke = egui::Stroke::new(if is_active { 3.2 } else { 2.0 }, col);
                 let (u, v) = ortho_basis(dir);
                 let mut prev: Option<egui::Pos2> = None;

@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use glam::Vec3;
 
 use crate::bone_edit::{apply_bone_edits, BoneEdit};
-use crate::ik::JointLimit;
+use crate::ik::{AnatomicalJointLimit, JointLimit};
 use crate::io::LoadError;
 use crate::layer::LayerStack;
 use crate::mesh::Model;
@@ -112,6 +112,12 @@ pub struct AnimProject {
     /// Joint limits the user set by hand, by bone name (replace the name-based guess).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub joint_limits: BTreeMap<String, JointLimit>,
+    /// The user's bend·reverse·side·twist ranges by bone name; they come before `joint_limits`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub anatomical_joint_limits: BTreeMap<String, AnatomicalJointLimit>,
+    /// Bones the user showed as main joints (`true`) or hid as helper bones (`false`); the rest are automatic.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub main_joint_overrides: BTreeMap<String, bool>,
 }
 
 impl AnimProject {
@@ -278,6 +284,8 @@ mod tests {
             pose_library: PoseLibrary::default(),
             colliders: None,
             joint_limits: BTreeMap::new(),
+            anatomical_joint_limits: BTreeMap::new(),
+            main_joint_overrides: BTreeMap::new(),
             props: Vec::new(),
             source_project: Some("work.animproj.json".to_string()),
             bone_edits: Vec::new(),
@@ -343,6 +351,8 @@ mod tests {
             stacks: vec![stack],
             pose_library: PoseLibrary::default(),
             joint_limits: BTreeMap::new(),
+            anatomical_joint_limits: BTreeMap::from([("calf_l".into(), AnatomicalJointLimit { bend_deg: 120.0, reverse_deg: 0.0, swing_deg: 180.0, twist_deg: 180.0 })]),
+            main_joint_overrides: BTreeMap::from([("skirt_01".into(), true), ("lowerarm_twist_01_l".into(), false)]),
             colliders: Some(vec![BodyCollider {
                 bone_index: 2,
                 offset: Vec3::ZERO,
@@ -384,6 +394,7 @@ mod tests {
         assert!(!loaded.props[0].visible);
         assert_eq!(loaded.props[1].source, PropSource::Builtin(BuiltinPropKind::Shield));
         assert_eq!(loaded.bone_edits, vec![BoneEdit::Remove { name: "twist".into() }]);
+        assert_eq!((&loaded.anatomical_joint_limits, &loaded.main_joint_overrides), (&proj.anatomical_joint_limits, &proj.main_joint_overrides));
         assert_eq!(loaded.version, PROJECT_VERSION);
         assert_eq!(loaded.model_path, "test_model.fbx");
         assert_eq!(loaded.stacks.len(), 1);
@@ -398,6 +409,14 @@ mod tests {
         assert!(legacy.stacks[0].layers[0].bone_mask.is_empty());
         assert!(legacy.colliders.is_none() && legacy.props.is_empty() && legacy.bone_edits.is_empty());
         assert!(legacy.stacks[0].markers.is_empty());
+        assert!(legacy.main_joint_overrides.is_empty() && legacy.anatomical_joint_limits.is_empty() && legacy.joint_limits.is_empty());
+        // A file with only the older X·Y·Z ranges still reads them.
+        let xyz: AnimProject = serde_json::from_str(r#"{"version":2,"model_path":"old.glb","active_stack":null,"stacks":[],"joint_limits":{"calf_l":{"min_deg":[-5,0,0],"max_deg":[140,0,0]}}}"#).expect("xyz json loads");
+        assert_eq!(xyz.joint_limits["calf_l"].max_deg, Vec3::new(140.0, 0.0, 0.0));
+        assert!(xyz.main_joint_overrides.is_empty() && xyz.anatomical_joint_limits.is_empty());
+        // Empty maps are not written, so older versions read new files as before.
+        let text = serde_json::to_string(&xyz).unwrap();
+        assert!(!text.contains("main_joint_overrides") && !text.contains("anatomical_joint_limits"));
 
         // Up to 0.3.1 a project held a single prop object.
         let mut old = serde_json::to_value(&proj).unwrap();

@@ -24,7 +24,19 @@ impl TangentMode {
         TangentMode::Step,
     ];
 
+    /// Korean name; `graph_editor.rs` shows this one.
     pub fn label(self) -> &'static str {
+        match self {
+            TangentMode::Auto => "자동",
+            TangentMode::Flat => "수평",
+            TangentMode::Aligned => "한 줄 정렬",
+            TangentMode::Free => "자유",
+            TangentMode::Linear => "직선",
+            TangentMode::Step => "계단",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
         match self {
             TangentMode::Auto => "Auto",
             TangentMode::Flat => "Flat",
@@ -73,18 +85,18 @@ impl EasePreset {
 
     pub fn label_ko(self) -> &'static str {
         match self {
-            Self::AutoSmooth => "부드럽게 (Auto)",
-            Self::Linear => "일정 (Linear)",
-            Self::Step => "계단 (Step)",
-            Self::EaseIn => "천천히 출발 (Ease In)",
-            Self::EaseOut => "천천히 멈춤 (Ease Out)",
-            Self::EaseInOut => "부드러운 S (Ease In-Out)",
-            Self::SnappyStrike => "타격 스냅 (Snappy)",
-            Self::HeavyWeight => "묵직한 가속 (Heavy)",
-            Self::Overshoot => "반동 오버슈트 (Overshoot)",
-            Self::Anticipate => "예비동작 (Anticipate)",
-            Self::Bounce => "통통 튐 (Bounce)",
-            Self::MovingHold => "미세 유지 (Moving Hold)",
+            Self::AutoSmooth => "부드럽게",
+            Self::Linear => "일정하게",
+            Self::Step => "계단",
+            Self::EaseIn => "천천히 출발",
+            Self::EaseOut => "천천히 멈춤",
+            Self::EaseInOut => "부드러운 S",
+            Self::SnappyStrike => "타격 스냅",
+            Self::HeavyWeight => "묵직한 가속",
+            Self::Overshoot => "반동 넘치기",
+            Self::Anticipate => "예비동작",
+            Self::Bounce => "통통 튐",
+            Self::MovingHold => "미세 유지",
         }
     }
 

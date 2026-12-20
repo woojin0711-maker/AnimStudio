@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::anatomy::{bake_body_limits_to_layer, check_body, sample_stack, BodyLimits};
+use crate::auto_fix::{refresh_auto_fix, AutoFixReport};
 use crate::audio::{
     apply_auto_lipsync, evaluate_morph_weights, generate_auto_blinks, load_wav_audio,
     upsert_morph_key,
@@ -65,6 +66,16 @@ use crate::twist::bake_auto_twist_to_clip;
 
 pub const KEY_EPS: f64 = 1e-3;
 
+/// Tools that read the shown pose to key the clip. The `자동 보정` layer is hidden while they run.
+const AUTO_FIX_MUTED_EDITS: &[&str] = &[
+    "set_bone_pose", "solve_ik", "delete_keys", "smooth_range", "apply_finger_grip", "apply_chain_curve",
+    "mirror_pose", "snap_to_floor", "align_bone", "pin_bone_range", "curl_fingers", "push_pull_pose",
+    "offset_chain_keys", "set_key_ease", "set_key_kind", "set_interpolation", "reduce_keys", "fix_flips",
+    "auto_foot_lock", "apply_body_limits", "apply_anim_preset", "copy_range", "retime_segments", "trim_clip",
+    "make_seamless_loop", "make_in_place", "extract_root_motion", "smart_inbetween", "apply_hitstop",
+    "bake_auto_twist", "refine_motion", "bake_layers", "bake_constraints",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
     pub id: u64,
@@ -92,12 +103,22 @@ pub struct AnimSession {
     pub selected_bones: Vec<usize>,
     pub play_time: f64,
     pub ik_limits: bool,
-    pub history: EditHistory<LayerStack>,
+    pub history: EditHistory<HistorySnapshot>,
     pub pose_library: PoseLibrary,
     /// Carried through untouched so saving a project from the MCP session keeps them.
     pub colliders: Option<Vec<BodyCollider>>,
     pub props: Vec<SavedProp>,
     pub bone_edits: Vec<BoneEdit>,
+    /// Bones the user showed as main joints (`true`) or hid as helpers (`false`), by name; see
+    /// [`crate::limbs::is_main_joint_effective`]. Saved with the project, cleared with a new model.
+    pub main_joint_overrides: BTreeMap<String, bool>,
+}
+
+/// What one undo step puts back: the active clip and the main-joint marks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistorySnapshot {
+    pub stack: Option<LayerStack>,
+    pub main_joint_overrides: BTreeMap<String, bool>,
 }
 
 impl Default for AnimSession {
@@ -118,6 +139,7 @@ impl Default for AnimSession {
             colliders: None,
             props: Vec::new(),
             bone_edits: Vec::new(),
+            main_joint_overrides: BTreeMap::new(),
         }
     }
 }
@@ -170,9 +192,20 @@ impl AnimSession {
     }
 
     pub fn record_history(&mut self, label: impl Into<String>) {
-        if let Some(st) = self.current_stack().cloned() {
-            self.history.record(label, st);
+        let snap = self.snapshot();
+        self.history.record(label, snap);
+    }
+
+    fn snapshot(&self) -> HistorySnapshot {
+        HistorySnapshot { stack: self.current_stack().cloned(), main_joint_overrides: self.main_joint_overrides.clone() }
+    }
+
+    fn restore(&mut self, snap: HistorySnapshot) {
+        if let (Some(idx), Some(stack)) = (self.active_stack.filter(|&i| i < self.stacks.len()), snap.stack) {
+            self.stacks[idx] = stack;
         }
+        self.main_joint_overrides = snap.main_joint_overrides;
+        self.sync_working_pose();
     }
 
     pub fn key_bone_at_current_time(&mut self, bone_index: usize, desired_local: Transform) {
@@ -209,6 +242,8 @@ impl AnimSession {
     pub fn load_model_path(&mut self, path: &Path) -> Result<(), String> {
         let model = load_model(path).map_err(|e| e.to_string())?;
         crate::ik::set_joint_limit_overrides(Default::default());
+        crate::ik::clear_anatomical_limit_overrides();
+        self.main_joint_overrides.clear();
         self.stacks = model
             .clips
             .iter()
@@ -281,6 +316,8 @@ impl AnimSession {
         self.colliders = proj.colliders;
         self.props = proj.props;
         crate::ik::set_joint_limit_overrides(proj.joint_limits);
+        crate::ik::set_anatomical_limit_overrides(proj.anatomical_joint_limits);
+        self.main_joint_overrides = proj.main_joint_overrides;
         self.model = Some(model);
         self.sync_working_pose();
         Ok(())
@@ -302,6 +339,8 @@ impl AnimSession {
             source_project: None,
             bone_edits: self.bone_edits.clone(),
             joint_limits: crate::ik::joint_limit_overrides(),
+            anatomical_joint_limits: crate::ik::anatomical_limit_overrides(),
+            main_joint_overrides: self.main_joint_overrides.clone(),
         })
     }
 
@@ -313,20 +352,14 @@ impl AnimSession {
     }
 
     pub fn undo(&mut self) -> Option<String> {
-        let idx = self.active_stack?;
-        let cur = self.stacks.get(idx)?.clone();
-        let (label, prev) = self.history.undo(cur)?;
-        self.stacks[idx] = prev;
-        self.sync_working_pose();
+        let (label, prev) = self.history.undo(self.snapshot())?;
+        self.restore(prev);
         Some(label)
     }
 
     pub fn redo(&mut self) -> Option<String> {
-        let idx = self.active_stack?;
-        let cur = self.stacks.get(idx)?.clone();
-        let (label, next) = self.history.redo(cur)?;
-        self.stacks[idx] = next;
-        self.sync_working_pose();
+        let (label, next) = self.history.redo(self.snapshot())?;
+        self.restore(next);
         Some(label)
     }
 
@@ -559,12 +592,54 @@ impl AnimSession {
         Ok(out)
     }
 
+    /// Recomputes the `자동 보정` layer of clip `idx` from what is under it (see [`refresh_auto_fix`]).
+    pub fn refresh_auto_fix_at(&mut self, idx: usize) -> Option<AutoFixReport> {
+        let model = self.model.as_ref()?;
+        let stack = self.stacks.get_mut(idx)?;
+        let hulls = model.compute_bone_local_hulls();
+        let report = refresh_auto_fix(&model.skeleton, stack, Some(&hulls), self.colliders.as_deref().unwrap_or(&[]));
+        self.sync_working_pose();
+        Some(report)
+    }
+
     pub fn execute_rpc(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         let before = self.history.revision();
-        let out = self.run_tool(method, params);
+        // With auto fix on, the old fix layer would cover an edit: hide it while editing, then recompute it.
+        let fixing = self
+            .active_stack
+            .filter(|&i| self.stacks.get(i).is_some_and(|s| s.auto_fix.enabled))
+            .filter(|_| !matches!(method, "undo" | "redo" | "set_auto_fix" | "get_auto_fix"));
+        let muted = fixing.filter(|_| AUTO_FIX_MUTED_EDITS.contains(&method));
+        if let Some(i) = muted {
+            self.stacks[i].set_auto_fix_muted(true);
+            self.sync_working_pose();
+        }
+        let mut out = self.run_tool(method, params);
+        match fixing {
+            Some(i) if self.history.revision() != before => {
+                // The step was recorded with the fix hidden; undo has to bring it back shown.
+                if muted.is_some() {
+                    if let Some((label, mut snap)) = self.history.take(true) {
+                        if let Some(st) = snap.stack.as_mut() {
+                            st.set_auto_fix_muted(false);
+                        }
+                        self.history.record(label, snap);
+                    }
+                }
+                if let (Some(report), Ok(Value::Object(o))) = (self.refresh_auto_fix_at(i), out.as_mut()) {
+                    o.insert("auto_fix".into(), json!(report.summary_ko()));
+                }
+            }
+            _ => {
+                if let Some(i) = muted {
+                    self.stacks[i].set_auto_fix_muted(false);
+                    self.sync_working_pose();
+                }
+            }
+        }
         // A call that failed or changed nothing leaves no step for undo.
         let recorded = self.history.revision() != before && !matches!(method, "undo" | "redo");
-        if recorded && self.history.last() == self.current_stack() {
+        if recorded && self.history.last() == Some(&self.snapshot()) {
             self.history.take(true);
         }
         out
@@ -572,6 +647,38 @@ impl AnimSession {
 
     fn run_tool(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
+            "set_auto_fix" => {
+                let idx = self.active_stack.filter(|&i| i < self.stacks.len()).ok_or("활성 클립이 없습니다.")?;
+                self.record_history("MCP Auto Fix");
+                let stack = &mut self.stacks[idx];
+                let c = &mut stack.auto_fix;
+                for (key, flag) in [
+                    ("enabled", &mut c.enabled),
+                    ("fix_flips", &mut c.fix_flips),
+                    ("fix_floor", &mut c.fix_floor),
+                    ("fix_foot_slide", &mut c.fix_foot_slide),
+                    ("fix_self_collision", &mut c.fix_self_collision),
+                ] {
+                    if let Some(v) = params[key].as_bool() {
+                        *flag = v;
+                    }
+                }
+                if let Some(y) = params["floor_y"].as_f64() {
+                    c.floor_y = y as f32;
+                }
+                if params["detach"].as_bool() == Some(true) {
+                    let detached = stack.detach_auto_fix_layer();
+                    let config = stack.auto_fix.clone();
+                    self.sync_working_pose();
+                    return Ok(json!({ "detached": detached, "config": config }));
+                }
+                let report = self.refresh_auto_fix_at(idx).unwrap_or_default();
+                Ok(json!({ "report": report, "summary": report.summary_ko(), "config": self.stacks[idx].auto_fix }))
+            }
+            "get_auto_fix" => {
+                let stack = self.current_stack().ok_or("활성 클립이 없습니다.")?;
+                Ok(json!({ "config": stack.auto_fix, "layer_present": stack.auto_fix_layer_index().is_some() }))
+            }
             "get_scene_info" => {
                 let with_bones = params["bones"].as_bool() != Some(false);
                 let model_info = self.model.as_ref().map(|m| {
@@ -870,12 +977,28 @@ impl AnimSession {
                         );
                     }
                 }
+                let mut clamped = Vec::new();
+                if params["apply_limits"].as_bool().unwrap_or(self.ik_limits) {
+                    let skel = &self.model.as_ref().unwrap().skeleton;
+                    let mut pose = self.working_pose.clone();
+                    pose[bi] = tf;
+                    clamped = crate::anatomy::clamp_pose_to_joint_limits(skel, &self.working_pose, &mut pose, &[bi]);
+                    tf = pose[bi];
+                }
                 if let Some(slot) = self.working_pose.get_mut(bi) {
                     *slot = tf;
                 }
                 self.key_bone_at_current_time(bi, tf);
                 self.sync_working_pose();
-                Ok(self.note_longer_clip(length, json!({ "bone_index": bi, "time": self.play_time })))
+                let mut out = json!({ "bone_index": bi, "time": self.play_time });
+                if !clamped.is_empty() {
+                    let round = |v: f32| (v * 10.0).round() / 10.0;
+                    out["clamped"] = clamped
+                        .iter()
+                        .map(|h| json!({ "bone": h.bone_name, "reason": h.reason, "limit_deg": round(h.limit_deg), "attempted_deg": round(h.attempted_deg) }))
+                        .collect();
+                }
+                Ok(self.note_longer_clip(length, out))
             }
             "solve_ik" => {
                 let bi = self.resolve_bone(&params["end_bone"])?;
@@ -2562,6 +2685,58 @@ impl AnimSession {
                 self.sync_working_pose();
                 Ok(json!({ "written_keys": written, "audio_duration": audio.duration_sec() }))
             }
+            "set_main_joint" => {
+                let skel = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
+                let mode = params["mode"].as_str().ok_or("mode는 main, aux, auto 중 하나입니다.")?;
+                let value = match mode {
+                    "main" => Some(true),
+                    "aux" => Some(false),
+                    "auto" => None,
+                    other => return Err(format!("mode는 main, aux, auto 중 하나입니다: {other}")),
+                };
+                let mut bones = match self.resolve_bone_filter(params)? {
+                    Some(b) => b,
+                    None => vec![self.resolve_bone(&params["bone"])?],
+                };
+                if params["mirror"].as_bool().unwrap_or(false) {
+                    let body = read_body(skel);
+                    let twins: Vec<usize> = bones.iter().filter_map(|&b| body.mirror.get(b).copied().flatten()).collect();
+                    bones.extend(twins);
+                }
+                bones.sort_unstable();
+                bones.dedup();
+                let names: Vec<String> = bones.iter().map(|&b| skel.bones[b].name.clone()).collect();
+                // execute_rpc drops this step again when nothing changed.
+                self.record_history("MCP Set Main Joint");
+                for name in &names {
+                    match value {
+                        Some(v) => self.main_joint_overrides.insert(name.clone(), v),
+                        None => self.main_joint_overrides.remove(name),
+                    };
+                }
+                Ok(json!({ "changed": names, "mode": mode, "overrides": self.main_joint_overrides }))
+            }
+            "get_main_joints" => {
+                let skel = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
+                let body = read_body(skel);
+                let bones: Vec<Value> = (0..skel.bones.len())
+                    .map(|bi| {
+                        let name = &skel.bones[bi].name;
+                        json!({
+                            "bone": name,
+                            "effective_main": crate::limbs::is_main_joint_effective(skel, &body, bi, &self.main_joint_overrides),
+                            "auto_main": body.is_main_joint(skel, bi),
+                            "override": self.main_joint_overrides.get(name),
+                        })
+                    })
+                    .collect();
+                let main_bones: Vec<&Value> = bones.iter().filter(|b| b["effective_main"] == true).map(|b| &b["bone"]).collect();
+                let mut out = json!({ "main_bones": main_bones, "overrides": self.main_joint_overrides, "all_shown_without_limbs": body.limbs.is_empty() });
+                if params["all"].as_bool().unwrap_or(false) {
+                    out["bones"] = json!(bones);
+                }
+                Ok(out)
+            }
             "apply_finger_grip" => {
                 let skel = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton.clone();
                 let t = params["time"].as_f64().unwrap_or(self.play_time);
@@ -2760,6 +2935,116 @@ mod tests {
     }
 
     #[test]
+    fn with_auto_fix_on_a_bone_set_over_mcp_shows_and_undoes() {
+        let mut s = session();
+        // The hips walk 5 cm too low, so both feet go through the floor and the fix bends the legs.
+        let skel = s.model.as_ref().unwrap().skeleton.clone();
+        for (t, z) in [(0.0, 0.0), (2.0, 1.0)] {
+            let mut tf = skel.bones[2].rest_local;
+            tf.translation += Vec3::new(0.0, -0.05, z);
+            s.stacks[0].base.set_bone_key(2, t, tf, 1e-4);
+        }
+        let r = s.execute_rpc("set_auto_fix", &json!({ "enabled": true })).unwrap();
+        eprintln!("set_auto_fix: {r}");
+        let layer = s.stacks[0].auto_fix_layer_index().expect("a fix layer");
+        assert!(s.stacks[0].layers[layer].bone_mask.contains(&16), "{:?}", s.stacks[0].layers[layer].bone_mask);
+        assert_eq!(s.execute_rpc("get_auto_fix", &json!({})).unwrap()["layer_present"], true);
+        let thigh = |s: &AnimSession| s.stacks[0].evaluate(&skel, 1.0)[16].rotation;
+        let (before, want) = (thigh(&s), Quat::from_rotation_x(-30f32.to_radians()));
+
+        // Swinging the leg forward lifts its foot off the floor, so the fix leaves it alone.
+        let r = s
+            .execute_rpc("set_bone_pose", &json!({ "bone": "thigh_l", "time": 1.0, "rotation_deg": [-30.0, 0.0, 0.0], "apply_limits": false }))
+            .unwrap();
+        let after = thigh(&s);
+        eprintln!(
+            "set_bone_pose: {r}; thigh_l at 1 s is {:.2} deg from the edit (was {:.2})",
+            after.angle_between(want).to_degrees(),
+            before.angle_between(want).to_degrees()
+        );
+        assert!(after.angle_between(want) < 1e-3, "the old fix covers the edit");
+        assert!(s.stacks[0].layers.iter().all(|l| l.enabled));
+
+        s.execute_rpc("undo", &json!({})).unwrap();
+        assert!(thigh(&s).angle_between(before) < 1e-4, "undo brings back the fixed pose");
+        assert!(s.stacks[0].layers.iter().all(|l| l.enabled), "undo left the fix hidden");
+
+        let r = s.execute_rpc("set_auto_fix", &json!({ "detach": true })).unwrap();
+        assert_eq!(r["detached"], true);
+        assert!(s.stacks[0].auto_fix_layer_index().is_none() && !s.stacks[0].auto_fix.enabled);
+        assert_eq!(s.stacks[0].layers[0].name, "자동 보정 (편집용)");
+    }
+
+    #[test]
+    fn auto_fix_is_off_unless_asked_and_off_changes_nothing() {
+        let mut s = session();
+        let before = s.stacks[0].clone();
+        s.execute_rpc("set_bone_pose", &json!({ "bone": "spine_01", "time": 1.0, "rotation_deg": [0.0, 10.0, 0.0] })).unwrap();
+        assert!(!s.stacks[0].auto_fix.enabled && s.stacks[0].layers.is_empty());
+        assert_ne!(before, s.stacks[0]);
+    }
+
+    #[test]
+    fn set_main_joint_undoes_and_redoes_without_a_window() {
+        for clip_open in [true, false] {
+            let mut s = session();
+            if !clip_open {
+                s.active_stack = None;
+            }
+            let name = s.model.as_ref().unwrap().skeleton.bones[2].name.clone();
+            s.execute_rpc("set_main_joint", &json!({ "bone": name, "mode": "aux" })).unwrap();
+            assert_eq!(s.main_joint_overrides.get(&name), Some(&false));
+            // Setting the same mark again changes nothing and leaves no step.
+            s.execute_rpc("set_main_joint", &json!({ "bone": name, "mode": "aux" })).unwrap();
+            s.execute_rpc("undo", &json!({})).unwrap();
+            assert!(s.main_joint_overrides.is_empty(), "clip open: {clip_open}");
+            assert!(s.execute_rpc("undo", &json!({})).is_err(), "the repeated mark left a step");
+            s.execute_rpc("redo", &json!({})).unwrap();
+            assert_eq!(s.main_joint_overrides.get(&name), Some(&false));
+        }
+    }
+
+    #[test]
+    fn main_joints_set_by_hand_are_saved_and_cleared_by_another_model() {
+        let _maps = crate::ik::tests::LIMIT_MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let knight = Path::new(r"C:\Users\jin\Documents\DoM_SourceArt\Monster\D1_Knight_v3\out\SK_DOM_KnightV3.fbx");
+        if !knight.exists() {
+            eprintln!("skipped: {} is not on this machine", knight.display());
+            return;
+        }
+        let mut s = AnimSession::default();
+        s.load_model_path(knight).unwrap();
+        let skel = s.model.as_ref().unwrap().skeleton.clone();
+        let body = read_body(&skel);
+        let cloth = (0..skel.bones.len()).find(|&b| body.hangs[b] && !body.is_main_joint(&skel, b)).expect("the knight has cloth bones");
+        let cloth_name = skel.bones[cloth].name.clone();
+        let twin = body.mirror[cloth].map(|t| skel.bones[t].name.clone());
+        let set = s.execute_rpc("set_main_joint", &json!({ "bone": cloth_name, "mode": "main", "mirror": true })).unwrap();
+        assert_eq!(set["changed"].as_array().unwrap().len(), 1 + usize::from(twin.is_some()), "{set}");
+        let read = s.execute_rpc("get_main_joints", &json!({})).unwrap();
+        assert!(read["main_bones"].as_array().unwrap().contains(&json!(cloth_name)));
+        let lim = crate::ik::AnatomicalJointLimit { bend_deg: 100.0, reverse_deg: 0.0, swing_deg: 180.0, twist_deg: 180.0 };
+        crate::ik::set_anatomical_limit_override("calf_l", Some(lim));
+
+        let path = std::env::temp_dir().join(format!("animstudio_main_joints_{}.animproj.json", std::process::id()));
+        s.save_project_path(&path).unwrap();
+        s.execute_rpc("set_main_joint", &json!({ "bone": cloth_name, "mode": "auto" })).unwrap();
+        assert!(s.main_joint_overrides.get(&cloth_name).is_none());
+        crate::ik::clear_anatomical_limit_overrides();
+        s.open_project_path(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(s.main_joint_overrides.get(&cloth_name), Some(&true));
+        assert_eq!(twin.as_ref().map(|t| s.main_joint_overrides.get(t)), twin.as_ref().map(|_| Some(&true)));
+        assert_eq!(crate::ik::anatomical_limit_overrides().get("calf_l"), Some(&lim));
+
+        // Another model starts automatic.
+        s.load_model_path(knight).unwrap();
+        assert!(s.main_joint_overrides.is_empty() && crate::ik::anatomical_limit_overrides().is_empty());
+        eprintln!("knight: cloth {cloth_name} (twin {twin:?}) kept through save and open, cleared by a new model");
+        assert!(s.execute_rpc("set_main_joint", &json!({ "bone": cloth_name, "mode": "maybe" })).is_err());
+    }
+
+    #[test]
     fn body_limits_are_checked_and_applied_on_a_layer() {
         let mut s = session();
         // The neck thrown 120 degrees back, held for the whole clip.
@@ -2836,6 +3121,29 @@ mod tests {
 
         s.execute_rpc("delete_clip", &json!({ "index": 0 })).unwrap();
         assert!(s.active_stack.is_none() && s.stacks.is_empty());
+    }
+
+    #[test]
+    fn set_bone_pose_stops_a_knee_bent_the_wrong_way_and_says_so() {
+        let mut s = session();
+        let calf = s.model.as_ref().unwrap().skeleton.find_bone_by_name("calf_l").unwrap();
+        // About world +X the shin folds back, so -70 bends the knee the wrong way.
+        let wrong = json!({ "bone": "calf_l", "time": 0.5, "rotate_by_deg": [-70, 0, 0], "space": "world" });
+        let out = s.execute_rpc("set_bone_pose", &wrong).unwrap();
+        let hit = &out["clamped"][0];
+        assert_eq!(hit["bone"], "calf_l");
+        assert!(hit["reason"].as_str().unwrap().contains("왼 무릎은 반대로 굽지 않습니다"), "{out}");
+        assert_eq!(hit["limit_deg"], 5.0);
+        let rest = s.model.as_ref().unwrap().skeleton.bones[calf].rest_local.rotation;
+        assert!(s.working_pose[calf].rotation.angle_between(rest).to_degrees() < 20.0);
+        // Its own way goes through untouched, and limits can be turned off.
+        let own = s.execute_rpc("set_bone_pose", &json!({ "bone": "calf_l", "time": 1.0, "rotate_by_deg": [70, 0, 0], "space": "world" })).unwrap();
+        assert!(own.get("clamped").is_none(), "{own}");
+        s.execute_rpc("set_time", &json!({ "time": 1.5 })).unwrap();
+        let before = s.working_pose[calf].rotation;
+        let free = s.execute_rpc("set_bone_pose", &json!({ "bone": "calf_l", "time": 1.5, "rotate_by_deg": [-70, 0, 0], "space": "world", "apply_limits": false })).unwrap();
+        assert!(free.get("clamped").is_none(), "{free}");
+        assert!((s.working_pose[calf].rotation.angle_between(before).to_degrees() - 70.0).abs() < 0.5);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use anim_core::physics::{
 };
 use anim_core::project::SavedProp;
 use anim_core::rig::RigDraft;
-use anim_core::{BoneEdit, JointLimit, KinematicMode, LayerStack, Model, PoseLibrary};
+use anim_core::{AnatomicalJointLimit, BoneEdit, JointLimit, KinematicMode, LayerStack, Model, PoseLibrary};
 
 /// Applying a step returns the step that reverses it.
 pub enum UndoStep {
@@ -31,6 +31,9 @@ pub enum UndoStep {
 pub struct Side {
     pub colliders: Vec<BodyCollider>,
     pub joint_limits: BTreeMap<String, JointLimit>,
+    pub anatomical_joint_limits: BTreeMap<String, AnatomicalJointLimit>,
+    /// Bones shown as main joints or hidden as helpers, by name.
+    pub main_joint_overrides: BTreeMap<String, bool>,
     pub props: Vec<SavedProp>,
     pub poses: PoseLibrary,
     /// The joints being placed and whether clicking the mesh adds one.
@@ -57,8 +60,10 @@ impl Side {
         }
         Some(if self.colliders != now.colliders {
             "충돌 캡슐"
-        } else if self.joint_limits != now.joint_limits {
+        } else if self.joint_limits != now.joint_limits || self.anatomical_joint_limits != now.anatomical_joint_limits {
             "관절 각도 제한"
+        } else if self.main_joint_overrides != now.main_joint_overrides {
+            "본 점 표시 변경"
         } else if self.props != now.props {
             "소품"
         } else if self.poses != now.poses {
@@ -96,6 +101,8 @@ mod tests {
         let mut a = Side {
             colliders: vec![],
             joint_limits: BTreeMap::new(),
+            anatomical_joint_limits: BTreeMap::new(),
+            main_joint_overrides: BTreeMap::new(),
             props: vec![],
             poses: PoseLibrary::default(),
             rig: (None, false),
@@ -114,6 +121,17 @@ mod tests {
         assert_eq!(a.changed(&b), Some("물리 설정"));
         b.rig.0 = Some(RigDraft::default());
         assert_eq!(a.changed(&b), Some("리그 관절"));
+        let mut c = b.clone();
+        c.main_joint_overrides.insert("skirt_01".into(), true);
+        assert_eq!(b.changed(&c), Some("본 점 표시 변경"));
+        c.anatomical_joint_limits.insert("calf_l".into(), AnatomicalJointLimit { bend_deg: 120.0, reverse_deg: 0.0, swing_deg: 180.0, twist_deg: 180.0 });
+        assert_eq!(b.changed(&c), Some("관절 각도 제한"));
+        // One step puts back both the main-joint choice and the joint range, as Ctrl+Z does.
+        let mut history = anim_core::EditHistory::new(8);
+        history.record(b.changed(&c).unwrap_or_default(), b.clone());
+        let (_, back) = history.undo(c.clone()).expect("one step");
+        assert!(back.main_joint_overrides.is_empty() && back.anatomical_joint_limits.is_empty());
+        assert_eq!(history.redo(back).map(|(_, s)| s), Some(c));
         a.physics.blend_sec = f64::NAN;
         assert_eq!(a.changed(&a.clone()), None);
     }

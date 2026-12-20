@@ -37,21 +37,137 @@ pub fn frames(t: f64, fps: f64) -> String {
     format!("{}F ({t:.2}s)", (t * fps).round() as i64)
 }
 
-/// A number box with its words beside it, so the grey box holds the number alone.
-/// Pass "" for a side that has no words.
-pub fn num_box(ui: &mut egui::Ui, before: &str, value: egui::DragValue<'_>, after: &str) -> egui::Response {
+/// A ComboBox that stays open after clicking an item or editing in the viewport.
+/// Closes only when its toggle button is clicked again or Escape is pressed.
+pub fn pinned_combo<'a>(
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    selected_text: impl Into<egui::WidgetText>,
+    width: f32,
+) -> egui::ComboBox<'a> {
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_text)
+        .width(width)
+        .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+}
+
+/// A ComboBox that stays open when picking an item, and closes when clicking outside or pressing Escape.
+pub fn sticky_combo<'a>(
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    selected_text: impl Into<egui::WidgetText>,
+    width: f32,
+) -> egui::ComboBox<'a> {
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_text)
+        .width(width)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+/// Builds a slider whose grey number box holds only the number (no prefix/suffix text inside).
+pub fn slider_widget<Num: egui::emath::Numeric>(
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    clamping: egui::SliderClamping,
+    decimals: Option<usize>,
+    logarithmic: bool,
+) -> egui::Slider<'_> {
+    let mut s = egui::Slider::new(value, range).clamping(clamping);
+    if let Some(d) = decimals {
+        s = s.fixed_decimals(d);
+    }
+    if logarithmic {
+        s = s.logarithmic(true);
+    }
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn num_slider_opts<Num: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    before: &str,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    clamping: egui::SliderClamping,
+    decimals: Option<usize>,
+    logarithmic: bool,
+    after: &str,
+) -> egui::Response {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing.x = 4.0;
         if !before.is_empty() {
             ui.label(before);
         }
-        let response = ui.add(value);
+        let response = ui.add(slider_widget(value, range, clamping, decimals, logarithmic));
         if !after.is_empty() {
             ui.label(after);
         }
         response
     })
     .inner
+}
+
+/// Aligned 3-column `egui::Grid` row: `[label] | [slider + number] | [unit]`.
+/// Keeps only the number inside the grey box and attaches `tip` to both label and slider.
+#[allow(clippy::too_many_arguments)]
+pub fn grid_slider<Num: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    clamping: egui::SliderClamping,
+    decimals: Option<usize>,
+    logarithmic: bool,
+    unit: &str,
+    tip: &str,
+) -> egui::Response {
+    let lbl = ui.label(label);
+    if !tip.is_empty() {
+        lbl.on_hover_text(tip);
+    }
+    let mut r = ui.add(slider_widget(value, range, clamping, decimals, logarithmic));
+    if !tip.is_empty() {
+        r = r.on_hover_text(tip);
+    }
+    if !unit.is_empty() {
+        ui.label(unit);
+    } else {
+        ui.label("");
+    }
+    ui.end_row();
+    r
+}
+
+/// Grid row slider centered around the resting value (`center ± half_span`), frozen while dragging
+/// or typing so dragging to either end never shifts the range or causes value jumps.
+#[allow(clippy::too_many_arguments)]
+pub fn grid_slider_around(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    value: &mut f32,
+    half_span: f32,
+    decimals: usize,
+    unit: &str,
+    tip: &str,
+) -> egui::Response {
+    let (was_active, saved_center) = ui
+        .data(|d| d.get_temp::<(bool, f32)>(id))
+        .unwrap_or((false, *value));
+    let center = if was_active { saved_center } else { *value };
+    let range = (center - half_span)..=(center + half_span);
+    let r = grid_slider(
+        ui,
+        label,
+        value,
+        range,
+        egui::SliderClamping::Never,
+        Some(decimals),
+        false,
+        unit,
+        tip,
+    );
+    let active = r.dragged() || r.has_focus();
+    ui.data_mut(|d| d.insert_temp(id, (active, center)));
+    r
 }
 
 /// The X, Y, Z degrees to show for a rotation. While `q` is what `keep_euler` last stored, they are

@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod simple_mode_ui;
 mod constraints_ui;
 mod facial_audio_ui;
 mod features;

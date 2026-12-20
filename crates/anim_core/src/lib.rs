@@ -1,5 +1,6 @@
 pub mod anatomy;
 pub mod audio;
+pub mod auto_fix;
 pub mod auto_physics;
 pub mod bone_edit;
 pub mod camera;
@@ -34,7 +35,10 @@ pub mod skeleton;
 pub mod style_ai;
 pub mod twist;
 
-pub use anatomy::{bake_body_limits_to_layer, check_body, sample_stack, BodyLimits, BodyReport, JointLimits};
+pub use anatomy::{
+    bake_body_limits_to_layer, check_body, clamp_pose_to_joint_limits, joint_limit_info, sample_stack, BodyLimits,
+    BodyReport, JointClampHit, JointLimitInfo, JointLimits,
+};
 pub use audio::{
     analyze_lipsync_frames, apply_auto_lipsync, decode_wav_bytes, evaluate_morph_weights,
     generate_auto_blinks, load_wav_audio, sample_morph_track, upsert_morph_key, AudioTrack,
@@ -44,6 +48,7 @@ pub use auto_physics::{
     adapt_pose_to_terrain, bake_auto_physics_to_layer, terrain_floor_y, AutoPhysicsConfig,
     TerrainBlock, TerrainKind,
 };
+pub use auto_fix::{refresh_auto_fix, AutoFixConfig, AutoFixReport, AUTO_FIX_LAYER_NAME};
 pub use overlay::{capture_overlay, CaptureOverlay, Target};
 pub use bone_edit::{add_bone, apply_bone_edits, remove_bone, BoneEdit};
 pub use camera::{
@@ -72,7 +77,8 @@ pub use curve::{
 };
 pub use history::EditHistory;
 pub use ik::{
-    apply_pinned_limbs_ik, auto_detect_two_bone_chain, clamp_local_rotation, ik_joints,
+    anatomical_limit_overrides, apply_pinned_limbs_ik, auto_detect_two_bone_chain, clear_anatomical_limit_overrides,
+    set_anatomical_limit_override, set_anatomical_limit_overrides, AnatomicalJointLimit, clamp_local_rotation, ik_joints,
     classify_bone_part, detect_humanoid_chains, infer_joint_limit, joint_limit_for,
     joint_limit_overrides, set_joint_limit_override, set_joint_limit_overrides, solve_fabrik,
     solve_fk_drag_swing, solve_full_body_limb_pull, solve_limb_ik, solve_two_bone_ik,
@@ -84,7 +90,7 @@ pub use io::{
     load_clips_for_skeleton, load_model, model_for_export, BatchExportConfig, BatchExportFormat,
     FbxPreset, LoadError,
 };
-pub use limbs::{read_body, Body, Limb};
+pub use limbs::{is_main_joint_effective, read_body, visible_bones_mask, visible_parent_bone, Body, Limb};
 pub use layer::{AnimLayer, LayerMode, LayerStack, Marker};
 pub use mesh::{Material, MeshPrimitive, Model, MorphTarget, SkinnedVertex, TextureData};
 pub use motion_assist::{

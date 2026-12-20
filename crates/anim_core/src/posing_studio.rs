@@ -9,6 +9,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::clip::slerp_shortest;
+use crate::motion_ops::{bone_for_role, finger_pose};
 use crate::pose_tools::{collect_subtree_bones, PoseAsset};
 use crate::skeleton::{Skeleton, Transform};
 
@@ -59,82 +60,39 @@ impl FingerGripParams {
     }
 }
 
-fn classify_finger(name: &str) -> Option<(usize, bool)> {
-    let l = name.to_ascii_lowercase();
-    let finger = if l.contains("thumb") {
-        0
-    } else if l.contains("index") {
-        1
-    } else if l.contains("middle") || l.contains("mid_") {
-        2
-    } else if l.contains("ring") {
-        3
-    } else if l.contains("pinky") || l.contains("little") {
-        4
-    } else {
-        return None;
-    };
-    let is_left = l.ends_with("_l")
-        || l.ends_with(".l")
-        || l.contains("left")
-        || l.contains("_l_");
-    let is_right = l.ends_with("_r")
-        || l.ends_with(".r")
-        || l.contains("right")
-        || l.contains("_r_");
-    if !is_left && !is_right {
-        return None;
-    }
-    Some((finger, is_left))
-}
-
 /// Applies finger curl and spread to all detected finger bones on `side`. Returns modified bone indices.
+/// Delegates axis detection and per-phalanx bending to `motion_ops::finger_pose` so metacarpal bones
+/// stay untouched and any rig axis convention bends toward the palm.
 pub fn apply_finger_grip(
     skeleton: &Skeleton,
     pose: &mut [Transform],
     side: HandSide,
     params: &FingerGripParams,
 ) -> Vec<usize> {
-    let mut changed = Vec::new();
+    let hand_roles: &[&str] = match side {
+        HandSide::Left => &["Hand_L"],
+        HandSide::Right => &["Hand_R"],
+        HandSide::Both => &["Hand_L", "Hand_R"],
+    };
     let curls = [
-        params.thumb_curl,
-        params.index_curl,
-        params.middle_curl,
-        params.ring_curl,
-        params.pinky_curl,
+        params.thumb_curl.clamp(-0.3, 1.2),
+        params.index_curl.clamp(-0.3, 1.2),
+        params.middle_curl.clamp(-0.3, 1.2),
+        params.ring_curl.clamp(-0.3, 1.2),
+        params.pinky_curl.clamp(-0.3, 1.2),
     ];
-    let spread_weights = [-0.6_f32, -0.5, 0.0, 0.45, 0.9];
-
-    for (bi, bone) in skeleton.bones.iter().enumerate() {
-        if bi >= pose.len() {
+    let spread = params.spread.clamp(-1.0, 1.0);
+    let mut changed = Vec::new();
+    for &role in hand_roles {
+        let Some(hand) = bone_for_role(skeleton, role) else {
             continue;
+        };
+        for (bi, rot) in finger_pose(skeleton, hand, curls, spread) {
+            if bi < pose.len() {
+                pose[bi].rotation = rot;
+                changed.push(bi);
+            }
         }
-        let Some((fi, is_left)) = classify_finger(&bone.name) else {
-            continue;
-        };
-        let match_side = match side {
-            HandSide::Left => is_left,
-            HandSide::Right => !is_left,
-            HandSide::Both => true,
-        };
-        if !match_side {
-            continue;
-        }
-        let rest = bone.rest_local;
-        let is_proximal = bone
-            .parent
-            .and_then(|p| skeleton.bones.get(p))
-            .is_none_or(|pb| classify_finger(&pb.name).is_none());
-        let curl_deg = curls[fi].clamp(-0.3, 1.2) * if fi == 0 { 42.0 } else { 78.0 };
-        let spread_deg: f32 = if is_proximal {
-            params.spread.clamp(-1.0, 1.0) * spread_weights[fi] * 18.0 * if is_left { 1.0 } else { -1.0 }
-        } else {
-            0.0
-        };
-        let q = Quat::from_rotation_z(curl_deg.to_radians())
-            * Quat::from_rotation_y(spread_deg.to_radians());
-        pose[bi].rotation = (rest.rotation * q).normalize();
-        changed.push(bi);
     }
     changed
 }
@@ -248,22 +206,142 @@ impl GlobalPoseStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion_ops::finger_curl;
     use crate::skeleton::Bone;
     use glam::Mat4;
 
+    fn make_hand_skeleton() -> Skeleton {
+        let mut bones = vec![
+            Bone { name: "pelvis".into(), parent: None, rest_local: Transform::IDENTITY, inverse_bind: Mat4::IDENTITY },
+            Bone {
+                name: "hand_l".into(),
+                parent: Some(0),
+                rest_local: Transform::new(Vec3::new(0.5, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+                inverse_bind: Mat4::IDENTITY,
+            },
+            Bone {
+                name: "hand_r".into(),
+                parent: Some(0),
+                rest_local: Transform::new(Vec3::new(-0.5, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+                inverse_bind: Mat4::IDENTITY,
+            },
+        ];
+        // Both hands palm-down (-Y), fingers extending outward (+X for L, -X for R), thumb forward (+Z).
+        for (hand_idx, suffix, dir_x) in [(1usize, "l", 1.0_f32), (2usize, "r", -1.0_f32)] {
+            for (finger, z) in [("index", 0.03), ("middle", 0.01), ("ring", -0.01), ("pinky", -0.03)] {
+                let meta_idx = bones.len();
+                bones.push(Bone {
+                    name: format!("{finger}_metacarpal_{suffix}"),
+                    parent: Some(hand_idx),
+                    rest_local: Transform::new(Vec3::new(dir_x * 0.04, 0.0, z * 0.5), Quat::IDENTITY, Vec3::ONE),
+                    inverse_bind: Mat4::IDENTITY,
+                });
+                let mut parent = meta_idx;
+                for (n, dx, dz) in [(1, 0.05, z * 0.5), (2, 0.04, 0.0), (3, 0.03, 0.0)] {
+                    bones.push(Bone {
+                        name: format!("{finger}_0{n}_{suffix}"),
+                        parent: Some(parent),
+                        rest_local: Transform::new(Vec3::new(dir_x * dx, 0.0, dz), Quat::IDENTITY, Vec3::ONE),
+                        inverse_bind: Mat4::IDENTITY,
+                    });
+                    parent = bones.len() - 1;
+                }
+            }
+            let mut parent = hand_idx;
+            for (n, pos) in [
+                (1, Vec3::new(dir_x * 0.03, -0.01, 0.04)),
+                (2, Vec3::new(dir_x * 0.03, 0.0, 0.03)),
+                (3, Vec3::new(dir_x * 0.025, 0.0, 0.015)),
+            ] {
+                bones.push(Bone {
+                    name: format!("thumb_0{n}_{suffix}"),
+                    parent: Some(parent),
+                    rest_local: Transform::new(pos, Quat::IDENTITY, Vec3::ONE),
+                    inverse_bind: Mat4::IDENTITY,
+                });
+                parent = bones.len() - 1;
+            }
+        }
+        Skeleton { bones }
+    }
+
     #[test]
-    fn finger_grip_curls_only_requested_hand() {
-        let skel = Skeleton {
-            bones: vec![
-                Bone { name: "index_01_l".into(), parent: None, rest_local: Transform::IDENTITY, inverse_bind: Mat4::IDENTITY },
-                Bone { name: "index_01_r".into(), parent: None, rest_local: Transform::IDENTITY, inverse_bind: Mat4::IDENTITY },
-            ],
-        };
+    fn finger_grip_skips_metacarpals_curls_to_palm_and_respects_hand_side() {
+        let skel = make_hand_skeleton();
         let mut pose = skel.rest_pose();
+        let rest_world = skel.compute_world_matrices(&pose);
+
         let changed = apply_finger_grip(&skel, &mut pose, HandSide::Left, &FingerGripParams::fist());
-        assert_eq!(changed, vec![0]);
-        assert!(pose[0].rotation.angle_between(Quat::IDENTITY) > 0.5);
-        assert!(pose[1].rotation.angle_between(Quat::IDENTITY) < 1e-4);
+        // 5 fingers * 3 phalanges = 15 bones on left hand; no metacarpals, no right hand bones.
+        assert_eq!(changed.len(), 15);
+        for &bi in &changed {
+            let name = &skel.bones[bi].name;
+            assert!(!name.contains("metacarpal"), "metacarpal must never be bent: {name}");
+            assert!(name.ends_with("_l"), "only left hand bones should change: {name}");
+        }
+        // Right hand untouched
+        let r_index = skel.find_bone_by_name("index_01_r").unwrap();
+        assert!(pose[r_index].rotation.angle_between(skel.bones[r_index].rest_local.rotation) < 1e-5);
+        // Metacarpals untouched
+        for name in ["index_metacarpal_l", "middle_metacarpal_l", "ring_metacarpal_l", "pinky_metacarpal_l"] {
+            let bi = skel.find_bone_by_name(name).unwrap();
+            assert!(pose[bi].rotation.angle_between(skel.bones[bi].rest_local.rotation) < 1e-5);
+        }
+        // Fingertips move toward palm (-Y in hand frame)
+        let fist_world = skel.compute_world_matrices(&pose);
+        let hand_l = skel.find_bone_by_name("hand_l").unwrap();
+        for tip_name in ["index_03_l", "middle_03_l", "ring_03_l", "pinky_03_l"] {
+            let tip = skel.find_bone_by_name(tip_name).unwrap();
+            let before = rest_world[hand_l].inverse().transform_point3(rest_world[tip].w_axis.truncate());
+            let after = fist_world[hand_l].inverse().transform_point3(fist_world[tip].w_axis.truncate());
+            assert!(after.y < before.y - 0.04, "{tip_name} must curl toward palm (-Y): {before} -> {after}");
+        }
+    }
+
+    #[test]
+    fn finger_grip_zero_one_zero_returns_to_rest_and_matches_finger_curl() {
+        let skel = make_hand_skeleton();
+        let rest = skel.rest_pose();
+        let mut pose = rest.clone();
+
+        // 0 -> 1 -> 0 round-trip
+        let zero = FingerGripParams {
+            thumb_curl: 0.0,
+            index_curl: 0.0,
+            middle_curl: 0.0,
+            ring_curl: 0.0,
+            pinky_curl: 0.0,
+            spread: 0.0,
+        };
+        apply_finger_grip(&skel, &mut pose, HandSide::Both, &zero);
+        apply_finger_grip(&skel, &mut pose, HandSide::Both, &FingerGripParams::fist());
+        apply_finger_grip(&skel, &mut pose, HandSide::Both, &zero);
+        for (i, (a, b)) in pose.iter().zip(&rest).enumerate() {
+            assert!(
+                a.rotation.angle_between(b.rotation) < 1e-5,
+                "bone {} did not return to rest on 0->1->0",
+                skel.bones[i].name
+            );
+        }
+
+        // Exact parity with finger_curl(amount = 1.0)
+        let one_no_spread = FingerGripParams {
+            thumb_curl: 1.0,
+            index_curl: 1.0,
+            middle_curl: 1.0,
+            ring_curl: 1.0,
+            pinky_curl: 1.0,
+            spread: 0.0,
+        };
+        apply_finger_grip(&skel, &mut pose, HandSide::Right, &one_no_spread);
+        let hand_r = skel.find_bone_by_name("hand_r").unwrap();
+        for (bi, expected_rot) in finger_curl(&skel, hand_r, 1.0) {
+            assert!(
+                pose[bi].rotation.angle_between(expected_rot) < 1e-5,
+                "bone {} diverged from finger_curl",
+                skel.bones[bi].name
+            );
+        }
     }
 
     #[test]

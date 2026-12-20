@@ -89,13 +89,13 @@ impl PresetDrawerState {
                 PresetKind::Anim,
                 format!("{} ({})", crate::lang::t("동작", "Animations"), self.store.anims.len()),
             )
-            .on_hover_text("애니메이션 전용 프리셋 목록(메시 제외)");
+            .on_hover_text("저장해 둔 동작 목록을 봅니다. 끌어다 화면이나 타임라인에 놓아 씁니다.");
             ui.selectable_value(
                 &mut self.tab,
                 PresetKind::Mesh,
                 format!("{} ({})", crate::lang::t("메시", "Meshes"), self.store.meshes.len()),
             )
-            .on_hover_text("메시·스켈레톤 전용 프리셋 목록(애니메이션 제외)");
+            .on_hover_text("저장해 둔 캐릭터 모델 목록을 봅니다. 끌어다 화면에 놓으면 캐릭터가 바뀝니다.");
 
             ui.separator();
 
@@ -120,9 +120,9 @@ impl PresetDrawerState {
                             egui::Button::new(crate::lang::t("동작 저장", "Save Anim")),
                         )
                         .on_hover_text(
-                            "현재 활성 클립을 메시 없이 애니메이션 프리셋으로 내부 라이브러리에 저장합니다.",
+                            "지금 동작을 이 서랍에 저장합니다(모델은 빼고 동작만). 다른 캐릭터나 다른 작업에서 다시 쓸 때 씁니다.",
                         )
-                        .on_disabled_hover_text("저장할 모델과 활성 클립이 필요합니다.")
+                        .on_disabled_hover_text("저장할 모델과 클립이 필요합니다.")
                         .clicked()
                     {
                         // Left empty, the store names it after the clip.
@@ -135,7 +135,7 @@ impl PresetDrawerState {
                     if ui
                         .add_enabled(has_model, egui::Button::new(crate::lang::t("메시 저장", "Save Mesh")))
                         .on_hover_text(
-                            "현재 캐릭터 메시와 스켈레톤만 애니메이션 없이 프리셋으로 저장합니다.",
+                            "지금 캐릭터 모델과 뼈대를 이 서랍에 저장합니다(동작은 빼고). 자주 쓰는 캐릭터를 바로 꺼내 쓸 때 씁니다.",
                         )
                         .on_disabled_hover_text("먼저 모델을 불러오세요.")
                         .clicked()
@@ -149,7 +149,7 @@ impl PresetDrawerState {
 
             if ui
                 .small_button(crate::lang::t("새로 고침", "Refresh"))
-                .on_hover_text("프리셋 인덱스를 다시 불러옵니다.")
+                .on_hover_text("서랍 목록을 다시 읽습니다. 다른 곳에서 프리셋 파일을 넣거나 지웠을 때 씁니다.")
                 .clicked()
             {
                 let _ = self.store.refresh_index();
@@ -157,8 +157,8 @@ impl PresetDrawerState {
             }
 
             if ui
-                .button("접기")
-                .on_hover_text("프리셋 드로어를 접고 썸네일 텍스처 및 인덱스 메모리를 해제합니다.")
+                .button(crate::lang::t("접기", "Close"))
+                .on_hover_text("서랍을 닫습니다. 작은 그림이 차지하던 메모리도 비웁니다.")
                 .clicked()
             {
                 collapse_clicked = true;
@@ -370,7 +370,7 @@ impl PresetDrawerState {
                     });
                 }
                 resp.on_hover_text(
-                    "드래그하여 뷰포트(적용) 또는 타임라인(이어붙이기)에 드롭하세요. 더블클릭으로 즉시 적용.",
+                    "가운데 화면에 끌어다 놓으면 지금 캐릭터에 이 동작을 넣고, 타임라인에 놓으면 그 시각부터 이 동작을 잇습니다. 두 번 누르면 바로 넣습니다.",
                 );
 
                 // Name / inline rename
@@ -396,8 +396,8 @@ impl PresetDrawerState {
 
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button("적용")
-                        .on_hover_text("현재 캐릭터에 이 애니메이션을 적용합니다(필요 시 자동 리타게팅).")
+                        .small_button(crate::lang::t("적용", "Apply"))
+                        .on_hover_text("지금 캐릭터에 이 동작을 넣습니다. 뼈대가 달라도 알아서 맞춰 옮깁니다.")
                         .clicked()
                     {
                         action = Some(PresetDrawerAction::ApplyAnim {
@@ -407,7 +407,7 @@ impl PresetDrawerState {
                     }
                     if ui
                         .small_button(crate::lang::t("이름", "Name"))
-                        .on_hover_text("프리셋 이름 변경")
+                        .on_hover_text("이 프리셋의 이름을 바꿉니다. 찾기 쉽게 정리할 때 씁니다.")
                         .clicked()
                     {
                         self.renaming_id = Some((PresetKind::Anim, item.id.clone()));
@@ -509,7 +509,7 @@ impl PresetDrawerState {
                     });
                 }
                 resp.on_hover_text(
-                    "뷰포트로 드래그해 캐릭터 모델 교체 (Shift+드롭 시 소품으로 부착). 더블클릭으로 즉시 적용.",
+                    "가운데 화면에 끌어다 놓으면 캐릭터가 이 모델로 바뀝니다. Shift를 누른 채 놓으면 소품으로 붙습니다. 두 번 누르면 바로 바뀝니다.",
                 );
 
                 // Name / inline rename
@@ -535,8 +535,8 @@ impl PresetDrawerState {
 
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button("적용")
-                        .on_hover_text("이 메시를 현재 캐릭터로 교체합니다 (Shift+클릭 시 소품으로 부착).")
+                        .small_button(crate::lang::t("적용", "Apply"))
+                        .on_hover_text("캐릭터를 이 모델로 바꿉니다. Shift를 누른 채 누르면 소품으로 붙입니다.")
                         .clicked()
                     {
                         action = Some(PresetDrawerAction::ApplyMesh {
@@ -546,7 +546,7 @@ impl PresetDrawerState {
                     }
                     if ui
                         .small_button(crate::lang::t("이름", "Name"))
-                        .on_hover_text("프리셋 이름 변경")
+                        .on_hover_text("이 프리셋의 이름을 바꿉니다. 찾기 쉽게 정리할 때 씁니다.")
                         .clicked()
                     {
                         self.renaming_id = Some((PresetKind::Mesh, item.id.clone()));
@@ -616,9 +616,9 @@ impl PresetDrawerState {
                     egui::StrokeKind::Inside,
                 );
                 let hint = match payload.kind {
-                    PresetKind::Mesh if shift => "드롭: 소품(Prop)으로 부착",
-                    PresetKind::Mesh => "드롭: 캐릭터 모델 적용 (Shift: 소품 부착)",
-                    PresetKind::Anim => "드롭: 애니메이션 적용 (자동 리타게팅)",
+                    PresetKind::Mesh if shift => "놓으면: 소품으로 붙이기",
+                    PresetKind::Mesh => "놓으면: 캐릭터 모델 바꾸기 (Shift: 소품으로 붙이기)",
+                    PresetKind::Anim => "놓으면: 이 동작 넣기 (뼈대가 달라도 맞춰 옮김)",
                 };
                 painter.text(
                     egui::pos2(vr.center().x, vr.min.y + 22.0),
@@ -645,8 +645,8 @@ impl PresetDrawerState {
                     egui::StrokeKind::Inside,
                 );
                 let hint = match timeline_drop_time {
-                    Some(t) => format!("드롭: {:.2}s 지점에 크로스페이드 이어붙이기", t),
-                    None => "드롭: 타임라인에 크로스페이드 이어붙이기".to_string(),
+                    Some(t) => format!("놓으면: {:.2}s부터 이 동작으로 부드럽게 잇기", t),
+                    None => "놓으면: 타임라인에 이 동작을 부드럽게 잇기".to_string(),
                 };
                 painter.text(
                     egui::pos2(tr.center().x, tr.min.y + 14.0),
@@ -717,9 +717,11 @@ fn confirm_delete(ui: &mut egui::Ui) -> bool {
     let button = egui::containers::menu::MenuButton::from_button(egui::Button::new("X").small());
     let (resp, menu) = button.ui(ui, |ui| {
         ui.label(crate::lang::t("이 프리셋을 지울까요? 되돌릴 수 없습니다.", "Delete this preset? This cannot be undone."));
-        ui.button(crate::lang::t("지우기", "Delete")).clicked()
+        ui.button(crate::lang::t("지우기", "Delete"))
+            .on_hover_text("이 프리셋 파일을 지웁니다. 되돌릴 수 없습니다.")
+            .clicked()
     });
-    resp.on_hover_text("프리셋 삭제");
+    resp.on_hover_text("이 프리셋을 서랍에서 지웁니다. 누르면 한 번 더 묻습니다.");
     menu.is_some_and(|m| m.inner)
 }
 

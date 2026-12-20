@@ -128,13 +128,14 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 87개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
+AI가 쓰는 명령은 91개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
 | 파일과 내보내기 | 모델·동작·프로젝트 열기, 저장, IK 리타겟, GLB·FBX·BVH·OpenUSD·일괄 내보내기, 노티파이 | `load_model`, `load_anim`, `retarget_anim`, `export_glb`, `export_fbx`, `export_bvh`, `export_usda`, `batch_export`, `export_notifies` |
 | 클립 | 고르기, 복제, 이름 바꾸기, 지우기, 자르기, 잇기, 구간 복사 | `select_clip`, `duplicate_clip`, `rename_clip`, `delete_clip`, `trim_clip`, `stitch_clips`, `copy_range` |
-| 포즈와 커브 | 본 움직이기, IK, 좌우 뒤집기, 손가락 그립, 체인 커브, 키 이징, 역경직, 체인 오프셋, 과장·완화 | `set_bone_pose`, `solve_ik`, `apply_finger_grip`, `apply_chain_curve`, `set_key_ease`, `apply_hitstop`, `offset_chain_keys`, `push_pull_pose` |
+| 포즈와 커브 | 본 움직이기, 점 표시(주요 관절 지정), IK, 좌우 뒤집기, 손가락 그립, 체인 커브, 키 이징, 역경직, 체인 오프셋, 과장·완화 | `set_bone_pose`, `set_main_joint`, `get_main_joints`, `solve_ik`, `apply_finger_grip`, `apply_chain_curve`, `set_key_ease`, `apply_hitstop`, `offset_chain_keys`, `push_pull_pose` |
+| 자동 보정 | 활성 클립의 보정 설정과 결과 확인 | `set_auto_fix`, `get_auto_fix` |
 | 컨스트레인트와 레이어 | 실시간 IK·풋롤·시선·공간전환 컨스트레인트, 레이어 추가·세기·합치기 | `add_constraint`, `list_constraints`, `bake_constraints`, `add_layer`, `set_layer_weight`, `bake_layers` |
 | 표정과 음성 | 모프 타겟 조회·키 찍기, 자동 눈 깜빡임, WAV 자동 립싱크 | `list_morphs`, `set_morph`, `auto_blink`, `auto_lipsync` |
 | 다듬기와 물리 | 발 붙이기, 바닥 맞추기, 루프, 자동 트위스트, 스프링 물리, 전신 AutoPhysics | `auto_foot_lock`, `make_seamless_loop`, `extract_root_motion`, `bake_auto_twist`, `bake_spring_physics`, `bake_auto_physics` |
@@ -164,3 +165,119 @@ AI가 쓰는 명령은 87개입니다. 이름을 외울 필요는 없고 하고 
 - **AI가 잘됐다고 하는데 어색합니다.** AI는 멈춘 그림으로 확인하므로 빠르기의 어색함을 놓칠 때가 있습니다. 항상 1.00x로 직접 재생해 보고, 어느 프레임이 어떻게 이상한지 말해 주세요.
 - **고칠수록 나빠집니다.** 마음에 들었던 클립을 복제해 두고 "복제본에서 고쳐 줘"라고 하세요. 언제든 원래 것으로 돌아갈 수 있습니다.
 - **내보낸 파일에 다른 클립도 들어 있습니다.** "`Knight_Walk` 클립만 내보내 줘"처럼 클립 이름을 말하세요.
+
+## 자동 보정 설정과 조회
+
+모델을 열고 고칠 클립을 활성화합니다. `get_auto_fix`는 인자 없이 현재 설정(`config`)과 보정 레이어 존재 여부(`layer_present`)를 돌려줍니다. `set_auto_fix`는 지정한 값만 바꿉니다. 설정은 클립별로 프로젝트에 저장됩니다.
+
+| `set_auto_fix` 인자 | 형식과 처음 값 | 하는 일 |
+|---|---|---|
+| `enabled` | 불리언 `false` | 켜면 보정을 다시 계산하고 이후 MCP 편집에도 반영합니다. 끄면 자동 보정 레이어를 제거합니다. |
+| `fix_flips` | 불리언 `true` | 갑자기 한 바퀴 도는 회전을 고칩니다. |
+| `fix_floor` | 불리언 `true` | 바닥 아래로 내려간 몸을 올립니다. |
+| `fix_foot_slide` | 불리언 `true` | 바닥에 닿은 발이 밀리지 않게 합니다. |
+| `fix_self_collision` | 불리언 `true` | 충돌 캡슐을 이용해 몸이 겹친 곳을 고칩니다. |
+| `floor_y` | 숫자 `0` | 바닥의 Y 높이입니다. 단위는 m입니다. |
+| `detach` | 불리언, 생략 시 분리 안 함 | `true`면 보정 결과를 편집용 일반 레이어로 분리하고 자동 계산을 끕니다. |
+
+### 따라 하기
+
+12~18프레임에 발이 밀리고 바닥 높이가 5cm인 클립에서 아래 호출을 한 줄씩 실행합니다. 먼저 설정을 조회한 뒤 바닥과 발 보정만 켜고 다시 조회합니다.
+
+```json
+{"name":"get_auto_fix","arguments":{}}
+{"name":"set_auto_fix","arguments":{"enabled":true,"fix_flips":false,"fix_floor":true,"fix_foot_slide":true,"fix_self_collision":false,"floor_y":0.05}}
+{"name":"get_auto_fix","arguments":{}}
+```
+
+두 번째 호출의 `config`에는 적용한 설정이, `summary`에는 한글 요약이 나옵니다. `report`에서 `flips_fixed`는 회전 튐 횟수, `floor_frames_fixed`와 `self_collision_frames_fixed`는 각각 바닥과 몸을 고친 프레임 수, `foot_plants_fixed`는 발을 고정한 구간 수입니다. `changed_bones`는 바뀐 본 수, `elapsed_ms`는 계산 시간(밀리초), `skipped`는 건너뛴 항목입니다. `layer_present`가 `false`여도 `config.enabled`가 `true`일 수 있습니다. 고칠 곳이 없거나 발을 찾지 못했는지 확인하세요.
+
+결과를 남겨 직접 고칠 때만 다음 호출을 합니다. 이때는 `detached`(실제로 분리했는지)와 `config`만 반환합니다.
+
+```json
+{"name":"set_auto_fix","arguments":{"detach":true}}
+```
+
+보정 전 동작으로 돌아가려면 분리하기 전에 `set_auto_fix`에 `{"enabled":false}`를 보냅니다. **활성 클립이 없습니다.** 오류가 나면 동작을 먼저 고릅니다.
+
+## 본 움직이기: 관절 제한과 `clamped`
+
+### 무엇을 하나
+
+`set_bone_pose`로 본을 돌릴 때도 화면에서처럼 관절이 반대로 꺾이지 않게 막습니다. 무릎과 팔꿈치는 반대로 **5°**까지만 꺾입니다.
+
+### 인자
+
+| 이름 | 하는 일 |
+|------|------|
+| `apply_limits` | `true`면 관절 제한을 지킴. 안 주면 앱의 **관절 제한** 스위치를 따름(처음에는 켜짐). `false`면 막지 않음 |
+
+### 응답의 `clamped`
+
+막았을 때만 답에 `clamped` 배열이 들어갑니다. 조용히 다른 값으로 바꾸지 않고, 어느 관절을 몇 도에서 멈췄는지 알려 줍니다. 안 막았으면 `clamped`가 없습니다.
+
+| 항목 | 뜻 |
+|------|------|
+| `bone` | 멈춘 본 |
+| `reason` | 쉬운 말의 이유. 예: `왼 무릎은 반대로 굽지 않습니다` |
+| `limit_deg` | 멈춘 한계 각도 |
+| `attempted_deg` | AI가 시킨 각도 |
+
+### 따라 하기: 무릎을 반대로 꺾으라고 시켜 보기
+
+1. AI에게 "왼쪽 종아리 `calf_l`을 0.5초에서 월드 X로 -70도 돌려 줘"라고 시킵니다. 이 방향은 무릎이 뒤로 꺾이는 쪽입니다.
+2. 답에 이런 `clamped`가 들어옵니다.
+
+```json
+{
+  "bone_index": 12,
+  "time": 0.5,
+  "clamped": [
+    { "bone": "calf_l", "reason": "왼 무릎은 반대로 굽지 않습니다", "limit_deg": 5.0, "attempted_deg": 70.0 }
+  ]
+}
+```
+
+3. 키는 5도에서 멈춘 자세로 찍혔습니다. AI가 알아채고 `[70, 0, 0]`처럼 정상 방향으로 다시 시키게 합니다.
+4. 로봇이나 괴물처럼 정말 막지 말아야 하면 `"apply_limits": false`를 줍니다.
+
+이미 범위를 넘은 자세에서는 더 나빠지는 쪽만 막습니다. 포즈 붙여넣기와 파일 불러오기는 제한하지 않습니다.
+
+## 점 표시: `set_main_joint`, `get_main_joints`
+
+### 무엇을 하나
+
+뷰포트에 큰 점으로 보일 **주요 관절**을 본마다 직접 정하고 읽습니다. 화면의 본 우클릭 **점 표시 ▶**와 같습니다. 보이는 것과 고르기만 바뀌고 움직임은 그대로입니다. [화면 설명서](화면.md)의 보조 본 숨기기를 보세요.
+
+### `set_main_joint` 인자
+
+| 이름 | 하는 일 |
+|------|------|
+| `bone` 또는 `bones` | 정할 본 하나, 또는 여러 개 |
+| `mode` | `main`(주요 관절로), `aux`(보조 본으로), `auto`(직접 정한 것을 지우고 자동으로). 그 밖의 값은 오류 |
+| `mirror` | `true`면 반대쪽 본도 함께 정함. 처음은 `false` |
+
+응답은 `changed`(바뀐 본 이름들), `mode`, `overrides`(지금 직접 정해 둔 전부)입니다. 정한 값은 프로젝트에 저장되고, 다른 모델을 열면 지워집니다.
+
+### `get_main_joints` 인자와 응답
+
+| 이름 | 하는 일 |
+|------|------|
+| `all` | `true`면 모든 본의 `effective_main`(지금 큰 점인지), `auto_main`(자동 기준으로는 큰 점인지), `override`(직접 정한 값)를 `bones`에 담아 줌 |
+
+기본 응답은 `main_bones`(지금 큰 점인 본), `overrides`, `all_shown_without_limbs`(팔다리를 못 찾아 전부 보이는 모델인지)입니다.
+
+### 따라 하기: 옷자락 본을 주요 관절로
+
+1. AI에게 "이 기사 모델에서 옷자락 본 `cloth_front_l`을 주요 관절로 지정해 줘. 오른쪽 짝도 같이"라고 시킵니다.
+2. AI가 부릅니다.
+
+```json
+{ "name": "set_main_joint", "arguments": { "bone": "cloth_front_l", "mode": "main", "mirror": true } }
+```
+
+3. 답의 `changed`에 `cloth_front_l`과 `cloth_front_r`이 들어옵니다.
+4. `get_main_joints`를 부르면 `main_bones`에 두 본이 들어 있습니다. 앱 화면에서도 큰 점으로 보입니다.
+5. 되돌리려면 `"mode": "auto"`로 다시 부릅니다.
+
+`capture_viewport`의 그림에는 이 값과 상관없이 모든 본이 그려집니다. AI가 손가락과 비틀림 본을 그림으로 확인할 수 있게 하기 위해서입니다.

@@ -751,8 +751,10 @@ pub fn resolve_self_collision_pose(
             any_moved = true;
             let target_world = p_b + push_accum * strength;
 
-            if let Some((root_b, mid_b)) = two_bone_movers(skeleton, b) {
+            let before = out.clone();
+            let moved: Vec<usize> = if let Some((root_b, mid_b)) = two_bone_movers(skeleton, b) {
                 out = solve_limb_ik(skeleton, &out, &[root_b, mid_b, b], target_world, None, None, cfg.apply_joint_limits);
+                vec![root_b, mid_b, b]
             } else if let Some(parent_idx) = skeleton.bones[b].parent {
                 let p_parent = world[parent_idx].transform_point3(Vec3::ZERO);
                 let cur_dir = (p_b - p_parent).normalize_or(Vec3::Y);
@@ -761,6 +763,12 @@ pub fn resolve_self_collision_pose(
                 let gp_rot = parent_world_rot(skeleton, &world, parent_idx);
                 out[parent_idx].rotation =
                     (gp_rot.inverse() * dq_world * gp_rot * out[parent_idx].rotation).normalize();
+                vec![parent_idx]
+            } else {
+                Vec::new()
+            };
+            if cfg.apply_joint_limits {
+                crate::anatomy::clamp_pose_to_joint_limits(skeleton, &before, &mut out, &moved);
             }
         }
         if !any_moved {
@@ -1434,6 +1442,10 @@ pub fn bake_partial_ragdoll_to_layer(
                 }
             }
             out_pose[b].rotation = new_rot;
+        }
+        if cfg.apply_joint_limits {
+            // The X·Y·Z guess leaves both ways of a knee open; the body's range does not.
+            crate::anatomy::clamp_pose_to_joint_limits(skeleton, anim_pose, &mut out_pose, &affected_bones);
         }
 
         sim_results.push(out_pose);

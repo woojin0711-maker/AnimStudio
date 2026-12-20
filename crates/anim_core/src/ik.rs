@@ -244,6 +244,49 @@ pub fn set_joint_limit_override(bone_name: &str, limit: Option<JointLimit>) {
     }
 }
 
+/// A user's range for one joint read the body's way: degrees it bends its own way, the wrong way,
+/// to the side and in twist. 180 or more on all four means the user freed it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AnatomicalJointLimit {
+    pub bend_deg: f32,
+    pub reverse_deg: f32,
+    pub swing_deg: f32,
+    pub twist_deg: f32,
+}
+
+impl AnatomicalJointLimit {
+    pub fn is_free(&self) -> bool {
+        [self.bend_deg, self.reverse_deg, self.swing_deg, self.twist_deg].iter().all(|&d| d >= 180.0)
+    }
+}
+
+/// Per-bone body-way ranges the user set, keyed by bone name. They come before [`JOINT_LIMIT_OVERRIDES`].
+static ANATOMICAL_LIMIT_OVERRIDES: RwLock<BTreeMap<String, AnatomicalJointLimit>> = RwLock::new(BTreeMap::new());
+
+pub fn anatomical_limit_overrides() -> BTreeMap<String, AnatomicalJointLimit> {
+    ANATOMICAL_LIMIT_OVERRIDES.read().map(|m| m.clone()).unwrap_or_default()
+}
+
+pub fn set_anatomical_limit_overrides(overrides: BTreeMap<String, AnatomicalJointLimit>) {
+    if let Ok(mut map) = ANATOMICAL_LIMIT_OVERRIDES.write() {
+        *map = overrides;
+    }
+}
+
+pub fn clear_anatomical_limit_overrides() {
+    set_anatomical_limit_overrides(BTreeMap::new());
+}
+
+/// Sets (`Some`) or removes (`None`) the body-way range of one bone.
+pub fn set_anatomical_limit_override(bone_name: &str, limit: Option<AnatomicalJointLimit>) {
+    if let Ok(mut map) = ANATOMICAL_LIMIT_OVERRIDES.write() {
+        match limit {
+            Some(l) => map.insert(bone_name.to_string(), l),
+            None => map.remove(bone_name),
+        };
+    }
+}
+
 /// The limit to apply to a bone: the user's override when there is one, otherwise the guess
 /// from its name.
 pub fn joint_limit_for(bone_name: &str) -> Option<JointLimit> {
@@ -447,12 +490,17 @@ fn aim_chain(skeleton: &Skeleton, pose: &mut [Transform], chain: &[usize], pts: 
         let dq = Quat::from_rotation_arc(cur_dir, goal_dir);
         let p_rot = parent_world_rot(skeleton, &world_now, cur_b);
         let mut new_rot = (p_rot.inverse() * dq * p_rot * pose[cur_b].rotation).normalize();
+        let before = apply_limits.then(|| pose.to_vec());
         if apply_limits {
             if let Some(lim) = joint_limit_for(&skeleton.bones[cur_b].name) {
                 new_rot = clamp_local_rotation(new_rot, skeleton.bones[cur_b].rest_local.rotation, &lim);
             }
         }
         pose[cur_b].rotation = new_rot;
+        if let Some(before) = before {
+            // The X·Y·Z guess leaves both ways of a knee open; the body's range does not.
+            crate::anatomy::clamp_pose_to_joint_limits(skeleton, &before, pose, &[cur_b]);
+        }
     }
 }
 
@@ -705,12 +753,16 @@ pub(crate) fn apply_world_rotation_delta(
     let world = skeleton.compute_world_matrices(pose);
     let p_rot = parent_world_rot(skeleton, &world, bone_idx);
     let mut new_rot = (p_rot.inverse() * dq_world.normalize() * p_rot * pose[bone_idx].rotation).normalize();
+    let before = apply_limits.then(|| pose.to_vec());
     if apply_limits {
         if let Some(lim) = joint_limit_for(&skeleton.bones[bone_idx].name) {
             new_rot = clamp_local_rotation(new_rot, skeleton.bones[bone_idx].rest_local.rotation, &lim);
         }
     }
     pose[bone_idx].rotation = new_rot;
+    if let Some(before) = before {
+        crate::anatomy::clamp_pose_to_joint_limits(skeleton, &before, pose, &[bone_idx]);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1537,6 +1589,9 @@ pub fn solve_viewport_translate_drag(
 pub(crate) mod tests {
     use super::*;
     use crate::skeleton::Bone;
+
+    /// Held by tests that set or clear the shared per-bone limit maps, so they do not wipe each other's.
+    pub(crate) static LIMIT_MAPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn arm_skeleton() -> Skeleton {
         let b0 = Transform::new(Vec3::new(0.0, 1.5, 0.0), Quat::IDENTITY, Vec3::ONE);

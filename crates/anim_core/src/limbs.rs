@@ -2,6 +2,7 @@
 //! spiders, birds and dragons all go through this one reading, so every tool sees the same limbs.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -101,6 +102,36 @@ impl Body {
             _ => self.limb_of(bone).is_some() || self.carries(skeleton, bone),
         }
     }
+}
+
+/// Whether `bi` shows as a main joint: the user's choice by bone name first, else [`Body::is_main_joint`].
+/// Only what is drawn and picked follows this; IK, joint limits and retargeting do not.
+pub fn is_main_joint_effective(skel: &Skeleton, body: &Body, bi: usize, overrides: &BTreeMap<String, bool>) -> bool {
+    overrides.get(&skel.bones[bi].name).copied().unwrap_or_else(|| body.is_main_joint(skel, bi))
+}
+
+/// Which bones the viewport draws and lets the user pick. Every bone when `show_aux` is on or no limb
+/// was found; else the main joints, the `selected` bones, and every bone under a hand that is selected
+/// or has a selected bone under it, so its fingers and weapon can be picked.
+pub fn visible_bones_mask(skel: &Skeleton, body: &Body, overrides: &BTreeMap<String, bool>, show_aux: bool, selected: &[usize]) -> Vec<bool> {
+    let n = skel.bones.len();
+    if show_aux || body.limbs.is_empty() {
+        return vec![true; n];
+    }
+    let mut out: Vec<bool> = (0..n).map(|bi| selected.contains(&bi) || is_main_joint_effective(skel, body, bi, overrides)).collect();
+    let hands = body.limbs.iter().filter(|l| matches!(l.part, BodyPartGroup::LeftArm | BodyPartGroup::RightArm)).map(Limb::end);
+    let under = |h: usize, b: usize| b < n && (b == h || is_strict_descendant(skel, b, h));
+    for h in hands.filter(|&h| selected.iter().any(|&s| under(h, s))) {
+        for (b, v) in out.iter_mut().enumerate() {
+            *v |= is_strict_descendant(skel, b, h);
+        }
+    }
+    out
+}
+
+/// The nearest bone above `bi` that is drawn, so a line reaches it across hidden bones.
+pub fn visible_parent_bone(skel: &Skeleton, bi: usize, visible: &[bool]) -> Option<usize> {
+    std::iter::successors(skel.bones.get(bi)?.parent, |&p| skel.bones[p].parent).find(|&p| visible.get(p).copied().unwrap_or(false))
 }
 
 fn is_named(skeleton: &Skeleton, bone: usize, words: &[&str]) -> bool {
@@ -773,5 +804,115 @@ pub(crate) mod tests {
             hand_r     lowerarm_r -0.3 0.1 0
         ");
         assert!(read(&skel).limbs.iter().all(|l| !is_leg_part(l.part)));
+    }
+
+    /// (shown, all) bones of a model at rest, and checks what every model must keep.
+    fn check_mask(name: &str, skel: &Skeleton) -> (usize, usize) {
+        let body = read_body(skel);
+        let none = BTreeMap::new();
+        let mask = visible_bones_mask(skel, &body, &none, false, &[]);
+        let shown = mask.iter().filter(|&&v| v).count();
+        for (b, bone) in skel.bones.iter().enumerate() {
+            if is_twist_name(&bone.name) {
+                assert!(!mask[b], "{name}: twist bone {} shows", bone.name);
+            }
+            // A line from a shown bone reaches a shown bone above it, across hidden ones.
+            if let Some(p) = visible_parent_bone(skel, b, &mask) {
+                assert!(mask[p] && is_strict_descendant(skel, b, p), "{name}: {} -> {}", bone.name, skel.bones[p].name);
+            }
+        }
+        assert!(visible_bones_mask(skel, &body, &none, true, &[]).iter().all(|&v| v));
+        // A cloth bone the user marks as main shows; set back to automatic it hides again.
+        if let Some(cloth) = (0..skel.bones.len()).find(|&b| body.hangs[b] && !mask[b]) {
+            let cloth_name = skel.bones[cloth].name.clone();
+            let main = BTreeMap::from([(cloth_name.clone(), true)]);
+            assert!(visible_bones_mask(skel, &body, &main, false, &[])[cloth]);
+            assert!(is_main_joint_effective(skel, &body, cloth, &main));
+            assert!(!visible_bones_mask(skel, &body, &none, false, &[])[cloth]);
+            // And a main joint marked as a helper hides.
+            let shown_main = (0..skel.bones.len()).find(|&b| mask[b]).unwrap();
+            let aux = BTreeMap::from([(skel.bones[shown_main].name.clone(), false)]);
+            assert!(!visible_bones_mask(skel, &body, &aux, false, &[])[shown_main]);
+            eprintln!("{name}: cloth {cloth_name} shown as main by hand, hidden again on auto");
+        }
+        // Picking a hand shows its fingers and what it holds, not the other hand's.
+        for (side, other) in [("Hand_R", "Hand_L"), ("Hand_L", "Hand_R")] {
+            let (Some(h), Some(o)) = (crate::motion_ops::bone_for_role(skel, side), crate::motion_ops::bone_for_role(skel, other)) else { continue };
+            let under = |hand: usize| (0..skel.bones.len()).filter(move |&b| is_strict_descendant(skel, b, hand));
+            let fingers: Vec<usize> = under(h).collect();
+            if fingers.is_empty() {
+                continue;
+            }
+            assert!(fingers.iter().any(|&f| !mask[f]), "{name}: {side} fingers show before the hand is picked");
+            let picked = visible_bones_mask(skel, &body, &none, false, &[h]);
+            assert!(fingers.iter().all(|&f| picked[f]));
+            assert!(under(o).filter(|&b| !mask[b]).all(|b| !picked[b]), "{name}: picking {side} showed {other}'s fingers");
+            // Picking one finger keeps the rest of that hand shown.
+            let one = visible_bones_mask(skel, &body, &none, false, &[fingers[fingers.len() - 1]]);
+            assert!(fingers.iter().all(|&f| one[f]));
+            eprintln!("{name}: picking {side} shows its {} bones below", fingers.len());
+        }
+        eprintln!("{name}: {shown} of {} bones shown at rest", skel.bones.len());
+        (shown, skel.bones.len())
+    }
+
+    #[test]
+    fn helper_bones_hide_until_their_hand_is_picked() {
+        let skel = rig("
+            pelvis     -          0 1.0 0
+            spine      pelvis     0 1.3 0
+            head       spine      0 1.7 0
+            clavicle_l spine      0.1 1.5 0
+            upperarm_l clavicle_l 0.2 1.5 0
+            lowerarm_twist_01_l upperarm_l 0.35 1.5 0
+            lowerarm_l upperarm_l 0.45 1.5 0
+            hand_l     lowerarm_l 0.7 1.5 0
+            index_01_l hand_l     0.8 1.5 0
+            clavicle_r spine      -0.1 1.5 0
+            upperarm_r clavicle_r -0.2 1.5 0
+            lowerarm_r upperarm_r -0.45 1.5 0
+            hand_r     lowerarm_r -0.7 1.5 0
+            index_01_r hand_r     -0.8 1.5 0
+            weapon_r   hand_r     -0.75 1.4 0
+            thigh_l    pelvis     0.1 0.95 0
+            calf_l     thigh_l    0.1 0.5 0.02
+            foot_l     calf_l     0.1 0.1 0
+            thigh_r    pelvis     -0.1 0.95 0
+            calf_r     thigh_r    -0.1 0.5 0.02
+            foot_r     calf_r     -0.1 0.1 0
+            skirt_01   pelvis     0 0.9 0.1
+        ");
+        let (shown, all) = check_mask("synthetic", &skel);
+        assert!(shown < all);
+        let i = |n: &str| skel.find_bone_by_name(n).unwrap();
+        let body = read_body(&skel);
+        let mask = visible_bones_mask(&skel, &body, &BTreeMap::new(), false, &[i("hand_r")]);
+        assert!(mask[i("weapon_r")] && mask[i("index_01_r")] && !mask[i("index_01_l")]);
+        // The forearm's line goes to the upper arm; the pelvis has none above it.
+        assert_eq!(visible_parent_bone(&skel, i("lowerarm_l"), &mask), Some(i("upperarm_l")));
+        assert_eq!(visible_parent_bone(&skel, i("pelvis"), &mask), None);
+
+        // No limbs found: everything shows, or there would be nothing left to pick.
+        let blob = rig("
+            root  -    0 0 0
+            a     root 0 1 0
+            b     a    0 2 0
+        ");
+        let blob_body = read_body(&blob);
+        assert!(blob_body.limbs.is_empty());
+        assert!(visible_bones_mask(&blob, &blob_body, &BTreeMap::new(), false, &[]).iter().all(|&v| v));
+
+        for path in [
+            r"C:\Users\jin\Documents\DoM_SourceArt\Monster\D1_Knight_v3\out\SK_DOM_KnightV3.fbx",
+            r"C:\Users\jin\Documents\DoM_SourceArt\Monster\D1_Hound_v2\out\SK_DOM_HoundV2.fbx",
+        ] {
+            if !std::path::Path::new(path).exists() {
+                eprintln!("skipped: {path} is not on this machine");
+                continue;
+            }
+            let model = crate::io::load_model(std::path::Path::new(path)).unwrap();
+            let (shown, all) = check_mask(path, &model.skeleton);
+            assert!(shown < all && shown >= 10, "{path}: {shown} of {all}");
+        }
     }
 }

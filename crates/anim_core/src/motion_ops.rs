@@ -1365,6 +1365,12 @@ pub fn fist_grip(skel: &Skeleton, hand: usize, kind: BuiltinPropKind) -> Option<
 /// Local rotations that close the fingers of `hand` around a handle: 0 is the rest pose, 1 a fist.
 /// Empty when the bone is not a hand with fingers.
 pub fn finger_curl(skel: &Skeleton, hand: usize, amount: f32) -> Vec<(usize, Quat)> {
+    finger_pose(skel, hand, [amount; 5], 0.0)
+}
+
+/// Local rotations for each finger (`curls = [thumb, index, middle, ring, pinky]`) and `spread` (`-1..=1`).
+/// Computes palm and spread axes from the rest-pose hand geometry, skipping metacarpal bones.
+pub fn finger_pose(skel: &Skeleton, hand: usize, curls: [f32; 5], spread: f32) -> Vec<(usize, Quat)> {
     let read = || {
         let side = classify_canonical_role(&skel.bones.get(hand)?.name)?.strip_prefix("Hand_")?;
         let world = skel.compute_world_matrices(&skel.rest_pose());
@@ -1375,24 +1381,40 @@ pub fn finger_curl(skel: &Skeleton, hand: usize, amount: f32) -> Vec<(usize, Qua
         let fingers = reach.try_normalize()?;
         let thumb_side = (index - pinky).reject_from_normalized(fingers).try_normalize()?;
         let palm = if side == "R" { thumb_side.cross(fingers) } else { fingers.cross(thumb_side) };
+        let curl_axis = fingers.cross(palm);
+        // Rotating around `fingers.cross(thumb_side)` by +angle swings fingers toward thumb/index in the palm plane.
+        let spread_axis = fingers.cross(thumb_side).try_normalize();
+        let spread_clamped = spread.clamp(-1.0, 1.0);
         let mut out = Vec::new();
-        let mut bend = |bone: Option<usize>, axis: Vec3, degrees: f32| {
+        let mut bend = |bone: Option<usize>, axis: Vec3, degrees: f32, spread_deg: f32| {
             let Some(b) = bone else { return };
             let parent = skel.bones[b].parent.map_or(Quat::IDENTITY, |p| mat4_rot_quat(world[p]));
-            let turn = Quat::from_axis_angle(axis, (degrees * amount).to_radians());
+            let curl_turn = Quat::from_axis_angle(axis, degrees.to_radians());
+            let turn = match spread_axis {
+                Some(sa) if spread_deg.abs() > 1e-5 => {
+                    curl_turn * Quat::from_axis_angle(sa, spread_deg.to_radians())
+                }
+                _ => curl_turn,
+            };
             out.push((b, (parent.inverse() * turn * parent * skel.bones[b].rest_local.rotation).normalize()));
         };
-        for finger in ["Index", "Middle", "Ring", "Pinky"] {
+        let finger_names = ["Index", "Middle", "Ring", "Pinky"];
+        let spread_weights = [0.5_f32, 0.0, -0.45, -0.9];
+        for (idx, &finger) in finger_names.iter().enumerate() {
+            let amount = curls[idx + 1];
             for (n, degrees) in [(1, 65.0), (2, 80.0), (3, 45.0)] {
-                bend(joint(finger, n), fingers.cross(palm), degrees);
+                let s_deg = if n == 1 { spread_clamped * spread_weights[idx] * 18.0 } else { 0.0 };
+                bend(joint(finger, n), curl_axis, degrees * amount, s_deg);
             }
         }
         // The thumb comes round the front of the handle, over the index finger.
         if let (Some(base), Some(next)) = (joint("Thumb", 1), joint("Thumb", 2)) {
             let over = index + palm * 0.5 * reach.length() - pos(base);
             if let Some(axis) = (pos(next) - pos(base)).cross(over).try_normalize() {
+                let amount = curls[0];
                 for (n, degrees) in [(1, 20.0), (2, 30.0), (3, 35.0)] {
-                    bend(joint("Thumb", n), axis, degrees);
+                    let s_deg = if n == 1 { spread_clamped * 0.45 * 18.0 } else { 0.0 };
+                    bend(joint("Thumb", n), axis, degrees * amount, s_deg);
                 }
             }
         }

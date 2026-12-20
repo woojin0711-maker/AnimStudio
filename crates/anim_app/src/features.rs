@@ -6,18 +6,64 @@ use serde::{Deserialize, Serialize};
 pub enum Feature {
     LayersTab,
     PoseTools,
+    BodyPicker,
+    FingerGrip,
+    ChainPoser,
+    LiveConstraints,
+    FacialAudio,
+    MotionAssist,
+    StyleAi,
     ClipCleanup,
     Humanize,
     PhysicsTab,
+    AutoPhysics,
+    TerrainBlocks,
     StudioTab,
     PropGrip,
     FootLock,
     ClipStitch,
+    StageTools,
     RigTab,
     GraphEditor,
     WorkRange,
     Markers,
     StretchButtons,
+    GenreScore,
+}
+
+/// 일반 모드(핵심만 보임) / 전문가 모드(모든 기능, 숨김 목록을 따름).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiMode {
+    Simple,
+    Expert,
+}
+
+/// 저장된 값이 없으면: 설정 파일이 이미 있던 사용자는 전문가, 처음 설치한 사용자는 일반.
+pub fn resolve_initial_mode(saved: Option<UiMode>, had_existing_prefs_file: bool) -> UiMode {
+    saved.unwrap_or(if had_existing_prefs_file { UiMode::Expert } else { UiMode::Simple })
+}
+
+impl Feature {
+    /// 일반 모드에서 숨기는 기능(설계 문서 "기능 나누기" 표).
+    pub fn is_expert_only(self) -> bool {
+        !matches!(
+            self,
+            Feature::PoseTools
+                | Feature::BodyPicker
+                | Feature::FingerGrip
+                | Feature::FacialAudio
+                | Feature::StudioTab
+                | Feature::PropGrip
+        )
+    }
+}
+
+/// 일반 모드는 `hidden_features`를 건드리지 않고 전문가 기능만 가린다.
+pub fn is_feature_shown(mode: UiMode, hidden_features: &[Feature], f: Feature) -> bool {
+    match mode {
+        UiMode::Expert => !hidden_features.contains(&f),
+        UiMode::Simple => !f.is_expert_only(),
+    }
 }
 
 const GROUPS: &[(&str, &[(Feature, &str)])] = &[
@@ -25,23 +71,34 @@ const GROUPS: &[(&str, &[(Feature, &str)])] = &[
         "오른쪽 패널",
         &[
             (Feature::PoseTools, "포즈 탭"),
-            (Feature::LayersTab, "레이어 탭"),
+            (Feature::BodyPicker, "포즈 탭: 부위 그림으로 고르기"),
+            (Feature::FingerGrip, "포즈 탭: 손 모양"),
+            (Feature::ChainPoser, "포즈 탭: 등·꼬리 굽히기"),
+            (Feature::GenreScore, "검수 탭: 장르별 품질 진단"),
+            (Feature::LiveConstraints, "고정 탭: 실시간 따라가기·고정"),
+            (Feature::FacialAudio, "얼굴 탭 (표정·소리·입 모양)"),
             (Feature::ClipCleanup, "다듬기 탭: 클립 정리"),
             (Feature::Humanize, "다듬기 탭: 자연스럽게"),
+            (Feature::MotionAssist, "다듬기·포즈: 과장/완화·늦게 따라오기·타격 멈춤"),
+            (Feature::StyleAi, "다듬기 탭: 스타일 바꾸기·사이 동작"),
             (Feature::FootLock, "다듬기 탭: 자동 발 붙이기"),
             (Feature::ClipStitch, "다듬기 탭: 클립 잇기"),
             (Feature::PhysicsTab, "물리 탭"),
+            (Feature::AutoPhysics, "물리 탭: 전신 물리 보정"),
+            (Feature::TerrainBlocks, "물리 탭: 지형 블록"),
             (Feature::StudioTab, "소품 탭"),
             (Feature::RigTab, "리그 만들기 (파일 메뉴)"),
         ],
     ),
     (
-        "타임라인",
+        "뷰포트 · 타임라인",
         &[
-            (Feature::GraphEditor, "커브 편집 탭"),
-            (Feature::WorkRange, "작업 구간"),
-            (Feature::Markers, "마커"),
-            (Feature::StretchButtons, "줄이기 · 늘리기 버튼"),
+            (Feature::StageTools, "뷰포트 위 줄: 펜슬·게임뷰·NLA·참고 이미지"),
+            (Feature::LayersTab, "타임라인: 레이어 고르기"),
+            (Feature::GraphEditor, "타임라인: 커브 편집 탭"),
+            (Feature::WorkRange, "타임라인: 작업 구간"),
+            (Feature::Markers, "타임라인: 마커"),
+            (Feature::StretchButtons, "타임라인: 줄이기·늘리기 버튼"),
         ],
     ),
 ];
@@ -77,4 +134,46 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
         changed = true;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_mode_rules() {
+        assert_eq!(resolve_initial_mode(None, false), UiMode::Simple);
+        assert_eq!(resolve_initial_mode(None, true), UiMode::Expert);
+        assert_eq!(resolve_initial_mode(Some(UiMode::Simple), true), UiMode::Simple);
+        assert_eq!(resolve_initial_mode(Some(UiMode::Expert), false), UiMode::Expert);
+    }
+
+    #[test]
+    fn simple_mode_hides_expert_features_without_touching_hidden_list() {
+        let hidden = vec![Feature::PoseTools, Feature::Markers];
+        let before = hidden.clone();
+        // 일반 모드: 전문가 기능은 숨고, 핵심은 (hidden 목록과 무관하게) 보인다.
+        assert!(!is_feature_shown(UiMode::Simple, &hidden, Feature::GenreScore));
+        assert!(!is_feature_shown(UiMode::Simple, &hidden, Feature::LayersTab));
+        assert!(is_feature_shown(UiMode::Simple, &hidden, Feature::PoseTools));
+        assert_eq!(hidden, before);
+        // 전문가 모드로 돌아오면 사용자가 숨긴 목록 그대로.
+        assert!(!is_feature_shown(UiMode::Expert, &hidden, Feature::PoseTools));
+        assert!(!is_feature_shown(UiMode::Expert, &hidden, Feature::Markers));
+        assert!(is_feature_shown(UiMode::Expert, &hidden, Feature::GenreScore));
+    }
+
+    #[test]
+    fn checkboxes_include_genre_score_and_toggle_hidden() {
+        assert!(GROUPS.iter().any(|(_, items)| items.iter().any(|(f, _)| *f == Feature::GenreScore)));
+        let ctx = egui::Context::default();
+        let mut hidden = vec![Feature::Markers];
+        let mut changed = true;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            changed = feature_checkboxes(ui, &mut hidden, None);
+        });
+        out.textures_delta.clear(); // 버리기 전에 비워야 egui가 패닉하지 않는다
+        assert!(!changed);
+        assert_eq!(hidden, vec![Feature::Markers]);
+    }
 }
