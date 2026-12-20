@@ -14,6 +14,10 @@ pub struct RigUiState {
     pub selected: Option<usize>,
     pub dragging: Option<usize>,
     pub mirror: bool,
+    /// Dragged joints go to the middle of the mesh under the pointer instead of keeping depth.
+    pub snap_inside: bool,
+    /// Set by the panel button; the viewport moves the selected joint to the mesh middle.
+    pub center_depth_request: bool,
     pub chain_mode: bool,
     pub chain_name: String,
     pub apply_confirm: bool,
@@ -40,6 +44,8 @@ impl Default for RigUiState {
             selected: None,
             dragging: None,
             mirror: true,
+            snap_inside: true,
+            center_depth_request: false,
             chain_mode: false,
             chain_name: "bone".to_string(),
             apply_confirm: false,
@@ -63,6 +69,7 @@ impl RigUiState {
         self.selected = None;
         self.dragging = None;
         self.chain_mode = false;
+        self.center_depth_request = false;
         self.apply_confirm = false;
         self.paint = false;
         self.last_dab = None;
@@ -101,7 +108,14 @@ pub fn draw_rig_panel(
     }
     if let Some(draft) = &st.draft {
         ui.label(format!("관절 {}개 배치 중", draft.joints.len()));
-        ui.small("관절 점을 끌어서 옮깁니다. 옆 보기로 돌려 깊이도 맞추세요. 카메라는 가운데 버튼이나 Alt 드래그입니다.");
+        if st.snap_inside {
+            ui.small("관절 점을 끌면 메시 안쪽 가운데에 붙습니다. 카메라는 가운데 버튼이나 Alt 드래그입니다.");
+        } else {
+            ui.small("관절 점을 끌어서 옮깁니다. 옆 보기로 돌려 깊이도 맞추세요. 카메라는 가운데 버튼이나 Alt 드래그입니다.");
+        }
+        ui.checkbox(&mut st.snap_inside, "끌 때 메시 안쪽 가운데에 붙이기").on_hover_text(
+            "관절을 끌면 마우스 아래 메시의 앞면과 뒷면 사이 가운데로 갑니다. 그래서 옆 보기로 돌려 깊이를 맞출 필요가 없습니다. 팔 뒤의 몸통 관절은 몸통에 남습니다. 메시 밖으로 끌면 지금 깊이 그대로 움직입니다.",
+        );
         ui.checkbox(&mut st.mirror, "좌우 대칭으로 움직이기")
             .on_hover_text("_l/_r 짝 관절이 거울처럼 같이 움직입니다.");
         ui.horizontal(|ui| {
@@ -123,6 +137,13 @@ pub fn draw_rig_panel(
                         action = Some(RigUiAction::DeleteJoint);
                     }
                 });
+                if ui
+                    .button("깊이 가운데로")
+                    .on_hover_text("지금 보는 방향에서 선택한 관절을 메시 앞면과 뒷면 사이 가운데로 옮깁니다.")
+                    .clicked()
+                {
+                    st.center_depth_request = true;
+                }
             }
             None => {
                 ui.small("관절을 클릭해 선택합니다.");

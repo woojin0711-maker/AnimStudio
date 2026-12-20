@@ -27,7 +27,8 @@ use anim_core::{
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
 use anim_core::rig::{
-    apply_rig, arachnid_template, fit_humanoid_template, interior_point, mirror_model_weights_lr,
+    apply_rig, arachnid_template, fit_humanoid_template, interior_point, interior_point_near,
+    mirror_model_weights_lr,
     paint_weights, quadruped_template, ray_hits, skinned_positions, smooth_model_weights,
     winged_humanoid_template, RigDraft,
 };
@@ -6696,6 +6697,31 @@ impl AnimApp {
                     .map(|(i, _)| i)
             };
 
+            if std::mem::take(&mut st.center_depth_request) {
+                let eye = self.camera.eye();
+                let moved = st.selected.and_then(|i| draft.joints.get(i).map(|j| (i, j.pos))).and_then(|(i, pos)| {
+                    let dir = (pos - eye).normalize_or_zero();
+                    if dir == Vec3::ZERO {
+                        return None;
+                    }
+                    let rest = skinned_positions(model, skin_mats);
+                    let near = (pos - eye).length();
+                    interior_point_near(&ray_hits(model, &rest, eye, dir), eye, dir, near).map(|p| (i, p))
+                });
+                match moved {
+                    Some((i, p)) => {
+                        let mirror_x = draft
+                            .mirror_x
+                            .unwrap_or((model.bounds_min.x + model.bounds_max.x) * 0.5);
+                        draft.move_joint(i, p, st.mirror.then_some(mirror_x));
+                        self.status_msg = "관절을 메시 안쪽 가운데로 옮겼습니다.".to_string();
+                    }
+                    None => {
+                        self.status_msg =
+                            "관절 뒤로 메시가 보이지 않습니다. 관절이 메시 위에 보이게 돌려 보세요.".to_string()
+                    }
+                }
+            }
             if !alt && response.drag_started_by(primary) {
                 st.dragging = ctx.input(|i| i.pointer.press_origin()).and_then(pick);
                 if st.dragging.is_some() {
@@ -6703,11 +6729,19 @@ impl AnimApp {
                 }
             }
             if let Some(i) = st.dragging {
-                // Drag in the plane facing the camera through the joint; depth stays put.
+                // Drag in the plane facing the camera through the joint; depth stays put unless
+                // the joint snaps to the middle of the mesh under the pointer.
                 if let Some((o, d)) = response.interact_pointer_pos().and_then(ray) {
                     let denom = d.dot(view_dir);
                     if let Some(j) = draft.joints.get(i).filter(|_| denom.abs() > 1e-6) {
-                        let to = o + d * ((j.pos - o).dot(view_dir) / denom);
+                        let t_plane = (j.pos - o).dot(view_dir) / denom;
+                        let inside = if st.snap_inside {
+                            let rest = skinned_positions(model, skin_mats);
+                            interior_point_near(&ray_hits(model, &rest, o, d), o, d, t_plane)
+                        } else {
+                            None
+                        };
+                        let to = inside.unwrap_or(o + d * t_plane);
                         let mirror_x = draft
                             .mirror_x
                             .unwrap_or((model.bounds_min.x + model.bounds_max.x) * 0.5);

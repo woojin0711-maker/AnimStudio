@@ -658,6 +658,34 @@ pub fn interior_point(hits: &[f32], origin: Vec3, dir: Vec3) -> Option<Vec3> {
     Some(origin + dir * ((first + exit) * 0.5))
 }
 
+/// Middle of the piece of mesh the ray is inside at distance `near` along it. Hits pair up as
+/// enter and leave; the pair that holds `near` wins, else the pair whose middle is closest to it.
+/// So a torso joint dragged behind an arm stays in the torso, and a joint picked in front of the
+/// body moves to its middle. shortcut: an open mesh with an odd hit count pairs its last hit
+/// with itself.
+pub fn interior_point_near(hits: &[f32], origin: Vec3, dir: Vec3, near: f32) -> Option<Vec3> {
+    let mut walls: Vec<f32> = Vec::with_capacity(hits.len());
+    for &t in hits {
+        if walls.last().map_or(true, |&last| t > last + 1e-5) {
+            walls.push(t);
+        }
+    }
+    let pairs: Vec<(f32, f32)> = walls
+        .chunks(2)
+        .map(|c| (c[0], c.get(1).copied().unwrap_or(c[0])))
+        .collect();
+    let mid = |p: &(f32, f32)| (p.0 + p.1) * 0.5;
+    let best = pairs
+        .iter()
+        .find(|p| near >= p.0 && near <= p.1)
+        .or_else(|| {
+            pairs
+                .iter()
+                .min_by(|a, b| (mid(a) - near).abs().total_cmp(&(mid(b) - near).abs()))
+        })?;
+    Some(origin + dir * mid(best))
+}
+
 /// One brush dab: vertices within `radius` of `center` move toward `bone` (or away with `subtract`),
 /// strongest in the middle. Weight taken from a vertex that only `bone` owns goes to its parent.
 /// Returns how many vertices changed.
@@ -1167,6 +1195,35 @@ mod tests {
         let p = interior_point(&hits, origin, -Vec3::Z).unwrap();
         assert!(p.distance(Vec3::new(0.55, 0.013, 0.0)) < 0.01, "{p}");
         assert!(ray_hits(&model, &rest, origin, Vec3::Z).is_empty());
+    }
+
+    #[test]
+    fn interior_point_near_keeps_the_piece_the_joint_is_in() {
+        let o = Vec3::ZERO;
+        let d = Vec3::Z;
+        // An arm from 1 to 2, the torso from 3 to 7 behind it.
+        let hits = [1.0, 2.0, 3.0, 7.0];
+        let at = |near: f32| interior_point_near(&hits, o, d, near).unwrap().z;
+        assert_eq!(at(1.4), 1.5, "inside the arm: middle of the arm");
+        assert_eq!(at(6.0), 5.0, "inside the torso: middle of the torso, not the arm");
+        assert_eq!(at(0.0), 1.5, "in front of everything: the nearest piece");
+        assert_eq!(at(2.6), 1.5, "between pieces: the piece whose middle is closer");
+        assert_eq!(at(9.0), 5.0);
+        // A grazed shared edge gives the same wall twice; it counts once.
+        assert_eq!(interior_point_near(&[1.0, 1.0, 2.0], o, d, 1.5).unwrap().z, 1.5);
+        assert!(interior_point_near(&[], o, d, 1.0).is_none());
+    }
+
+    #[test]
+    fn a_dragged_joint_lands_in_the_middle_of_the_tube() {
+        let (model, _) = limb();
+        let rest = skinned_positions(&model, &[Mat4::IDENTITY]);
+        let origin = Vec3::new(0.55, 0.013, 5.0);
+        let hits = ray_hits(&model, &rest, origin, -Vec3::Z);
+        // The joint was left near the front wall, as a drag from the front view leaves it.
+        let near = hits[0] + 0.001;
+        let p = interior_point_near(&hits, origin, -Vec3::Z, near).unwrap();
+        assert!(p.distance(Vec3::new(0.55, 0.013, 0.0)) < 0.01, "{p}");
     }
 
     #[test]
