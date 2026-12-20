@@ -309,6 +309,8 @@ impl Shortcuts {
         ui.small("드래그 중 취소(Esc)·확정(Enter)과 Unreal 카메라의 WASD/QE는 바꿀 수 없습니다.");
         if ui
             .add_enabled(!self.custom.is_empty(), egui::Button::new("모두 기본값으로"))
+            .on_hover_text("직접 바꾼 단축키를 모두 초기 기본값으로 되돌립니다.")
+            .on_disabled_hover_text("변경된 단축키가 없습니다.")
             .clicked()
         {
             self.custom.clear();

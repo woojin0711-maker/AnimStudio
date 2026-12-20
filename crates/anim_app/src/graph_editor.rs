@@ -189,9 +189,9 @@ impl GraphEditorState {
 
         // Top toolbar row 1: channel toggles + groups + view options
         ui.horizontal_wrapped(|ui| {
-            let group_btn = |ui: &mut egui::Ui, label: &str, chs: [GraphChannel; 3], vis: &mut BTreeSet<GraphChannel>, active: &mut GraphChannel, fit: &mut bool| {
+            let group_btn = |ui: &mut egui::Ui, label: &str, tip: &str, chs: [GraphChannel; 3], vis: &mut BTreeSet<GraphChannel>, active: &mut GraphChannel, fit: &mut bool| {
                 let all_on = chs.iter().all(|c| vis.contains(c));
-                if ui.selectable_label(all_on, label).clicked() {
+                if ui.selectable_label(all_on, label).on_hover_text(tip).clicked() {
                     vis.clear();
                     for c in chs {
                         vis.insert(c);
@@ -200,9 +200,9 @@ impl GraphEditorState {
                     *fit = false;
                 }
             };
-            group_btn(ui, "T", [GraphChannel::Tx, GraphChannel::Ty, GraphChannel::Tz], &mut self.visible_channels, &mut self.active_channel, &mut self.view_fitted);
-            group_btn(ui, "R", [GraphChannel::Rx, GraphChannel::Ry, GraphChannel::Rz], &mut self.visible_channels, &mut self.active_channel, &mut self.view_fitted);
-            group_btn(ui, "S", [GraphChannel::Sx, GraphChannel::Sy, GraphChannel::Sz], &mut self.visible_channels, &mut self.active_channel, &mut self.view_fitted);
+            group_btn(ui, "T", "이동(TX/TY/TZ) 커브 세 축을 함께 표시합니다.", [GraphChannel::Tx, GraphChannel::Ty, GraphChannel::Tz], &mut self.visible_channels, &mut self.active_channel, &mut self.view_fitted);
+            group_btn(ui, "R", "회전(RX/RY/RZ) 커브 세 축을 함께 표시합니다.", [GraphChannel::Rx, GraphChannel::Ry, GraphChannel::Rz], &mut self.visible_channels, &mut self.active_channel, &mut self.view_fitted);
+            group_btn(ui, "S", "크기(SX/SY/SZ) 커브 세 축을 함께 표시합니다.", [GraphChannel::Sx, GraphChannel::Sy, GraphChannel::Sz], &mut self.visible_channels, &mut self.active_channel, &mut self.view_fitted);
             ui.separator();
 
             for ch in GraphChannel::ALL {
@@ -212,7 +212,8 @@ impl GraphEditorState {
                 } else {
                     egui::Color32::from_rgb(130, 136, 150)
                 });
-                if ui.selectable_label(on, text).clicked() {
+                let ch_tip = format!("{} 채널 커브를 켜거나 끕니다.", ch.short_label());
+                if ui.selectable_label(on, text).on_hover_text(ch_tip).clicked() {
                     if on && self.visible_channels.len() > 1 {
                         self.visible_channels.remove(&ch);
                         if self.active_channel == ch {
@@ -229,13 +230,20 @@ impl GraphEditorState {
             }
 
             ui.separator();
-            if ui.button(t("맞춤 (F)", "Fit")).clicked() {
+            if ui
+                .button(t("맞춤 (F)", "Fit"))
+                .on_hover_text("표시 중인 모든 키가 한눈에 들어오도록 그래프 가로·세로 범위를 자동 맞춤합니다.")
+                .clicked()
+            {
                 self.view_fitted = false;
             }
-            ui.checkbox(&mut self.show_handles, t("핸들", "Handles"));
-            ui.checkbox(&mut self.show_velocity, t("속도", "Vel"));
+            ui.checkbox(&mut self.show_handles, t("핸들", "Handles"))
+                .on_hover_text("선택한 키의 앞·뒤 베지어 탄젠트 핸들을 표시하고 드래그해 기울기와 가중치를 조절합니다.");
+            ui.checkbox(&mut self.show_velocity, t("속도", "Vel"))
+                .on_hover_text("활성 커브의 변화 속도(|dv/dt|)를 점선 그래프로 겹쳐 보여 가속·감속·튐 구간을 찾습니다.");
             if stack.active_layer.is_some() {
-                ui.checkbox(&mut self.show_base_ghosts, t("바탕 키", "Base"));
+                ui.checkbox(&mut self.show_base_ghosts, t("바탕 키", "Base"))
+                    .on_hover_text("현재 보정 레이어 아래에 있는 원본 클립의 키 시각을 눈금으로 함께 표시합니다.");
             }
         });
 
@@ -244,19 +252,23 @@ impl GraphEditorState {
             let clip = stack.active_clip_mut();
             ui.label(t("보간:", "Interp:"));
             for mode in Interpolation::ALL {
-                let lbl = match mode {
-                    Interpolation::Smooth => t("부드럽게", "Smooth"),
-                    Interpolation::Linear => t("직선", "Linear"),
-                    Interpolation::Step => t("계단", "Step"),
+                let (lbl, tip) = match mode {
+                    Interpolation::Smooth => (t("부드럽게", "Smooth"), "키 사이를 부드러운 곡선으로 이어 자연스럽게 움직입니다."),
+                    Interpolation::Linear => (t("직선", "Linear"), "키 사이를 일정한 속도의 직선으로 잇습니다."),
+                    Interpolation::Step => (t("계단", "Step"), "다음 키에 닿을 때까지 포즈를 그대로 유지하는 블로킹 모드입니다."),
                 };
-                if ui.selectable_label(clip.interpolation == mode, lbl).clicked() && clip.interpolation != mode {
+                if ui.selectable_label(clip.interpolation == mode, lbl).on_hover_text(tip).clicked() && clip.interpolation != mode {
                     res.record_undo_label = Some("보간 변경");
                     clip.interpolation = mode;
                     res.edited = true;
                 }
             }
             let mut looping = clip.looping;
-            if ui.checkbox(&mut looping, t("반복", "Loop")).changed() {
+            if ui
+                .checkbox(&mut looping, t("반복", "Loop"))
+                .on_hover_text("클립의 끝과 시작 기울기를 자연스럽게 이어 반복 재생 시 멈칫거리지 않게 합니다.")
+                .changed()
+            {
                 res.record_undo_label = Some("반복 클립");
                 clip.looping = looping;
                 res.edited = true;
@@ -265,9 +277,18 @@ impl GraphEditorState {
             ui.separator();
             ui.label(t("키 탄젠트:", "Key:"));
             for tm in TangentMode::ALL {
+                let tm_tip = match tm {
+                    TangentMode::Auto => "Auto: 앞뒤 키 흐름에 맞춰 자동으로 부드러운 기울기를 계산합니다(오버슈트 억제).",
+                    TangentMode::Flat => "Flat: 키 지점에서 기울기를 수평(0)으로 맞춰 천천히 출발·정지합니다.",
+                    TangentMode::Aligned => "Aligned: 들어오는 핸들과 나가는 핸들이 일직선으로 연동됩니다.",
+                    TangentMode::Free => "Free: 들어오는 핸들과 나가는 핸들을 따로 꺾어 날카로운 반동을 만듭니다.",
+                    TangentMode::Linear => "Linear: 이 키 구간을 직선 등속으로 연결합니다.",
+                    TangentMode::Step => "Step: 다음 키가 나올 때까지 값을 계단처럼 고정합니다.",
+                };
                 if ui
                     .add_enabled(!self.selected.is_empty(), egui::Button::new(tm.label()).small())
-                    .on_hover_text("선택한 키들의 탄젠트 모드를 변경합니다.")
+                    .on_hover_text(tm_tip)
+                    .on_disabled_hover_text(format!("{tm_tip}\n먼저 그래프에서 키를 클릭하거나 박스로 선택하세요."))
                     .clicked()
                 {
                     if apply_tangent_mode_to_selected(stack.active_clip_mut(), bone_index, &self.selected, tm) {
@@ -279,13 +300,27 @@ impl GraphEditorState {
             }
 
             ui.separator();
-            egui::ComboBox::from_id_salt("graph_ease_preset")
+            let ease_cb = egui::ComboBox::from_id_salt("graph_ease_preset")
                 .selected_text(t("이징 프리셋 ▾", "Easing ▾"))
                 .width(130.0)
                 .show_ui(ui, |ui| {
                     for preset in EasePreset::ALL {
                         let lbl = t(preset.label_ko(), preset.label_en());
-                        if ui.selectable_label(false, lbl).clicked() {
+                        let ptip = match preset {
+                            EasePreset::AutoSmooth => "부드러운 기본 곡선으로 되돌립니다.",
+                            EasePreset::Linear => "구간 전체를 일정한 속도로 이동합니다.",
+                            EasePreset::Step => "다음 키까지 값을 유지하다가 즉시 바뀝니다.",
+                            EasePreset::EaseIn => "천천히 출발해 뒤로 갈수록 빨라집니다(예비동작·낙하).",
+                            EasePreset::EaseOut => "빠르게 출발해 끝에 부드럽게 감속합니다(착지·정지).",
+                            EasePreset::EaseInOut => "출발과 끝 모두 부드럽게 감속하는 S자 가감속입니다.",
+                            EasePreset::SnappyStrike => "초반에 폭발적으로 치고 나가며 날카로운 타격감을 줍니다.",
+                            EasePreset::HeavyWeight => "묵직하게 끌려오다가 힘 있게 가속되는 중량감 곡선입니다.",
+                            EasePreset::Overshoot => "목표를 살짝 지나쳤다가 돌아오는 탄력 있는 반동을 줍니다.",
+                            EasePreset::Anticipate => "출발 직전 반대로 살짝 물러났다가 치고 나가는 예비동작을 줍니다.",
+                            EasePreset::Bounce => "바닥에 닿아 통통 튀며 잦아드는 바운스 곡선입니다.",
+                            EasePreset::MovingHold => "목표 포즈에 빠르게 닿은 뒤 살아있게 미세 이동하며 유지합니다.",
+                        };
+                        if ui.selectable_label(false, lbl).on_hover_text(ptip).clicked() {
                             if apply_ease_preset_to_selected(
                                 stack.active_clip_mut(),
                                 bone_index,
@@ -300,6 +335,7 @@ impl GraphEditorState {
                         }
                     }
                 });
+            ease_cb.response.on_hover_text("선택한 키(미선택 시 현재 시각 근처 키) 구간에 타격·중량감·오버슈트 등 12종 이징 커브를 한 번에 적용합니다.");
         });
 
         // Collect curves for all visible channels

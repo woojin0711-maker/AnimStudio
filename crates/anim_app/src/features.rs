@@ -67,7 +67,12 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
         }
     }
     ui.separator();
-    if ui.add_enabled(!hidden.is_empty(), egui::Button::new("모두 보이기")).clicked() {
+    if ui
+        .add_enabled(!hidden.is_empty(), egui::Button::new("모두 보이기"))
+        .on_hover_text("숨겨 둔 모든 기능과 탭을 다시 표시합니다.")
+        .on_disabled_hover_text("현재 모든 기능이 표시되어 있습니다.")
+        .clicked()
+    {
         hidden.clear();
         changed = true;
     }

@@ -216,11 +216,15 @@ pub fn draw_rig_panel(
             };
             ui.small("포즈를 잡은 채로 칠하면 접히는 곳을 보면서 고칠 수 있습니다.");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut st.brush_subtract, false, "더하기");
-                ui.radio_value(&mut st.brush_subtract, true, "빼기");
+                ui.radio_value(&mut st.brush_subtract, false, "더하기")
+                    .on_hover_text("칠한 정점에 현재 선택한 본의 영향력(가중치)을 더합니다.");
+                ui.radio_value(&mut st.brush_subtract, true, "빼기")
+                    .on_hover_text("칠한 정점에서 현재 선택한 본의 영향력(가중치)을 뺍니다.");
             });
-            ui.add(egui::Slider::new(&mut st.brush_size, 0.01..=0.25).text("크기"));
-            ui.add(egui::Slider::new(&mut st.brush_strength, 0.05..=1.0).text("세기"));
+            ui.add(egui::Slider::new(&mut st.brush_size, 0.01..=0.25).text("크기"))
+                .on_hover_text("가중치 브러시의 반지름 크기(m)입니다.");
+            ui.add(egui::Slider::new(&mut st.brush_strength, 0.05..=1.0).text("세기"))
+                .on_hover_text("한 번 칠할 때 가중치가 바뀌는 강도입니다.");
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .small_button("전체 가중치 부드럽게")

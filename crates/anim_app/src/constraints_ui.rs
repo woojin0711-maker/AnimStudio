@@ -65,7 +65,7 @@ impl ConstraintsUiState {
         play_time: f64,
     ) -> ConstraintsUiResult {
         let mut res = ConstraintsUiResult::default();
-        ui.collapsing(
+        let collapsing = ui.collapsing(
             format!(
                 "{} ({})",
                 t("실시간 컨스트레인트 (IK · 폴 · 풋롤 · 스페이스)", "Live Constraints (IK · Pole · FootRoll · Space)"),
@@ -73,11 +73,13 @@ impl ConstraintsUiState {
             ),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.show_handles, t("3D 핸들 보기", "3D Handles"));
+                    ui.checkbox(&mut self.show_handles, t("3D 핸들 보기", "3D Handles"))
+                        .on_hover_text("뷰포트에 IK 타깃(청록), 폴 벡터(보라), 시선 타깃(주황) 3D 드래그 핸들을 표시합니다.");
                     let has_bone = selected_bone.is_some();
                     if ui
                         .add_enabled(has_bone, egui::Button::new(t("+ IK 타깃", "+ IK Target")).small())
                         .on_hover_text("선택한 손/발 본에 키프레임 가능한 실시간 IK 타깃과 폴 벡터를 추가합니다.")
+                        .on_disabled_hover_text("선택한 손/발 본에 실시간 IK 타깃과 폴 벡터를 추가합니다. 먼저 본을 선택하세요.")
                         .clicked()
                     {
                         if let Some(bi) = selected_bone {
@@ -93,6 +95,7 @@ impl ConstraintsUiState {
                     if ui
                         .add_enabled(has_bone, egui::Button::new(t("+ 풋 롤", "+ Foot Roll")).small())
                         .on_hover_text("선택한 발 본에 뒤꿈치→발볼→발끝 역방향 풋 롤 컨트롤을 추가합니다.")
+                        .on_disabled_hover_text("선택한 발 본에 뒤꿈치·발볼·발끝 역방향 풋 롤 컨트롤을 추가합니다. 먼저 발 본을 선택하세요.")
                         .clicked()
                     {
                         if let Some(bi) = selected_bone {
@@ -109,6 +112,7 @@ impl ConstraintsUiState {
                     if ui
                         .add_enabled(has_bone, egui::Button::new(t("+ 시선/Aim", "+ Aim")).small())
                         .on_hover_text("선택한 머리/눈/무기 본이 3D 목표 지점을 바라보게 합니다.")
+                        .on_disabled_hover_text("선택한 머리/눈/무기 본이 3D 목표 지점을 바라보게 합니다. 먼저 본을 선택하세요.")
                         .clicked()
                     {
                         if let Some(bi) = selected_bone {
@@ -123,6 +127,7 @@ impl ConstraintsUiState {
                     if ui
                         .add_enabled(has_bone, egui::Button::new(t("+ 스페이스 전환", "+ Space Switch")).small())
                         .on_hover_text("선택한 본(무기/손 등)을 월드 또는 다른 본으로 동적 부모 전환합니다.")
+                        .on_disabled_hover_text("선택한 본(무기/손 등)의 기준 부모를 월드나 다른 본으로 전환합니다. 먼저 본을 선택하세요.")
                         .clicked()
                     {
                         if let Some(bi) = selected_bone {
@@ -141,17 +146,26 @@ impl ConstraintsUiState {
                     ui.group(|ui| {
                         let c = &mut stack.constraints[ci];
                         ui.horizontal(|ui| {
-                            if ui.checkbox(&mut c.enabled, "").changed() {
+                            if ui
+                                .checkbox(&mut c.enabled, "")
+                                .on_hover_text("이 컨스트레인트 적용을 켜거나 끕니다.")
+                                .changed()
+                            {
                                 res.edited = true;
                                 res.undo_label = Some("컨스트레인트 토글");
                             }
                             ui.strong(&c.name);
-                            if ui.small_button("×").clicked() {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("이 컨스트레인트를 삭제합니다.")
+                                .clicked()
+                            {
                                 remove_idx = Some(ci);
                             }
                         });
                         if ui
                             .add(egui::Slider::new(&mut c.weight, 0.0..=1.0).text(t("세기", "Weight")))
+                            .on_hover_text("컨스트레인트 영향 강도(0 = 원본 FK, 1 = 컨스트레인트 100%).")
                             .changed()
                         {
                             res.edited = true;
@@ -167,11 +181,19 @@ impl ConstraintsUiState {
                                 ..
                             } => {
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.checkbox(lock_rotation, t("회전 고정", "Lock Rot")).changed() {
+                                    if ui
+                                        .checkbox(lock_rotation, t("회전 고정", "Lock Rot"))
+                                        .on_hover_text("손목·발목의 월드 방향을 IK 타깃 키에 기록된 회전으로 고정합니다.")
+                                        .changed()
+                                    {
                                         res.edited = true;
                                         res.undo_label = Some("IK 회전 고정");
                                     }
-                                    if ui.small_button(t("FK→IK 스냅", "Snap IK=FK")).clicked() {
+                                    if ui
+                                        .small_button(t("FK→IK 스냅", "Snap IK=FK"))
+                                        .on_hover_text("현재 시간의 FK 포즈에 맞춰 IK 타깃과 폴 벡터 키를 즉시 맞춥니다.")
+                                        .clicked()
+                                    {
                                         snap_ik_clicked = true;
                                     }
                                     ui.label(format!("T:{} P:{}", target_keys.len(), pole_keys.len()));
@@ -195,6 +217,7 @@ impl ConstraintsUiState {
                                 }
                                 if ui
                                     .add(egui::Slider::new(&mut bank, -40.0..=40.0).text(t("좌우 기울기 (°)", "Bank")))
+                                    .on_hover_text("발목의 안쪽·바깥쪽 기울기(Bank)를 현재 프레임에 키로 찍습니다.")
                                     .changed()
                                 {
                                     upsert_sorted(bank_keys, play_time, bank, KEY_EPS);
@@ -209,6 +232,7 @@ impl ConstraintsUiState {
                             } => {
                                 if ui
                                     .add(egui::Slider::new(max_angle_deg, 10.0..=180.0).text(t("최대 각도", "Max°")))
+                                    .on_hover_text("본이 목표를 향해 돌아갈 수 있는 최대 허용 각도(도)를 제한합니다.")
                                     .changed()
                                 {
                                     res.edited = true;
@@ -219,7 +243,11 @@ impl ConstraintsUiState {
                             ConstraintKind::SpaceSwitch { child_bone, switches } => {
                                 let cb = *child_bone;
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.small_button(t("월드 고정 전환", "→ World")).clicked() {
+                                    if ui
+                                        .small_button(t("월드 고정 전환", "→ World"))
+                                        .on_hover_text("현재 프레임부터 이 본을 월드 공간에 고정하는 스페이스 전환 키를 찍습니다(포즈 튀김 없음).")
+                                        .clicked()
+                                    {
                                         let off = capture_space_offset(skeleton, working_pose, cb, None);
                                         switches.retain(|s| (s.time - play_time).abs() > KEY_EPS);
                                         switches.push(SpaceSwitchKey {
@@ -284,6 +312,9 @@ impl ConstraintsUiState {
                 }
             },
         );
+        collapsing
+            .header_response
+            .on_hover_text("원본 키를 건드리지 않고 실시간 IK 타깃·폴 벡터·풋 롤·시선 추적·부모 공간 전환을 비파괴로 적용합니다.");
         res
     }
 

@@ -1908,6 +1908,8 @@ impl AnimApp {
         ui.add_enabled_ui(self.camera_nav_mode == CameraNavMode::Unreal, |ui| {
             changed |= ui
                 .add(egui::Slider::new(&mut self.fly_speed, 0.3..=20.0).text(t("비행 속도 (m/s)", "Fly speed (m/s)")))
+                .on_hover_text("Unreal 카메라 모드에서 우클릭+WASD/QE로 비행할 때 이동 속도(m/s)입니다.")
+                .on_disabled_hover_text("Unreal 카메라 모드를 선택하면 비행 속도를 조절할 수 있습니다.")
                 .changed();
         });
         changed
@@ -2004,6 +2006,8 @@ impl AnimApp {
                 ui.separator();
                 if ui
                     .add_enabled(has_model, egui::Button::new(t("저장", "Save")).shortcut_text(self.prefs.shortcuts.text(Action::Save)))
+                    .on_hover_text("현재 작업을 프로젝트 파일(.animproj.json)로 저장합니다.")
+                    .on_disabled_hover_text("먼저 모델을 불러오세요.")
                     .clicked()
                 {
                     ui.close();
@@ -2011,6 +2015,8 @@ impl AnimApp {
                 }
                 if ui
                     .add_enabled(has_model, egui::Button::new(t("다른 이름으로 저장...", "Save As...")).shortcut_text(self.prefs.shortcuts.text(Action::SaveAs)))
+                    .on_hover_text("현재 작업을 새 경로의 프로젝트 파일(.animproj.json)로 저장합니다.")
+                    .on_disabled_hover_text("먼저 모델을 불러오세요.")
                     .clicked()
                 {
                     ui.close();
@@ -2056,6 +2062,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new("GLB..."))
                         .on_hover_text("모델과 베이크된 애니메이션 클립을 GLB로 내보냅니다.")
+                        .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
                         pick = Some(None);
@@ -2063,6 +2070,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new(t("GLB (애니메이션 전용)...", "GLB (Anim-Only)...")))
                         .on_hover_text("메시와 텍스처를 제외하고 뼈대·동작만 가볍게 GLB로 내보냅니다.")
+                        .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
                         ui.close();
@@ -2071,6 +2079,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new("FBX (Unreal)..."))
                         .on_hover_text("백그라운드 비동기로 언리얼 설정의 FBX를 내보냅니다 (UI 멈춤 없음).")
+                        .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
                         pick = Some(Some(FbxPreset::Unreal));
@@ -2078,6 +2087,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new("FBX (Unity)..."))
                         .on_hover_text("백그라운드 비동기로 유니티 설정의 FBX를 내보냅니다 (UI 멈춤 없음).")
+                        .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
                         pick = Some(Some(FbxPreset::Unity));
@@ -2085,6 +2095,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_clip && !busy, egui::Button::new("BVH (Mocap)..."))
                         .on_hover_text("현재 클립을 표준 모캡 BVH 파일로 네이티브 내보냅니다.")
+                        .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델과 활성 클립을 여세요." })
                         .clicked()
                     {
                         ui.close();
@@ -2093,6 +2104,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_clip && !busy, egui::Button::new("USDA (OpenUSD)..."))
                         .on_hover_text("현재 클립을 OpenUSD ASCII(.usda) SkelAnimation으로 네이티브 내보냅니다.")
+                        .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델과 활성 클립을 여세요." })
                         .clicked()
                     {
                         ui.close();
@@ -2101,6 +2113,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_model && !self.stacks.is_empty(), egui::Button::new(t("엔진 노티파이 JSON (UE/Unity)...", "Engine Notifies JSON...")))
                         .on_hover_text("클립의 마커와 구간 마커(NotifyState)를 UE5/Unity용 JSON으로 내보냅니다.")
+                        .on_disabled_hover_text("먼저 모델과 하나 이상의 클립을 여세요.")
                         .clicked()
                     {
                         ui.close();
@@ -2109,6 +2122,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_model, egui::Button::new(t("원파일 번들 저장 (.animpack)...", "Save Portable .animpack...")))
                         .on_hover_text("캐릭터 GLB + 모든 클립·레이어·마커·컨스트레인트를 단일 공유 파일(.animpack)로 묶어 저장합니다.")
+                        .on_disabled_hover_text("먼저 모델을 불러오세요.")
                         .clicked()
                     {
                         ui.close();
@@ -2116,6 +2130,7 @@ impl AnimApp {
                     }
                     if ui
                         .button(t("원파일 번들 열기 (.animpack)...", "Open Portable .animpack..."))
+                        .on_hover_text("모델과 모든 애니메이션·레이어·컨스트레인트가 담긴 .animpack 단일 번들 파일을 엽니다.")
                         .clicked()
                     {
                         ui.close();
@@ -2123,24 +2138,31 @@ impl AnimApp {
                     }
                     ui.separator();
                     ui.menu_button(t("엔진 라이브 링크 (UDP)", "Engine Live Link (UDP)"), |ui| {
-                        ui.checkbox(&mut self.live_link.enabled, t("실시간 포즈 스트리밍 켜기", "Stream Pose Live"));
+                        ui.checkbox(&mut self.live_link.enabled, t("실시간 포즈 스트리밍 켜기", "Stream Pose Live"))
+                            .on_hover_text("켜면 매 프레임 현재 포즈와 표정 가중치를 UDP JSON 패킷으로 UE5/Unity/Godot에 실시간 전송합니다.");
                         ui.horizontal(|ui| {
                             ui.label("주소:");
-                            ui.text_edit_singleline(&mut self.live_link.target_addr);
+                            ui.text_edit_singleline(&mut self.live_link.target_addr)
+                                .on_hover_text("포즈를 받을 게임 엔진 리스너의 IP:포트 주소(기본 127.0.0.1:11111)입니다.");
                         });
                         ui.weak(format!("전송 패킷: {}", self.live_link.packets_sent));
                     });
                     ui.separator();
                     ui.menu_button(t("클립별 일괄 내보내기 (Batch)", "Batch Export Clips"), |ui| {
-                        for (fmt, anim_only, lbl) in [
-                            (BatchExportFormat::Glb, false, "GLB (클립별 개별 파일)..."),
-                            (BatchExportFormat::Glb, true, "GLB Anim-Only (클립별)..."),
-                            (BatchExportFormat::FbxUnreal, false, "FBX Unreal (클립별)..."),
-                            (BatchExportFormat::FbxUnity, false, "FBX Unity (클립별)..."),
-                            (BatchExportFormat::Bvh, true, "BVH (클립별)..."),
-                            (BatchExportFormat::Usda, false, "USDA (클립별)..."),
+                        for (fmt, anim_only, lbl, tip) in [
+                            (BatchExportFormat::Glb, false, "GLB (클립별 개별 파일)...", "모든 클립을 모델 포함 GLB 개별 파일로 한 번에 내보냅니다."),
+                            (BatchExportFormat::Glb, true, "GLB Anim-Only (클립별)...", "메시 없이 뼈대·동작만 클립별 GLB 파일로 한 번에 내보냅니다."),
+                            (BatchExportFormat::FbxUnreal, false, "FBX Unreal (클립별)...", "모든 클립을 언리얼 엔진 설정의 FBX 개별 파일로 일괄 내보냅니다."),
+                            (BatchExportFormat::FbxUnity, false, "FBX Unity (클립별)...", "모든 클립을 유니티 엔진 설정의 FBX 개별 파일로 일괄 내보냅니다."),
+                            (BatchExportFormat::Bvh, true, "BVH (클립별)...", "모든 클립을 표준 모캡 BVH 개별 파일로 일괄 내보냅니다."),
+                            (BatchExportFormat::Usda, false, "USDA (클립별)...", "모든 클립을 OpenUSD(.usda) 개별 파일로 일괄 내보냅니다."),
                         ] {
-                            if ui.add_enabled(has_model && !self.stacks.is_empty() && !busy, egui::Button::new(lbl)).clicked() {
+                            if ui
+                                .add_enabled(has_model && !self.stacks.is_empty() && !busy, egui::Button::new(lbl))
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델과 하나 이상의 클립을 여세요." })
+                                .clicked()
+                            {
                                 ui.close();
                                 self.batch_export_dialog(fmt, anim_only);
                             }
@@ -2150,6 +2172,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_model, egui::Button::new(t("화면 그림 (PNG)...", "Viewport PNG...")))
                         .on_hover_text("현재 3D 뷰포트 화면을 PNG 이미지로 저장합니다.")
+                        .on_disabled_hover_text("먼저 모델을 불러오세요.")
                         .clicked()
                     {
                         ui.close();
@@ -2158,6 +2181,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_clip && !busy, egui::Button::new(t("플레이블라스트 GIF / MP4...", "Playblast GIF / MP4...")))
                         .on_hover_text("현재 클립을 움직이는 GIF(내장) 또는 MP4/WebM(FFmpeg) 영상으로 렌더링합니다.")
+                        .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델과 활성 클립을 여세요." })
                         .clicked()
                     {
                         ui.close();
@@ -2166,6 +2190,7 @@ impl AnimApp {
                     if ui
                         .add_enabled(has_clip && !busy, egui::Button::new(t("360° 턴테이블 GIF / MP4...", "360° Turntable GIF / MP4...")))
                         .on_hover_text("캐릭터 주위를 360도 회전하며 재생하는 턴테이블 GIF/MP4를 렌더링합니다.")
+                        .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델과 활성 클립을 여세요." })
                         .clicked()
                     {
                         ui.close();
@@ -2678,6 +2703,8 @@ impl AnimApp {
                 .changed();
             if ui
                 .add_enabled(self.update_check.is_none(), egui::Button::new(t("지금 확인", "Check Now")))
+                .on_hover_text("GitHub 릴리즈에서 최신 버전이 있는지 지금 확인합니다.")
+                .on_disabled_hover_text("업데이트를 확인하는 중입니다.")
                 .clicked()
             {
                 self.update_check = Some(updater::spawn_check(ui.ctx().clone()));
@@ -2686,7 +2713,11 @@ impl AnimApp {
             }
         });
         ui.separator();
-        if ui.button(t("단축키...", "Shortcuts...")).clicked() {
+        if ui
+            .button(t("단축키...", "Shortcuts..."))
+            .on_hover_text("모든 키보드 단축키를 확인하고 원하는 키로 바꿉니다.")
+            .clicked()
+        {
             ui.close();
             self.show_shortcut_editor = true;
         }
@@ -4958,7 +4989,7 @@ impl AnimApp {
         ui.separator();
         ui.collapsing(t("전 장르 품질 진단 & 스타일 AI", "All-Genre Quality & Style AI"), |ui| {
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("genre_diag_cb")
+                let gcb = egui::ComboBox::from_id_salt("genre_diag_cb")
                     .selected_text(self.genre_kind.label_ko())
                     .width(155.0)
                     .show_ui(ui, |ui| {
@@ -4966,7 +4997,13 @@ impl AnimApp {
                             ui.selectable_value(&mut self.genre_kind, g, g.label_ko());
                         }
                     });
-                if ui.add_enabled(has_clip, egui::Button::new(t("진단", "Score")).small()).clicked() {
+                gcb.response.on_hover_text("동작의 장르(이동·대기/연기·피격·사족보행)를 고릅니다.");
+                if ui
+                    .add_enabled(has_clip, egui::Button::new(t("진단", "Score")).small())
+                    .on_hover_text("선택한 장르 기준으로 현재 클립의 바운스·루프·실루엣·무게중심 등을 100점 만점으로 진단합니다.")
+                    .on_disabled_hover_text("먼저 모델과 활성 클립을 여세요.")
+                    .clicked()
+                {
                     if let (Some(m), Some(st)) = (&self.model, self.current_stack()) {
                         self.genre_report = Some(score_motion_genre(&m.skeleton, st, self.genre_kind));
                     }
@@ -4981,12 +5018,21 @@ impl AnimApp {
             }
             ui.separator();
             ui.strong(t("모션 스타일 트랜스퍼 & 스마트 인비트윈", "Style Transfer & Smart In-Between"));
-            ui.add(egui::Slider::new(&mut self.style_cfg.heavy, 0.0..=1.0).text(t("무게감 (Heavy)", "Heavy")));
-            ui.add(egui::Slider::new(&mut self.style_cfg.agile, 0.0..=1.0).text(t("날렵함 (Agile)", "Agile")));
-            ui.add(egui::Slider::new(&mut self.style_cfg.fatigued, 0.0..=1.0).text(t("피로/부상 (Tired)", "Fatigued")));
-            ui.add(egui::Slider::new(&mut self.style_cfg.exaggeration, 0.5..=1.7).text(t("과장 (Exag)", "Exaggerate")));
+            ui.add(egui::Slider::new(&mut self.style_cfg.heavy, 0.0..=1.0).text(t("무게감 (Heavy)", "Heavy")))
+                .on_hover_text("골반을 낮추고 상체를 묵직하게 숙여 중갑 기사·거대 무기 같은 무게감을 더합니다.");
+            ui.add(egui::Slider::new(&mut self.style_cfg.agile, 0.0..=1.0).text(t("날렵함 (Agile)", "Agile")))
+                .on_hover_text("자세를 세우고 동작 대비를 키워 민첩하고 날렵한 느낌을 더합니다.");
+            ui.add(egui::Slider::new(&mut self.style_cfg.fatigued, 0.0..=1.0).text(t("피로/부상 (Tired)", "Fatigued")))
+                .on_hover_text("등과 고개를 숙이고 미세한 흔들림을 넣어 지치거나 부상 입은 연기를 더합니다.");
+            ui.add(egui::Slider::new(&mut self.style_cfg.exaggeration, 0.5..=1.7).text(t("과장 (Exag)", "Exaggerate")))
+                .on_hover_text("기본 자세 대비 관절 회전 크기를 줄이거나(0.5 절제) 크게 과장(1.7 액션/만화풍)합니다.");
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(has_clip, egui::Button::new(t("스타일 레이어 적용", "Apply Style")).small()).clicked() {
+                if ui
+                    .add_enabled(has_clip, egui::Button::new(t("스타일 레이어 적용", "Apply Style")).small())
+                    .on_hover_text("위 슬라이더 설정을 원본을 건드리지 않는 비파괴 StyleTransfer 레이어로 굽습니다.")
+                    .on_disabled_hover_text("먼저 모델과 활성 클립을 여세요.")
+                    .clicked()
+                {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                         let cfg = self.style_cfg;
                         self.record_history("스타일 트랜스퍼");
@@ -4998,6 +5044,7 @@ impl AnimApp {
                 if ui
                     .add_enabled(has_clip, egui::Button::new(t("스마트 인비트윈 생성", "Smart In-Between")).small())
                     .on_hover_text("희소한 키포즈 사이에 예비동작·중간 아크·오버슈트 브레이크다운을 자동 생성합니다.")
+                    .on_disabled_hover_text("먼저 모델과 활성 클립을 여세요.")
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
@@ -5008,7 +5055,9 @@ impl AnimApp {
                     }
                 }
             });
-        });
+        })
+        .header_response
+        .on_hover_text("이동·대기·피격·사족보행 장르별 자동 품질 채점과 무게감·날렵함·피로 스타일 전이, 스마트 인비트윈 생성 도구입니다.");
 
         ui.separator();
         ui.strong(t("판정", "Verdict"));
@@ -5132,6 +5181,8 @@ impl AnimApp {
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let click = ui
                 .add_enabled(has_clip && !self.review.note.trim().is_empty(), egui::Button::new(t("남기기", "Add")))
+                .on_hover_text("적은 메모를 현재 시각의 타임라인 마커로 남깁니다.")
+                .on_disabled_hover_text(if !has_clip { "먼저 모델과 클립을 여세요." } else { "먼저 고칠 점 메모를 입력하세요." })
                 .clicked();
             add_note = (enter || click) && has_clip && !self.review.note.trim().is_empty();
         });
@@ -6154,13 +6205,18 @@ impl eframe::App for AnimApp {
                                     );
                                     ui.separator();
                                     ui.collapsing(t("전신 AutoPhysics (Cascadeur급 물리 보정)", "Full-Body AutoPhysics"), |ui| {
-                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.blend, 0.0..=1.0).text(t("물리 블렌드", "Blend")));
-                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.lean_strength, 0.0..=1.5).text(t("가속 기울기", "Inertial Lean")));
-                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.balance_strength, 0.0..=1.0).text(t("균형 보정", "Fulcrum Balance")));
-                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.weapon_mass_kg, 0.0..=25.0).text(t("무기 무게(kg)", "Weapon kg")));
+                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.blend, 0.0..=1.0).text(t("물리 블렌드", "Blend")))
+                                            .on_hover_text("원본 동작(0.0)과 물리 시뮬레이션 보정(1.0) 사이의 반영 비율입니다.");
+                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.lean_strength, 0.0..=1.5).text(t("가속 기울기", "Inertial Lean")))
+                                            .on_hover_text("출발·급정지·방향 전환 가속도에 맞춰 상체가 자연스럽게 기울어지는 세기입니다.");
+                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.balance_strength, 0.0..=1.0).text(t("균형 보정", "Fulcrum Balance")))
+                                            .on_hover_text("발이 바닥에 닿아 있을 때 무게중심을 지지 발 쪽으로 안정되게 당겨 주는 세기입니다.");
+                                        ui.add(egui::Slider::new(&mut self.auto_physics_cfg.weapon_mass_kg, 0.0..=25.0).text(t("무기 무게(kg)", "Weapon kg")))
+                                            .on_hover_text("손에 든 무기의 무게(kg)를 무게중심 계산에 반영해 대검·망치의 반작용 균형을 맞춥니다.");
                                         if ui
                                             .add_enabled(has_stack_now && self.model.is_some(), egui::Button::new(t("전신 AutoPhysics 레이어 생성", "Apply AutoPhysics Layer")))
                                             .on_hover_text("공중 포물선, 지면 반력 균형, 가속도 관성 기울기를 계산해 AutoPhysics 레이어로 굽습니다.")
+                                            .on_disabled_hover_text("먼저 모델과 활성 클립을 여세요.")
                                             .clicked()
                                         {
                                             if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
@@ -6180,28 +6236,33 @@ impl eframe::App for AnimApp {
                                                 }
                                             }
                                         }
-                                    });
+                                    })
+                                    .header_response
+                                    .on_hover_text("공중 중력 포물선, 접지 발 균형, 가속도 상체 기울기, 무기 질량 보정을 비파괴 레이어로 자동 계산합니다.");
                                     ui.collapsing(format!("{} ({})", t("지형 블록 (계단 · 경사로 · 벽)", "Terrain Blocks"), self.terrain_blocks.len()), |ui| {
                                         ui.horizontal_wrapped(|ui| {
-                                            for (lbl, kind) in [
-                                                ("+ 계단", TerrainKind::Stairs),
-                                                ("+ 경사로", TerrainKind::Slope),
-                                                ("+ 상자", TerrainKind::Box),
-                                                ("+ 벽", TerrainKind::Wall),
+                                            for (lbl, tip, kind) in [
+                                                ("+ 계단", "계단 지형 블록을 추가해 계단 오르내리기 발 높이를 맞춥니다.", TerrainKind::Stairs),
+                                                ("+ 경사로", "비탈길 경사로 지형 블록을 추가합니다.", TerrainKind::Slope),
+                                                ("+ 상자", "올라가거나 뛰어넘을 수 있는 박스 지형 블록을 추가합니다.", TerrainKind::Box),
+                                                ("+ 벽", "손 짚기·벽 차기 테스트용 벽면 블록을 추가합니다.", TerrainKind::Wall),
                                             ] {
-                                                if ui.small_button(lbl).clicked() {
+                                                if ui.small_button(lbl).on_hover_text(tip).clicked() {
                                                     self.terrain_blocks.push(TerrainBlock::preset(kind));
                                                 }
                                             }
                                         });
-                                        ui.checkbox(&mut self.terrain_adapt_live, t("발 자동 지형 적응 (계단 오르기)", "Auto Foot Terrain Adapt"));
+                                        ui.checkbox(&mut self.terrain_adapt_live, t("발 자동 지형 적응 (계단 오르기)", "Auto Foot Terrain Adapt"))
+                                            .on_hover_text("켜면 캐릭터가 계단·경사로·상자 위를 지날 때 두 발 높이를 지형에 맞춰 실시간 IK로 올려 줍니다.");
                                         let mut rem = None;
                                         for (ti, blk) in self.terrain_blocks.iter_mut().enumerate() {
                                             ui.horizontal(|ui| {
                                                 ui.label(&blk.name);
-                                                ui.add(egui::DragValue::new(&mut blk.center.z).speed(0.05).prefix("Z "));
-                                                ui.add(egui::DragValue::new(&mut blk.size.y).speed(0.05).range(0.1..=5.0).prefix("H "));
-                                                if ui.small_button("×").clicked() {
+                                                ui.add(egui::DragValue::new(&mut blk.center.z).speed(0.05).prefix("Z "))
+                                                    .on_hover_text("지형 블록의 앞뒤 위치(Z 좌표, m)입니다.");
+                                                ui.add(egui::DragValue::new(&mut blk.size.y).speed(0.05).range(0.1..=5.0).prefix("H "))
+                                                    .on_hover_text("지형 블록의 전체 높이(m)입니다.");
+                                                if ui.small_button("×").on_hover_text("이 지형 블록을 삭제합니다.").clicked() {
                                                     rem = Some(ti);
                                                 }
                                             });
@@ -6209,7 +6270,9 @@ impl eframe::App for AnimApp {
                                         if let Some(ri) = rem {
                                             self.terrain_blocks.remove(ri);
                                         }
-                                    });
+                                    })
+                                    .header_response
+                                    .on_hover_text("계단·경사로·상자·벽 지형을 놓아 발 높이 적응과 파쿠르 동작을 확인합니다.");
                                 });
                         }
                         RightPanelTab::Polish | RightPanelTab::Props => {
@@ -7388,6 +7451,7 @@ impl AnimApp {
                                                             egui::Button::new("▼").small(),
                                                         )
                                                         .on_hover_text("레이어 적용 순서를 아래로 내립니다.")
+                                                        .on_disabled_hover_text("이미 가장 아래 레이어입니다.")
                                                         .clicked()
                                                     {
                                                         move_pair = Some((li, li - 1));
@@ -7398,6 +7462,7 @@ impl AnimApp {
                                                             egui::Button::new("▲").small(),
                                                         )
                                                         .on_hover_text("레이어 적용 순서를 위로 올립니다.")
+                                                        .on_disabled_hover_text("이미 가장 위 레이어입니다.")
                                                         .clicked()
                                                     {
                                                         move_pair = Some((li, li + 1));
@@ -7523,17 +7588,35 @@ impl AnimApp {
                                     })
                                     .response
                                     .container_context_menu(|ui| {
-                                        if ui.button(t("이 레이어 편집하기", "Edit This Layer")).clicked() {
+                                        if ui
+                                            .button(t("이 레이어 편집하기", "Edit This Layer"))
+                                            .on_hover_text("이 레이어를 현재 편집 대상으로 선택합니다.")
+                                            .clicked()
+                                        {
                                             self.stacks[idx].active_layer = Some(li);
                                         }
-                                        if ui.add_enabled(li + 1 < num_layers, egui::Button::new(t("위로 올리기", "Move Up"))).clicked() {
+                                        if ui
+                                            .add_enabled(li + 1 < num_layers, egui::Button::new(t("위로 올리기", "Move Up")))
+                                            .on_hover_text("레이어 적용 순서를 위로 올립니다.")
+                                            .on_disabled_hover_text("이미 가장 위 레이어입니다.")
+                                            .clicked()
+                                        {
                                             move_pair = Some((li, li + 1));
                                         }
-                                        if ui.add_enabled(li > 0, egui::Button::new(t("아래로 내리기", "Move Down"))).clicked() {
+                                        if ui
+                                            .add_enabled(li > 0, egui::Button::new(t("아래로 내리기", "Move Down")))
+                                            .on_hover_text("레이어 적용 순서를 아래로 내립니다.")
+                                            .on_disabled_hover_text("이미 가장 아래 레이어입니다.")
+                                            .clicked()
+                                        {
                                             move_pair = Some((li, li - 1));
                                         }
                                         ui.separator();
-                                        if ui.button(t("지우기", "Delete")).clicked() {
+                                        if ui
+                                            .button(t("지우기", "Delete"))
+                                            .on_hover_text("이 레이어를 삭제합니다.")
+                                            .clicked()
+                                        {
                                             remove_idx = Some(li);
                                         }
                                     });
@@ -8264,7 +8347,8 @@ impl AnimApp {
                 has_model && self.active_stack.is_some(),
                 egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25).fixed_decimals(2).update_while_editing(false),
             )
-            .on_hover_text("이전 키와 다음 키 사이를 비율(0~1) 또는 오버슈트(-0.25~1.25)로 보간해 브레이크다운 포즈를 만듭니다.");
+            .on_hover_text("이전 키와 다음 키 사이를 비율(0~1) 또는 오버슈트(-0.25~1.25)로 보간해 브레이크다운 포즈를 만듭니다.")
+            .on_disabled_hover_text("이전 키와 다음 키 사이를 보간해 브레이크다운 포즈를 만듭니다. 먼저 모델과 클립을 여세요.");
         if tween_resp.changed() && self.record_run("tween", "앞뒤 키 섞기") {
             self.stop_playing();
             if let (Some(skel), Some(st)) =
@@ -8398,7 +8482,8 @@ impl AnimApp {
                     egui::Slider::new(&mut self.push_pull_factor, 0.0..=1.8)
                         .text(t("과장/완화 (Rest 대비)", "Push/Pull vs Rest")),
                 )
-                .on_hover_text("0 = 기본 자세(Blend Default), 1 = 현재 자세, 1.2~1.8 = 포즈 과장(Exaggerate)");
+                .on_hover_text("0 = 기본 자세(Blend Default), 1 = 현재 자세, 1.2~1.8 = 포즈 과장(Exaggerate)")
+                .on_disabled_hover_text("현재 포즈를 기본 자세 대비 완화(0~1)하거나 과장(1.2~1.8)합니다. 먼저 모델과 클립을 여세요.");
             if pp_resp.drag_started() {
                 self.push_pull_start_pose = Some(self.working_pose.clone());
                 self.record_history("포즈 과장/완화");
@@ -8434,10 +8519,12 @@ impl AnimApp {
                         .speed(0.25)
                         .range(-15.0..=15.0)
                         .suffix("F/관절"),
-                );
+                )
+                .on_hover_text("부모에서 자식 관절로 내려갈수록 키를 몇 프레임씩 지연(+)하거나 앞당길지(-) 정합니다.");
                 if ui
                     .add_enabled(has_model && has_clip, egui::Button::new(t("계층 오프셋 적용", "Offset Chain")))
                     .on_hover_text("선택한 본 체인(1본 선택 시 하위 전체)을 부모→자식 순으로 프레임 시프트해 팔로우스루를 만듭니다.")
+                    .on_disabled_hover_text("선택한 본 체인에 관절별 프레임 시간차를 주어 팔로우스루를 만듭니다. 먼저 모델과 클립을 여세요.")
                     .clicked()
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
@@ -8465,13 +8552,17 @@ impl AnimApp {
 
             // One-Click Hitstop + Micro-Shake + Squash & Stretch
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.hold_frames).range(1..=12).prefix("홀드 ").suffix("F"));
-                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.shake_amplitude).speed(0.002).range(0.0..=0.08).prefix("진동 "));
-                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.squash_amount).speed(0.01).range(-0.3..=0.4).prefix("스쿼시 "));
+                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.hold_frames).range(1..=12).prefix("홀드 ").suffix("F"))
+                    .on_hover_text("타격 순간 동작을 멈춰 역경직을 줄 홀드 프레임 수입니다.");
+                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.shake_amplitude).speed(0.002).range(0.0..=0.08).prefix("진동 "))
+                    .on_hover_text("역경직 동안 줄어들며 떨리는 미세 충격 진동 크기(m)입니다.");
+                ui.add(egui::DragValue::new(&mut self.hitstop_cfg.squash_amount).speed(0.01).range(-0.3..=0.4).prefix("스쿼시 "))
+                    .on_hover_text("충격 순간 부피를 유지하며 납작해지거나(+) 늘어나는(-) 스쿼시·스트레치 강도입니다.");
             });
             if ui
                 .add_enabled(has_model && has_clip, egui::Button::new(t("지금 프레임에 타격 히트스톱 넣기", "Insert Impact Hitstop Here")))
                 .on_hover_text("현재 시간에 홀드 프레임 + 감쇠 미세 진동 + 볼륨 보존 스쿼시&스트레치를 삽입합니다.")
+                .on_disabled_hover_text("현재 시간에 타격 역경직(홀드·진동·스쿼시)을 삽입합니다. 먼저 모델과 클립을 여세요.")
                 .clicked()
             {
                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
@@ -8492,7 +8583,9 @@ impl AnimApp {
                     }
                 }
             }
-        });
+        })
+        .header_response
+        .on_hover_text("포즈 과장·완화(Push/Pull), 본 체인 시간차 팔로우스루(오버랩), 타격 역경직(히트스톱·미세진동·스쿼시) 도구입니다.");
 
         ui.separator();
         ui.strong(t("포즈 보관함 (프로젝트에 함께 저장)", "Pose Library (saved with the project)"));
@@ -8964,6 +9057,7 @@ impl AnimApp {
                     add = ui
                         .add_enabled(has_stack, egui::Button::new(t("+ 지금 시간에 마커", "+ Marker Here")).shortcut_text(self.prefs.shortcuts.text(Action::AddMarker)))
                         .on_hover_text("'발 닿음', '타격'처럼 중요한 순간을 표시해 둡니다. 이름에 적은 말은 AI도 읽습니다(list_markers).")
+                        .on_disabled_hover_text("먼저 클립을 선택하거나 새로 만드세요.")
                         .clicked();
                     if let Some(st) = self.current_stack() {
                         let fps = f64::from(st.fps().max(1.0));
@@ -9942,17 +10036,36 @@ impl AnimApp {
                         pick = Some(Pick::KeyHere);
                     }
                     let has_clip = self.active_stack.is_some();
-                    if ui.add_enabled(has_clip, egui::Button::new(t("여기에 마커", "Marker Here"))).clicked() {
+                    if ui
+                        .add_enabled(has_clip, egui::Button::new(t("여기에 마커", "Marker Here")))
+                        .on_hover_text("클릭한 시각에 타임라인 마커를 찍습니다.")
+                        .on_disabled_hover_text("먼저 클립을 여세요.")
+                        .clicked()
+                    {
                         pick = Some(Pick::MarkerHere);
                     }
                     ui.separator();
-                    if ui.add_enabled(has_clip, egui::Button::new(t("여기를 작업 구간 시작으로", "Work Range Starts Here"))).clicked() {
+                    if ui
+                        .add_enabled(has_clip, egui::Button::new(t("여기를 작업 구간 시작으로", "Work Range Starts Here")))
+                        .on_hover_text("클릭한 시각을 작업 구간(재생·다듬기 범위)의 시작점으로 잡습니다.")
+                        .on_disabled_hover_text("먼저 클립을 여세요.")
+                        .clicked()
+                    {
                         pick = Some(Pick::RangeIn);
                     }
-                    if ui.add_enabled(has_clip, egui::Button::new(t("여기를 작업 구간 끝으로", "Work Range Ends Here"))).clicked() {
+                    if ui
+                        .add_enabled(has_clip, egui::Button::new(t("여기를 작업 구간 끝으로", "Work Range Ends Here")))
+                        .on_hover_text("클릭한 시각을 작업 구간(재생·다듬기 범위)의 끝점으로 잡습니다.")
+                        .on_disabled_hover_text("먼저 클립을 여세요.")
+                        .clicked()
+                    {
                         pick = Some(Pick::RangeOut);
                     }
-                    if ui.button(t("전체 구간 보기", "Fit Whole Clip")).clicked() {
+                    if ui
+                        .button(t("전체 구간 보기", "Fit Whole Clip"))
+                        .on_hover_text("클립 전체 길이가 한눈에 보이도록 타임라인 줌을 맞춥니다.")
+                        .clicked()
+                    {
                         pick = Some(Pick::Fit);
                     }
                 });
@@ -11508,13 +11621,15 @@ impl AnimApp {
                             menu_action = Some(Action::Deselect);
                         }
                     }
-                    for (label, action) in [
-                        (t("전체 본 고르기", "Select All Bones"), Action::SelectAll),
-                        (t("전체 본에 키 찍기", "Key All Bones"), Action::KeyAll),
-                        (t("모델 전체가 보이게", "Frame the Model"), Action::FrameAll),
+                    for (label, tip, action) in [
+                        (t("전체 본 고르기", "Select All Bones"), "모델의 모든 본을 한 번에 선택합니다.", Action::SelectAll),
+                        (t("전체 본에 키 찍기", "Key All Bones"), "현재 시각에 모델의 모든 본 포즈를 키로 기록합니다.", Action::KeyAll),
+                        (t("모델 전체가 보이게", "Frame the Model"), "캐릭터 전체가 화면에 알맞게 들어오도록 카메라를 맞춥니다.", Action::FrameAll),
                     ] {
                         if ui
                             .add_enabled(self.model.is_some(), egui::Button::new(label).shortcut_text(self.prefs.shortcuts.text(action)))
+                            .on_hover_text(tip)
+                            .on_disabled_hover_text(format!("{tip} 먼저 모델을 불러오세요."))
                             .clicked()
                         {
                             menu_action = Some(action);

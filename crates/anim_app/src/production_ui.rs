@@ -222,6 +222,7 @@ pub fn draw_production_panel(
                         if ui
                             .add_enabled(has_model, egui::Button::new(name))
                             .on_hover_text(hint)
+                            .on_disabled_hover_text(format!("{hint} 먼저 캐릭터 모델을 불러오세요."))
                             .clicked()
                         {
                             action = Some(ProductionUiAction::AttachBuiltinProp(kind));
@@ -230,6 +231,7 @@ pub fn draw_production_panel(
                     if ui
                         .add_enabled(has_model, egui::Button::new(t("+ 파일에서...", "+ From File...")))
                         .on_hover_text("외부 GLB/FBX 파일을 무기·소품으로 추가합니다.")
+                        .on_disabled_hover_text("외부 GLB/FBX 파일을 무기·소품으로 추가합니다. 먼저 캐릭터 모델을 불러오세요.")
                         .clicked()
                     {
                         action = Some(ProductionUiAction::LoadExternalProp);
@@ -241,7 +243,8 @@ pub fn draw_production_panel(
                     ui.push_id(("prod_prop", i), |ui| {
                         ui.horizontal(|ui| {
                             ui.strong(format!("{}. {}", i + 1, prop.name));
-                            ui.checkbox(&mut prop.visible, t("보이기", "Visible"));
+                            ui.checkbox(&mut prop.visible, t("보이기", "Visible"))
+                                .on_hover_text("뷰포트와 캡처에서 이 소품을 보이거나 숨깁니다.");
                             if ui.small_button(t("빼기", "Remove")).on_hover_text("이 소품만 제거합니다.").clicked() {
                                 action = Some(ProductionUiAction::RemoveProp(i));
                             }
