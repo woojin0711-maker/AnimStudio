@@ -662,121 +662,144 @@ pub fn resolve_self_collision_pose(
     colliders: &[BodyCollider],
     cfg: &SelfCollisionConfig,
 ) -> Vec<Transform> {
-    let mut out = pose.to_vec();
-    let n = skeleton.bones.len().min(out.len());
-    if n == 0 || colliders.is_empty() {
-        return out;
+    let n = skeleton.bones.len().min(pose.len());
+    if n == 0 || colliders.is_empty() || cfg.strength <= 1e-5 {
+        return pose.to_vec();
     }
+    CollisionSolver::new(skeleton, selected_bones, colliders, cfg, n).resolve(pose)
+}
 
-    let enabled_colliders: Vec<&BodyCollider> = colliders
-        .iter()
-        .filter(|c| c.enabled && c.radius > 1e-4 && c.bone_index < n)
-        .collect();
-    if enabled_colliders.is_empty() {
-        return out;
-    }
+struct CollisionTarget<'a> {
+    bone: usize,
+    movers: Option<(usize, usize)>,
+    pairs: Vec<(&'a BodyCollider, f32)>,
+}
 
-    let targets = self_collision_targets(skeleton, selected_bones, n);
+/// Only the pose changes between frames. Keep the rest-pose exclusions, IK chains
+/// and (on the first push) the joint limits for the duration of this bake.
+pub(crate) struct CollisionSolver<'a> {
+    skeleton: &'a Skeleton,
+    cfg: &'a SelfCollisionConfig,
+    has_enabled: bool,
+    targets: Vec<CollisionTarget<'a>>,
+    limiter: std::cell::OnceCell<crate::anatomy::Limiter>,
+}
 
-    let strength = cfg.strength.clamp(0.0, 1.0);
-    if strength <= 1e-5 {
-        return out;
-    }
-    let margin = cfg.margin.max(0.0);
-    let iters = cfg.iterations.max(1);
-
-    let default_own_radius = SELF_COLLISION_DEFAULT_OWN_RADIUS_M * char_scale(skeleton);
-    let own_radius_of = |b: usize| {
-        enabled_colliders
-            .iter()
-            .find(|c| c.bone_index == b)
-            .map(|c| c.radius * 0.5)
-            .unwrap_or(default_own_radius)
-    };
-    // Pairs that already overlap in the rest pose are part of how the body is built
-    // (upper arm against the chest collider, thigh against the hips), not collisions.
-    // Pushing them apart twisted limbs on every frame.
-    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
-    let mut rest_overlap: BTreeSet<(usize, usize)> = BTreeSet::new();
-    for &b in &targets {
-        let p_b = rest_world[b].transform_point3(Vec3::ZERO);
-        let own = own_radius_of(b);
-        for (ci, col) in enabled_colliders.iter().enumerate() {
-            let wm = rest_world[col.bone_index];
-            let a = wm.transform_point3(col.offset);
-            let c = wm.transform_point3(col.end_offset);
-            let dist = (p_b - closest_point_on_segment(p_b, a, c)).length();
-            if dist < col.radius + own + margin {
-                rest_overlap.insert((b, ci));
-            }
+impl<'a> CollisionSolver<'a> {
+    pub(crate) fn new(
+        skeleton: &'a Skeleton,
+        selected_bones: &[usize],
+        colliders: &'a [BodyCollider],
+        cfg: &'a SelfCollisionConfig,
+        n: usize,
+    ) -> Self {
+        let mut solver = Self {
+            skeleton,
+            cfg,
+            has_enabled: colliders.iter().any(|c| c.enabled),
+            targets: Vec::new(),
+            limiter: Default::default(),
+        };
+        let enabled: Vec<_> = colliders.iter()
+            .filter(|c| c.enabled && c.radius > 1e-4 && c.bone_index < n)
+            .collect();
+        if n == 0 || !solver.has_enabled {
+            return solver;
         }
-    }
-
-    for _ in 0..iters {
-        let mut any_moved = false;
-        for &b in &targets {
-            let world = skeleton.compute_world_matrices(&out);
-            let p_b = world[b].transform_point3(Vec3::ZERO);
-            let own_radius = own_radius_of(b);
-
-            let mut push_accum = Vec3::ZERO;
-            for (ci, col) in enabled_colliders.iter().enumerate() {
-                if is_collider_self_or_adjacent(skeleton, b, col.bone_index)
-                    || rest_overlap.contains(&(b, ci))
-                    || cfg.ignores(b, col.bone_index)
-                {
+        let rest = skeleton.compute_world_matrices(&skeleton.rest_pose());
+        let default_radius = SELF_COLLISION_DEFAULT_OWN_RADIUS_M * body_scale_from_rest(skeleton, &rest);
+        for b in self_collision_targets(skeleton, selected_bones, n) {
+            let p = rest[b].transform_point3(Vec3::ZERO);
+            let own = enabled.iter().find(|c| c.bone_index == b).map_or(default_radius, |c| c.radius * 0.5);
+            let mut pairs = Vec::new();
+            for &col in &enabled {
+                if is_collider_self_or_adjacent(skeleton, b, col.bone_index) || cfg.ignores(b, col.bone_index) {
                     continue;
                 }
-                let wm = world[col.bone_index];
+                // Overlap at rest is part of the rig, e.g. thigh against hip.
+                let wm = rest[col.bone_index];
                 let a = wm.transform_point3(col.offset);
                 let c = wm.transform_point3(col.end_offset);
-                let closest = closest_point_on_segment(p_b, a, c);
-                let diff = p_b - closest;
-                let dist = diff.length();
-                let min_d = col.radius + own_radius + margin;
-                if dist < min_d {
-                    let n_dir = if dist > 1e-5 {
-                        diff / dist
-                    } else {
-                        let col_origin = wm.transform_point3(Vec3::ZERO);
-                        (p_b - col_origin).normalize_or(Vec3::X)
-                    };
-                    push_accum += n_dir * (min_d - dist);
+                let min_d = col.radius + own + cfg.margin.max(0.0);
+                if (p - closest_point_on_segment(p, a, c)).length() < min_d {
+                    continue;
                 }
+                pairs.push((col, min_d));
             }
-
-            if push_accum.length_squared() <= 1e-10 {
-                continue;
-            }
-            any_moved = true;
-            let target_world = p_b + push_accum * strength;
-
-            let before = out.clone();
-            let moved: Vec<usize> = if let Some((root_b, mid_b)) = two_bone_movers(skeleton, b) {
-                out = solve_limb_ik(skeleton, &out, &[root_b, mid_b, b], target_world, None, None, cfg.apply_joint_limits);
-                vec![root_b, mid_b, b]
-            } else if let Some(parent_idx) = skeleton.bones[b].parent {
-                let p_parent = world[parent_idx].transform_point3(Vec3::ZERO);
-                let cur_dir = (p_b - p_parent).normalize_or(Vec3::Y);
-                let new_dir = (target_world - p_parent).normalize_or(cur_dir);
-                let dq_world = safe_rotation_arc(cur_dir, new_dir);
-                let gp_rot = parent_world_rot(skeleton, &world, parent_idx);
-                out[parent_idx].rotation =
-                    (gp_rot.inverse() * dq_world * gp_rot * out[parent_idx].rotation).normalize();
-                vec![parent_idx]
-            } else {
-                Vec::new()
-            };
-            if cfg.apply_joint_limits {
-                crate::anatomy::clamp_pose_to_joint_limits(skeleton, &before, &mut out, &moved);
-            }
+            solver.targets.push(CollisionTarget { bone: b, movers: two_bone_movers(skeleton, b), pairs });
         }
-        if !any_moved {
-            break;
-        }
+        solver
     }
 
-    out
+    pub(crate) fn resolve(&self, pose: &[Transform]) -> Vec<Transform> {
+        let mut out = pose.to_vec();
+        if self.targets.is_empty() || self.cfg.strength <= 1e-5 {
+            return out;
+        }
+        let (skeleton, cfg) = (self.skeleton, self.cfg);
+        let strength = cfg.strength.clamp(0.0, 1.0);
+        let iters = cfg.iterations.max(1);
+        let mut world = skeleton.compute_world_matrices(&out);
+        for _ in 0..iters {
+            let mut any_moved = false;
+            for target in &self.targets {
+                let b = target.bone;
+                let p_b = world[b].transform_point3(Vec3::ZERO);
+
+                let mut push_accum = Vec3::ZERO;
+                for &(col, min_d) in &target.pairs {
+                    let wm = world[col.bone_index];
+                    let a = wm.transform_point3(col.offset);
+                    let c = wm.transform_point3(col.end_offset);
+                    let closest = closest_point_on_segment(p_b, a, c);
+                    let diff = p_b - closest;
+                    let dist = diff.length();
+                    if dist < min_d {
+                        let n_dir = if dist > 1e-5 {
+                            diff / dist
+                        } else {
+                            let col_origin = wm.transform_point3(Vec3::ZERO);
+                            (p_b - col_origin).normalize_or(Vec3::X)
+                        };
+                        push_accum += n_dir * (min_d - dist);
+                    }
+                }
+
+                if push_accum.length_squared() <= 1e-10 {
+                    continue;
+                }
+                any_moved = true;
+                let target_world = p_b + push_accum * strength;
+
+                let before = out.clone();
+                let moved: Vec<usize> = if let Some((root_b, mid_b)) = target.movers {
+                    out = solve_limb_ik(skeleton, &out, &[root_b, mid_b, b], target_world, None, None, cfg.apply_joint_limits);
+                    vec![root_b, mid_b, b]
+                } else if let Some(parent_idx) = skeleton.bones[b].parent {
+                    let p_parent = world[parent_idx].transform_point3(Vec3::ZERO);
+                    let cur_dir = (p_b - p_parent).normalize_or(Vec3::Y);
+                    let new_dir = (target_world - p_parent).normalize_or(cur_dir);
+                    let dq_world = safe_rotation_arc(cur_dir, new_dir);
+                    let gp_rot = parent_world_rot(skeleton, &world, parent_idx);
+                    out[parent_idx].rotation =
+                        (gp_rot.inverse() * dq_world * gp_rot * out[parent_idx].rotation).normalize();
+                    vec![parent_idx]
+                } else {
+                    Vec::new()
+                };
+                if cfg.apply_joint_limits {
+                    let limiter = self.limiter.get_or_init(|| crate::anatomy::Limiter::new(skeleton));
+                    limiter.clamp(skeleton, &before, &mut out, &moved);
+                }
+                world = skeleton.compute_world_matrices(&out);
+            }
+            if !any_moved {
+                break;
+            }
+        }
+
+        out
+    }
 }
 
 /// True for the hips and every bone above them: turning one turns the whole character.
@@ -792,7 +815,10 @@ fn self_collision_targets(skeleton: &Skeleton, selected_bones: &[usize], n: usiz
     } else {
         find_pelvis_or_root_bone(skeleton).map_or_else(Vec::new, |p| collect_subtree_bones(skeleton, p))
     };
-    targets.retain(|&b| skeleton.bones[b].parent.is_some_and(|p| !carries_the_body(skeleton, p)));
+    let carriers = find_pelvis_or_root_bone(skeleton)
+        .map(|hip| ancestor_path(skeleton, hip))
+        .unwrap_or_default();
+    targets.retain(|&b| skeleton.bones[b].parent.is_some_and(|p| !carriers.contains(&p)));
     targets
 }
 
@@ -1476,69 +1502,87 @@ pub fn bake_self_collision_to_layer(
     range: &PhysicsRangeConfig,
 ) -> Result<(usize, usize), String> {
     let n = skeleton.bones.len();
-    if n == 0 {
-        return Err("스켈레톤에 본이 없습니다.".to_string());
-    }
-    if colliders.iter().all(|c| !c.enabled) {
-        return Err("활성화된 바디 콜라이더가 없습니다.".to_string());
-    }
+    CollisionSolver::new(skeleton, selected_bones, colliders, cfg, n).bake(stack, range, Vec::new())
+}
 
-    let (t0, t1, dur) = resolve_range(stack, range);
-    if t1 - t0 <= 1e-5 {
-        return Err("시뮬레이션 시간 구간이 너무 짧습니다.".to_string());
-    }
-
-    let fps = stack.fps().max(1.0) as f64;
-    let sim_times = sample_frame_times(t0, t1, fps);
-    let sim_base_poses: Vec<Vec<Transform>> = sim_times
-        .iter()
-        .map(|&t| stack.evaluate(skeleton, t))
-        .collect();
-
-    let mut affected_set = BTreeSet::new();
-    for b in self_collision_targets(skeleton, selected_bones, n) {
-        affected_set.insert(b);
-        if let Some((rb, mb)) = two_bone_movers(skeleton, b) {
-            affected_set.insert(rb);
-            affected_set.insert(mb);
-        } else if let Some(p) = skeleton.bones[b].parent {
-            affected_set.insert(p);
+impl CollisionSolver<'_> {
+    pub(crate) fn bake(
+        &self,
+        stack: &mut LayerStack,
+        range: &PhysicsRangeConfig,
+        detected: Vec<(Vec<Transform>, Vec<Transform>)>,
+    ) -> Result<(usize, usize), String> {
+        let skeleton = self.skeleton;
+        if skeleton.bones.is_empty() {
+            return Err("스켈레톤에 본이 없습니다.".to_string());
         }
-    }
+        if !self.has_enabled {
+            return Err("활성화된 바디 콜라이더가 없습니다.".to_string());
+        }
 
-    let mut sim_results: Vec<Vec<Transform>> = Vec::with_capacity(sim_times.len());
-    for base_pose in &sim_base_poses {
-        let resolved =
-            resolve_self_collision_pose(skeleton, base_pose, selected_bones, colliders, cfg);
-        for (bi, (&a, &b)) in base_pose.iter().zip(resolved.iter()).enumerate() {
-            let pos_d = (a.translation - b.translation).length();
-            let rot_d = 1.0 - a.rotation.normalize().dot(b.rotation.normalize()).abs();
-            if pos_d > 1e-5 || rot_d > 1e-6 {
-                affected_set.insert(bi);
+        let (t0, t1, dur) = resolve_range(stack, range);
+        if t1 - t0 <= 1e-5 {
+            return Err("시뮬레이션 시간 구간이 너무 짧습니다.".to_string());
+        }
+
+        let fps = stack.fps().max(1.0) as f64;
+        let sim_times = sample_frame_times(t0, t1, fps);
+        let sim_base_poses: Vec<Vec<Transform>> = sim_times
+            .iter()
+            .map(|&t| stack.evaluate(skeleton, t))
+            .collect();
+
+        let mut affected_set = BTreeSet::new();
+        for target in &self.targets {
+            let b = target.bone;
+            affected_set.insert(b);
+            if let Some((rb, mb)) = target.movers {
+                affected_set.insert(rb);
+                affected_set.insert(mb);
+            } else if let Some(p) = skeleton.bones[b].parent {
+                affected_set.insert(p);
             }
         }
-        sim_results.push(resolved);
-    }
 
-    let affected_bones: Vec<usize> = affected_set.into_iter().collect();
-    if affected_bones.is_empty() {
-        return Err("자가충돌을 적용할 본이 없습니다.".to_string());
-    }
+        let mut sim_results: Vec<Vec<Transform>> = Vec::with_capacity(sim_times.len());
+        let mut detected = detected.into_iter();
+        for base_pose in &sim_base_poses {
+            // The physics grid spans the exact duration. For fractional frame counts
+            // it can differ from auto-fix's FPS grid, so compare the actual poses.
+            let resolved = match detected.next() {
+                Some((pose, pushed)) if &pose == base_pose => pushed,
+                _ => self.resolve(base_pose),
+            };
+            for (bi, (&a, &b)) in base_pose.iter().zip(resolved.iter()).enumerate() {
+                let pos_d = (a.translation - b.translation).length();
+                let rot_d = 1.0 - a.rotation.normalize().dot(b.rotation.normalize()).abs();
+                if pos_d > 1e-5 || rot_d > 1e-6 {
+                    affected_set.insert(bi);
+                }
+            }
+            sim_results.push(resolved);
+        }
 
-    write_override_physics_layer(
-        skeleton,
-        stack,
-        "Physics: Self Collision",
-        &affected_bones,
-        &sim_times,
-        &sim_base_poses,
-        &sim_results,
-        t0,
-        t1,
-        dur,
-        range.blend_sec,
-        range.use_subrange,
-    )
+        let affected_bones: Vec<usize> = affected_set.into_iter().collect();
+        if affected_bones.is_empty() {
+            return Err("자가충돌을 적용할 본이 없습니다.".to_string());
+        }
+
+        write_override_physics_layer(
+            skeleton,
+            stack,
+            "Physics: Self Collision",
+            &affected_bones,
+            &sim_times,
+            &sim_base_poses,
+            &sim_results,
+            t0,
+            t1,
+            dur,
+            range.blend_sec,
+            range.use_subrange,
+        )
+    }
 }
 
 pub fn bake_weapon_inertia_to_layer(
@@ -2588,6 +2632,39 @@ mod tests {
                 .expect("self collision bake failed");
         assert_eq!(stack.layers[layer_idx].mode, LayerMode::Override);
         assert!(frames >= 15);
+    }
+
+    #[test]
+    fn collision_bake_reuses_only_matching_samples_on_a_fractional_frame_grid() {
+        let skel = make_humanoid_skeleton();
+        let mut clip = Clip::new_empty("reach", 0.51, 30.0);
+        for (b, turn) in [(3, 0.85), (4, 0.55)] {
+            let mut tf = skel.bones[b].rest_local;
+            clip.set_bone_key(b, 0.0, tf, 1e-6);
+            tf.rotation = Quat::from_rotation_z(std::f32::consts::PI * turn);
+            clip.set_bone_key(b, 0.51, tf, 1e-6);
+        }
+        let cols = [BodyCollider {
+            bone_index: 2,
+            offset: Vec3::new(0.0, -0.1, 0.0),
+            end_offset: Vec3::new(0.0, 0.15, 0.0),
+            radius: 0.22,
+            enabled: true,
+        }];
+        let mut stack = LayerStack::from_base(clip);
+        let mut direct = stack.clone();
+        let cfg = SelfCollisionConfig::default();
+        let range = PhysicsRangeConfig::default();
+        let solver = CollisionSolver::new(&skel, &[5], &cols, &cfg, skel.bones.len());
+        let detected = (0..=15).map(|i| {
+            let t = if i == 15 { 0.51 } else { i as f64 / 30.0 };
+            let pose = stack.evaluate(&skel, t);
+            let pushed = solver.resolve(&pose);
+            (pose, pushed)
+        }).collect();
+        solver.bake(&mut stack, &range, detected).unwrap();
+        bake_self_collision_to_layer(&skel, &mut direct, &[5], &cols, &cfg, &range).unwrap();
+        assert_eq!(stack, direct);
     }
 
     #[test]

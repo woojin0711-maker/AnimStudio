@@ -8,12 +8,14 @@ use crate::shortcuts::{Shortcuts, GROUPS};
 const TUTORIAL: &str = include_str!("../../../docs/튜토리얼.md");
 const EXAMPLES: &str = include_str!("help_examples.md");
 /// One file per category, in the order of the tree.
-const MANUAL: [&str; 16] = [
+const MANUAL: [&str; 18] = [
     include_str!("../../../docs/설명서/화면.md"),
     include_str!("../../../docs/설명서/본과_포즈.md"),
+    include_str!("../../../docs/설명서/표정과_음성.md"),
     include_str!("../../../docs/설명서/타임라인.md"),
     include_str!("../../../docs/설명서/커브.md"),
     include_str!("../../../docs/설명서/클립.md"),
+    include_str!("../../../docs/설명서/스테이지.md"),
     include_str!("../../../docs/설명서/레이어.md"),
     include_str!("../../../docs/설명서/다듬기.md"),
     include_str!("../../../docs/설명서/물리.md"),

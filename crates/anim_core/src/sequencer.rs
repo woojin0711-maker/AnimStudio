@@ -215,13 +215,23 @@ impl GameCameraPreset {
         Self::CineTrack,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
-            Self::ThirdPersonShoulder => "3인칭 숄더뷰",
-            Self::Isometric => "쿼터뷰 (Isometric)",
-            Self::TopDown => "탑다운",
-            Self::SideScroller => "횡스크롤",
-            Self::CineTrack => "키프레임 시네캠",
+            Self::ThirdPersonShoulder => "3인칭 어깨 시점",
+            Self::Isometric => "쿼터뷰",
+            Self::TopDown => "위에서 보기",
+            Self::SideScroller => "옆에서 보기",
+            Self::CineTrack => "지정 카메라",
+        }
+    }
+
+    pub fn label_en(&self) -> &'static str {
+        match self {
+            Self::ThirdPersonShoulder => "3rd-Person Shoulder",
+            Self::Isometric => "Isometric",
+            Self::TopDown => "Top-Down",
+            Self::SideScroller => "Side-Scroll",
+            Self::CineTrack => "Keyframe Camera",
         }
     }
 }

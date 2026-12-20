@@ -755,7 +755,7 @@ enum Hold<'a> {
 }
 
 /// Everything that holds the bones of one skeleton.
-struct Limiter {
+pub(crate) struct Limiter {
     lim: BodyLimits,
     body: Option<Body>,
     fingers: Vec<Joint>,
@@ -768,7 +768,7 @@ struct Limiter {
 const REVERSE_DEG: f32 = 5.0;
 
 impl Limiter {
-    fn new(skel: &Skeleton) -> Self {
+    pub(crate) fn new(skel: &Skeleton) -> Self {
         let lim = BodyLimits::default();
         let body = Body::bind(skel, None, &lim).ok();
         let fingers = if body.is_some() { finger_joints(skel) } else { Vec::new() };
@@ -935,115 +935,125 @@ pub fn clamp_pose_to_joint_limits(skel: &Skeleton, before: &[Transform], pose: &
     if before.len() < n || pose.len() < n {
         return Vec::new();
     }
-    let limiter = Limiter::new(skel);
-    let mut hits = Vec::new();
-    let mut seen = Vec::new();
-    for &b in bones {
-        if b >= n || seen.contains(&b) {
-            continue;
+    Limiter::new(skel).clamp(skel, before, pose, bones)
+}
+
+impl Limiter {
+    /// Reuse the rig binding and the same user limits for every push in a bake.
+    pub(crate) fn clamp(&self, skel: &Skeleton, before: &[Transform], pose: &mut [Transform], bones: &[usize]) -> Vec<JointClampHit> {
+        let n = skel.bones.len();
+        if before.len() < n || pose.len() < n {
+            return Vec::new();
         }
-        seen.push(b);
-        let bone_name = skel.bones[b].name.clone();
-        let hit = |reason: String, limit_deg: f32, attempted_deg: f32| JointClampHit { bone: b, bone_name: bone_name.clone(), reason, limit_deg, attempted_deg };
-        let worse = |name: &str| format!("{name}{} 이미 범위를 넘어 있어 더 나빠지지 않게 멈췄습니다.", topic(name));
-        match limiter.hold(skel, b) {
-            Hold::Free(_) => {}
-            Hold::User(l) => {
-                let rest = skel.bones[b].rest_local.rotation;
-                let euler = |q: Quat| {
-                    let (x, y, z) = (rest.inverse() * q).normalize().to_euler(EulerRot::XYZ);
-                    Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI)
-                };
-                let (was, now) = (euler(before[b].rotation), euler(pose[b].rotation));
-                let asked = was + Vec3::from_array((now - was).to_array().map(wrap));
-                let stop = asked.clamp(l.min_deg.min(was), l.max_deg.max(was));
-                let off = (stop - asked).abs();
-                if off.max_element() < 1e-3 {
-                    continue;
-                }
-                let r = stop * (std::f32::consts::PI / 180.0);
-                pose[b].rotation = (rest * Quat::from_euler(EulerRot::XYZ, r.x, r.y, r.z)).normalize();
-                let i = (0..3).max_by(|&a, &c| off[a].total_cmp(&off[c])).unwrap_or(0);
-                let reason = if l.min_deg[i] <= stop[i] && stop[i] <= l.max_deg[i] {
-                    format!("{bone_name}{} 직접 정한 범위({} {:.0}~{:.0}도) 밖으로 돌지 않습니다.", topic(&bone_name), ["X", "Y", "Z"][i], l.min_deg[i], l.max_deg[i])
-                } else {
-                    worse(&bone_name)
-                };
-                hits.push(hit(reason, stop[i], asked[i]));
+        let mut hits = Vec::new();
+        let mut seen = Vec::new();
+        for &b in bones {
+            if b >= n || seen.contains(&b) {
+                continue;
             }
-            Hold::Hinge(j, lo, hi, front_is_wrong) => {
-                let bend = |world: &[Mat4]| {
-                    let r = j.read(world);
-                    (j.hinge_angles(r.d).0, (r.parent_turn * j.axis.cross(j.front)).normalize())
-                };
-                if let Some((stop, asked, held)) = hold_bend(skel, before, pose, b, lo, hi, bend) {
-                    let reason = if held {
-                        worse(&j.name)
-                    } else if (stop > 0.0) == front_is_wrong {
-                        format!("{}{} 반대로 굽지 않습니다.", j.name, topic(&j.name))
-                    } else {
-                        format!("{}{} {:.0}도보다 더 굽지 않습니다.", j.name, topic(&j.name), stop.abs())
+            seen.push(b);
+            let bone_name = skel.bones[b].name.clone();
+            let hit = |reason: String, limit_deg: f32, attempted_deg: f32| JointClampHit { bone: b, bone_name: bone_name.clone(), reason, limit_deg, attempted_deg };
+            let worse = |name: &str| format!("{name}{} 이미 범위를 넘어 있어 더 나빠지지 않게 멈췄습니다.", topic(name));
+            match self.hold(skel, b) {
+                Hold::Free(_) => {}
+                Hold::User(l) => {
+                    let rest = skel.bones[b].rest_local.rotation;
+                    let euler = |q: Quat| {
+                        let (x, y, z) = (rest.inverse() * q).normalize().to_euler(EulerRot::XYZ);
+                        Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI)
                     };
-                    hits.push(hit(reason, stop.abs(), asked.abs()));
-                }
-            }
-            Hold::Leg { above, mid, next, hinge, lo, hi } => {
-                let bend = |world: &[Mat4]| {
-                    let h = (rot(&world[above]) * hinge).normalize();
-                    let at = |b: usize| world[b].w_axis.truncate();
-                    let flat = |v: Vec3| v - h * v.dot(h);
-                    let (u, v) = (flat(at(mid) - at(above)), flat(at(next) - at(mid)));
-                    (h.dot(u.cross(v)).atan2(u.dot(v)).to_degrees(), h)
-                };
-                if let Some((stop, asked, held)) = hold_bend(skel, before, pose, mid, lo, hi, bend) {
-                    let reason = if held {
+                    let (was, now) = (euler(before[b].rotation), euler(pose[b].rotation));
+                    let asked = was + Vec3::from_array((now - was).to_array().map(wrap));
+                    let stop = asked.clamp(l.min_deg.min(was), l.max_deg.max(was));
+                    let off = (stop - asked).abs();
+                    if off.max_element() < 1e-3 {
+                        continue;
+                    }
+                    let r = stop * (std::f32::consts::PI / 180.0);
+                    pose[b].rotation = (rest * Quat::from_euler(EulerRot::XYZ, r.x, r.y, r.z)).normalize();
+                    let i = (0..3).max_by(|&a, &c| off[a].total_cmp(&off[c])).unwrap_or(0);
+                    let reason = if l.min_deg[i] <= stop[i] && stop[i] <= l.max_deg[i] {
+                        format!("{bone_name}{} 직접 정한 범위({} {:.0}~{:.0}도) 밖으로 돌지 않습니다.", topic(&bone_name), ["X", "Y", "Z"][i], l.min_deg[i], l.max_deg[i])
+                    } else {
                         worse(&bone_name)
-                    } else if stop < 0.0 {
-                        format!("{bone_name}{} 반대로 굽지 않습니다.", topic(&bone_name))
-                    } else {
-                        format!("{bone_name}{} {stop:.0}도보다 더 굽지 않습니다.", topic(&bone_name))
                     };
-                    hits.push(hit(reason, stop.abs(), asked.abs()));
+                    hits.push(hit(reason, stop[i], asked[i]));
                 }
-            }
-            Hold::Ball(j, swing, twist) => {
-                let over = |pose: &[Transform]| {
-                    let r = j.read(&skel.compute_world_matrices(pose));
-                    let (o, _) = j.pull_in(j.firm_swing(swing), r.d);
-                    // Past 150 degrees of lean the split between lean and twist means nothing.
-                    let t = twist.filter(|_| r.lean <= 150.0).map_or(0.0, |[a, c]| (r.twist - a).max(-r.twist - c).max(0.0));
-                    (o, t, r)
-                };
-                let (o0, t0, _) = over(before);
-                let ok = |o: f32, t: f32| o <= o0 + 1e-3 && t <= t0 + 0.25;
-                let (oa, ta, asked) = over(pose);
-                if ok(oa, ta) {
-                    continue;
+                Hold::Hinge(j, lo, hi, front_is_wrong) => {
+                    let bend = |world: &[Mat4]| {
+                        let r = j.read(world);
+                        (j.hinge_angles(r.d).0, (r.parent_turn * j.axis.cross(j.front)).normalize())
+                    };
+                    if let Some((stop, asked, held)) = hold_bend(skel, before, pose, b, lo, hi, bend) {
+                        let reason = if held {
+                            worse(&j.name)
+                        } else if (stop > 0.0) == front_is_wrong {
+                            format!("{}{} 반대로 굽지 않습니다.", j.name, topic(&j.name))
+                        } else {
+                            format!("{}{} {:.0}도보다 더 굽지 않습니다.", j.name, topic(&j.name), stop.abs())
+                        };
+                        hits.push(hit(reason, stop.abs(), asked.abs()));
+                    }
                 }
-                // Back along the turn from where it was, to the furthest point that is still fine.
-                let (from, to) = (before[b].rotation, pose[b].rotation);
-                let (mut good, mut bad) = (0.0_f32, 1.0_f32);
-                for _ in 0..20 {
-                    let mid = 0.5 * (good + bad);
-                    pose[b].rotation = from.slerp(to, mid).normalize();
-                    let (o, t, _) = over(pose);
-                    if ok(o, t) { good = mid } else { bad = mid }
+                Hold::Leg { above, mid, next, hinge, lo, hi } => {
+                    let bend = |world: &[Mat4]| {
+                        let h = (rot(&world[above]) * hinge).normalize();
+                        let at = |b: usize| world[b].w_axis.truncate();
+                        let flat = |v: Vec3| v - h * v.dot(h);
+                        let (u, v) = (flat(at(mid) - at(above)), flat(at(next) - at(mid)));
+                        (h.dot(u.cross(v)).atan2(u.dot(v)).to_degrees(), h)
+                    };
+                    if let Some((stop, asked, held)) = hold_bend(skel, before, pose, mid, lo, hi, bend) {
+                        let reason = if held {
+                            worse(&bone_name)
+                        } else if stop < 0.0 {
+                            format!("{bone_name}{} 반대로 굽지 않습니다.", topic(&bone_name))
+                        } else {
+                            format!("{bone_name}{} {stop:.0}도보다 더 굽지 않습니다.", topic(&bone_name))
+                        };
+                        hits.push(hit(reason, stop.abs(), asked.abs()));
+                    }
                 }
-                pose[b].rotation = from.slerp(to, good).normalize();
-                let (_, _, got) = over(pose);
-                let (_, ways, turns) = j.kind.words();
-                let ((way, limit, tried), held) = if ta - t0.max(0.0) > oa - o0.max(0.0) {
-                    let side = usize::from(asked.twist < 0.0);
-                    ((turns[side], got.twist.abs(), asked.twist.abs()), t0 > 0.25)
-                } else {
-                    ((ways[Joint::way(asked.toward)], got.lean, asked.lean), o0 > 0.0)
-                };
-                let reason = if held { worse(&j.name) } else { format!("{}{} {way} {limit:.0}도까지만 됩니다.", j.name, topic(&j.name)) };
-                hits.push(hit(reason, limit, tried));
+                Hold::Ball(j, swing, twist) => {
+                    let over = |pose: &[Transform]| {
+                        let r = j.read(&skel.compute_world_matrices(pose));
+                        let (o, _) = j.pull_in(j.firm_swing(swing), r.d);
+                        // Past 150 degrees of lean the split between lean and twist means nothing.
+                        let t = twist.filter(|_| r.lean <= 150.0).map_or(0.0, |[a, c]| (r.twist - a).max(-r.twist - c).max(0.0));
+                        (o, t, r)
+                    };
+                    let (o0, t0, _) = over(before);
+                    let ok = |o: f32, t: f32| o <= o0 + 1e-3 && t <= t0 + 0.25;
+                    let (oa, ta, asked) = over(pose);
+                    if ok(oa, ta) {
+                        continue;
+                    }
+                    // Back along the turn from where it was, to the furthest point that is still fine.
+                    let (from, to) = (before[b].rotation, pose[b].rotation);
+                    let (mut good, mut bad) = (0.0_f32, 1.0_f32);
+                    for _ in 0..20 {
+                        let mid = 0.5 * (good + bad);
+                        pose[b].rotation = from.slerp(to, mid).normalize();
+                        let (o, t, _) = over(pose);
+                        if ok(o, t) { good = mid } else { bad = mid }
+                    }
+                    pose[b].rotation = from.slerp(to, good).normalize();
+                    let (_, _, got) = over(pose);
+                    let (_, ways, turns) = j.kind.words();
+                    let ((way, limit, tried), held) = if ta - t0.max(0.0) > oa - o0.max(0.0) {
+                        let side = usize::from(asked.twist < 0.0);
+                        ((turns[side], got.twist.abs(), asked.twist.abs()), t0 > 0.25)
+                    } else {
+                        ((ways[Joint::way(asked.toward)], got.lean, asked.lean), o0 > 0.0)
+                    };
+                    let reason = if held { worse(&j.name) } else { format!("{}{} {way} {limit:.0}도까지만 됩니다.", j.name, topic(&j.name)) };
+                    hits.push(hit(reason, limit, tried));
+                }
             }
         }
+        hits
     }
-    hits
 }
 
 /// What holds `bone` when [`clamp_pose_to_joint_limits`] turns it, and why.

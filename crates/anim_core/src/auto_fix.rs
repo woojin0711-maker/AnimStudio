@@ -12,7 +12,7 @@ use crate::layer::{AnimLayer, LayerMode, LayerStack};
 use crate::limbs::read_body;
 use crate::motion_ops::{bake_detected_foot_plants, detect_foot_plants, AutoFootLockConfig, DetectedFootPlant};
 use crate::physics::{
-    bake_self_collision_to_layer, char_scale, resolve_self_collision_pose, BodyCollider, PhysicsRangeConfig,
+    char_scale, CollisionSolver, BodyCollider, PhysicsRangeConfig,
     SelfCollisionConfig,
 };
 use crate::pose_tools::bake_floor_collision_to_stack;
@@ -200,16 +200,17 @@ pub fn refresh_auto_fix(
     }
     if cfg.fix_self_collision && !colliders.is_empty() {
         let col_cfg = SelfCollisionConfig::default();
-        let hits = times
-            .iter()
-            .filter(|&&t| {
-                let pose = work.evaluate(skel, t);
-                let pushed = resolve_self_collision_pose(skel, &pose, &[], colliders, &col_cfg);
-                pose.iter().zip(&pushed).any(|(a, b)| moved(a, b, 1e-4, 1e-4))
-            })
+        let solver = CollisionSolver::new(skel, &[], colliders, &col_cfg, skel.bones.len());
+        let detected: Vec<_> = times.iter().map(|&t| {
+            let pose = work.evaluate(skel, t);
+            let pushed = solver.resolve(&pose);
+            (pose, pushed)
+        }).collect();
+        let hits = detected.iter()
+            .filter(|(pose, pushed)| pose.iter().zip(pushed).any(|(a, b)| moved(a, b, 1e-4, 1e-4)))
             .count();
         if hits > 0 {
-            match bake_self_collision_to_layer(skel, &mut work, &[], colliders, &col_cfg, &PhysicsRangeConfig::default()) {
+            match solver.bake(&mut work, &PhysicsRangeConfig::default(), detected) {
                 Ok(_) => {
                     report.self_collision_frames_fixed = hits;
                     // Pushing a leg out of the body can drag its foot again.

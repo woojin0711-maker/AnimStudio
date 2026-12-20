@@ -404,10 +404,10 @@ impl StageToolsUiState {
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            crate::lang::sticky_combo("game_cam_preset_cb", self.game_cam_preset.label(), 130.0)
+                            crate::lang::sticky_combo("game_cam_preset_cb", t(self.game_cam_preset.label(), self.game_cam_preset.label_en()), 130.0)
                                 .show_ui(ui, |ui| {
                                     for p in GameCameraPreset::ALL {
-                                        ui.selectable_value(&mut self.game_cam_preset, p, p.label());
+                                        ui.selectable_value(&mut self.game_cam_preset, p, t(p.label(), p.label_en()));
                                     }
                                 })
                                 .response

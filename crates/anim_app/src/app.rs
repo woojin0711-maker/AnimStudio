@@ -2647,7 +2647,7 @@ impl AnimApp {
             } else {
                 crate::playblast::write_video_ffmpeg(&path, &frames, w, h, fps)
             }
-            .map(|()| format!("플레이블라스트 저장 완료: {}", path.display()))
+            .map(|()| format!("미리보기 영상 저장 완료: {}", path.display()))
         });
     }
 
@@ -5569,7 +5569,7 @@ impl AnimApp {
                 // Read-only calls leave a drag in progress and the playback alone.
                 let only_reads = matches!(
                     req.method.as_str(),
-                    "get_scene_info" | "get_auto_fix"
+                    "get_scene_info" | "get_auto_fix" | "get_main_joints"
                         | "get_bone_pose"
                         | "list_presets"
                         | "check_loop"
@@ -12000,7 +12000,7 @@ impl AnimApp {
                             allow,
                         );
                         if edited {
-                            self.record_run("constraint_3d", "3D 컨스트레인트 핸들 이동");
+                            self.record_run("constraint_3d", "3D 목표 손잡이 이동");
                             self.stacks[si] = st_copy;
                             self.sync_working_pose();
                         }

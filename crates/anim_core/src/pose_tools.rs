@@ -873,6 +873,25 @@ pub fn enforce_floor_collision(
     limb_slide: bool,
     skip_limb_swing: bool,
 ) -> Vec<Transform> {
+    let protected = floor_protected_bones(skeleton, limb_slide && !skip_limb_swing);
+    resolve_floor(skeleton, local_pose, bone_hulls, floor_y, &protected)
+}
+
+// Pelvis/root classification depends only on the rig, not the sampled pose.
+fn floor_protected_bones(skeleton: &Skeleton, slide: bool) -> Vec<bool> {
+    if !slide {
+        return Vec::new();
+    }
+    (0..skeleton.bones.len()).map(|p| is_pelvis_or_root_bone(skeleton, p)).collect()
+}
+
+fn resolve_floor(
+    skeleton: &Skeleton,
+    local_pose: &[Transform],
+    bone_hulls: Option<&[Vec<Vec3>]>,
+    floor_y: f32,
+    protected: &[bool],
+) -> Vec<Transform> {
     let mut out = local_pose.to_vec();
     let n = skeleton.bones.len().min(out.len());
     if n == 0 {
@@ -880,12 +899,12 @@ pub fn enforce_floor_collision(
     }
 
     let body = read_body(skeleton);
-    if limb_slide && !skip_limb_swing {
-        for p in 0..n {
-            if is_pelvis_or_root_bone(skeleton, p) {
+    let mut world = skeleton.compute_world_matrices(&out);
+    if !protected.is_empty() {
+        for (p, &skip) in protected.iter().take(n).enumerate() {
+            if skip {
                 continue;
             }
-            let world = skeleton.compute_world_matrices(&out);
             let piv = world[p].transform_point3(Vec3::ZERO);
             if piv.y <= floor_y + 0.005 {
                 continue;
@@ -919,13 +938,13 @@ pub fn enforce_floor_collision(
                         .unwrap_or(Quat::IDENTITY);
                     out[p].rotation =
                         (parent_rot.inverse() * dq_w * parent_rot * out[p].rotation).normalize();
+                    world = skeleton.compute_world_matrices(&out);
                 }
             }
         }
     }
 
     // The lift moves only the hip's subtree: a root bone resting at y=0 must not add to it.
-    let world = skeleton.compute_world_matrices(&out);
     if let Some(hip) = find_pelvis_or_root_bone(skeleton).filter(|&h| h < n) {
         let lowest = subtree_min_y(&solid_subtree(skeleton, hip), &world, bone_hulls);
         if let Some(y) = lowest.filter(|&y| y < floor_y - 1e-4) {
@@ -947,12 +966,13 @@ pub fn bake_floor_collision_to_stack(
     let all: Vec<usize> = (0..skeleton.bones.len()).collect();
     let times = bake_times(stack, &all, 0.0, stack.duration());
 
+    let protected = floor_protected_bones(skeleton, limb_slide);
     // Sample all frames first: keys written at one frame change how later frames interpolate.
     let frames: Vec<(Vec<Transform>, Vec<Transform>)> = times
         .iter()
         .map(|&t| {
             let cur = stack.evaluate(skeleton, t);
-            let fixed = enforce_floor_collision(skeleton, &cur, bone_hulls, floor_y, limb_slide, false);
+            let fixed = resolve_floor(skeleton, &cur, bone_hulls, floor_y, &protected);
             (cur, fixed)
         })
         .collect();
