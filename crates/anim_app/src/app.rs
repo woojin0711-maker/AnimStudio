@@ -28,7 +28,7 @@ use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
 use anim_core::rig::{
     apply_rig, arachnid_template, fit_humanoid_template, interior_point, interior_point_near,
-    mirror_model_weights_lr,
+    mirror_model_weights_lr, ray_crossings,
     paint_weights, quadruped_template, ray_hits, skinned_positions, smooth_model_weights,
     winged_humanoid_template, RigDraft,
 };
@@ -6706,7 +6706,7 @@ impl AnimApp {
                     }
                     let rest = skinned_positions(model, skin_mats);
                     let near = (pos - eye).length();
-                    interior_point_near(&ray_hits(model, &rest, eye, dir), eye, dir, near).map(|p| (i, p))
+                    interior_point_near(&ray_crossings(model, &rest, eye, dir), eye, dir, near).map(|p| (i, p))
                 });
                 match moved {
                     Some((i, p)) => {
@@ -6735,21 +6735,28 @@ impl AnimApp {
                     let denom = d.dot(view_dir);
                     if let Some(j) = draft.joints.get(i).filter(|_| denom.abs() > 1e-6) {
                         let t_plane = (j.pos - o).dot(view_dir) / denom;
-                        let inside = if st.snap_inside {
-                            let rest = skinned_positions(model, skin_mats);
-                            interior_point_near(&ray_hits(model, &rest, o, d), o, d, t_plane)
+                        // Only when the pointer moved: the ray test scans every triangle.
+                        let moved = response.drag_delta() != egui::Vec2::ZERO;
+                        let inside = if st.snap_inside && moved {
+                            let rest = st
+                                .drag_rest
+                                .get_or_insert_with(|| skinned_positions(model, skin_mats));
+                            interior_point_near(&ray_crossings(model, rest, o, d), o, d, t_plane)
                         } else {
                             None
                         };
-                        let to = inside.unwrap_or(o + d * t_plane);
-                        let mirror_x = draft
-                            .mirror_x
-                            .unwrap_or((model.bounds_min.x + model.bounds_max.x) * 0.5);
-                        draft.move_joint(i, to, st.mirror.then_some(mirror_x));
+                        if moved || !st.snap_inside {
+                            let to = inside.unwrap_or(o + d * t_plane);
+                            let mirror_x = draft
+                                .mirror_x
+                                .unwrap_or((model.bounds_min.x + model.bounds_max.x) * 0.5);
+                            draft.move_joint(i, to, st.mirror.then_some(mirror_x));
+                        }
                     }
                 }
                 if response.drag_stopped() {
                     st.dragging = None;
+                    st.drag_rest = None;
                 }
             }
             if !alt && response.clicked_by(primary) {

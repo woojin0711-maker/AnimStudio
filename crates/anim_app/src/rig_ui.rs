@@ -18,6 +18,8 @@ pub struct RigUiState {
     pub snap_inside: bool,
     /// Set by the panel button; the viewport moves the selected joint to the mesh middle.
     pub center_depth_request: bool,
+    /// Mesh at rest for the joint drag in progress, so each frame only casts the ray.
+    pub drag_rest: Option<Vec<Vec<Vec3>>>,
     pub chain_mode: bool,
     pub chain_name: String,
     pub apply_confirm: bool,
@@ -46,6 +48,7 @@ impl Default for RigUiState {
             mirror: true,
             snap_inside: true,
             center_depth_request: false,
+            drag_rest: None,
             chain_mode: false,
             chain_name: "bone".to_string(),
             apply_confirm: false,
@@ -70,6 +73,7 @@ impl RigUiState {
         self.dragging = None;
         self.chain_mode = false;
         self.center_depth_request = false;
+        self.drag_rest = None;
         self.apply_confirm = false;
         self.paint = false;
         self.last_dab = None;

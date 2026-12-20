@@ -649,6 +649,28 @@ pub fn ray_hits(model: &Model, positions: &[Vec<Vec3>], origin: Vec3, dir: Vec3)
     hits
 }
 
+/// Like [`ray_hits`], with whether the ray goes into the mesh at each crossing (the triangle
+/// faces the ray, by its winding). Nearest first.
+pub fn ray_crossings(model: &Model, positions: &[Vec<Vec3>], origin: Vec3, dir: Vec3) -> Vec<(f32, bool)> {
+    let mut hits = Vec::new();
+    for (prim, ps) in model.primitives.iter().zip(positions) {
+        for tri in prim.indices.chunks_exact(3) {
+            let (Some(&a), Some(&b), Some(&c)) = (
+                ps.get(tri[0] as usize),
+                ps.get(tri[1] as usize),
+                ps.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            if let Some(t) = ray_triangle(origin, dir, a, b, c) {
+                hits.push((t, (b - a).cross(c - a).dot(dir) < 0.0));
+            }
+        }
+    }
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hits
+}
+
 /// Halfway between where the ray enters the mesh and where it leaves, so a clicked joint lands
 /// inside the body. shortcut: assumes the first two surfaces belong to one closed piece; layered
 /// clothing puts the joint between the layers, and the user drags it in from a side view.
@@ -658,28 +680,46 @@ pub fn interior_point(hits: &[f32], origin: Vec3, dir: Vec3) -> Option<Vec3> {
     Some(origin + dir * ((first + exit) * 0.5))
 }
 
-/// Middle of the piece of mesh the ray is inside at distance `near` along it. Hits pair up as
-/// enter and leave; the pair that holds `near` wins, else the pair whose middle is closest to it.
-/// So a torso joint dragged behind an arm stays in the torso, and a joint picked in front of the
-/// body moves to its middle. shortcut: an open mesh with an odd hit count pairs its last hit
-/// with itself.
-pub fn interior_point_near(hits: &[f32], origin: Vec3, dir: Vec3, near: f32) -> Option<Vec3> {
-    let mut walls: Vec<f32> = Vec::with_capacity(hits.len());
-    for &t in hits {
-        if walls.last().map_or(true, |&last| t > last + 1e-5) {
-            walls.push(t);
+/// Middle of the piece of mesh the ray is inside at distance `near` along it. Crossings into
+/// and out of the mesh nest like brackets, so a body inside a coat gives the body's own stretch
+/// and the coat's around it. The tightest stretch that holds `near` wins, else the stretch whose
+/// middle is closest to it. So a torso joint dragged behind an arm stays in the torso, and a
+/// joint in the body stays in the body under a coat. shortcut: where the winding does not add up
+/// (open or flipped faces), crossings pair up in order instead.
+pub fn interior_point_near(crossings: &[(f32, bool)], origin: Vec3, dir: Vec3, near: f32) -> Option<Vec3> {
+    // A ray through a shared edge crosses both triangles; count each wall once.
+    let mut walls: Vec<(f32, bool)> = Vec::with_capacity(crossings.len());
+    for &(t, into) in crossings {
+        if walls.last().map_or(true, |&(last, _)| t > last + 1e-5) {
+            walls.push((t, into));
         }
     }
-    let pairs: Vec<(f32, f32)> = walls
-        .chunks(2)
-        .map(|c| (c[0], c.get(1).copied().unwrap_or(c[0])))
-        .collect();
+    let mut spans: Vec<(f32, f32)> = Vec::new();
+    let mut open: Vec<f32> = Vec::new();
+    let mut nested = true;
+    for &(t, into) in &walls {
+        if into {
+            open.push(t);
+        } else if let Some(start) = open.pop() {
+            spans.push((start, t));
+        } else {
+            nested = false;
+            break;
+        }
+    }
+    if !nested || !open.is_empty() {
+        spans = walls
+            .chunks(2)
+            .map(|c| (c[0].0, c.get(1).map_or(c[0].0, |w| w.0)))
+            .collect();
+    }
     let mid = |p: &(f32, f32)| (p.0 + p.1) * 0.5;
-    let best = pairs
+    let best = spans
         .iter()
-        .find(|p| near >= p.0 && near <= p.1)
+        .filter(|p| near >= p.0 && near <= p.1)
+        .min_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
         .or_else(|| {
-            pairs
+            spans
                 .iter()
                 .min_by(|a, b| (mid(a) - near).abs().total_cmp(&(mid(b) - near).abs()))
         })?;
@@ -1202,15 +1242,22 @@ mod tests {
         let o = Vec3::ZERO;
         let d = Vec3::Z;
         // An arm from 1 to 2, the torso from 3 to 7 behind it.
-        let hits = [1.0, 2.0, 3.0, 7.0];
-        let at = |near: f32| interior_point_near(&hits, o, d, near).unwrap().z;
-        assert_eq!(at(1.4), 1.5, "inside the arm: middle of the arm");
-        assert_eq!(at(6.0), 5.0, "inside the torso: middle of the torso, not the arm");
-        assert_eq!(at(0.0), 1.5, "in front of everything: the nearest piece");
-        assert_eq!(at(2.6), 1.5, "between pieces: the piece whose middle is closer");
-        assert_eq!(at(9.0), 5.0);
+        let side_by_side = [(1.0, true), (2.0, false), (3.0, true), (7.0, false)];
+        let at = |c: &[(f32, bool)], near: f32| interior_point_near(c, o, d, near).unwrap().z;
+        assert_eq!(at(&side_by_side, 1.4), 1.5, "inside the arm: middle of the arm");
+        assert_eq!(at(&side_by_side, 6.0), 5.0, "inside the torso: middle of the torso, not the arm");
+        assert_eq!(at(&side_by_side, 0.0), 1.5, "in front of everything: the nearest piece");
+        assert_eq!(at(&side_by_side, 2.6), 1.5, "between pieces: the piece whose middle is closer");
+        assert_eq!(at(&side_by_side, 9.0), 5.0);
+        // A coat from 1 to 6 around a body from 2 to 5.
+        let nested = [(1.0, true), (2.0, true), (5.0, false), (6.0, false)];
+        assert_eq!(at(&nested, 3.0), 3.5, "inside the body: middle of the body, not the coat");
+        assert_eq!(at(&nested, 1.5), 3.5, "between coat and body: the coat's middle");
+        // Flipped faces: crossings pair up in order.
+        let flipped = [(1.0, false), (2.0, true), (3.0, false), (7.0, true)];
+        assert_eq!(at(&flipped, 6.0), 5.0);
         // A grazed shared edge gives the same wall twice; it counts once.
-        assert_eq!(interior_point_near(&[1.0, 1.0, 2.0], o, d, 1.5).unwrap().z, 1.5);
+        assert_eq!(at(&[(1.0, true), (1.0, true), (2.0, false)], 1.5), 1.5);
         assert!(interior_point_near(&[], o, d, 1.0).is_none());
     }
 
@@ -1219,10 +1266,15 @@ mod tests {
         let (model, _) = limb();
         let rest = skinned_positions(&model, &[Mat4::IDENTITY]);
         let origin = Vec3::new(0.55, 0.013, 5.0);
-        let hits = ray_hits(&model, &rest, origin, -Vec3::Z);
+        let crossings = ray_crossings(&model, &rest, origin, -Vec3::Z);
+        assert_eq!(
+            crossings.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [true, false],
+            "into the front wall, out of the back"
+        );
         // The joint was left near the front wall, as a drag from the front view leaves it.
-        let near = hits[0] + 0.001;
-        let p = interior_point_near(&hits, origin, -Vec3::Z, near).unwrap();
+        let near = crossings[0].0 + 0.001;
+        let p = interior_point_near(&crossings, origin, -Vec3::Z, near).unwrap();
         assert!(p.distance(Vec3::new(0.55, 0.013, 0.0)) < 0.01, "{p}");
     }
 
