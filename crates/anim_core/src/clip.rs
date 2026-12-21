@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -393,6 +393,10 @@ pub struct Clip {
     /// curve then keeps its speed through the seam instead of easing to a stop at each end.
     #[serde(default)]
     pub looping: bool,
+    /// Expression keys that came with this clip, by morph name. `LayerStack::from_base` takes them over,
+    /// so a clip inside a stack has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub morph_tracks: BTreeMap<String, Vec<(f64, f32)>>,
 }
 
 impl Clip {
@@ -404,6 +408,7 @@ impl Clip {
             tracks: Vec::new(),
             interpolation: Interpolation::Linear,
             looping: false,
+            morph_tracks: BTreeMap::new(),
         }
     }
 
@@ -1889,6 +1894,7 @@ mod tests {
             }],
             interpolation: Interpolation::Linear,
             looping: false,
+            morph_tracks: BTreeMap::new(),
         };
         let pose = sample_pose(&skel, &clip, 0.5);
         assert!(pose[0].rotation.dot(expected).abs() > 0.9999);

@@ -4,6 +4,7 @@ use std::path::Path;
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::audio::sample_morph_track;
 use crate::clip::{sample_pose, slerp_shortest, Clip};
 use crate::ik::{ik_joints, is_strict_descendant, BodyPartGroup};
 use crate::layer::LayerStack;
@@ -730,6 +731,7 @@ pub fn retarget_clip(
     );
     out.interpolation = src_clip.interpolation;
     out.looping = src_clip.looping;
+    out.morph_tracks = src_clip.morph_tracks.clone();
     if mapping.is_empty() || src_skel.bones.is_empty() || dst_skel.bones.is_empty() {
         return out;
     }
@@ -1807,6 +1809,15 @@ pub fn stitch_clips_crossfade(
         total_dur,
         fps_f32,
     );
+    for name in clip_a.morph_tracks.keys().chain(clip_b.morph_tracks.keys()) {
+        let keys = |c: &Clip| c.morph_tracks.get(name).cloned().unwrap_or_default();
+        let (a, b) = (keys(clip_a), keys(clip_b));
+        let mut face: Vec<(f64, f32)> = a.iter().copied().filter(|k| k.0 < t_cf_start - 1e-4).collect();
+        face.push((t_cf_start, sample_morph_track(&a, t_cf_start)));
+        face.push((t_cf_start + cf, sample_morph_track(&b, cf)));
+        face.extend(b.iter().filter(|k| k.0 > cf + 1e-4 && k.0 <= dur_b).map(|k| (k.0 + t_cf_start, k.1)));
+        out.morph_tracks.insert(name.clone(), face);
+    }
     if skeleton.bones.is_empty() {
         return out;
     }

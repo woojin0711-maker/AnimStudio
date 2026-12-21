@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::clip::{dedup_sorted_times, Track};
+use crate::clip::{dedup_sorted_times, Clip, Track};
 use crate::layer::{LayerMode, LayerStack};
 use crate::mesh::{Model, SkinnedVertex};
 use crate::skeleton::{Bone, Skeleton, Transform};
@@ -78,7 +78,7 @@ pub fn remove_bone(
     for clip in &mut model.clips {
         let mut st = LayerStack::from_base(clip.clone());
         rewrite_stack(&mut st, &old, idx, &children, &remap);
-        *clip = st.base;
+        *clip = Clip { morph_tracks: st.morph_tracks, ..st.base };
     }
 
     let removed_rest = old.bones[idx].rest_local.to_mat4();

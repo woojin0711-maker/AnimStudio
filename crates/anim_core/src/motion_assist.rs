@@ -190,6 +190,11 @@ pub fn apply_hitstop_impact(
                 }
             }
         }
+        for (t, _) in stack.morph_tracks.values_mut().flatten() {
+            if *t > impact_time + eps {
+                *t += hold_sec;
+            }
+        }
         for m in &mut stack.markers {
             if m.time > impact_time + eps {
                 m.time += hold_sec;

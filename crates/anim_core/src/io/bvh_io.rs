@@ -327,6 +327,7 @@ pub fn load_bvh(path: &Path) -> Result<Model, LoadError> {
         tracks,
         interpolation: crate::clip::Interpolation::Linear,
         looping: false,
+        morph_tracks: Default::default(),
     };
 
     let mut model = Model {

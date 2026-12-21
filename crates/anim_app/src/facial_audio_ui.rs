@@ -1,9 +1,8 @@
 //! Facial Morph Targets (Blendshapes) + WAV Audio Track Waveform + Auto Lip-Sync & Auto Blink UI.
 
-use std::collections::BTreeMap;
 
 use anim_core::{
-    apply_auto_lipsync, evaluate_morph_weights, generate_auto_blinks, load_wav_audio,
+    apply_auto_lipsync, generate_auto_blinks, load_wav_audio,
     sample_morph_track, upsert_morph_key, AudioTrack, LayerStack, Model,
 };
 use eframe::egui;
@@ -17,7 +16,6 @@ pub struct FacialAudioUiState {
     pub audio: Option<AudioTrack>,
     pub morph_search: String,
     pub blink_interval: f64,
-    pub last_applied_weights: BTreeMap<String, f32>,
 }
 
 pub struct FacialAudioResult {
@@ -44,7 +42,6 @@ impl FacialAudioUiState {
             audio: None,
             morph_search: String::new(),
             blink_interval: 3.5,
-            last_applied_weights: BTreeMap::new(),
         }
     }
 
@@ -309,31 +306,5 @@ impl FacialAudioUiState {
         .header_response
         .on_hover_text("얼굴 표정(모프)을 하나씩 조절하거나, 웃음·화남 같은 표정과 눈 깜빡임을 한 번에 넣습니다.");
         res
-    }
-
-    /// Uploads morphed mesh vertices to GPU whenever the evaluated morph weights at `play_time` differ.
-    pub fn sync_gpu_morphs(
-        &mut self,
-        queue: &eframe::egui_wgpu::wgpu::Queue,
-        renderer: &crate::renderer::ViewportRenderer,
-        model: &Model,
-        stack: &LayerStack,
-        play_time: f64,
-    ) {
-        if stack.morph_tracks.is_empty() || model.morph_target_names().is_empty() {
-            return;
-        }
-        let weights = evaluate_morph_weights(&stack.morph_tracks, play_time);
-        let changed = weights.len() != self.last_applied_weights.len()
-            || weights.iter().any(|(k, &v)| {
-                self.last_applied_weights
-                    .get(k)
-                    .is_none_or(|&prev| (prev - v).abs() > 1e-3)
-            });
-        if changed {
-            let deformed = model.with_morph_weights(&weights);
-            renderer.update_vertices(queue, &deformed);
-            self.last_applied_weights = weights;
-        }
     }
 }

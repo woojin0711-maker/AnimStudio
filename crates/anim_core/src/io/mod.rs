@@ -2,6 +2,7 @@ pub mod batch_export;
 pub mod bvh_io;
 pub mod fbx_exporter;
 pub mod fbx_loader;
+mod fbx_writer;
 pub mod glb_exporter;
 pub mod gltf_loader;
 pub mod usd_exporter;
@@ -107,7 +108,9 @@ pub fn load_clips_for_skeleton(path: &Path, skeleton: &Skeleton) -> Result<Vec<C
     // Hardly any bone has a key: either a clip for a few bones, or a file that names its bones
     // another way and shares one by chance ("head"). Only the second is useless.
     let keyed: std::collections::HashSet<usize> = clips.iter().flat_map(|c| &c.tracks).map(|t| t.bone_index).collect();
-    if !clips.is_empty() && keyed.len() * 10 < skeleton.bones.len() {
+    // A clip of nothing but expressions needs no bones.
+    let face = clips.iter().any(|c| !c.morph_tracks.is_empty());
+    if !clips.is_empty() && !face && keyed.len() * 10 < skeleton.bones.len() {
         let (theirs, shared) = shared_bones(path, skeleton)?;
         if shared * 10 < theirs {
             return Err(LoadError::OtherNames { theirs, shared });

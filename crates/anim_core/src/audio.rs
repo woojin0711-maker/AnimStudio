@@ -303,6 +303,38 @@ pub fn sample_morph_track(keys: &[(f64, f32)], t: f64) -> f32 {
     (keys[i0].1 + (keys[i1].1 - keys[i0].1) * u).clamp(0.0, 1.0)
 }
 
+/// Leaves out the keys that lie on the line between their neighbours, so a face baked on every frame can be edited again.
+pub(crate) fn thin_morph_keys(keys: &[(f64, f32)]) -> Vec<(f64, f32)> {
+    fn split(keys: &[(f64, f32)], out: &mut Vec<(f64, f32)>) {
+        let (a, b) = (keys[0], keys[keys.len() - 1]);
+        let off = |k: &(f64, f32)| (a.1 + (b.1 - a.1) * ((k.0 - a.0) / (b.0 - a.0).max(1e-9)) as f32 - k.1).abs();
+        let far = (1..keys.len() - 1).max_by(|&i, &j| off(&keys[i]).total_cmp(&off(&keys[j])));
+        match far.filter(|&i| off(&keys[i]) > 5e-4) {
+            Some(i) => {
+                split(&keys[..=i], out);
+                split(&keys[i..], out);
+            }
+            None => out.push(b),
+        }
+    }
+    let mut out: Vec<(f64, f32)> = keys.first().copied().into_iter().collect();
+    if keys.len() > 1 {
+        split(keys, &mut out);
+    }
+    out
+}
+
+/// The keys of one expression from 0 to `duration`, each later than the one before it, as files want them.
+pub(crate) fn morph_keys_to_write(keys: &[(f64, f32)], duration: f64) -> Vec<(f64, f32)> {
+    let inside = keys.iter().filter(|k| k.0 > 1e-4 && k.0 < duration - 1e-4).map(|k| (k.0, k.1.clamp(0.0, 1.0)));
+    let mut out = vec![(0.0, sample_morph_track(keys, 0.0))];
+    for (t, w) in inside.chain([(duration, sample_morph_track(keys, duration))]) {
+        // Two keys at one time are a cut.
+        out.push((t.max(out[out.len() - 1].0 + 1e-4), w));
+    }
+    out
+}
+
 pub fn evaluate_morph_weights(tracks: &BTreeMap<String, Vec<(f64, f32)>>, t: f64) -> BTreeMap<String, f32> {
     tracks
         .iter()

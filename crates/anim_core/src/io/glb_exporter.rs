@@ -1,11 +1,10 @@
 use std::collections::BTreeSet;
-use std::io::Cursor;
 use std::path::Path;
 
 use glam::Vec3;
-use image::ImageEncoder;
 use serde_json::{json, Value};
 
+use crate::audio::{morph_keys_to_write, sample_morph_track};
 use crate::io::LoadError;
 use crate::layer::LayerStack;
 use crate::mesh::Model;
@@ -64,17 +63,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
             "roughnessFactor": 0.75,
         });
         if let Some(tex) = &mat.base_color_texture {
-            let mut png_bytes = Vec::new();
-            let encoder = image::codecs::png::PngEncoder::new(Cursor::new(&mut png_bytes));
-            if encoder
-                .write_image(
-                    &tex.rgba,
-                    tex.width,
-                    tex.height,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .is_ok()
-            {
+            if let Some(png_bytes) = tex.to_png() {
                 let (off, len) = push_aligned(&mut bin, &png_bytes, 4);
                 let bv_idx = buffer_views.len();
                 buffer_views.push(json!({
@@ -168,6 +157,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
 
     // 4. Mesh primitives
     let mut prims_json = Vec::new();
+    let morph_names = model.morph_target_names();
     for prim in &model.primitives {
         if prim.vertices.is_empty() || prim.indices.is_empty() {
             continue;
@@ -288,18 +278,62 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
                 pj["material"] = json!(mi);
             }
         }
+        if !morph_names.is_empty() {
+            // Every primitive has to list the same morphs: those that do not move it share one list of zeros.
+            let zeros = vec![[0.0; 3]; vcount];
+            let mut still = None;
+            let mut deltas = |values: Option<&Vec<[f32; 3]>>| {
+                let values = values.filter(|v| !v.is_empty());
+                if let (None, Some(zero)) = (values, still) {
+                    return zero;
+                }
+                let no_move = values.is_none();
+                let values = values.unwrap_or(&zeros);
+                let (min, max) = values.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), &v| (a.min(v.into()), b.max(v.into())));
+                let range = Some((json!(min.to_array()), json!(max.to_array())));
+                let bytes = bytemuck::cast_slice(values);
+                let accessor = push_accessor(&mut bin, &mut buffer_views, &mut accessors, bytes, 34962, 5126, vcount, "VEC3", range);
+                if no_move {
+                    still = Some(accessor);
+                }
+                accessor
+            };
+            let with_normals = prim.morph_targets.iter().any(|m| !m.normal_deltas.is_empty());
+            let targets: Vec<Value> = morph_names
+                .iter()
+                .map(|name| {
+                    let morph = prim.morph_targets.iter().find(|m| m.name == *name);
+                    let mut target = json!({ "POSITION": deltas(morph.map(|m| &m.position_deltas)) });
+                    if with_normals {
+                        target["NORMAL"] = json!(deltas(morph.map(|m| &m.normal_deltas)));
+                    }
+                    target
+                })
+                .collect();
+            pj["targets"] = json!(targets);
+        }
         prims_json.push(pj);
+    }
+    let mut mesh_json = json!({ "name": model.name, "primitives": prims_json });
+    if !morph_names.is_empty() {
+        mesh_json["weights"] = json!(vec![0.0; morph_names.len()]);
+        mesh_json["extras"] = json!({ "targetNames": morph_names });
     }
 
     // 5. Baked Animations
     let mut anims_json = Vec::new();
     for stack in stacks {
         let animated_bones = animated_bones(stack, bone_count);
-        if animated_bones.is_empty() {
+        let dur = stack.duration().max(1e-3);
+        let faces: Vec<Option<Vec<(f64, f32)>>> = morph_names
+            .iter()
+            .map(|n| stack.morph_tracks.get(n).filter(|k| !k.is_empty()).map(|k| morph_keys_to_write(k, dur)))
+            .collect();
+        let has_face = faces.iter().any(|f| f.is_some());
+        if animated_bones.is_empty() && !has_face {
             continue;
         }
 
-        let dur = stack.duration().max(1e-3);
         let fps = stack.fps().max(1.0) as f64;
         let num_frames = ((dur * fps).round() as usize).max(1) + 1;
         let mut times_f32 = Vec::with_capacity(num_frames);
@@ -315,22 +349,27 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
             sampled_poses.push(stack.evaluate(&model.skeleton, t));
         }
 
-        let (t_off, t_len) = push_f32_slice(&mut bin, &times_f32);
-        let bv_t = buffer_views.len();
-        buffer_views.push(json!({
-            "buffer": 0,
-            "byteOffset": t_off,
-            "byteLength": t_len,
-        }));
-        let acc_time = accessors.len();
-        accessors.push(json!({
-            "bufferView": bv_t,
-            "componentType": 5126,
-            "count": num_frames,
-            "type": "SCALAR",
-            "min": [0.0],
-            "max": [times_f32.last().copied().unwrap_or(0.0)],
-        }));
+        let mut push_values = |values: &[f32], acc_type: &str, width: usize| {
+            let (off, len) = push_f32_slice(&mut bin, values);
+            buffer_views.push(json!({
+                "buffer": 0,
+                "byteOffset": off,
+                "byteLength": len,
+            }));
+            let mut accessor = json!({
+                "bufferView": buffer_views.len() - 1,
+                "componentType": 5126,
+                "count": values.len() / width,
+                "type": acc_type,
+            });
+            if acc_type == "SCALAR" {
+                accessor["min"] = json!([values.iter().copied().fold(f32::INFINITY, f32::min)]);
+                accessor["max"] = json!([values.iter().copied().fold(f32::NEG_INFINITY, f32::max)]);
+            }
+            accessors.push(accessor);
+            accessors.len() - 1
+        };
+        let acc_time = push_values(&times_f32, "SCALAR", 1);
 
         let mut samplers = Vec::new();
         let mut channels = Vec::new();
@@ -356,25 +395,12 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
                 s_vals.extend_from_slice(&tf.scale.to_array());
             }
 
-            for (path_name, slice, acc_type) in [
-                ("translation", t_vals.as_slice(), "VEC3"),
-                ("rotation", r_vals.as_slice(), "VEC4"),
-                ("scale", s_vals.as_slice(), "VEC3"),
+            for (path_name, slice, acc_type, width) in [
+                ("translation", t_vals.as_slice(), "VEC3", 3),
+                ("rotation", r_vals.as_slice(), "VEC4", 4),
+                ("scale", s_vals.as_slice(), "VEC3", 3),
             ] {
-                let (v_off, v_len) = push_f32_slice(&mut bin, slice);
-                let bv_v = buffer_views.len();
-                buffer_views.push(json!({
-                    "buffer": 0,
-                    "byteOffset": v_off,
-                    "byteLength": v_len,
-                }));
-                let acc_v = accessors.len();
-                accessors.push(json!({
-                    "bufferView": bv_v,
-                    "componentType": 5126,
-                    "count": num_frames,
-                    "type": acc_type,
-                }));
+                let acc_v = push_values(slice, acc_type, width);
                 let sampler_idx = samplers.len();
                 samplers.push(json!({
                     "input": acc_time,
@@ -386,6 +412,21 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
                     "target": { "node": bi, "path": path_name },
                 }));
             }
+        }
+
+        if has_face {
+            // One channel holds all morphs, so every one gets a value wherever any has a key.
+            let mut times: Vec<f64> = faces.iter().flatten().flatten().map(|k| k.0).collect();
+            times.sort_by(f64::total_cmp);
+            times.dedup_by(|b, a| *b - *a < 5e-5);
+            let at: Vec<f32> = times.iter().map(|&t| t as f32).collect();
+            let weights: Vec<f32> = times
+                .iter()
+                .flat_map(|&t| faces.iter().map(move |f| f.as_ref().map_or(0.0, |keys| sample_morph_track(keys, t))))
+                .collect();
+            let (input, output) = (push_values(&at, "SCALAR", 1), push_values(&weights, "SCALAR", 1));
+            channels.push(json!({ "sampler": samplers.len(), "target": { "node": mesh_node_idx, "path": "weights" } }));
+            samplers.push(json!({ "input": input, "interpolation": "LINEAR", "output": output }));
         }
 
         anims_json.push(json!({
@@ -404,7 +445,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
         "scene": 0,
         "scenes": [{ "nodes": scene_nodes }],
         "nodes": nodes_json,
-        "meshes": [{ "name": model.name, "primitives": prims_json }],
+        "meshes": [mesh_json],
         "buffers": [{ "byteLength": bin.len() }],
         "bufferViews": buffer_views,
         "accessors": accessors,
@@ -537,5 +578,26 @@ mod tests {
             max_err_deg = max_err_deg.max(deg);
         }
         assert!(max_err_deg < 0.2, "roundtrip rot error too high: {max_err_deg} deg");
+    }
+
+    /// With and without keys on the bones.
+    #[test]
+    fn a_face_comes_back_from_glb_with_its_keys() {
+        use crate::io::fbx_exporter::tests::{assert_same_face, corners, talking_body, talking_clip};
+        let model = talking_body(1.0);
+        let mut nod = crate::clip::Clip::new_empty("Talk", 1.0, 30.0);
+        nod.set_bone_key(4, 0.0, model.skeleton.bones[4].rest_local, 1e-4);
+        for body in [Some(LayerStack::from_base(nod)), None] {
+            let stack = talking_clip(body);
+            let out = std::env::temp_dir().join(format!("animstudio_face_{}.glb", std::process::id()));
+            export_glb(&out, &model, std::slice::from_ref(&stack)).expect("export");
+            let (back, clips) = (load_model(&out).unwrap(), crate::io::load_clips_for_skeleton(&out, &model.skeleton).unwrap());
+            let _ = std::fs::remove_file(&out);
+            assert_same_face(&model, &stack, &back, &clips, "glb");
+            let again = LayerStack::from_base(back.clips[0].clone());
+            for (a, b) in corners(&model, &stack, 0.5).iter().zip(corners(&back, &again, 0.5)) {
+                assert!(a.distance(b) < 2e-4, "{a} came back as {b}");
+            }
+        }
     }
 }

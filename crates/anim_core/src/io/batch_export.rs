@@ -57,7 +57,7 @@ impl Default for BatchExportConfig {
     }
 }
 
-fn sanitize_filename(s: &str) -> String {
+pub(super) fn sanitize_filename(s: &str) -> String {
     let cleaned: String = s
         .chars()
         .map(|c| {

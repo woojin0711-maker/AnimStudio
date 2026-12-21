@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -22,6 +22,17 @@ pub struct TextureData {
     pub height: u32,
     /// Shared, so a copy of the model (undo keeps some) does not copy its textures.
     pub rgba: std::sync::Arc<Vec<u8>>,
+}
+
+impl TextureData {
+    pub fn to_png(&self) -> Option<Vec<u8>> {
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(std::io::Cursor::new(&mut png))
+            .write_image(&self.rgba, self.width, self.height, image::ExtendedColorType::Rgba8)
+            .ok()?;
+        Some(png)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +67,13 @@ pub struct MorphTarget {
     pub normal_deltas: Vec<[f32; 3]>,
 }
 
+impl MorphTarget {
+    /// How far `vertex` moves and its normal turns at full weight.
+    pub fn delta(&self, vertex: usize) -> [[f32; 3]; 2] {
+        [&self.position_deltas, &self.normal_deltas].map(|d| d.get(vertex).copied().unwrap_or_default())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MeshPrimitive {
     pub name: String,
@@ -69,26 +87,59 @@ impl MeshPrimitive {
     /// The same triangles with equal vertices written once. The FBX loader gives every corner a vertex of its own,
     /// which makes an exported file five times too big.
     pub fn welded(&self) -> Self {
-        let mut seen: HashMap<&[u8], u32> = HashMap::with_capacity(self.vertices.len() / 4);
-        let mut vertices = Vec::new();
-        let place: Vec<u32> = self
-            .vertices
-            .iter()
-            .map(|v| {
-                *seen.entry(bytemuck::bytes_of(v)).or_insert_with(|| {
-                    vertices.push(*v);
-                    vertices.len() as u32 - 1
-                })
+        // Equal vertices that a morph moves apart stay two.
+        let mut seen: HashMap<&[u8], Vec<u32>> = HashMap::with_capacity(self.vertices.len() / 4);
+        let mut kept: Vec<usize> = Vec::new();
+        let place: Vec<u32> = (0..self.vertices.len())
+            .map(|i| {
+                let twins = seen.entry(bytemuck::bytes_of(&self.vertices[i])).or_default();
+                let same = |&&k: &&u32| self.morph_targets.iter().all(|m| m.delta(kept[k as usize]) == m.delta(i));
+                if let Some(&k) = twins.iter().find(same) {
+                    return k;
+                }
+                kept.push(i);
+                twins.push(kept.len() as u32 - 1);
+                kept.len() as u32 - 1
             })
             .collect();
         let indices = self.indices.iter().map(|&i| place[i as usize]).collect();
+        let pick = |deltas: &[[f32; 3]]| kept.iter().filter_map(|&i| deltas.get(i).copied()).collect();
+        let morph_targets = self
+            .morph_targets
+            .iter()
+            .map(|m| MorphTarget {
+                name: m.name.clone(),
+                position_deltas: pick(&m.position_deltas),
+                normal_deltas: pick(&m.normal_deltas),
+            })
+            .collect();
         Self {
             name: self.name.clone(),
-            vertices,
+            vertices: kept.iter().map(|&i| self.vertices[i]).collect(),
             indices,
             material_index: self.material_index,
-            morph_targets: Vec::new(),
+            morph_targets,
         }
+    }
+
+    /// The vertices with the face made by `weights` (0..1 per morph name).
+    pub fn morphed_vertices(&self, weights: &BTreeMap<String, f32>) -> Vec<SkinnedVertex> {
+        let mut out = self.vertices.clone();
+        for mt in &self.morph_targets {
+            let w = weights.get(&mt.name).copied().unwrap_or(0.0);
+            if w.abs() < 1e-4 {
+                continue;
+            }
+            for (vi, v) in out.iter_mut().enumerate() {
+                let [dp, dn] = mt.delta(vi).map(Vec3::from);
+                v.position = (Vec3::from(v.position) + dp * w).to_array();
+                if dn != Vec3::ZERO {
+                    let n = Vec3::from(v.normal);
+                    v.normal = (n + dn * w).normalize_or(n).to_array();
+                }
+            }
+        }
+        out
     }
 }
 
@@ -111,42 +162,6 @@ impl Model {
             for mt in &p.morph_targets {
                 if !out.contains(&mt.name) {
                     out.push(mt.name.clone());
-                }
-            }
-        }
-        out
-    }
-
-    /// Returns a copy of `self` with vertex positions & normals deformed by `weights` (0..1 per morph name).
-    pub fn with_morph_weights(&self, weights: &std::collections::BTreeMap<String, f32>) -> Self {
-        let mut out = self.clone();
-        if weights.is_empty() {
-            return out;
-        }
-        for prim in &mut out.primitives {
-            if prim.morph_targets.is_empty() {
-                continue;
-            }
-            for mt in &prim.morph_targets {
-                let w = weights.get(&mt.name).copied().unwrap_or(0.0);
-                if w.abs() < 1e-4 {
-                    continue;
-                }
-                for (vi, v) in prim.vertices.iter_mut().enumerate() {
-                    if let Some(&dp) = mt.position_deltas.get(vi) {
-                        v.position[0] += dp[0] * w;
-                        v.position[1] += dp[1] * w;
-                        v.position[2] += dp[2] * w;
-                    }
-                    if let Some(&dn) = mt.normal_deltas.get(vi) {
-                        let n = Vec3::new(
-                            v.normal[0] + dn[0] * w,
-                            v.normal[1] + dn[1] * w,
-                            v.normal[2] + dn[2] * w,
-                        )
-                        .normalize_or(Vec3::from(v.normal));
-                        v.normal = n.to_array();
-                    }
                 }
             }
         }

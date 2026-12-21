@@ -790,6 +790,8 @@ impl AnimSession {
                     }
                 }
                 let matched_count = matched.iter().filter(|&&m| m).count();
+                let faces: std::collections::BTreeSet<&str> =
+                    self.stacks[first_new..].iter().flat_map(|st| st.morph_tracks.keys().map(String::as_str)).collect();
                 let missing: Vec<&str> = skel
                     .bones
                     .iter()
@@ -806,9 +808,17 @@ impl AnimSession {
                     "unmatched_bones_sample": missing,
                     "clips": self.clip_list(),
                 });
+                if !faces.is_empty() {
+                    out["morphs"] = json!(faces);
+                    let known = self.model.as_ref().unwrap().morph_target_names();
+                    let lacking: Vec<_> = faces.iter().filter(|f| !known.iter().any(|k| k == *f)).collect();
+                    if !lacking.is_empty() {
+                        out["morphs_not_on_model"] = json!(lacking);
+                    }
+                }
                 // Bones are matched by name only; a different naming scheme silently drops most tracks. A clip that
-                // was made for a few bones is fine.
-                if matched_count * 2 < skel.bones.len() {
+                // was made for a few bones is fine, and so is one of the face alone.
+                if matched_count * 2 < skel.bones.len() && (matched_count > 0 || faces.is_empty()) {
                     match crate::io::names_warning(Path::new(p), skel) {
                         Some(w) => out["warning"] = json!(w),
                         None => out["note"] = json!(format!("이 클립은 본 {}개 중 {matched_count}개만 움직입니다. 나머지는 기본 자세로 있습니다.", skel.bones.len())),
@@ -1696,14 +1706,14 @@ impl AnimSession {
                     .model
                     .as_ref()
                     .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
-                let mut tmp = self
+                let clip = self
                     .current_stack()
                     .cloned()
-                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                tmp.bake_to_base(&model.skeleton);
-                let name = params["name"].as_str().unwrap_or(&tmp.base.name);
+                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?
+                    .into_clip(&model.skeleton);
+                let name = params["name"].as_str().unwrap_or(&clip.name);
                 let mut store = PresetStore::new(PresetStore::default_root_dir());
-                let summary = store.save_anim_preset(name, &model.skeleton, &tmp.base)?;
+                let summary = store.save_anim_preset(name, &model.skeleton, &clip)?;
                 Ok(json!({
                     "id": summary.id,
                     "name": summary.name,
@@ -1751,15 +1761,14 @@ impl AnimSession {
                     || params["stitch_at_time"].is_number();
                 if stitch && self.current_stack().is_some() {
                     self.record_history("MCP Stitch Anim Preset");
-                    let mut cur = self.current_stack().unwrap().clone();
-                    cur.bake_to_base(&skel);
+                    let cur = self.current_stack().unwrap().clone();
                     let cfg = CrossfadeConfig {
                         crossfade_sec: params["crossfade_sec"].as_f64().unwrap_or(0.20),
                         align_root_xz: params["align_root_xz"].as_bool().unwrap_or(true),
                         align_root_yaw: params["align_root_yaw"].as_bool().unwrap_or(true),
                     };
                     let stitched = {
-                        let mut a = cur.base;
+                        let mut a = cur.into_clip(&skel);
                         cut_clip_for_stitch(&mut a, params["stitch_at_time"].as_f64(), cfg.crossfade_sec);
                         stitch_clips_crossfade(&skel, &a, &clip, &cfg)
                     };
@@ -1880,24 +1889,22 @@ impl AnimSession {
                 let b = params["clip_b"]
                     .as_u64()
                     .ok_or_else(|| "clip_b 인덱스가 필요합니다.".to_string())? as usize;
-                let mut stack_a = self
+                let stack_a = self
                     .stacks
                     .get(a)
                     .cloned()
                     .ok_or_else(|| format!("clip_a 인덱스 범위 초과: {a}"))?;
-                let mut stack_b = self
+                let stack_b = self
                     .stacks
                     .get(b)
                     .cloned()
                     .ok_or_else(|| format!("clip_b 인덱스 범위 초과: {b}"))?;
-                stack_a.bake_to_base(&skel);
-                stack_b.bake_to_base(&skel);
                 let cfg = CrossfadeConfig {
                     crossfade_sec: params["crossfade_sec"].as_f64().unwrap_or(0.20),
                     align_root_xz: params["align_root_xz"].as_bool().unwrap_or(true),
                     align_root_yaw: params["align_root_yaw"].as_bool().unwrap_or(true),
                 };
-                let stitched = stitch_clips_crossfade(&skel, &stack_a.base, &stack_b.base, &cfg);
+                let stitched = stitch_clips_crossfade(&skel, &stack_a.into_clip(&skel), &stack_b.into_clip(&skel), &cfg);
                 let dur = stitched.duration;
                 self.stacks.push(LayerStack::from_base(stitched));
                 self.active_stack = Some(self.stacks.len() - 1);
@@ -3457,6 +3464,23 @@ fn prop_offset(params: &Value) -> Transform {
 mod tests {
     use super::*;
     use crate::ik::tests::humanoid_skeleton;
+
+    /// A file of expressions alone moves no bone, which is no reason to warn, but a name the face lacks is told.
+    #[test]
+    fn loading_expressions_says_which_ones_the_face_has() {
+        use crate::io::fbx_exporter::tests::{talking_body, talking_clip};
+        let mut model = talking_body(1.0);
+        let file = std::env::temp_dir().join(format!("animstudio_expressions_{}.fbx", std::process::id()));
+        crate::io::export_fbx(&file, &model, &[talking_clip(None)], crate::io::FbxPreset::Unreal).unwrap();
+        model.primitives.iter_mut().for_each(|p| p.morph_targets.retain(|m| m.name != "mouthSmile"));
+        let mut s = AnimSession { model: Some(model), ..Default::default() };
+        let out = s.execute_rpc("load_anim", &json!({ "path": file }));
+        let _ = std::fs::remove_file(&file);
+        let out = out.unwrap();
+        assert!(out["morphs"].as_array().unwrap().contains(&json!("jawOpen")), "{out}");
+        assert_eq!(out["morphs_not_on_model"], json!(["mouthSmile"]));
+        assert!(out["warning"].is_null() && out["note"].is_null(), "{out}");
+    }
 
     fn session() -> AnimSession {
         let skel = humanoid_skeleton();

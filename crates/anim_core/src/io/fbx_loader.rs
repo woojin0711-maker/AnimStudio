@@ -1,11 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Quat, Vec3};
 
+use crate::audio::thin_morph_keys;
 use crate::clip::{Clip, Track};
 use crate::io::LoadError;
-use crate::mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
+use crate::mesh::{Material, MeshPrimitive, Model, MorphTarget, SkinnedVertex, TextureData};
 use crate::skeleton::{Bone, Skeleton, Transform};
 
 pub fn ufbx_mat_to_glam(m: ufbx::Matrix) -> Mat4 {
@@ -366,7 +367,7 @@ fn extract_fbx_clips(
         let t_begin = stack.time_begin;
         let t_end = stack.time_end;
         let duration = (t_end - t_begin).max(0.0);
-        if duration <= 1e-6 || mapped_nodes.is_empty() {
+        if duration <= 1e-6 || (mapped_nodes.is_empty() && scene.blend_channels.is_empty()) {
             continue;
         }
 
@@ -382,6 +383,7 @@ fn extract_fbx_clips(
                 key_tangents: Vec::new(),
             })
             .collect();
+        let mut faces: Vec<Vec<(f64, f32)>> = vec![Vec::with_capacity(num_frames); scene.blend_channels.len()];
 
         for f in 0..num_frames {
             let local_t = if f + 1 == num_frames {
@@ -422,6 +424,19 @@ fn extract_fbx_clips(
                 tracks[ti].rotations.push((local_t, tf.rotation));
                 tracks[ti].scales.push((local_t, tf.scale));
             }
+            for (keys, channel) in faces.iter_mut().zip(&scene.blend_channels) {
+                let w = channel.evaluate_blend_weight(&stack.anim, eval_t) as f32;
+                keys.push((local_t, w.clamp(0.0, 1.0)));
+            }
+        }
+        let mut morph_tracks = BTreeMap::new();
+        for (keys, channel) in faces.iter().zip(&scene.blend_channels) {
+            if keys.iter().any(|k| k.1 > 1e-4) {
+                morph_tracks.entry(morph_name(channel)).or_insert_with(|| thin_morph_keys(keys));
+            }
+        }
+        if tracks.is_empty() && morph_tracks.is_empty() {
+            continue;
         }
 
         clips.push(Clip {
@@ -435,9 +450,47 @@ fn extract_fbx_clips(
             tracks,
             interpolation: Default::default(),
             looping: false,
+            morph_tracks,
         });
     }
     clips
+}
+
+fn morph_name(channel: &ufbx::BlendChannel) -> String {
+    let shape = channel.target_shape.as_ref().map_or("", |s| s.element.name.as_ref());
+    Some(channel.element.name.as_ref()).filter(|n| !n.is_empty()).unwrap_or(shape).to_string()
+}
+
+/// The blend shapes of `mesh` for vertices that were copied from its control points `from`.
+/// shortcut: a channel with steps in between keeps only its last shape, until a model needs the steps.
+fn read_fbx_morphs(mesh: &ufbx::Mesh, from: &[usize], mesh_xform: Mat4, normal_xform: glam::Mat3) -> Vec<MorphTarget> {
+    let turn = glam::Mat3::from_mat4(mesh_xform);
+    // The normals are scaled back to 1, so what is added to them has to be as well.
+    let normal_turn = normal_xform * (1.0 / normal_xform.determinant().abs().cbrt().max(1e-12));
+    let spread = |shape: &ufbx::BlendShape, offsets: &[ufbx::Vec3], turn: glam::Mat3| -> Vec<[f32; 3]> {
+        let mut moved = vec![Vec3::ZERO; mesh.num_vertices];
+        for (&v, d) in shape.offset_vertices.iter().zip(offsets) {
+            if let Some(m) = moved.get_mut(v as usize) {
+                *m = turn * Vec3::new(d.x as f32, d.y as f32, d.z as f32);
+            }
+        }
+        if from.iter().all(|&v| moved[v] == Vec3::ZERO) {
+            return Vec::new();
+        }
+        from.iter().map(|&v| moved[v].to_array()).collect()
+    };
+    mesh.blend_deformers
+        .iter()
+        .flat_map(|d| &d.channels)
+        .filter_map(|channel| {
+            let shape = channel.target_shape.as_ref()?;
+            Some(MorphTarget {
+                name: morph_name(channel),
+                position_deltas: spread(shape, &shape.position_offsets, turn),
+                normal_deltas: spread(shape, &shape.normal_offsets, normal_turn),
+            })
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -454,6 +507,7 @@ fn build_fbx_primitive(
     tri_indices_buf: &mut Vec<u32>,
 ) -> MeshPrimitive {
     let mut vertices = Vec::new();
+    let mut from = Vec::new();
     let mut indices = Vec::new();
 
     for &face_idx in face_indices {
@@ -524,6 +578,7 @@ fn build_fbx_primitive(
             };
 
             let out_idx = vertices.len() as u32;
+            from.push(vi);
             vertices.push(SkinnedVertex {
                 position: pos.to_array(),
                 normal: nrm.to_array(),
@@ -540,7 +595,7 @@ fn build_fbx_primitive(
         vertices,
         indices,
         material_index,
-        morph_targets: Vec::new(),
+        morph_targets: read_fbx_morphs(mesh, &from, mesh_xform, normal_xform),
     }
 }
 

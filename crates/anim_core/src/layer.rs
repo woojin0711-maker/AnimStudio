@@ -106,14 +106,15 @@ pub struct LayerStack {
 }
 
 impl LayerStack {
-    pub fn from_base(base: Clip) -> Self {
+    pub fn from_base(mut base: Clip) -> Self {
+        let morph_tracks = std::mem::take(&mut base.morph_tracks);
         Self {
             base,
             layers: Vec::new(),
             active_layer: None,
             markers: Vec::new(),
             constraints: Vec::new(),
-            morph_tracks: BTreeMap::new(),
+            morph_tracks,
             auto_fix: AutoFixConfig::default(),
         }
     }
@@ -596,6 +597,12 @@ impl LayerStack {
         self.base = baked;
         self.layers.clear();
         self.active_layer = None;
+    }
+
+    /// The whole stack as one clip, expression keys included.
+    pub fn into_clip(mut self, skeleton: &Skeleton) -> Clip {
+        self.bake_to_base(skeleton);
+        Clip { morph_tracks: self.morph_tracks, ..self.base }
     }
 }
 

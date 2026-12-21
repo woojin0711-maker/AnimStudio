@@ -101,6 +101,18 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 3. 그림을 보고 고칠 점을 말합니다.
 4. 다 되면 AnimStudio를 켜고 `Knight_Walk.animproj.json`을 열어 직접 재생해 봅니다.
 
+### 따라 하기: 표정까지 넣어 FBX로 받기
+
+1. AI에게 이렇게 말합니다. "`D:\Work\Hero.fbx`를 열어 표정 이름을 알려 주고, 0초에는 무표정, 0.5초에는 `jawOpen` 0.8과 `mouthSmile` 0.4가 되게 해서 `D:\Work\out\Hero_Talk.fbx`(언리얼용)로 저장해 줘."
+2. AI가 부르는 순서는 이렇습니다.
+   - `load_model {"path":"D:\\Work\\Hero.fbx"}`
+   - `list_morphs {"time":0}`: 표정 이름과 그 시각의 값이 나옵니다. 파일에 있던 표정 키도 이미 들어와 있습니다.
+   - `set_morph {"time":0,"weights":{"jawOpen":0,"mouthSmile":0}}`
+   - `set_morph {"time":0.5,"weights":{"jawOpen":0.8,"mouthSmile":0.4}}`
+   - `capture_viewport {"times":[0,0.5]}`: 얼굴이 달라지는지 그림으로 봅니다.
+   - `export_fbx {"path":"D:\\Work\\out\\Hero_Talk.fbx","preset":"unreal"}`
+3. 표정 키만 담긴 파일은 `load_anim`으로 얹습니다. 답의 `morphs`가 들어온 표정이고, `morphs_not_on_model`이 있으면 이 모델에 없는 이름이라 화면에 나타나지 않습니다.
+
 ### 여러 AI에게 동시에 맡기기: `scene`
 
 한 AI가 작업자 여럿을 한꺼번에 부리면, 작업자들이 같은 `anim_mcp.exe` 하나를 함께 쓰는 일이 있습니다. 그대로 두면 한 작업자가 모델을 불러올 때 다른 작업자가 하던 것이 사라집니다. 호출마다 `scene`에 자기 이름을 넣으면 이름마다 모델과 클립을 따로 둡니다.
@@ -123,7 +135,7 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 - **`이 서버는 여러 작업자가 scene으로 장면을 나눠 쓰고 있습니다`라고 거절됩니다.** 다른 작업자가 `scene`을 쓰기 시작했습니다. 자기 호출에도 `scene` 이름을 넣으세요. 이름 없이 하던 작업은 `"scene":"default"`로 이어 갑니다.
 - **작업 중에 창을 켰더니 명령이 거절됩니다.** 창 없이 하던 작업과 창의 작업이 섞이지 않게 막은 것입니다. 하던 작업은 `%TEMP%` 폴더에 `animstudio_mcp_kept_`로 시작하는 프로젝트로 저장되니, AI에게 그 파일을 열어 이어 가라고 하세요.
-- **FBX로 못 내보냅니다.** Blender가 필요합니다. [FBX 내보내기](#FBX 내보내기)를 보세요.
+- **FBX로 못 내보냅니다.** Blender 설치 없이 AnimStudio 자체적으로 FBX 7.4 바이너리를 내보냅니다. 그러니 설치 문제가 아니라, 저장할 폴더가 없거나 같은 이름의 파일이 다른 프로그램에 열려 있는 경우입니다. [FBX 내보내기](#FBX 내보내기)를 보세요.
 
 ## 마커로 AI와 주고받기
 

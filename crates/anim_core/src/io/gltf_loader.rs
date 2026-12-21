@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use glam::{Mat4, Quat, Vec3};
@@ -7,6 +7,7 @@ use gltf::animation::Interpolation;
 use gltf::image::Format;
 use gltf::mesh::Mode;
 
+use crate::audio::thin_morph_keys;
 use crate::clip::{Clip, Track};
 use crate::io::LoadError;
 use crate::mesh::{Material, MeshPrimitive, Model, SkinnedVertex, TextureData};
@@ -242,16 +243,7 @@ pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
                 compute_flat_normals(&mut vertices, &indices);
             }
 
-            let target_names: Vec<String> = mesh
-                .extras()
-                .as_ref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
-                .and_then(|v| {
-                    v.get("targetNames")?
-                        .as_array()
-                        .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
-                })
-                .unwrap_or_default();
+            let target_names = morph_names(&mesh);
             let mut morph_targets = Vec::new();
             for (ti, (pos_it, nrm_it, _tan_it)) in reader.read_morph_targets().enumerate() {
                 let name = target_names
@@ -324,6 +316,45 @@ pub fn load_gltf_clips(path: &Path, skeleton: &Skeleton) -> Result<Vec<Clip>, Lo
     }))
 }
 
+fn morph_names(mesh: &gltf::Mesh) -> Vec<String> {
+    mesh.extras()
+        .as_ref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+        .and_then(|v| {
+            v.get("targetNames")?
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+        })
+        .unwrap_or_default()
+}
+
+/// Splits a `weights` channel, which holds the weights of all morphs time after time, into keys per morph.
+fn read_gltf_morph_keys(
+    mesh: &gltf::Mesh,
+    times: &[f64],
+    vals: &[f32],
+    interp: Interpolation,
+    out: &mut BTreeMap<String, Vec<(f64, f32)>>,
+) {
+    let rows = times.len() * if matches!(interp, Interpolation::CubicSpline) { 3 } else { 1 };
+    if rows == 0 || vals.len() < rows {
+        return;
+    }
+    let vals: Vec<&[f32]> = vals.chunks_exact(vals.len() / rows).collect();
+    let names = morph_names(mesh);
+    for m in 0..vals[0].len() {
+        let mut keys = sample_cubic_or_linear(times, &vals, interp, |row| row[m].clamp(0.0, 1.0));
+        if matches!(interp, Interpolation::Step) {
+            // Face keys are always joined by a line: hold each one up to the next.
+            keys = keys.windows(2).flat_map(|w| [w[0], (w[1].0, w[0].1)]).chain(keys.last().copied()).collect();
+        }
+        if keys.iter().any(|k| k.1 > 1e-4) {
+            let name = names.get(m).cloned().unwrap_or_else(|| format!("Morph_{m}"));
+            out.entry(name).or_insert_with(|| thin_morph_keys(&keys));
+        }
+    }
+}
+
 fn extract_gltf_clips(
     doc: &gltf::Document,
     buffers: &[gltf::buffer::Data],
@@ -337,15 +368,21 @@ fn extract_gltf_clips(
         let mut any_channel = false;
         let mut all_step = true;
 
+        let mut morph_tracks = BTreeMap::new();
+
         for channel in anim.channels() {
-            let target_node = channel.target().node().index();
-            let Some(bone_index) = map_node_to_bone(target_node) else {
+            let node = channel.target().node();
+            let is_morph = channel.target().property() == gltf::animation::Property::MorphTargetWeights;
+            let bone = map_node_to_bone(node.index());
+            if bone.is_none() && !is_morph {
                 continue;
-            };
+            }
             let sampler = channel.sampler();
             let interp = sampler.interpolation();
-            any_channel = true;
-            all_step &= matches!(interp, Interpolation::Step);
+            if !is_morph {
+                any_channel = true;
+                all_step &= matches!(interp, Interpolation::Step);
+            }
             let reader = channel.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
 
             let times: Vec<f64> = match reader.read_inputs() {
@@ -359,6 +396,14 @@ fn extract_gltf_clips(
             let Some(outputs) = reader.read_outputs() else {
                 continue;
             };
+            if let ReadOutputs::MorphTargetWeights(weights) = outputs {
+                if let Some(mesh) = node.mesh() {
+                    let vals: Vec<f32> = weights.into_f32().collect();
+                    read_gltf_morph_keys(&mesh, &times, &vals, interp, &mut morph_tracks);
+                }
+                continue;
+            }
+            let Some(bone_index) = bone else { continue };
             let track = tracks_map.entry(bone_index).or_insert_with(|| Track {
                 bone_index,
                 translations: Vec::new(),
@@ -383,13 +428,13 @@ fn extract_gltf_clips(
                     let vals: Vec<[f32; 3]> = iter.collect();
                     track.scales = sample_cubic_or_linear(&times, &vals, interp, |v| Vec3::from(v));
                 }
-                ReadOutputs::MorphTargetWeights(_) => {}
+                ReadOutputs::MorphTargetWeights(_) => unreachable!("read above"),
             }
         }
 
         let mut tracks: Vec<Track> = tracks_map.into_values().collect();
         tracks.sort_by_key(|t| t.bone_index);
-        if !tracks.is_empty() {
+        if !tracks.is_empty() || !morph_tracks.is_empty() {
             clips.push(Clip {
                 name: anim
                     .name()
@@ -404,6 +449,7 @@ fn extract_gltf_clips(
                     crate::clip::Interpolation::Linear
                 },
                 looping: false,
+                morph_tracks,
             });
         }
     }

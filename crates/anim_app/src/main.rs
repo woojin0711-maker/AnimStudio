@@ -28,7 +28,7 @@ use std::path::PathBuf;
 
 use anim_core::{
     character_forward, compute_prop_world_matrices, load_clips_for_skeleton,
-    load_model, load_project, locate, sample_pose, view_yaw, OrbitCamera, PresetStore, Transform, TOP_PITCH,
+    load_model, load_project, locate, sample_pose, view_yaw, LayerStack, OrbitCamera, PresetStore, Transform, TOP_PITCH,
 };
 use eframe::egui;
 use eframe::egui_wgpu::wgpu;
@@ -134,7 +134,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         None => Default::default(),
     };
     let mut extra = RenderOptions { silhouette: cli.silhouette, ..Default::default() };
-    let (model, poses, first_pose) = if let Some(proj_path) = &cli.project {
+    let (model, poses, first_pose, face) = if let Some(proj_path) = &cli.project {
         let mut proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
         let model = proj.load_model(&locate(proj_path, &proj.model_path)).map_err(|e| format!("모델 로드 실패: {e}"))?;
         for sp in proj.props.iter().filter(|p| p.visible) {
@@ -154,7 +154,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             .collect();
         crate::renderer::apply_capture_overlay(&mut extra, &overlay, &model.skeleton, stack);
         let first = stack.map_or_else(|| model.skeleton.rest_pose(), |st| st.evaluate(&model.skeleton, 0.0));
-        (model, poses, first)
+        (model, poses, first, stack.cloned())
     } else {
         let model_path = cli
             .load
@@ -181,7 +181,8 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             })
             .collect();
         let first = clip.map_or_else(|| model.skeleton.rest_pose(), |c| sample_pose(&model.skeleton, c, 0.0));
-        (model, poses, first)
+        let face = clip.cloned().map(LayerStack::from_base);
+        (model, poses, first, face)
     };
 
     let mats: Vec<_> = poses
@@ -241,7 +242,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
 
     let aspect = (cli.width as f32) / (cli.height as f32).max(1.0);
     let mut frames = Vec::with_capacity(poses.len());
-    for (pose, (world_mats, skin_mats)) in poses.iter().zip(&mats) {
+    for ((pose, (world_mats, skin_mats)), &t) in poses.iter().zip(&mats).zip(&times) {
         let mut cam = camera.clone();
         // A named view follows the character's facing in each frame, unless it is to stay put.
         let view_y = cli
@@ -265,6 +266,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             overlay_lines: extra.overlay_lines.clone(),
             ..Default::default()
         };
+        renderer.show_morphs(&queue, &model, face.as_ref(), t);
         renderer.render(
             &device,
             &queue,

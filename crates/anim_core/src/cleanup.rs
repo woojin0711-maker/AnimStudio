@@ -150,6 +150,9 @@ pub fn insert_stack_range(stack: &mut LayerStack, start: f64, end: f64, at: f64,
         l.active_range = l.active_range.map(|(a, b)| (later(a), later(b)));
         l.weight_keys = splice_channel(&l.weight_keys, |k, t| Some(weight_curve_at(k, t)), s, e, at, 0.0, dur);
     }
+    for keys in stack.morph_tracks.values_mut() {
+        *keys = splice_channel(keys, |k, t| Some(weight_curve_at(k, t)), s, e, at, 0.0, dur);
+    }
     stack.markers.iter_mut().for_each(|m| m.time = later(m.time));
     stack.duration()
 }
@@ -353,16 +356,22 @@ pub fn trim_stack(stack: &mut LayerStack, t_start: f64, t_end: f64) {
     }
     for l in &mut stack.layers {
         l.active_range = l.active_range.map(|(a, b)| (a - ts, b - ts));
-        if !l.weight_keys.is_empty() {
-            let ends = [(0.0, weight_curve_at(&l.weight_keys, ts)), (te - ts, weight_curve_at(&l.weight_keys, te))];
-            l.weight_keys.retain(|k| k.0 > ts + 1e-4 && k.0 < te - 1e-4);
-            l.weight_keys.iter_mut().for_each(|k| k.0 -= ts);
-            l.weight_keys.insert(0, ends[0]);
-            l.weight_keys.push(ends[1]);
-        }
+        trim_weights(&mut l.weight_keys, ts, te);
     }
+    stack.morph_tracks.values_mut().for_each(|keys| trim_weights(keys, ts, te));
     stack.markers.retain(|m| m.time > ts - 1e-4 && m.time < te + 1e-4);
     stack.markers.iter_mut().for_each(|m| m.time = (m.time - ts).max(0.0));
+}
+
+fn trim_weights(keys: &mut Vec<(f64, f32)>, ts: f64, te: f64) {
+    if keys.is_empty() {
+        return;
+    }
+    let ends = [(0.0, weight_curve_at(keys, ts)), (te - ts, weight_curve_at(keys, te))];
+    keys.retain(|k| k.0 > ts + 1e-4 && k.0 < te - 1e-4);
+    keys.iter_mut().for_each(|k| k.0 -= ts);
+    keys.insert(0, ends[0]);
+    keys.push(ends[1]);
 }
 
 /// Changes the speed of parts of a clip, with its layers and markers.
@@ -381,6 +390,10 @@ pub fn retime_stack(stack: &mut LayerStack, segments: &[RetimeSegment]) {
         l.active_range = l.active_range.map(|(a, b)| (map_out(a), map_out(b)));
         add_keys_at(&mut l.weight_keys, &borders, |k, t| Some(weight_curve_at(k, t)), |a, b| a == b);
         l.weight_keys.iter_mut().for_each(|k| k.0 = map_out(k.0));
+    }
+    for keys in stack.morph_tracks.values_mut() {
+        add_keys_at(keys, &borders, |k, t| Some(weight_curve_at(k, t)), |a, b| a == b);
+        keys.iter_mut().for_each(|k| k.0 = map_out(k.0));
     }
     stack.markers.iter_mut().for_each(|m| m.time = map_t(m.time).min(new_dur));
 }
@@ -1006,7 +1019,9 @@ mod tests {
         st.layers[0].weight_keys = vec![(0.0, 0.0), (2.0, 1.0)];
         st.markers = [0.2, 1.2].map(|time| Marker { time, name: "m".into(), end_time: None }).to_vec();
         st.active_layer = Some(0);
+        st.morph_tracks.insert("jawOpen".into(), vec![(0.0, 0.0), (1.2, 1.0), (2.0, 0.0)]);
         let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} != {b}");
+        let jaw = |st: &LayerStack| st.morph_tracks["jawOpen"].iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         let peak = |c: &Clip| c.tracks[0].translations.iter().max_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap().0;
 
         trim_stack(&mut st, 0.5, 1.5);
@@ -1017,12 +1032,14 @@ mod tests {
         assert!((st.layers[0].weight_at(0.7) - 0.6).abs() < 1e-4, "{}", st.layers[0].weight_at(0.7));
         assert_eq!(st.markers.len(), 1);
         near(st.markers[0].time, 0.7);
+        near(jaw(&st).0, 0.7);
 
         retime_stack(&mut st, &[RetimeSegment { start: 0.0, end: 1.0, speed: 2.0 }]);
         near(st.duration(), 0.5);
         near(peak(&st.base), 0.25);
         near(peak(&st.layers[0].clip), 0.35);
         near(st.markers[0].time, 0.35);
+        near(jaw(&st).0, 0.35);
         assert!((st.layers[0].weight_at(0.35) - 0.6).abs() < 1e-4 && st.layers[0].weight_at(0.1) == 0.0);
     }
 
@@ -1437,6 +1454,7 @@ mod insert_range_tests {
         st.layers[0].clip = slide(0.5);
         st.layers[0].active_range = Some((0.5, 1.2));
         st.markers = vec![crate::layer::Marker { time: 1.8, name: "m".into(), end_time: None }];
+        st.morph_tracks.insert("jawOpen".into(), vec![(0.0, 0.0), (0.8, 1.0), (2.0, 0.0)]);
         let skel = Skeleton {
             bones: vec![crate::skeleton::Bone {
                 name: "root".into(),
@@ -1450,6 +1468,8 @@ mod insert_range_tests {
         let x = |st: &LayerStack, t: f64| st.evaluate(&skel, t)[0].translation.x;
         for (new, old) in [(0.3, 0.3), (0.8, 0.8), (1.4, 1.4), (1.7, 0.8), (2.2, 1.8)] {
             assert!((x(&st, new) - x(&before, old)).abs() < 1e-3, "{new}: {} != {}", x(&st, new), x(&before, old));
+            let jaw = |st: &LayerStack, t: f64| weight_curve_at(&st.morph_tracks["jawOpen"], t);
+            assert!((jaw(&st, new) - jaw(&before, old)).abs() < 1e-3, "jaw at {new}");
         }
         assert!((st.markers[0].time - 2.2).abs() < 1e-9);
     }

@@ -50,7 +50,7 @@ fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
     if working_without {
         return GuiForward::Appeared;
     }
-    // An export runs a whole Blender before it answers, and the window finishes it whether or not anyone waits.
+    // An export of many clips can take long, and the window finishes it whether or not anyone waits.
     let patience = if req.method.starts_with("export_") || req.method == "batch_export" { 600 } else { 30 };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(patience)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -593,7 +593,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_fbx",
-            "description": "설치된 Blender를 거쳐 UE/Unity 프리셋 FBX 파일로 내보냅니다(5~15초). clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립이니, 시킨 것만 들었는지 확인하세요.",
+            "description": "UE/Unity 프리셋 FBX 파일로 내보냅니다. Blender 설치 없이 AnimStudio 자체적으로 FBX 7.4 바이너리를 내보냅니다(보통 1초 안). 메시·재질·본·동작과 함께 모프 타겟(블렌드셰이프)과 그 키(DeformPercent)도 들어갑니다. clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립이니, 시킨 것만 들었는지 확인하세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1207,7 +1207,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_morphs",
-            "description": "모델의 모프 타겟(블렌드셰이프) 이름 목록과 time 시각의 현재 가중치를 조회합니다(읽기 전용).",
+            "description": "모델의 모프 타겟(블렌드셰이프) 이름 목록과 time 시각의 현재 가중치(0~1)를 조회합니다(읽기 전용). FBX·GLB를 열면 파일에 든 모프와 그 애니메이션 키가 함께 들어옵니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "time": { "type": "number" } }
@@ -1215,7 +1215,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_morph",
-            "description": "활성 클립의 모프 타겟(블렌드셰이프) 키를 찍습니다. 단일(morph + weight) 또는 여러 개(weights: {이름: 가중치})를 지원합니다.",
+            "description": "활성 클립의 모프 타겟(블렌드셰이프) 키를 찍습니다. 단일(morph + weight) 또는 여러 개(weights: {이름: 가중치})를 지원합니다. 가중치는 0~1이고, export_fbx와 export_glb에 그대로 들어갑니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

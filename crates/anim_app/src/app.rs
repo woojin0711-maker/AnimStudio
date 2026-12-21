@@ -926,9 +926,13 @@ impl AnimApp {
                 let keyed: std::collections::HashSet<usize> =
                     new_clips.iter().flat_map(|c| &c.tracks).map(|t| t.bone_index).collect();
                 let (keyed, bones) = (keyed.len(), model.skeleton.bones.len());
-                let other_names = if keyed * 2 < bones { anim_core::io::names_warning(path, &model.skeleton) } else { None };
+                let faces: std::collections::BTreeSet<&String> = new_clips.iter().flat_map(|c| c.morph_tracks.keys()).collect();
+                let face_note = if faces.is_empty() { String::new() } else { format!(", 표정 {}개", faces.len()) };
+                let face_only = keyed == 0 && !faces.is_empty();
+                let other_names =
+                    if keyed * 2 < bones && !face_only { anim_core::io::names_warning(path, &model.skeleton) } else { None };
                 self.add_clips("애니메이션 가져오기", new_clips.into_iter().map(LayerStack::from_base).collect());
-                self.status_msg = format!("애니메이션 {count}개 추가 완료 (본 {bones}개 중 {keyed}개가 움직임)");
+                self.status_msg = format!("애니메이션 {count}개 추가 완료 (본 {bones}개 중 {keyed}개가 움직임{face_note})");
                 if let Some(w) = other_names {
                     self.status_msg = format!("{} 주의: {w}", self.status_msg);
                 }
@@ -2108,14 +2112,14 @@ impl AnimApp {
                     .on_hover_text("뼈 이름이나 몸 크기가 다른 캐릭터의 동작을 지금 캐릭터에 맞춰 옮겨 옵니다. 다른 곳에서 받은 동작을 쓰고 싶을 때 씁니다.");
                 })
                 .response
-                .on_hover_text("캐릭터 모델이나 동작 파일(FBX·GLB)을 불러옵니다.");
+                .on_hover_text("캐릭터 모델이나 동작 파일(FBX·GLB)을 불러옵니다. 파일에 든 표정과 표정 키도 함께 들어옵니다.");
                 ui.menu_button(t("내보내기", "Export"), |ui| {
                     let has_clip = has_model && self.active_stack.is_some();
                     let busy = self.async_export_rx.is_some();
                     let mut pick = None;
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new("GLB..."))
-                        .on_hover_text("캐릭터 모델과 모든 동작을 GLB 파일 하나로 저장합니다. 레이어와 보정은 결과대로 합쳐져 들어갑니다.")
+                        .on_hover_text("캐릭터 모델과 모든 동작, 표정을 GLB 파일 하나로 저장합니다. 레이어와 보정은 결과대로 합쳐져 들어갑니다.")
                         .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
@@ -2123,7 +2127,7 @@ impl AnimApp {
                     }
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new(t("GLB (애니메이션 전용)...", "GLB (Anim-Only)...")))
-                        .on_hover_text("겉모습과 그림은 빼고 뼈대와 동작만 가벼운 GLB 파일로 저장합니다. 게임에 동작만 더 넣을 때 씁니다.")
+                        .on_hover_text("겉모습과 그림은 빼고 뼈대와 동작만 가벼운 GLB 파일로 저장합니다. 게임에 동작만 더 넣을 때 씁니다. 표정은 겉모습에 딸린 것이라 함께 빠집니다.")
                         .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
@@ -2132,7 +2136,7 @@ impl AnimApp {
                     }
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new("FBX (Unreal)..."))
-                        .on_hover_text("언리얼 엔진에 맞춘 FBX 파일로 저장합니다. 저장하는 동안에도 계속 작업할 수 있습니다.")
+                        .on_hover_text("언리얼 엔진에 맞춘 FBX 파일로 저장합니다. 모델과 모든 동작, 표정이 들어갑니다. Blender 같은 다른 프로그램이 없어도 되고, 저장하는 동안에도 계속 작업할 수 있습니다.")
                         .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
@@ -2140,7 +2144,7 @@ impl AnimApp {
                     }
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new("FBX (Unity)..."))
-                        .on_hover_text("유니티에 맞춘 FBX 파일로 저장합니다. 저장하는 동안에도 계속 작업할 수 있습니다.")
+                        .on_hover_text("유니티에 맞춘 FBX 파일로 저장합니다. 모델과 모든 동작, 표정이 들어갑니다. Blender 같은 다른 프로그램이 없어도 되고, 저장하는 동안에도 계속 작업할 수 있습니다.")
                         .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
@@ -2205,7 +2209,7 @@ impl AnimApp {
                     ui.menu_button(t("클립별 일괄 내보내기", "Batch Export Clips"), |ui| {
                         for (fmt, anim_only, lbl, tip) in [
                             (BatchExportFormat::Glb, false, "GLB (클립별 개별 파일)...", "모든 동작을 모델과 함께 동작마다 GLB 파일 하나씩 한 번에 저장합니다."),
-                            (BatchExportFormat::Glb, true, "GLB 동작만 (클립별)...", "겉모습 없이 뼈대와 동작만, 동작마다 GLB 파일 하나씩 한 번에 저장합니다."),
+                            (BatchExportFormat::Glb, true, "GLB 동작만 (클립별)...", "겉모습 없이 뼈대와 동작만, 동작마다 GLB 파일 하나씩 한 번에 저장합니다. 표정은 빠집니다."),
                             (BatchExportFormat::FbxUnreal, false, "FBX 언리얼용 (클립별)...", "모든 동작을 언리얼에 맞춘 FBX 파일로, 동작마다 하나씩 한 번에 저장합니다."),
                             (BatchExportFormat::FbxUnity, false, "FBX 유니티용 (클립별)...", "모든 동작을 유니티에 맞춘 FBX 파일로, 동작마다 하나씩 한 번에 저장합니다."),
                             (BatchExportFormat::Bvh, true, "BVH (클립별)...", "모든 동작을 BVH 파일로, 동작마다 하나씩 한 번에 저장합니다."),
@@ -2623,6 +2627,7 @@ impl AnimApp {
                 floor_y: self.floor_y,
                 ..Default::default()
             };
+            off.show_morphs(&rs.queue, &model, Some(&st), t);
             off.render(
                 &rs.device,
                 &rs.queue,
@@ -3299,12 +3304,11 @@ impl AnimApp {
                     self.status_msg = "저장할 모델과 활성 클립이 없습니다.".to_string();
                     return;
                 };
-                let mut tmp = stack.clone();
-                tmp.bake_to_base(&model.skeleton);
+                let clip = stack.clone().into_clip(&model.skeleton);
                 match self
                     .preset_drawer
                     .store
-                    .save_anim_preset(&name, &model.skeleton, &tmp.base)
+                    .save_anim_preset(&name, &model.skeleton, &clip)
                 {
                     Ok(summary) => {
                         self.status_msg = format!("애니메이션 프리셋 저장 완료: {}", summary.name);
@@ -3359,11 +3363,10 @@ impl AnimApp {
                         } else if !prev_stacks.is_empty() {
                             let mapping = auto_map_skeletons(&old_m.skeleton, &loaded.skeleton);
                             if !mapping.is_empty() {
-                                for mut st in prev_stacks {
-                                    st.bake_to_base(&old_m.skeleton);
+                                for st in prev_stacks {
                                     let retargeted = retarget_clip(
                                         &old_m.skeleton,
-                                        &st.base,
+                                        &st.into_clip(&old_m.skeleton),
                                         &loaded.skeleton,
                                         &mapping,
                                         &self.production_ui.retarget_cfg,
@@ -3461,20 +3464,20 @@ impl AnimApp {
                     self.record_history("프리셋 이어 붙이기");
                     let mut cur = self.current_stack().unwrap().clone();
                     let interpolation = cur.base.interpolation;
-                    cur.bake_to_base(&skel);
+                    let mut markers = std::mem::take(&mut cur.markers);
+                    let mut before = cur.into_clip(&skel);
                     let cf = self.production_ui.crossfade_cfg.crossfade_sec;
-                    cut_clip_for_stitch(&mut cur.base, stitch_at_time, cf);
+                    cut_clip_for_stitch(&mut before, stitch_at_time, cf);
                     let mut stitched = stitch_clips_crossfade(
                         &skel,
-                        &cur.base,
+                        &before,
                         &clip,
                         &self.production_ui.crossfade_cfg,
                     );
                     stitched.interpolation = interpolation;
                     let dur = stitched.duration;
                     // What came after the drop point is cut away, and its markers with it.
-                    let mut markers = cur.markers;
-                    markers.retain(|m| m.time <= cur.base.duration + KEY_EPS);
+                    markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     if let Some(st) = self.current_stack_mut() {
                         *st = LayerStack::from_base(stitched);
                         st.markers = markers;
@@ -3754,18 +3757,16 @@ impl AnimApp {
                 let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) else {
                     return;
                 };
-                let (Some(mut sa), Some(mut sb)) =
+                let (Some(sa), Some(sb)) =
                     (self.stacks.get(a).cloned(), self.stacks.get(b).cloned())
                 else {
                     self.status_msg = "연결할 클립 인덱스가 유효하지 않습니다.".to_string();
                     return;
                 };
-                sa.bake_to_base(&skel);
-                sb.bake_to_base(&skel);
                 let stitched = stitch_clips_crossfade(
                     &skel,
-                    &sa.base,
-                    &sb.base,
+                    &sa.into_clip(&skel),
+                    &sb.into_clip(&skel),
                     &self.production_ui.crossfade_cfg,
                 );
                 let dur = stitched.duration;
@@ -5849,6 +5850,9 @@ impl AnimApp {
                 cam.look_closely(m.w_axis.truncate(), focus_radius);
             }
             opts.prop_world_matrices = compute_prop_world_matrices(&world_mats, &self.attached_props);
+            if let Some(m) = &self.model {
+                temp_renderer.show_morphs(&rs.queue, m, self.current_stack(), t);
+            }
             temp_renderer.render(
                 &rs.device,
                 &rs.queue,
@@ -11758,17 +11762,9 @@ impl AnimApp {
             let aspect = (px_w as f32) / (px_h as f32).max(1.0);
             let view_proj = self.camera.view_proj(aspect);
 
-            if let (Some(model), Some(st)) = (
-                &self.model,
-                self.active_stack.and_then(|i| self.stacks.get(i)),
-            ) {
-                self.facial_audio_ui.sync_gpu_morphs(
-                    &render_state.queue,
-                    &self.renderer,
-                    model,
-                    st,
-                    self.play_time,
-                );
+            if let Some(model) = &self.model {
+                let stack = self.active_stack.and_then(|i| self.stacks.get(i));
+                self.renderer.show_morphs(&render_state.queue, model, stack, self.play_time);
             }
 
             self.renderer.render(
@@ -12008,6 +12004,7 @@ impl AnimApp {
                 render_state,
                 rect,
                 self.model.as_ref(),
+                self.active_stack.and_then(|i| self.stacks.get(i)),
                 &world_mats,
                 &skin_mats,
                 &self.render_opts,

@@ -305,6 +305,7 @@ impl StageToolsUiState {
         rs: &egui_wgpu::RenderState,
         rect: egui::Rect,
         model: Option<&Model>,
+        stack: Option<&LayerStack>,
         world_mats: &[Mat4],
         skin_mats: &[Mat4],
         base_opts: &RenderOptions,
@@ -384,7 +385,10 @@ impl StageToolsUiState {
             floor_y: base_opts.floor_y,
             ..Default::default()
         };
-        if let Some(r) = &self.pip_renderer {
+        if let Some(r) = &mut self.pip_renderer {
+            if let Some(m) = model {
+                r.show_morphs(&rs.queue, m, stack, play_time);
+            }
             r.render(
                 &rs.device,
                 &rs.queue,

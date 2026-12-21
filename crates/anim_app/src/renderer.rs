@@ -1,4 +1,6 @@
-use anim_core::{AttachedProp, Model, SkinnedVertex};
+use std::collections::BTreeMap;
+
+use anim_core::{evaluate_morph_weights, AttachedProp, LayerStack, Model, SkinnedVertex};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::wgpu;
 use eframe::egui_wgpu::wgpu::util::DeviceExt;
@@ -176,6 +178,8 @@ pub struct ViewportRenderer {
     grid_vertex_count: u32,
 
     gpu_model: Option<GpuModel>,
+    /// The expression that is in the vertex buffers now, by morph name.
+    shown_morphs: BTreeMap<String, f32>,
     prop_gpus: Vec<GpuModel>,
 }
 
@@ -599,6 +603,7 @@ impl ViewportRenderer {
             grid_vb,
             grid_vertex_count,
             gpu_model: None,
+            shown_morphs: BTreeMap::new(),
             prop_gpus: Vec::new(),
         }
     }
@@ -728,10 +733,12 @@ impl ViewportRenderer {
 
     pub fn upload_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model) {
         self.gpu_model = Some(self.build_gpu_model(device, queue, model));
+        self.shown_morphs.clear();
     }
 
     /// Rewrites vertex data in place (weight painting) without re-uploading textures.
-    pub fn update_vertices(&self, queue: &wgpu::Queue, model: &Model) {
+    pub fn update_vertices(&mut self, queue: &wgpu::Queue, model: &Model) {
+        self.shown_morphs.clear();
         let Some(gpu) = &self.gpu_model else {
             return;
         };
@@ -743,6 +750,26 @@ impl ViewportRenderer {
         for (gp, p) in gpu.primitives.iter().zip(prims) {
             queue.write_buffer(&gp.vertex_buffer, 0, bytemuck::cast_slice(&p.vertices));
         }
+    }
+
+    /// Puts the expression `stack` has at `time` on the uploaded `model`. Does nothing when it is there already.
+    pub fn show_morphs(&mut self, queue: &wgpu::Queue, model: &Model, stack: Option<&LayerStack>, time: f64) {
+        let names = model.morph_target_names();
+        let Some(gpu) = self.gpu_model.as_ref().filter(|_| !names.is_empty()) else {
+            return;
+        };
+        let mut weights = stack.map(|s| evaluate_morph_weights(&s.morph_tracks, time)).unwrap_or_default();
+        weights.retain(|name, w| *w > 1e-4 && names.contains(name));
+        let same = weights.len() == self.shown_morphs.len()
+            && weights.iter().all(|(k, w)| self.shown_morphs.get(k).is_some_and(|s| (s - w).abs() < 1e-3));
+        if same {
+            return;
+        }
+        let prims = model.primitives.iter().filter(|p| !p.vertices.is_empty() && !p.indices.is_empty());
+        for (gp, p) in gpu.primitives.iter().zip(prims).filter(|(_, p)| !p.morph_targets.is_empty()) {
+            queue.write_buffer(&gp.vertex_buffer, 0, bytemuck::cast_slice(&p.morphed_vertices(&weights)));
+        }
+        self.shown_morphs = weights;
     }
 
     /// Replaces every uploaded prop.
