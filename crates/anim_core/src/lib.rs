@@ -9,6 +9,7 @@ pub mod clip;
 pub mod compose;
 pub mod constraints;
 pub mod curve;
+pub mod gait;
 pub mod history;
 pub mod humanize;
 pub mod intent;

@@ -49,6 +49,10 @@ impl Feature {
         !matches!(
             self,
             Feature::PoseTools
+                | Feature::LayersTab
+                | Feature::WorkRange
+                | Feature::Markers
+                | Feature::StretchButtons
                 | Feature::BodyPicker
                 | Feature::FingerGrip
                 | Feature::FacialAudio
@@ -154,7 +158,10 @@ mod tests {
         let before = hidden.clone();
         // 일반 모드: 전문가 기능은 숨고, 핵심은 (hidden 목록과 무관하게) 보인다.
         assert!(!is_feature_shown(UiMode::Simple, &hidden, Feature::GenreScore));
-        assert!(!is_feature_shown(UiMode::Simple, &hidden, Feature::LayersTab));
+        assert!(!is_feature_shown(UiMode::Simple, &hidden, Feature::GraphEditor));
+        for feature in [Feature::LayersTab, Feature::WorkRange, Feature::Markers, Feature::StretchButtons] {
+            assert!(is_feature_shown(UiMode::Simple, &hidden, feature));
+        }
         assert!(is_feature_shown(UiMode::Simple, &hidden, Feature::PoseTools));
         assert_eq!(hidden, before);
         // 전문가 모드로 돌아오면 사용자가 숨긴 목록 그대로.

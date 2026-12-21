@@ -1,4 +1,5 @@
 #![recursion_limit = "512"]
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -113,10 +114,17 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
         .arg(format!("{:.6}", session.play_time))
         .arg("--snapshot")
         .arg(&out_path);
-    let times: Vec<f64> = params["times"]
+    let mut times: Vec<f64> = params["times"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
         .unwrap_or_default();
+    let gif = out_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    if gif && times.is_empty() {
+        // A moving picture with no times asked is the whole clip, played once through.
+        let fps = params["fps"].as_f64().unwrap_or(15.0).clamp(1.0, 60.0);
+        let len = session.active_stack.and_then(|i| session.stacks.get(i)).map_or(0.0, |s| s.duration());
+        times = (0..=(len * fps).floor() as usize).map(|i| i as f64 / fps).collect();
+    }
     if !times.is_empty() {
         let list: Vec<String> = times.iter().map(|t| format!("{t:.6}")).collect();
         cmd.arg("--times").arg(list.join(","));
@@ -165,6 +173,10 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("스냅샷 캡처 실패: {stderr}"));
     }
+    if gif {
+        // The times of a moving picture are many and say nothing the count does not.
+        return Ok(json!({ "path": out_path.display().to_string(), "frames": times.len(), "from": times.first(), "to": times.last() }));
+    }
     let times = if times.is_empty() { vec![session.play_time] } else { times };
     Ok(json!({ "path": out_path.display().to_string(), "times": times, "legend": overlay.legend }))
 }
@@ -178,7 +190,8 @@ const GENERAL_GUIDE: &str = include_str!("../../../docs/일반동작_제작_가�
 const INSTRUCTIONS: &str = "AnimStudio는 게임 캐릭터 애니메이션을 만들고 고치는 프로그램입니다. 좌표는 m, Y가 위, 시간은 초입니다.\n\
 순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 나머지는 general) → 편집 → capture_viewport로 눈 확인 → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
 아끼는 법: 앞의 답이 필요 없는 호출은 batch로 묶고, get_scene_info는 두 번째부터 bones:false, 그림은 times로 한 장에, sample_bone_curve는 include와 step으로 필요한 만큼만 받으세요. 공격은 직접 수치를 찾아 헤매지 말고 compose_motion 한두 번 뒤에 refine_motion에 맡기세요.\n\
-내보내기 답의 clips로 파일에 시킨 클립만 들었는지 확인하고 끝내세요.";
+내보내기 답의 clips로 파일에 시킨 클립만 들었는지 확인하고 끝내세요.\n\
+다른 작업자와 같은 서버를 함께 쓰면(창 없이) 모든 호출에 scene 이름을 넣어 장면을 나누세요. batch는 바깥에 한 번만 넣습니다.";
 
 fn tool_definitions() -> Value {
     json!([
@@ -251,10 +264,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_bone_pose",
-            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다. rotate_by_deg는 지금 회전에 더하는 상대 회전이며, space가 character면 캐릭터가 보는 방향 기준으로 x+ 앞으로 숙임, y+ 왼쪽으로 돎, z+ 오른쪽으로 기욺입니다(world, local도 가능). move_by_world는 지금 위치에서 월드 기준으로 옮길 거리(m)입니다. apply_limits(기본은 화면의 관절 제한 스위치, 처음엔 켜짐)가 켜져 있으면 실제 몸으로 안 되는 쪽으로는 돌지 않습니다: 무릎·팔꿈치는 반대로 5도까지만, 굽힘은 무릎 150도·팔꿈치 160도까지, 목·허리·어깨·고관절·발목·손가락은 사람 범위까지, 동물 다리는 반대로만 막고, 손목은 막지 않습니다. 본에 직접 넣은 관절 각도 제한이 늘 먼저이고, 이미 범위를 넘은 자세는 그대로 두고 더 나빠지지만 않게 합니다. 막혔으면 답의 clamped에 [{bone, reason, limit_deg(멈춘 각도), attempted_deg(돌리려던 각도)}]가 들어 있습니다. 로봇이나 괴물처럼 일부러 반대로 꺾을 때는 apply_limits:false로 쓰세요.",
+            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다. rotate_by_deg는 지금 회전에 더하는 상대 회전이며, space가 character면 캐릭터가 보는 방향 기준으로 x+ 앞으로 숙임, y+ 왼쪽으로 돎, z+ 오른쪽으로 기욺입니다(world, local도 가능). move_by_world는 지금 위치에서 월드 기준으로 옮길 거리(m)입니다. from을 주면 rotate_by_deg와 move_by_world가 지금 자세가 아니라 그 자세에서 잰 값이 됩니다(start: 클립의 0초 자세, rest: 모델의 기준 자세). 같은 값을 두 번 넣어도 더 가지 않으니, 자세를 순서대로 잡는 동작(네발 동물, 쓰러지기, 앉기)은 from:\"start\"와 space:\"character\"로 키마다 \"처음 자세에서 몇 도\"를 적으세요. apply_limits(기본은 화면의 관절 제한 스위치, 처음엔 켜짐)가 켜져 있으면 실제 몸으로 안 되는 쪽으로는 돌지 않습니다: 무릎·팔꿈치는 반대로 5도까지만, 굽힘은 무릎 150도·팔꿈치 160도까지, 목·허리·어깨·고관절·발목·손가락은 사람 범위까지, 동물 다리는 반대로만 막고, 손목은 막지 않습니다. 본에 직접 넣은 관절 각도 제한이 늘 먼저이고, 이미 범위를 넘은 자세는 그대로 두고 더 나빠지지만 않게 합니다. 막혔으면 답의 clamped에 [{bone, reason, limit_deg(멈춘 각도), attempted_deg(돌리려던 각도)}]가 들어 있습니다. 로봇이나 괴물처럼 일부러 반대로 꺾을 때는 apply_limits:false로 쓰세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "from": { "type": "string", "enum": ["start", "rest"] },
                     "bone": {},
                     "time": { "type": "number" },
                     "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -534,7 +548,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture_viewport",
-            "description": "현재 포즈를 PNG로 찍습니다. path를 주면 파일로 저장하고, 안 주면 그림을 답에 바로 담습니다. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍으니 여러 번 부르지 말고 한 번에 찍으세요. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다(top은 위에서, 그림 위쪽이 캐릭터 앞). view는 프레임마다 캐릭터를 따라 돌므로, 돌아서는 동작은 fixed_view:true로 0초 방향에 카메라를 고정해야 도는 것이 보입니다. 직접 정하려면 yaw_deg(0은 +Z쪽에서, 90은 +X쪽에서 봄)와 pitch_deg(위에서 내려다보는 각, 90이 바로 위)를 쓰세요. yaw, pitch는 같은 값의 라디안입니다. 손이나 발을 자세히 보려면 focus에 본 이름을 주세요(focus_radius는 보일 반경 m, 기본 0.3). width, height는 시트 한 칸의 크기입니다. 정지 그림 한 장으로 움직임을 읽으려면: trail에 본 이름이나 \"tip\"·\"butt\"(쥔 무기의 양 끝)를 주면 그 점이 지나는 길이 그려지고 프레임마다 눈금이 찍힙니다(눈금 간격이 넓으면 빠른 구간, 긴 눈금은 5프레임마다, 흐린 쪽이 시작). trail_range [시작, 끝]으로 구간을 좁힙니다. ghosts에 시각들을 주면 그 순간의 뼈대와 무기가 옅게 겹쳐 그려집니다. target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리를 빨간 기둥으로 세웁니다(시작 위치에서 m, 오른쪽 +도, 뒤는 180). 결과의 legend가 색의 뜻입니다.",
+            "description": "현재 포즈를 PNG로 찍습니다. path를 주면 파일로 저장하고, 안 주면 그림을 답에 바로 담습니다. path가 .gif로 끝나면 멈춘 그림 대신 움직이는 GIF를 저장합니다(창 없이 일할 때만): times를 안 주면 지금 클립 전체를 fps(기본 15)로, 주면 그 시각들을 준 간격대로 재생합니다. 사람이 움직임을 직접 보게 하려면 이것을 쓰세요. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍으니 여러 번 부르지 말고 한 번에 찍으세요. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다(top은 위에서, 그림 위쪽이 캐릭터 앞). view는 프레임마다 캐릭터를 따라 돌므로, 돌아서는 동작은 fixed_view:true로 0초 방향에 카메라를 고정해야 도는 것이 보입니다. 직접 정하려면 yaw_deg(0은 +Z쪽에서, 90은 +X쪽에서 봄)와 pitch_deg(위에서 내려다보는 각, 90이 바로 위)를 쓰세요. yaw, pitch는 같은 값의 라디안입니다. 손이나 발을 자세히 보려면 focus에 본 이름을 주세요(focus_radius는 보일 반경 m, 기본 0.3). width, height는 시트 한 칸의 크기입니다. 정지 그림 한 장으로 움직임을 읽으려면: trail에 본 이름이나 \"tip\"·\"butt\"(쥔 무기의 양 끝)를 주면 그 점이 지나는 길이 그려지고 프레임마다 눈금이 찍힙니다(눈금 간격이 넓으면 빠른 구간, 긴 눈금은 5프레임마다, 흐린 쪽이 시작). trail_range [시작, 끝]으로 구간을 좁힙니다. ghosts에 시각들을 주면 그 순간의 뼈대와 무기가 옅게 겹쳐 그려집니다. target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리를 빨간 기둥으로 세웁니다(시작 위치에서 m, 오른쪽 +도, 뒤는 180). 결과의 legend가 색의 뜻입니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -555,7 +569,8 @@ fn tool_definitions() -> Value {
                     "ghosts": { "type": "array", "items": { "type": "number" } },
                     "target": { "type": "object" },
                     "width": { "type": "integer" },
-                    "height": { "type": "integer" }
+                    "height": { "type": "integer" },
+                    "fps": { "type": "number" }
                 }
             }
         },
@@ -888,6 +903,59 @@ fn tool_definitions() -> Value {
                     "start_time": { "type": "number" },
                     "end_time": { "type": "number" },
                     "blend_sec": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "keep_above_floor",
+            "description": "클립 전체에서 몸의 어느 부분도 바닥(floor_y, 기본 0) 아래로 내려가지 않게 고칩니다. 살(메시)의 가장 낮은 점으로 재므로 눕거나 쓰러지는 동작에서 등·머리·팔다리가 바닥에 파묻히는 것을 막습니다. limb_slide(기본 켜짐)면 팔다리를 먼저 바닥을 따라 들어 올리고, 그래도 뚫으면 골반을 올립니다. 끄면 골반만 올립니다. 쓰러지는 자세의 키를 다 잡은 뒤 마지막에 한 번 부르고, 답의 corrected_frames(고친 프레임 수)와 그림으로 확인하세요. 떠 있는 것을 내려 주지는 않습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "floor_y": { "type": "number" },
+                    "limb_slide": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "make_gait",
+            "description": "걷기·달리기처럼 반복되는 걸음 한 주기를 새 클립으로 만듭니다. 사람(두 다리), 네발 동물, 다리가 더 많은 몸 모두 됩니다. 서 있는 자세(base_clip의 start_time, 기본은 지금 클립 0초)의 몸가짐, 팔과 무기 드는 모양을 그대로 두고 그 위에 걸음을 얹습니다. 몸은 제자리에 있고 디딘 발이 speed로 뒤로 가므로 발이 미끄러지지 않고, 끝 프레임이 첫 프레임과 같아 이음매가 없습니다. plan: name, speed(m/s, 게임에서 움직일 속도), period(한 주기 초: 사람 걷기 0.9~1.2, 달리기 0.6~0.75, 개 걷기 0.6~0.8), direction_deg(0 앞, 180 뒤, 90 오른쪽, -90 왼쪽), duty(발이 땅에 있는 비율: 걷기 0.6~0.65, 달리기 0.3~0.4. 0.5보다 작으면 두 발이 다 뜨는 구간이 생깁니다), step_height(발 드는 높이 m), bob(골반 오르내림 m), sway(디딘 발 쪽으로 쏠림 m), hip_yaw_deg(골반이 내딛는 발 쪽으로 도는 각), hip_roll_deg(든 발 쪽 골반이 처지는 각), chest_yaw_deg(가슴이 골반과 반대로 도는 각), lean_deg(앞으로 숙임), arm_swing_deg와 elbow_swing_deg(팔 흔들기, 숫자 하나 또는 [왼쪽, 오른쪽]: 무기 든 팔은 작게, 두 손 무기는 [0,0]), foot_roll_deg([뒤꿈치 닿을 때 발끝 드는 각, 뗄 때 뒤꿈치 드는 각], 기본 [15,35]), max_stretch(다리가 가장 펴질 때 길이 비율, 기본은 서 있을 때보다 조금 더. 무릎을 더 펴고 걸으려면 0.97~0.985, 웅크려 걸으려면 0.85), cross_m(옆걸음에서 따라오는 발이 앞으로 교차하는 거리 m), 네발은 pattern(walk, trot, pace, canter, gallop, bound)과 head_bob_deg, tail_swing_deg, paw_flick_deg, 발마다 박자를 직접 정하려면 phases({발 본 이름: 0~1}). 답의 report에 한 걸음 길이(step_m), 골반을 낮춘 거리(hips_lowered_m), 다리별 박자와 가장 펴진 비율, warnings가 있습니다. 경고가 걸음이 길다고 하면 period를 줄이세요(같은 속도에서 걸음이 짧아집니다). 만든 뒤 옆과 앞에서 capture_viewport로 꼭 보세요. 옷자락·꼬리의 흔들림은 bake_spring_physics로 더합니다.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["plan"],
+                "properties": {
+                    "plan": { "type": "object" },
+                    "base_clip": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "hold_with_both_hands",
+            "description": "무기를 쥐지 않은 손을 무기 자루에 붙여, 클립 내내(또는 start_time~end_time) 두 손으로 쥔 것처럼 따라가게 합니다. 도끼, 긴 창, 대검, 장대, 총처럼 두 손으로 드는 무기에 씁니다. along_m은 무기를 쥔 손에서 자루를 따라 얼마나 떨어진 곳을 잡는지입니다(+는 무기 끝 쪽, -는 자루 끝 쪽, 기본 0.25). 손바닥이 자루에서 뜨거나 파묻히면 offset(무기를 쥔 손 본 기준 [x,y,z] m)으로 조금 옮깁니다. 동작(걷기, 공격)을 다 만든 뒤 마지막에 부르고, 답의 max_miss_m(손이 못 닿은 거리)이 0.02를 넘으면 along_m을 줄이거나 그 구간만 start_time·end_time으로 좁히세요. 찌르기처럼 자루가 앞손 안에서 미끄러지는 동작은 slide:true로 부르세요: 손이 지금 있는 자리에서 가장 가까운 자루 위 점으로 가므로 along_m은 쓰이지 않습니다. 한 손을 떼는 구간이 있으면 그 구간을 빼고 blend_time을 0.1쯤 줍니다. 손가락은 curl_fingers나 apply_finger_grip으로 따로 쥡니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "along_m": { "type": "number" },
+                    "slide": { "type": "boolean" },
+                    "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "hand": {},
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "blend_time": { "type": "number" },
+                    "apply_limits": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "new_clip",
+            "description": "한 자세로 멈춰 있는 새 클립을 만들고 그 클립으로 옮겨 갑니다. 열려 있는 클립의 from_time(안 주면 지금 시간) 자세를 그대로 담습니다. 클립이 없거나 rest:true면 모델의 기준 자세를 담습니다. 대기 자세를 정해 두고 거기서 여러 동작을 시작할 때, 또는 모델만 불러와 클립이 없을 때 씁니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "duration": { "type": "number" },
+                    "from_time": { "type": "number" },
+                    "rest": { "type": "boolean" }
                 }
             }
         },
@@ -1277,16 +1345,59 @@ fn round_to(v: &mut Value, unit: f64) {
     }
 }
 
+/// Where work done before any scene was named is kept.
+const UNNAMED: &str = "default";
+
+/// Every tool takes `scene`, which the server reads before the tool sees its arguments.
+fn with_scene(mut tools: Value) -> Value {
+    for t in tools.as_array_mut().into_iter().flatten() {
+        t["inputSchema"]["properties"]["scene"] = json!({
+            "type": "string",
+            "description": "여러 작업자가 이 서버를 함께 쓸 때 자기 장면의 이름. 이름마다 모델·클립이 따로 있습니다. 쓰기 시작하면 모든 호출에 같은 이름을 넣으세요. 창이 열려 있으면 무시됩니다."
+        });
+    }
+    tools
+}
+
 /// The server's side of one client's work.
 #[derive(Default)]
 struct Server {
     session: AnimSession,
+    /// The scene `session` holds, once a worker has named one.
+    scene: Option<String>,
+    /// The other workers' scenes, by name.
+    parked: HashMap<String, AnimSession>,
     next_rpc_id: u64,
     /// Whether the last call ran in a window; `None` before the first.
     in_window: Option<bool>,
 }
 
 impl Server {
+    /// Several workers on one server each name a scene, and a call reaches only its own.
+    fn enter_scene(&mut self, name: &str, args: &mut Value) -> Result<(), String> {
+        let asked = match args.as_object_mut().and_then(|o| o.remove("scene")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
+            Some(_) => return Err("scene은 비어 있지 않은 글자여야 합니다. 예: \"scene\":\"hound\"".to_string()),
+        };
+        let Some(to) = asked else {
+            // A call without a name would land in whichever scene the last worker used.
+            return if self.scene.is_none() || name == "animation_guide" {
+                Ok(())
+            } else {
+                Err(format!(
+                    "이 서버는 여러 작업자가 scene으로 장면을 나눠 쓰고 있습니다. 모든 호출에 자기 scene 이름을 넣으세요(batch는 바깥에 한 번). 예: \"scene\":\"hound\". scene 없이 하던 작업은 \"scene\":\"{UNNAMED}\"에 그대로 있습니다."
+                ))
+            };
+        };
+        if self.scene.as_deref() != Some(&to) {
+            let from = self.scene.replace(to.clone()).unwrap_or_else(|| UNNAMED.to_string());
+            let mine = self.parked.remove(&to).unwrap_or_default();
+            self.parked.insert(from, std::mem::replace(&mut self.session, mine));
+        }
+        Ok(())
+    }
+
     /// Runs one tool in the window if one is open, else here.
     fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         let tools = tool_definitions();
@@ -1374,7 +1485,7 @@ impl Server {
                 "instructions": INSTRUCTIONS
             }),
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": tool_definitions() }),
+            "tools/list" => json!({ "tools": with_scene(tool_definitions()) }),
             "tools/call" => {
                 let args = if params["arguments"].is_null() { json!({}) } else { params["arguments"].clone() };
                 self.answer(params["name"].as_str().unwrap_or(""), args)
@@ -1392,6 +1503,9 @@ impl Server {
 
     /// A tool call's answer as MCP content.
     fn answer(&mut self, name: &str, mut args: Value) -> Value {
+        if let Err(e) = self.enter_scene(name, &mut args) {
+            return json!({ "content": [{ "type": "text", "text": e }], "isError": true });
+        }
         // Without a path the picture itself is the answer, which saves the client opening a file.
         let inline = (name == "capture_viewport" && args.is_object() && args["path"].is_null())
             .then(|| std::env::temp_dir().join(format!("animstudio_mcp_view_{}.png", std::process::id())));
@@ -1483,6 +1597,34 @@ mod tests {
         round_numbers(&mut v);
         assert_eq!(v.to_string(), r#"{"a":[0.3,0.0,3],"b":{"c":1.0},"world_rotation_quat":[[0.123457]]}"#);
         assert_eq!(["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+    }
+
+    #[test]
+    fn scenes_keep_two_workers_apart() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+        let mut call = |name: &str, args: Value| {
+            let r = server.handle(&json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": name, "arguments": args } })).unwrap();
+            (r["result"]["isError"] == false, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+        };
+        // Work begun without a name stays reachable as "default" once names are in use.
+        assert!(call("set_time", json!({ "time": 0.25 })).0);
+        assert!(call("set_time", json!({ "time": 1.5, "scene": "a" })).0);
+        assert!(call("batch", json!({ "scene": "b", "calls": [{ "name": "set_time", "arguments": { "time": 2.5 } }] })).0);
+        for (scene, time) in [("a", 1.5), ("b", 2.5), (UNNAMED, 0.25)] {
+            let (ok, text) = call("get_scene_info", json!({ "scene": scene, "bones": false }));
+            let info: Value = serde_json::from_str(&text).unwrap();
+            assert!(ok && info["play_time"] == json!(time), "{scene}: {text}");
+        }
+        let (ok, text) = call("get_scene_info", json!({}));
+        assert!(!ok && text.contains("scene"), "{text}");
+        assert!(call("animation_guide", json!({})).0);
+        assert!(!call("set_time", json!({ "time": 1, "scene": "" })).0);
+        // The name goes on the batch, not inside it.
+        assert!(!call("batch", json!({ "scene": "a", "calls": [{ "name": "set_time", "arguments": { "time": 1, "scene": "b" } }] })).0);
+        let listed = with_scene(tool_definitions());
+        assert!(listed.as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object" && t["inputSchema"]["properties"]["scene"]["type"] == "string"));
     }
 
     #[test]
@@ -1838,7 +1980,7 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 91, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 95, "unexpected MCP tool count: {}", arr.len());
         for t in arr {
             let name = t["name"].as_str().unwrap();
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {

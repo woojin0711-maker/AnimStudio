@@ -902,6 +902,18 @@ impl AnimSession {
                     .get(bi)
                     .copied()
                     .ok_or_else(|| "유효하지 않은 본 인덱스".to_string())?;
+                // With `from`, a move or a turn counts from that pose and not from where the bone is now:
+                // the key says where the bone is, so a second call does not push it further.
+                let mut frame = self.working_pose.clone();
+                if let Some(from) = params["from"].as_str() {
+                    let skel = &self.model.as_ref().unwrap().skeleton;
+                    frame = match from {
+                        "start" => self.current_stack().map_or_else(|| skel.rest_pose(), |s| s.evaluate(skel, 0.0)),
+                        "rest" => skel.rest_pose(),
+                        other => return Err(format!("from은 start, rest 중 하나입니다: {other}")),
+                    };
+                    tf = frame[bi];
+                }
                 if let Some(arr) = params["translation"].as_array() {
                     if arr.len() == 3 {
                         tf.translation = Vec3::new(
@@ -916,7 +928,7 @@ impl AnimSession {
                     let skel = &self.model.as_ref().unwrap().skeleton;
                     let parent = skel.bones[bi]
                         .parent
-                        .map(|p| skel.compute_world_matrices(&self.working_pose)[p])
+                        .map(|p| skel.compute_world_matrices(&frame)[p])
                         .unwrap_or(glam::Mat4::IDENTITY);
                     tf.translation += parent.inverse().transform_vector3(Vec3::new(d(0), d(1), d(2)));
                 }
@@ -927,7 +939,7 @@ impl AnimSession {
                     let skel = &model.skeleton;
                     let parent_rot = skel.bones[bi]
                         .parent
-                        .map(|p| skel.compute_world_matrices(&self.working_pose)[p].to_scale_rotation_translation().1)
+                        .map(|p| skel.compute_world_matrices(&frame)[p].to_scale_rotation_translation().1)
                         .unwrap_or(Quat::IDENTITY);
                     let space = params["space"].as_str().unwrap_or("local");
                     let world_delta = match space {
@@ -936,7 +948,7 @@ impl AnimSession {
                         "character" => {
                             // Right-handed (left, up, forward): +x leans forward, +y turns left,
                             // +z tilts toward the character's right.
-                            let f = character_forward(skel, &self.working_pose);
+                            let f = character_forward(skel, &frame);
                             let basis = Quat::from_mat3(&glam::Mat3::from_cols(Vec3::Y.cross(f), Vec3::Y, f));
                             Some(basis * delta * basis.inverse())
                         }
@@ -1902,6 +1914,92 @@ impl AnimSession {
                     bake_spring_chains_to_layer(&skel, st, &bones, &cfg, &colliders, &range)?;
                 self.sync_working_pose();
                 Ok(json!({ "layer_index": layer_idx, "keyed_frames": frames }))
+            }
+            "keep_above_floor" => {
+                let floor_y = params["floor_y"].as_f64().unwrap_or(0.0) as f32;
+                let slide = params["limb_slide"].as_bool().unwrap_or(true);
+                let model = self.model.as_ref().ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let skel = model.skeleton.clone();
+                let hulls = model.compute_bone_local_hulls();
+                self.record_history("MCP Keep Above Floor");
+                let st = self.current_stack_mut().ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let (frames, bones) = crate::pose_tools::bake_floor_collision_to_stack(&skel, st, Some(&hulls), floor_y, slide);
+                self.sync_working_pose();
+                let names: Vec<&str> = bones.iter().map(|&b| skel.bones[b].name.as_str()).collect();
+                Ok(json!({ "corrected_frames": frames, "bones": names }))
+            }
+            "make_gait" => {
+                let base = match params["base_clip"].as_u64() {
+                    Some(i) => i as usize,
+                    None => self.active_stack.ok_or_else(|| "활성 클립이 없습니다. new_clip으로 서 있는 자세의 클립을 먼저 만드세요.".to_string())?,
+                };
+                let model = self.model.as_ref().ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let stack = self.stacks.get(base).ok_or_else(|| format!("클립 인덱스 범위 초과: {base}"))?;
+                let plan = &params["plan"];
+                let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
+                let (clip, report) = crate::gait::make_gait(&model.skeleton, &start, plan, stack.fps())?;
+                let (idx, duration) = self.place_composed(base, clip);
+                Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report }))
+            }
+            "hold_with_both_hands" => {
+                let (bone, tip, butt) = self.weapon_ends()?.ok_or_else(|| "손에 붙은 무기가 없습니다. attach_prop으로 먼저 붙이세요.".to_string())?;
+                let skel = self.model.as_ref().ok_or_else(|| "로드된 모델이 없습니다.".to_string())?.skeleton.clone();
+                let other = if params["hand"].is_null() {
+                    let (r, l) = crate::motion_ops::find_hand_pair(&skel).ok_or_else(|| "두 손 본을 찾지 못했습니다. hand에 본 이름을 주세요.".to_string())?;
+                    if r == bone {
+                        l
+                    } else {
+                        r
+                    }
+                } else {
+                    self.resolve_bone(&params["hand"])?
+                };
+                // The other wrist sits where the holding wrist is, moved along the shaft.
+                let along = params["along_m"].as_f64().unwrap_or(0.25) as f32;
+                let mut offset = (tip - butt).normalize_or(Vec3::Y) * along;
+                if let Some(a) = params["offset"].as_array().filter(|a| a.len() == 3) {
+                    offset += Vec3::new(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32);
+                }
+                let length = self.current_stack().map_or(1.0, |s| s.duration());
+                let start = params["start_time"].as_f64().unwrap_or(0.0);
+                let end = params["end_time"].as_f64().unwrap_or(length);
+                let blend = params["blend_time"].as_f64().unwrap_or(0.0);
+                let limits = params["apply_limits"].as_bool().unwrap_or(self.ik_limits);
+                self.record_history("MCP Hold With Both Hands");
+                let st = self.current_stack_mut().ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
+                let pin = if params["slide"] == true {
+                    // The hand stays on the shaft where it already is, a little inside both ends.
+                    let shaft = (tip - butt).normalize_or(Vec3::Y);
+                    let (a, b) = (butt.dot(shaft) + 0.05, tip.dot(shaft) - 0.05);
+                    crate::motion_ops::bake_hand_sliding_on_shaft(&skel, st, bone, other, shaft, (a.min(b), a.max(b)), offset - shaft * along, (start, end), blend, limits)?
+                } else {
+                    crate::motion_ops::bake_two_hand_grip_lock(&skel, st, bone, other, Some(offset), start, end, blend, limits)?
+                };
+                self.sync_working_pose();
+                Ok(json!({ "hand": skel.bones[other].name, "keyed_frames": pin.frames, "max_miss_m": pin.miss, "warning": pin.warning() }))
+            }
+            "new_clip" => {
+                let model = self.model.as_ref().ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+                let skel = &model.skeleton;
+                let duration = params["duration"].as_f64().unwrap_or(1.0).max(1.0 / 30.0);
+                // The pose it holds: a moment of the clip that is open, or the model as it was made.
+                let from = params["from_time"].as_f64().unwrap_or(self.play_time);
+                let (pose, fps) = match self.current_stack() {
+                    Some(st) if params["rest"] != true => (st.evaluate(skel, from), st.fps()),
+                    _ => (skel.rest_pose(), 30.0),
+                };
+                let name = params["name"].as_str().map_or_else(|| format!("Clip_{}", self.stacks.len() + 1), str::to_string);
+                let mut clip = Clip::new_empty(name.clone(), duration, fps);
+                for (bi, tf) in pose.into_iter().enumerate() {
+                    clip.set_bone_key(bi, 0.0, tf, KEY_EPS);
+                }
+                self.stacks.push(LayerStack::from_base(clip));
+                let idx = self.stacks.len() - 1;
+                self.active_stack = Some(idx);
+                self.play_time = 0.0;
+                self.history.clear();
+                self.sync_working_pose();
+                Ok(json!({ "clip_index": idx, "name": name, "duration": duration }))
             }
             "select_clip" => {
                 let i = params["index"]

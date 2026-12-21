@@ -283,15 +283,22 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let cols = sheet_cols(frames.len());
-    let rows = (frames.len() as u32).div_ceil(cols);
-    let img = image::RgbaImage::from_raw(
-        cli.width * cols,
-        cli.height * rows,
-        contact_sheet(&frames, cli.width, cli.height, cols),
-    )
-    .ok_or_else(|| "스냅샷 이미지 버퍼 크기 불일치".to_string())?;
-    img.save(out_path).map_err(|e| format!("PNG 저장 실패: {e}"))?;
+    if out_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) {
+        // Plays at the pace the times were given in, so evenly spaced times run at true speed.
+        let span = times[times.len() - 1] - times[0];
+        let fps = if span > 1e-3 { ((times.len() - 1) as f64 / span) as f32 } else { 10.0 };
+        crate::playblast::write_animated_gif(out_path, &frames, cli.width as u16, cli.height as u16, fps)?;
+    } else {
+        let cols = sheet_cols(frames.len());
+        let rows = (frames.len() as u32).div_ceil(cols);
+        let img = image::RgbaImage::from_raw(
+            cli.width * cols,
+            cli.height * rows,
+            contact_sheet(&frames, cli.width, cli.height, cols),
+        )
+        .ok_or_else(|| "스냅샷 이미지 버퍼 크기 불일치".to_string())?;
+        img.save(out_path).map_err(|e| format!("PNG 저장 실패: {e}"))?;
+    }
 
     let height = posed_max.y - posed_min.y;
     println!(

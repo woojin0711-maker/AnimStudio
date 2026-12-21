@@ -1506,7 +1506,7 @@ impl AnimApp {
 
     fn run_action(&mut self, action: Action, ctx: &egui::Context) {
         use std::f32::consts::{FRAC_PI_2, PI};
-        if self.basic() && matches!(action, Action::ToggleIk | Action::ToggleIkPart | Action::Scale | Action::RangeIn | Action::RangeOut | Action::AddMarker) {
+        if self.basic() && matches!(action, Action::ToggleIk | Action::ToggleIkPart | Action::Scale) {
             self.simple.notice = true;
             return;
         }
@@ -4187,16 +4187,9 @@ impl AnimApp {
             self.render_opts.selected_bones = dedup;
             self.render_opts.selected_bone = active;
         }
-        self.filter_simple_keys();
     }
-
-    fn filter_simple_keys(&mut self) {
-        if self.basic() && self.has_any_bone_selected() && !self.all_bones_selected {
-            self.selected_keys.retain(|(b,_)| self.render_opts.selected_bones.contains(b));
-        }
-    }
-
     fn select_single_bone(&mut self, bone: Option<usize>) {
+
         self.set_selected_bones(bone.into_iter().collect(), bone);
         self.last_outliner_bone = bone;
     }
@@ -4552,7 +4545,6 @@ impl AnimApp {
         };
         let mut all = Vec::new();
         for tr in &st.active_clip().tracks {
-            if self.basic() && self.has_any_bone_selected() && !self.is_bone_selected(tr.bone_index) { continue; }
             for kt in tr.key_times() {
                 all.push((tr.bone_index, kt));
             }
@@ -4573,7 +4565,6 @@ impl AnimApp {
         };
         let mut out = Vec::new();
         for tr in &st.active_clip().tracks {
-            if self.basic() && self.has_any_bone_selected() && !self.is_bone_selected(tr.bone_index) { continue; }
             if let Some(kt) = tr.key_times().into_iter().find(|&kt| (kt - t).abs() <= KEY_EPS) {
                 out.push((tr.bone_index, kt));
             }
@@ -9682,7 +9673,6 @@ impl AnimApp {
                     self.delete_keys_at_current_time(self.all_bones_selected);
                 }
             }
-            if self.basic() { return; }
             sticky_menu(ui, t("키 ▼", "Keys ▼"), |ui| {
                 if ui
                     .add_enabled(self.model.is_some(), egui::Button::new(t("전체 본에 키 찍기", "Key All Bones")).shortcut_text(self.prefs.shortcuts.text(Action::KeyAll)))
@@ -9832,7 +9822,7 @@ impl AnimApp {
             self.tl_view_end = dur.max(0.2);
         }
 
-        let show_dopesheet = canvas_h >= 72.0 && (!self.basic() || self.has_any_bone_selected());
+        let show_dopesheet = canvas_h >= 72.0;
         let ruler_h = 26.0_f32;
         let hscroll_h = 9.0_f32;
         let vscroll_w = if show_dopesheet { 9.0_f32 } else { 0.0_f32 };
@@ -10032,17 +10022,12 @@ impl AnimApp {
             Vec<(usize, String, Vec<f64>, Vec<(f64, f64)>)>,
         ) = if let Some(st) = self.current_stack() {
             let clip = st.active_clip();
-            let ak = if self.basic() && self.has_any_bone_selected() {
-                let mut times: Vec<_> = clip.tracks.iter().filter(|tr| self.is_bone_selected(tr.bone_index)).flat_map(|tr| tr.key_times()).collect();
-                times.sort_by(f64::total_cmp);
-                times.dedup_by(|a,b| (*a-*b).abs() <= KEY_EPS);
-                times
-            } else { clip.all_key_times() };
+            let ak = clip.all_key_times();
             let rows = if show_dopesheet {
                 clip.tracks
                     .iter()
                     .filter(|tr| {
-                        (!self.basic() && !self.dopesheet_only_selected)
+                        !self.dopesheet_only_selected
                             || !self.has_any_bone_selected()
                             || self.is_bone_selected(tr.bone_index)
                     })
@@ -10098,7 +10083,7 @@ impl AnimApp {
         }
         let mut part_bones: Vec<Vec<usize>> = vec![Vec::new(); BodyPartGroup::ALL.len()];
         let track_rows = match &self.model {
-            Some(m) if show_dopesheet && !self.basic() && !self.dopesheet_only_selected => {
+            Some(m) if show_dopesheet && !self.dopesheet_only_selected => {
                 let (mut rows, rest): (Vec<_>, Vec<_>) =
                     track_rows.into_iter().partition(|r| self.tl_top_bones.contains(&r.0));
                 let body = read_body(&m.skeleton);
@@ -11461,7 +11446,7 @@ impl AnimApp {
                         if touches_summary {
                             if let Some(st) = self.current_stack() {
                                 for tr in &st.active_clip().tracks {
-                                    if (self.basic() || self.dopesheet_only_selected)
+                                    if self.dopesheet_only_selected
                                         && self.has_any_bone_selected()
                                         && !self.is_bone_selected(tr.bone_index)
                                     {
@@ -12876,7 +12861,6 @@ impl AnimApp {
                 &mut self.auto_twist,
             );
             self.bottom_tab = BottomTab::Timeline;
-            self.filter_simple_keys();
         } else {
             self.simple.leave(
                 &mut self.auto_key,
@@ -12971,8 +12955,8 @@ impl AnimApp {
                     UiMode::Expert,
                     t("전문가", "Expert"),
                     t(
-                        "레이어와 관절, 커브를 직접 조절합니다.",
-                        "Control layers, joints and curves directly.",
+                        "관절과 커브, 세부 도구를 직접 조절합니다.",
+                        "Control joints, curves and advanced tools directly.",
                     ),
                 ),
             ] {
@@ -12985,19 +12969,14 @@ impl AnimApp {
                 }
             }
             if self.basic() {
-                let mut n = usize::from(self.work_range_on())
-                    + anim_core::joint_limit_overrides().len()
+                let mut n = anim_core::joint_limit_overrides().len()
                     + anim_core::anatomical_limit_overrides().len()
                     + self.kinematics.pinned.len();
                 let mut pin = !self.kinematics.pinned.is_empty();
                 if let Some(st) = self.current_stack() {
                     let active = st.constraints.iter().filter(|c| c.enabled).count();
                     pin |= active > 0;
-                    n += active
-                        + st.layers
-                            .iter()
-                            .filter(|l| l.enabled && !l.is_auto_fix && l.name != "일반 편집")
-                            .count();
+                    n += active;
                 }
                 if n > 0
                     && button(
@@ -13008,8 +12987,8 @@ impl AnimApp {
                             t("개 적용 중", " active")
                         ),
                         t(
-                            "고정 규칙, 레이어, 작업 구간과 관절 제한을 전문가 화면에서 확인합니다.",
-                            "Inspect constraints, layers, ranges and limits.",
+                            "고정 규칙과 관절 제한을 전문가 화면에서 확인합니다.",
+                            "Inspect constraints and joint limits in Expert mode.",
                         ),
                     )
                 {
@@ -13792,6 +13771,15 @@ impl AnimApp {
 #[cfg(test)]
 mod simple_mode_tests {
     use super::*;
+
+    #[test]
+    fn simple_timeline_shows_all_tools_except_graph_editor() {
+        for feature in [Feature::LayersTab, Feature::WorkRange, Feature::Markers, Feature::StretchButtons] {
+            assert!(is_feature_shown(UiMode::Simple, &[], feature));
+        }
+        assert!(!is_feature_shown(UiMode::Simple, &[], Feature::GraphEditor));
+        assert!(is_feature_shown(UiMode::Expert, &[], Feature::GraphEditor));
+    }
 
     #[test]
     fn existing_preferences_and_fresh_install_have_distinct_defaults() {

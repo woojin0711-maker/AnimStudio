@@ -1520,6 +1520,36 @@ pub fn bake_two_hand_grip_lock(
     }))
 }
 
+/// Keeps `secondary_hand` on the shaft the `primary_hand` holds, wherever along it the hand already is: the
+/// wrist goes to the nearest point of the line through the primary wrist along `shaft` (in the primary hand's
+/// space), between `lo` and `hi` metres from it and never closer than a hand's width. A thrust lets the shaft
+/// slide through the leading hand, which a fixed grip cannot follow.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_hand_sliding_on_shaft(
+    skeleton: &Skeleton,
+    stack: &mut LayerStack,
+    primary_hand: usize,
+    secondary_hand: usize,
+    shaft: Vec3,
+    (lo, hi): (f32, f32),
+    offset: Vec3,
+    (t0, t1): (f64, f64),
+    blend_time: f64,
+    apply_limits: bool,
+) -> Result<PinResult, String> {
+    let joints = ik_joints(skeleton, secondary_hand).ok_or_else(|| "보조 손 위에 굽힐 관절이 두 개 있어야 합니다.".to_string())?;
+    let shaft = shaft.normalize_or(Vec3::Y);
+    Ok(bake_limb_goal(skeleton, stack, &joints, (t0.min(t1).max(0.0), t0.max(t1).max(0.0)), blend_time, apply_limits, |world| {
+        let from = world[primary_hand].transform_point3(offset);
+        let along = world[primary_hand].transform_vector3(shaft).normalize_or(Vec3::Y);
+        let mut t = (world[secondary_hand].w_axis.truncate() - from).dot(along).clamp(lo, hi);
+        if t.abs() < 0.12 {
+            t = if t < 0.0 { -0.12 } else { 0.12 };
+        }
+        (from + along * t, None)
+    }))
+}
+
 // ============================================================================
 // 3. Auto Foot-Lock
 // ============================================================================

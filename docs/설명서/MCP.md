@@ -101,8 +101,27 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 3. 그림을 보고 고칠 점을 말합니다.
 4. 다 되면 AnimStudio를 켜고 `Knight_Walk.animproj.json`을 열어 직접 재생해 봅니다.
 
+### 여러 AI에게 동시에 맡기기: `scene`
+
+한 AI가 작업자 여럿을 한꺼번에 부리면, 작업자들이 같은 `anim_mcp.exe` 하나를 함께 쓰는 일이 있습니다. 그대로 두면 한 작업자가 모델을 불러올 때 다른 작업자가 하던 것이 사라집니다. 호출마다 `scene`에 자기 이름을 넣으면 이름마다 모델과 클립을 따로 둡니다.
+
+- 모든 도구가 `scene`(글자)을 받습니다. 같은 이름이면 같은 장면, 처음 보는 이름이면 빈 장면입니다.
+- `batch`는 바깥에 한 번만 넣습니다. 안쪽 호출에 넣으면 거절합니다.
+- 한 번이라도 `scene`을 쓴 서버는 `scene` 없는 호출을 거절합니다(`animation_guide`만 예외). 이름을 빼먹어 남의 장면을 건드리는 일을 막으려는 것입니다.
+- `scene` 없이 하던 작업은 `"scene":"default"`에 그대로 있습니다.
+- 창이 열려 있으면 장면은 창 하나뿐이라 `scene`은 무시됩니다.
+- 장면은 서버가 꺼지면 사라집니다. 작업자마다 `save_project`로 저장하게 하세요.
+
+**따라 하기: 두 몬스터를 동시에**
+
+1. AnimStudio를 끕니다.
+2. 첫 작업자에게 "모든 호출에 `"scene":"laborer"`를 넣어라", 둘째에게 "`"scene":"hound"`를 넣어라"고 알려 줍니다.
+3. 첫 작업자: `load_model {"path":"D:\\Work\\Laborer.fbx","scene":"laborer"}`. 둘째: `load_model {"path":"D:\\Work\\Hound.fbx","scene":"hound"}`.
+4. 어느 쪽이든 `get_scene_info {"scene":"laborer","bones":false}`를 부르면 하인 모델만 나옵니다.
+
 ### 잘 안 될 때
 
+- **`이 서버는 여러 작업자가 scene으로 장면을 나눠 쓰고 있습니다`라고 거절됩니다.** 다른 작업자가 `scene`을 쓰기 시작했습니다. 자기 호출에도 `scene` 이름을 넣으세요. 이름 없이 하던 작업은 `"scene":"default"`로 이어 갑니다.
 - **작업 중에 창을 켰더니 명령이 거절됩니다.** 창 없이 하던 작업과 창의 작업이 섞이지 않게 막은 것입니다. 하던 작업은 `%TEMP%` 폴더에 `animstudio_mcp_kept_`로 시작하는 프로젝트로 저장되니, AI에게 그 파일을 열어 이어 가라고 하세요.
 - **FBX로 못 내보냅니다.** Blender가 필요합니다. [FBX 내보내기](#FBX 내보내기)를 보세요.
 
@@ -128,7 +147,7 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 91개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
+AI가 쓰는 명령은 95개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
@@ -140,7 +159,9 @@ AI가 쓰는 명령은 91개입니다. 이름을 외울 필요는 없고 하고 
 | 표정과 음성 | 모프 타겟 조회·키 찍기, 자동 눈 깜빡임, WAV 자동 립싱크 | `list_morphs`, `set_morph`, `auto_blink`, `auto_lipsync` |
 | 다듬기와 물리 | 발 붙이기, 바닥 맞추기, 루프, 자동 트위스트, 스프링 물리, 전신 AutoPhysics | `auto_foot_lock`, `make_seamless_loop`, `extract_root_motion`, `bake_auto_twist`, `bake_spring_physics`, `bake_auto_physics` |
 | AI 제작과 검사 | 공격 합성·다듬기, 장르별 채점, 스타일 전이, 스마트 인비트윈, 신체 한계 검사 | `compose_motion`, `refine_motion`, `score_motion`, `score_genre`, `apply_style_transfer`, `smart_inbetween`, `check_body_limits` |
-| 그 밖에 | 소품 붙이기, 프리셋, 점·구간 마커, 화면 찍기, 되돌리기, 일괄 호출 | `attach_prop`, `apply_anim_preset`, `add_marker`, `list_markers`, `capture_viewport`, `undo`, `batch` |
+| 걸음과 자세 순서 | 걷기·달리기 반복 클립 만들기(사람·네발), 한 자세로 새 클립 만들기, 바닥 아래로 못 내려가게 막기 | `make_gait`, `new_clip`, `keep_above_floor` |
+| 두 손 무기 | 무기를 쥐지 않은 손이 자루를 따라 잡게 하기 | `hold_with_both_hands` |
+| 그 밖에 | 소품 붙이기, 프리셋, 점·구간 마커, 화면 찍기(멈춘 그림, 움직이는 GIF), 되돌리기, 일괄 호출 | `attach_prop`, `apply_anim_preset`, `add_marker`, `list_markers`, `capture_viewport`, `undo`, `batch` |
 
 앱에서는 되지만 AI는 못 하는 일도 있습니다. 관절 놓기와 가중치 칠하기 같은 **리그** 탭의 일은 직접 해야 합니다.
 
