@@ -9,6 +9,7 @@ pub mod clip;
 pub mod compose;
 pub mod constraints;
 pub mod curve;
+pub mod dynamics;
 pub mod gait;
 pub mod history;
 pub mod humanize;
@@ -72,7 +73,7 @@ pub use constraints::{
     ConstraintKind, RigConstraint, SpaceSwitchKey,
 };
 pub use curve::{
-    apply_euler_curves_to_track, auto_slope, eval_cubic_bezier_easing, eval_curve,
+    apply_euler_curves_to_track, auto_slope, closest_euler_xyz_deg, euler_xyz_deg, eval_cubic_bezier_easing, eval_curve,
     eval_curve_velocity, extract_euler_curves, sample_euler_curves_deg, ChannelTangent, CurveKey,
     EasePreset, KeyTangentSet, TangentMode,
 };
@@ -95,7 +96,7 @@ pub use limbs::{is_main_joint_effective, read_body, visible_bones_mask, visible_
 pub use layer::{AnimLayer, LayerMode, LayerStack, Marker};
 pub use mesh::{Material, MeshPrimitive, Model, MorphTarget, SkinnedVertex, TextureData};
 pub use motion_assist::{
-    apply_hitstop_impact, offset_chain_keys, push_pull_pose, sample_bone_motion_arc,
+    apply_hitstop_impact, chain_offsets, offset_bone_keys, offset_chain_keys, push_pull_pose, sample_bone_motion_arc,
     sort_bones_by_hierarchy_depth, ArcSample, HitstopConfig,
 };
 pub use motion_ops::{
@@ -145,6 +146,6 @@ pub use style_ai::{
     GenreReport, MotionGenre, StyleTransferConfig,
 };
 pub use twist::{
-    apply_auto_twist_bones, apply_twist_bindings, bake_auto_twist_to_clip, detect_twist_bindings,
-    swing_twist_decompose, TwistBinding,
+    apply_auto_twist_bones, apply_auto_twist_bones_unkeyed, apply_twist_bindings, bake_auto_twist_to_clip, detect_twist_bindings,
+    signed_twist, swing_twist_decompose, TwistBinding,
 };

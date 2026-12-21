@@ -24,17 +24,19 @@ pub struct LoopReport {
 
 /// Aligns consecutive quaternion signs (`dot >= 0`) across every track in `clip`.
 pub fn fix_rotation_flips(clip: &mut Clip) -> usize {
+    clip.tracks.iter_mut().map(fix_track_flips).sum()
+}
+
+pub(crate) fn fix_track_flips(track: &mut Track) -> usize {
     let mut fixed = 0;
-    for track in &mut clip.tracks {
-        for i in 1..track.rotations.len() {
-            let prev = track.rotations[i - 1].1.normalize();
-            let mut cur = track.rotations[i].1.normalize();
-            if prev.dot(cur) < 0.0 {
-                cur = -cur;
-                fixed += 1;
-            }
-            track.rotations[i].1 = cur;
+    for i in 1..track.rotations.len() {
+        let prev = track.rotations[i - 1].1.normalize();
+        let mut cur = track.rotations[i].1.normalize();
+        if prev.dot(cur) < 0.0 {
+            cur = -cur;
+            fixed += 1;
         }
+        track.rotations[i].1 = cur;
     }
     fixed
 }

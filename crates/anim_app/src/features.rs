@@ -53,6 +53,7 @@ impl Feature {
                 | Feature::WorkRange
                 | Feature::Markers
                 | Feature::StretchButtons
+                | Feature::StageTools
                 | Feature::BodyPicker
                 | Feature::FingerGrip
                 | Feature::FacialAudio
@@ -159,7 +160,13 @@ mod tests {
         // 일반 모드: 전문가 기능은 숨고, 핵심은 (hidden 목록과 무관하게) 보인다.
         assert!(!is_feature_shown(UiMode::Simple, &hidden, Feature::GenreScore));
         assert!(!is_feature_shown(UiMode::Simple, &hidden, Feature::GraphEditor));
-        for feature in [Feature::LayersTab, Feature::WorkRange, Feature::Markers, Feature::StretchButtons] {
+        for feature in [
+            Feature::LayersTab,
+            Feature::WorkRange,
+            Feature::Markers,
+            Feature::StretchButtons,
+            Feature::StageTools,
+        ] {
             assert!(is_feature_shown(UiMode::Simple, &hidden, feature));
         }
         assert!(is_feature_shown(UiMode::Simple, &hidden, Feature::PoseTools));

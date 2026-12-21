@@ -178,16 +178,21 @@ pub fn capture_overlay(skel: &Skeleton, stack: &LayerStack, weapon: Option<(usiz
     }
 
     // ---- ghosts: the skeleton is drawn by the renderer, the weapon here
+    let (ghost_word, ghost_color) = if params["silhouette"] == true {
+        ("회색", [0.35, 0.35, 0.4, 0.8]) // white would vanish on a silhouette's light background
+    } else {
+        ("흰", [0.95, 0.95, 0.95, 0.7])
+    };
     for t in params["ghosts"].as_array().into_iter().flatten() {
         let t = t.as_f64().ok_or("ghosts는 시간(초)의 배열입니다.")?.clamp(0.0, dur);
         out.ghost_times.push(t);
         if let Some((b, tip, butt)) = weapon {
             let w = world_at(t);
-            out.segment(w[b].transform_point3(butt), w[b].transform_point3(tip), [0.95, 0.95, 0.95, 0.7]);
+            out.segment(w[b].transform_point3(butt), w[b].transform_point3(tip), ghost_color);
         }
     }
     if !out.ghost_times.is_empty() {
-        out.legend.push("흰 뼈대와 흰 선: ghosts에 준 시각의 자세와 무기.".to_string());
+        out.legend.push(format!("{ghost_word} 뼈대와 {ghost_word} 선: ghosts에 준 시각의 자세와 무기."));
     }
 
     // ---- the enemy

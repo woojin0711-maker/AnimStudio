@@ -61,8 +61,9 @@ pub fn sort_bones_by_hierarchy_depth(skeleton: &Skeleton, bones: &[usize]) -> Ve
     pairs
 }
 
-/// Shifts keys along a bone chain progressively by `frames_per_bone` per hierarchy level
-/// (creating natural follow-through / overlapping action).
+/// Shifts keys along a bone chain by `frames_per_bone` more for each of `bones` further down
+/// (creating natural follow-through / overlapping action). Bones between two of them that were not
+/// picked do not count, and bones side by side at one depth (fingers, skirt strips) move together.
 /// Returns the number of keys shifted.
 pub fn offset_chain_keys(
     clip: &mut Clip,
@@ -72,20 +73,34 @@ pub fn offset_chain_keys(
     range: Option<(f64, f64)>,
     eps: f64,
 ) -> usize {
-    if bones.len() < 2 || frames_per_bone.abs() < 1e-6 {
-        return 0;
-    }
+    offset_bone_keys(clip, &chain_offsets(skeleton, bones, frames_per_bone), range, eps)
+}
+
+/// How many frames [`offset_chain_keys`] moves each bone.
+pub fn chain_offsets(skeleton: &Skeleton, bones: &[usize], frames_per_bone: f64) -> Vec<(usize, f64)> {
     let ordered = sort_bones_by_hierarchy_depth(skeleton, bones);
-    let min_depth = ordered.first().map(|&(_, d)| d).unwrap_or(0);
+    let mut step = 0usize;
+    let mut offsets = Vec::with_capacity(ordered.len());
+    for (i, &(bi, depth)) in ordered.iter().enumerate() {
+        if i > 0 && ordered[i - 1].1 != depth {
+            step += 1;
+        }
+        offsets.push((bi, step as f64 * frames_per_bone));
+    }
+    offsets
+}
+
+/// Shifts the keys of each `(bone, frames)`: later for positive frames, earlier for negative ones.
+/// Returns the number of keys shifted.
+pub fn offset_bone_keys(clip: &mut Clip, offsets: &[(usize, f64)], range: Option<(f64, f64)>, eps: f64) -> usize {
     let fps = clip.fps.max(1.0) as f64;
     let mut total_shifted = 0usize;
 
-    for (bi, depth) in ordered {
-        let step = depth.saturating_sub(min_depth);
-        if step == 0 {
+    for &(bi, frames) in offsets {
+        if frames.abs() < 1e-6 {
             continue;
         }
-        let dt = (step as f64) * frames_per_bone / fps;
+        let dt = frames / fps;
         let Some(tr) = clip.tracks.iter().find(|t| t.bone_index == bi) else {
             continue;
         };
@@ -348,6 +363,23 @@ mod tests {
         assert!((clip.bone_key_times(0)[0] - 0.5).abs() < 1e-4);
         assert!((clip.bone_key_times(1)[0] - 0.6).abs() < 1e-4);
         assert!((clip.bone_key_times(2)[0] - 0.7).abs() < 1e-4);
+    }
+
+    #[test]
+    fn offset_chain_keys_uses_list_order() {
+        // pelvis > spine > chest > clavicle > two hands side by side. The clavicle and spine are not picked.
+        let mut skel = chain_skeleton();
+        for (name, parent) in [("clavicle", 2), ("hand_a", 3), ("hand_b", 3)] {
+            skel.bones.push(Bone { name: name.into(), parent: Some(parent), rest_local: Transform::IDENTITY, inverse_bind: glam::Mat4::IDENTITY });
+        }
+        let mut clip = Clip::new_empty("wave", 2.0, 30.0);
+        for b in 0..6 {
+            clip.set_bone_key(b, 0.5, Transform::IDENTITY, 1e-3);
+        }
+        assert_eq!(offset_chain_keys(&mut clip, &skel, &[5, 0, 4, 2], 3.0, None, 1e-3), 3);
+        for (b, t) in [(0, 0.5), (1, 0.5), (2, 0.6), (3, 0.5), (4, 0.7), (5, 0.7)] {
+            assert!((clip.bone_key_times(b)[0] - t).abs() < 1e-4, "bone {b} at {}", clip.bone_key_times(b)[0]);
+        }
     }
 
     #[test]

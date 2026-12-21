@@ -5,7 +5,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
 
 use anim_core::{
-    adapt_pose_to_terrain, align_bone_with_parent, apply_auto_twist_bones, apply_hitstop_impact, apply_pinned_limbs_ik,
+    adapt_pose_to_terrain, align_bone_with_parent, apply_auto_twist_bones_unkeyed, apply_hitstop_impact, apply_pinned_limbs_ik,
     apply_style_transfer_layer, apply_world_pin_to_range, attach_model_as_prop, auto_generate_colliders, auto_map_skeletons,
     bake_auto_physics_to_layer, bake_ballistic_impact_to_layer, bake_detected_foot_plants, bake_floor_collision_to_stack,
     bake_partial_ragdoll_to_layer, bake_self_collision_to_layer, bake_spring_chains_to_layer,
@@ -1506,10 +1506,6 @@ impl AnimApp {
 
     fn run_action(&mut self, action: Action, ctx: &egui::Context) {
         use std::f32::consts::{FRAC_PI_2, PI};
-        if self.basic() && matches!(action, Action::ToggleIk | Action::ToggleIkPart | Action::Scale) {
-            self.simple.notice = true;
-            return;
-        }
         match action {
             Action::Help => self.help_ui.open = !self.help_ui.open,
             Action::Save => self.quick_save_project(),
@@ -1893,7 +1889,7 @@ impl AnimApp {
         ui.checkbox(&mut self.render_opts.show_floor_shadow, t("그림자", "Shadow"))
             .on_hover_text("캐릭터 바로 아래 바닥에 그림자를 그립니다. 발이 땅에 닿았는지, 얼마나 떠 있는지 볼 때 켭니다.");
         ui.checkbox(&mut self.render_opts.silhouette, t("실루엣", "Silhouette"))
-            .on_hover_text("캐릭터를 단색 실루엣으로 보여 줍니다. 자세가 한눈에 잘 읽히는지 확인할 때 씁니다.");
+            .on_hover_text("밝은 배경에 캐릭터를 까맣게 칠해 윤곽만 보여 줍니다. 자세가 한눈에 잘 읽히는지 확인할 때 씁니다.");
         sticky_menu(ui, t("보기 설정 ▼", "View Options ▼"), |ui| {
             ui.strong(t("화면 표현", "Shading"));
             ui.horizontal(|ui| {
@@ -1912,7 +1908,7 @@ impl AnimApp {
             ui.checkbox(&mut self.render_opts.use_dqs, t("관절 찌그러짐 막기 (DQS)", "Preserve Volume (DQS)"))
                 .on_hover_text("손목이나 어깨를 크게 비틀 때 살이 홀쭉하게 찌그러지지 않게 보여 줍니다.");
             ui.checkbox(&mut self.auto_twist, t("팔 비틀림 나누기 (트위스트)", "Auto Twist"))
-                .on_hover_text("손목이나 어깨를 돌릴 때 팔뚝 보조 본에 비틀림을 자연스럽게 나누어 줍니다.");
+                .on_hover_text("손목이나 어깨를 돌릴 때 팔뚝 보조 본에 비틀림을 자연스럽게 나누어 줍니다. 보조 본에 직접 찍은 키가 있으면 그 키대로 보여 줍니다.");
             if ui
                 .checkbox(&mut self.prefs.show_aux_bones, t("보조 본 점 모두 보기", "Show Auxiliary Bones"))
                 .on_hover_text("손가락, 옷자락, 비틀림을 나누는 본의 점도 모두 보여 줍니다.")
@@ -1925,7 +1921,7 @@ impl AnimApp {
         if self.shown(Feature::StageTools) {
             self.stage_tools.draw_viewport_bar_toggles(ui);
         }
-        if self.shown(Feature::PhysicsTab) {
+        if self.basic() || self.shown(Feature::PhysicsTab) {
             physics_view_toggles(ui, &mut self.physics_ui);
         }
     }
@@ -2606,7 +2602,7 @@ impl AnimApp {
             let t = (u * dur).min(dur);
             let mut pose = st.evaluate(&model.skeleton, t);
             if self.auto_twist {
-                apply_auto_twist_bones(&model.skeleton, &mut pose);
+                apply_auto_twist_bones_unkeyed(&model.skeleton, Some(&st), &mut pose);
             }
             let world_mats = model.skeleton.compute_world_matrices(&pose);
             let skin_mats = model.skeleton.compute_skin_matrices(&pose);
@@ -2875,7 +2871,7 @@ impl AnimApp {
 
     /// A mode left on inside a hidden tool could not be turned off again.
     fn stop_hidden_features(&mut self) {
-        if !self.shown(Feature::PhysicsTab) {
+        if !self.basic() && !self.shown(Feature::PhysicsTab) {
             self.physics_ui.live_preview = false;
             self.physics_ui.show_colliders = false;
             self.sync_working_pose();
@@ -4507,7 +4503,7 @@ impl AnimApp {
     fn visible_bones_for_viewport(&self) -> Option<Vec<bool>> {
         let skel = &self.model.as_ref()?.skeleton;
         let selected: Vec<usize> = self.render_opts.selected_bones.iter().copied().chain(self.render_opts.selected_bone).collect();
-        let all = (!self.basic() && self.prefs.show_aux_bones) || self.all_bones_selected;
+        let all = self.prefs.show_aux_bones || self.all_bones_selected;
         Some(anim_core::visible_bones_mask(skel, &read_body(skel), &self.main_joint_overrides, all, &selected))
     }
 
@@ -4985,7 +4981,7 @@ impl AnimApp {
                 adapt_pose_to_terrain(&model.skeleton, &mut pose, &self.terrain_blocks, self.floor_y);
             }
             if self.auto_twist {
-                apply_auto_twist_bones(&model.skeleton, &mut pose);
+                apply_auto_twist_bones_unkeyed(&model.skeleton, self.current_stack(), &mut pose);
             }
             (
                 model.skeleton.compute_world_matrices(&pose),
@@ -5582,6 +5578,7 @@ impl AnimApp {
                 }
                 let prev_active = self.active_stack;
                 let prev_dur = self.current_stack().map(|s| s.duration());
+                let prev_layer = self.current_stack().and_then(|s| s.active_layer);
                 let mut sess = AnimSession {
                     model: self.model.take(),
                     model_path: self.model_path.take(),
@@ -5698,6 +5695,9 @@ impl AnimApp {
                         || self.current_stack().map(|s| s.duration()) != prev_dur)
                 {
                     self.reset_clip_view();
+                } else if self.current_stack().and_then(|s| s.active_layer) != prev_layer {
+                    // The picked keys are the other layer's.
+                    self.selected_keys.clear();
                 }
                 if rpc_res.is_ok()
                     && self.preset_drawer.expanded
@@ -6083,10 +6083,9 @@ impl eframe::App for AnimApp {
         }
         self.gizmo_cancelled_frame = false;
 
-        // Top: the menus (things set once or used at the start and end), then the edit tools.
+        // Top: mode switch, menus (things set once or used at the start and end), then the edit tools.
         egui::Panel::top("top_bar").show(ui, |ui| {
-            self.simple_header(ui, frame.wgpu_render_state());
-            if self.basic() { return; }
+            self.simple_header(ui);
             self.draw_menu_bar(ui, frame.wgpu_render_state());
             ui.horizontal_wrapped(|ui| {
                 if self.prefs.show_edit_tools {
@@ -6140,7 +6139,7 @@ impl eframe::App for AnimApp {
         }
 
         // Floating Onion Skin (Ghost) settings window
-        if !self.basic() && self.show_ghost_settings {
+        if self.show_ghost_settings {
             let mut open = self.show_ghost_settings;
             let mut prefs_dirty = false;
             egui::Window::new(t("잔상 설정", "Onion Skin"))
@@ -6279,7 +6278,7 @@ impl eframe::App for AnimApp {
 
         // Collapsible Preset Library Drawer (when collapsed, zero preset work or memory)
         let mut pending_preset_action: Option<PresetDrawerAction> = None;
-        if !self.basic() && self.preset_drawer.expanded {
+        if self.preset_drawer.expanded {
             let has_model_now = self.model.is_some();
             let has_active_clip = self.current_stack().is_some();
             egui::Panel::bottom("preset_drawer_panel")
@@ -6427,7 +6426,11 @@ impl eframe::App for AnimApp {
                                                     match r {
                                                         Some(Ok(n)) => {
                                                             self.sync_working_pose();
-                                                            self.status_msg = format!("전신 물리 보정 레이어 생성 완료 (키 {n}개)");
+                                                            self.status_msg = if n > 0 {
+                                                                format!("전신 물리 보정 레이어 생성 완료 (키 {n}개)")
+                                                            } else {
+                                                                "이 설정으로는 바뀌는 곳이 없어 레이어를 만들지 않았습니다.".to_string()
+                                                            };
                                                         }
                                                         Some(Err(e)) => self.status_msg = e,
                                                         None => {}
@@ -6571,10 +6574,9 @@ impl eframe::App for AnimApp {
         }
 
         // Viewport header: what changes the picture sits right above it, like Blender's.
-        if self.basic() || self.prefs.show_display_toggles || self.prefs.show_camera_tools {
+        if self.prefs.show_display_toggles || self.prefs.show_camera_tools {
             egui::Panel::top("viewport_header").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if self.basic() { self.simple_views(ui); return; }
                     if self.prefs.show_display_toggles {
                         self.draw_display_toggles(ui);
                     }
@@ -8653,7 +8655,11 @@ impl AnimApp {
                         self.record_history("스타일 바꾸기");
                         let n = self.current_stack_mut().map_or(0, |st| apply_style_transfer_layer(&skel, st, &cfg, KEY_EPS));
                         self.sync_working_pose();
-                        self.status_msg = format!("스타일 레이어 적용 완료 (키 {n}개)");
+                        self.status_msg = if n > 0 {
+                            format!("스타일 레이어 적용 완료 (키 {n}개)")
+                        } else {
+                            "이 설정으로는 바뀌는 곳이 없어 레이어를 만들지 않았습니다.".to_string()
+                        };
                     }
                 }
             })
@@ -11945,7 +11951,7 @@ impl AnimApp {
                                                         base_pose.iter().zip(next_pose.iter()).enumerate()
                                                     {
                                                         if old_tf != new_tf {
-                                                            st_mut.active_clip_mut().set_bone_key(cb, kt, new_tf, KEY_EPS);
+                                                            st_mut.key_active(cb, kt, new_tf, KEY_EPS);
                                                         }
                                                     }
                                                 }
@@ -12020,7 +12026,7 @@ impl AnimApp {
             let mut ring_click = false;
             // Placing joints or painting weights owns the left mouse button.
             let rig_mode = self.rig_ui.draft.is_some() || self.rig_ui.paint;
-            if (self.basic() || self.show_controls) && !rig_mode {
+            if self.show_controls && !rig_mode {
                 if let Some(model) = &self.model {
                     let skel_clone = model.skeleton.clone();
                     draw_control_points(
@@ -12875,73 +12881,9 @@ impl AnimApp {
         self.prefs.mode = Some(next);
         self.persist_ui_prefs();
     }
-    fn simple_header(&mut self, ui: &mut egui::Ui, rs: Option<&egui_wgpu::RenderState>) {
+    fn simple_header(&mut self, ui: &mut egui::Ui) {
         use simple::button;
         ui.horizontal_wrapped(|ui| {
-            if self.basic() {
-                ui.menu_button(t("열기", "Open"), |ui| {
-                    if button(
-                        ui,
-                        t("프로젝트", "Project"),
-                        t("저장한 작업을 이어서 엽니다.", "Resume a saved project."),
-                    ) {
-                        self.open_project_dialog(rs);
-                    }
-                    if button(
-                        ui,
-                        t("모델", "Model"),
-                        t("움직일 캐릭터 파일을 엽니다.", "Open a character."),
-                    ) {
-                        self.import_model_dialog(rs);
-                    }
-                    if button(
-                        ui,
-                        t("동작", "Motion"),
-                        t("현재 모델에 동작을 추가합니다.", "Add motion to this model."),
-                    ) {
-                        self.import_anim_dialog();
-                    }
-                })
-                .response
-                .on_hover_text(t(
-                    "프로젝트나 캐릭터, 동작을 엽니다.",
-                    "Open a project, model or motion.",
-                ));
-                if button(
-                    ui,
-                    t("저장", "Save"),
-                    t("지금 작업을 프로젝트에 저장합니다.", "Save this project."),
-                ) {
-                    self.quick_save_project();
-                }
-                ui.menu_button(t("내보내기", "Export"), |ui| self.simple_export(ui))
-                    .response
-                    .on_hover_text(t("사용할 게임 엔진에 맞게 저장합니다.", "Choose an export format."));
-                for (undo, label, hint) in [
-                    (
-                        true,
-                        t("되돌리기", "Undo"),
-                        t("마지막 편집을 취소합니다.", "Undo the last edit."),
-                    ),
-                    (
-                        false,
-                        t("다시 하기", "Redo"),
-                        t("취소한 편집을 다시 적용합니다.", "Restore an undone edit."),
-                    ),
-                ] {
-                    if button(ui, label, hint) {
-                        self.step_history(undo);
-                    }
-                }
-                if button(
-                    ui,
-                    t("도움말", "Help"),
-                    t("사용 방법과 예시를 봅니다.", "Show help and examples."),
-                ) {
-                    self.help_ui.open = true;
-                }
-                ui.separator();
-            }
             for (mode, label, hint) in [
                 (
                     UiMode::Simple,
@@ -13049,37 +12991,6 @@ impl AnimApp {
                 self.export_dialog(preset);
             }
         }
-    }
-    fn simple_views(&mut self, ui: &mut egui::Ui) {
-        for (a, label) in [
-            (Action::ViewFront, t("앞", "Front")),
-            (Action::ViewSide, t("옆", "Side")),
-            (Action::ViewTop, t("위", "Top")),
-            (Action::FrameAll, t("전체 보기", "Frame all")),
-        ] {
-            if simple::button(
-                ui,
-                label,
-                t("이 방향이나 크기로 캐릭터를 봅니다.", "Change the camera view."),
-            ) {
-                self.run_action(a, ui.ctx());
-            }
-        }
-        simple::check(
-            ui,
-            &mut self.show_ghosts,
-            t("잔상", "Ghosts"),
-            t("앞뒤 자세를 겹쳐 움직임을 비교합니다.", "Compare nearby poses."),
-        );
-        simple::check(
-            ui,
-            &mut self.review.trail,
-            t("무기 궤적", "Weapon trail"),
-            t(
-                "무기 끝이 지나간 길을 선으로 봅니다.",
-                "Show the path of the weapon tip.",
-            ),
-        );
     }
     fn simple_picker(&mut self, ui: &mut egui::Ui) {
         let Some(sk) = self.model.as_ref().map(|m| m.skeleton.clone()) else {
@@ -13475,9 +13386,9 @@ impl AnimApp {
                 let existing: Vec<_> = work.layers.iter_mut().enumerate().filter_map(|(i,l)| {
                     (l.name == "StyleTransfer").then(|| (i, std::mem::take(&mut l.name)))
                 }).collect();
-                apply_style_transfer_layer(sk, &mut work, &cfg, KEY_EPS);
+                let made = apply_style_transfer_layer(sk, &mut work, &cfg, KEY_EPS);
                 for (i,name) in existing { work.layers[i].name = name; }
-                work.layers.last_mut().unwrap().name = "일반 무게감".into();
+                if let Some(l) = work.layers.last_mut().filter(|_| made > 0) { l.name = "일반 무게감".into(); }
                 work.active_layer = active;
             }
         } else if speed {
@@ -13774,7 +13685,13 @@ mod simple_mode_tests {
 
     #[test]
     fn simple_timeline_shows_all_tools_except_graph_editor() {
-        for feature in [Feature::LayersTab, Feature::WorkRange, Feature::Markers, Feature::StretchButtons] {
+        for feature in [
+            Feature::LayersTab,
+            Feature::WorkRange,
+            Feature::Markers,
+            Feature::StretchButtons,
+            Feature::StageTools,
+        ] {
             assert!(is_feature_shown(UiMode::Simple, &[], feature));
         }
         assert!(!is_feature_shown(UiMode::Simple, &[], Feature::GraphEditor));

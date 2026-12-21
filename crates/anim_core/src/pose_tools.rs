@@ -854,6 +854,15 @@ pub fn find_pelvis_or_root_bone(skeleton: &Skeleton) -> Option<usize> {
         .or_else(|| (!skeleton.bones.is_empty()).then_some(0))
 }
 
+/// Moves `bone` by `shift` metres in the world, whatever way its parent is turned or scaled.
+pub(crate) fn shift_bone_world(skeleton: &Skeleton, pose: &mut [Transform], bone: usize, shift: Vec3) {
+    let local = match skeleton.bones[bone].parent {
+        Some(p) => skeleton.compute_world_matrices(pose)[p].inverse().transform_vector3(shift),
+        None => shift,
+    };
+    pose[bone].translation += local;
+}
+
 /// The lowest skin of a bone, `None` when it has none. Without a mesh its joint stands in.
 fn bone_lowest_world_point(bi: usize, wm: Mat4, bone_hulls: Option<&[Vec<Vec3>]>) -> Option<Vec3> {
     let Some(hulls) = bone_hulls.filter(|h| !h.is_empty()) else {

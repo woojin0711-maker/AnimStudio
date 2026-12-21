@@ -75,6 +75,10 @@ pub struct SpringChainConfig {
     /// When baking the whole clip of a looping animation, make the last frame match the first.
     #[serde(default = "default_true")]
     pub seamless_loop: bool,
+    /// Left-to-right width in metres of the cloth one bone carries. Above 0 its edges are kept out
+    /// of the colliders too, not only the bone's own line; 0 checks the line alone.
+    #[serde(default)]
+    pub cloth_width_m: f32,
 }
 
 fn default_one() -> f32 {
@@ -100,6 +104,7 @@ impl Default for SpringChainConfig {
             gravity_scale: 1.0,
             tip_stiffness_scale: 1.0,
             seamless_loop: true,
+            cloth_width_m: 0.0,
         }
     }
 }
@@ -205,15 +210,50 @@ struct SpringParticle {
 #[derive(Debug, Clone, Default)]
 pub struct SpringLiveState {
     particles: BTreeMap<usize, SpringParticle>,
+    /// The animated pose of the last step, kept while cloth has a width.
+    last_pose: Vec<Transform>,
 }
 
 impl SpringLiveState {
     pub fn reset(&mut self) {
         self.particles.clear();
+        self.last_pose.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn step(
+        &mut self,
+        skeleton: &Skeleton,
+        anim_pose: &[Transform],
+        selected_bones: &[usize],
+        cfg: &SpringChainConfig,
+        colliders: &[BodyCollider],
+        time_sec: f64,
+        dt: f32,
+    ) -> Vec<Transform> {
+        let last = std::mem::take(&mut self.last_pose);
+        if cfg.use_colliders && cfg.cloth_width_m > 0.0 {
+            self.last_pose = anim_pose.to_vec();
+            if last.len() == anim_pose.len() && dt.is_finite() && dt > 0.0 {
+                // A fast kick crosses the whole cloth within one frame, so the body moves in
+                // small steps too instead of jumping to where the frame ends.
+                let steps = ((dt * 120.0).ceil() as usize).clamp(1, 8);
+                for k in 1..steps {
+                    let u = k as f32 / steps as f32;
+                    let between: Vec<Transform> =
+                        last.iter().zip(anim_pose).map(|(&a, &b)| blend_transform(a, b, u)).collect();
+                    let t = time_sec + dt as f64 * (k - 1) as f64 / steps as f64;
+                    self.advance(skeleton, &between, selected_bones, cfg, colliders, t, dt / steps as f32);
+                }
+                let t = time_sec + dt as f64 * (steps - 1) as f64 / steps as f64;
+                return self.advance(skeleton, anim_pose, selected_bones, cfg, colliders, t, dt / steps as f32);
+            }
+        }
+        self.advance(skeleton, anim_pose, selected_bones, cfg, colliders, time_sec, dt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance(
         &mut self,
         skeleton: &Skeleton,
         anim_pose: &[Transform],
@@ -315,6 +355,22 @@ impl SpringLiveState {
                 .map_or(Quat::IDENTITY, |p| world_rot_of(anim_world[p]) * world_rot_of(rest_world[p]).inverse());
             let held_up = (anim_tip_vec / bone_len).cross(body_turn * Vec3::new(0.0, gravity_y.clamp(-9.81, 0.0), 0.0));
 
+            let cloth = (cfg.use_colliders && cfg.cloth_width_m > 0.0).then(|| {
+                ClothSpan::of(
+                    skeleton,
+                    &rest_world,
+                    &anim_world,
+                    &cur_world,
+                    b,
+                    primary_child.unwrap_or(b),
+                    cur_tip_world,
+                    cfg.cloth_width_m,
+                    COLLIDER_PUSH_MARGIN_M * scale.body,
+                    &colliders,
+                    &active_set,
+                )
+            });
+
             let goal_pos = pivot + anim_tip_vec;
             let particle = self.particles.entry(b).or_insert(SpringParticle {
                 pos: goal_pos,
@@ -364,16 +420,20 @@ impl SpringLiveState {
                     }
 
                     if cfg.use_colliders && !colliders.is_empty() {
-                        let check_bone = primary_child.unwrap_or(b);
-                        push_point_out_of_colliders(
-                            &mut pos,
-                            Some(&mut vel),
-                            COLLIDER_PUSH_MARGIN_M * scale.body,
-                            check_bone,
-                            skeleton,
-                            &cur_world,
-                            &colliders,
-                        );
+                        if let Some(cloth) = &cloth {
+                            cloth.push_out(&mut pos, &mut vel, pivot, bone_len);
+                        } else {
+                            let check_bone = primary_child.unwrap_or(b);
+                            push_point_out_of_colliders(
+                                &mut pos,
+                                Some(&mut vel),
+                                COLLIDER_PUSH_MARGIN_M * scale.body,
+                                check_bone,
+                                skeleton,
+                                &cur_world,
+                                &colliders,
+                            );
+                        }
                     }
 
                     // Enforce exact bone length from pivot.
@@ -2014,6 +2074,192 @@ fn push_point_out_of_colliders(
     }
 }
 
+/// Where across the cloth collisions are checked, as a share of its width.
+const CLOTH_SAMPLES: [f32; 5] = [0.0, -0.25, 0.25, -0.5, 0.5];
+const CLOTH_PUSH_ROUNDS: usize = 4;
+/// How steeply cloth may leave the surface of the body part under it. Where it hangs from a spot
+/// that part has already swallowed, it surfaces along the limb instead of folding straight up.
+const CLOTH_CLIMB_DEG: f32 = 50.0;
+/// The step a swing out of a body part is searched with.
+const CLOTH_SWING_STEP_DEG: f32 = 5.0;
+
+/// A capsule as one strip of cloth meets it.
+struct ClothCollider {
+    a: Vec3,
+    b: Vec3,
+    /// Distance each of `CLOTH_SAMPLES` keeps from the capsule's axis.
+    keep: [f32; 5],
+    lies_on: Option<LiesOn>,
+}
+
+/// How cloth lies on a body part it was modelled against.
+struct LiesOn {
+    /// From the part out to the cloth, turning with the part.
+    out: Vec3,
+    /// Which way the cloth runs when it follows the part.
+    along: Vec3,
+    /// 1 when the cloth swings out along its face, -1 against it.
+    side: f32,
+}
+
+impl ClothCollider {
+    /// How deep the sample at `p` is inside, or 0. Behind a part the cloth lies on counts as inside.
+    fn depth(&self, sample: usize, p: Vec3) -> f32 {
+        let keep = self.keep[sample];
+        let axis = self.b - self.a;
+        let diff = p - closest_point_on_segment(p, self.a, self.b);
+        if let Some(on) = &self.lies_on {
+            let height = diff.dot(on.out);
+            let beside = (diff - on.out * height).length();
+            if height < 0.0 && beside < keep && (0.0..=axis.length_squared()).contains(&(p - self.a).dot(axis)) {
+                return (keep * keep - beside * beside).sqrt() - height;
+            }
+        }
+        (keep - diff.length()).max(0.0)
+    }
+}
+
+/// The edge-to-edge line of cloth at the tip of one swinging bone, and what it can run into.
+struct ClothSpan {
+    width: f32,
+    /// Unit vector across the cloth as it is animated now, before the swing.
+    across: Vec3,
+    colliders: Vec<ClothCollider>,
+}
+
+impl ClothSpan {
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        skeleton: &Skeleton,
+        rest_world: &[Mat4],
+        anim_world: &[Mat4],
+        cur_world: &[Mat4],
+        bone: usize,
+        check_bone: usize,
+        tip_world: Vec3,
+        width: f32,
+        margin: f32,
+        colliders: &[BodyCollider],
+        active: &BTreeSet<usize>,
+    ) -> Self {
+        let turn = |world: &[Mat4], b: usize| world_rot_of(world[b]) * world_rot_of(rest_world[b]).inverse();
+        let rest_tip = rest_world[bone].transform_point3(cur_world[bone].inverse().transform_point3(tip_world));
+        let dir = (rest_tip - rest_world[bone].w_axis.truncate()).normalize_or(Vec3::NEG_Y);
+        // Read from the rest pose, not from the bone's axes, which every rig lays out its own way.
+        // A chain that itself runs sideways takes its width front to back.
+        let side = if dir.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
+        let rest_across = side.reject_from_normalized(dir).normalize_or(side);
+        let rest_face = rest_across.cross(dir);
+        // The whole chain decides what it lies on: an apron's hem is far from the thigh its top covers.
+        let up = ancestor_path(skeleton, bone);
+        let mut chain: Vec<Vec3> = active
+            .iter()
+            .filter(|&&o| up.contains(&o) || ancestor_path(skeleton, o).contains(&bone))
+            .map(|&o| rest_world[o].w_axis.truncate())
+            .collect();
+        chain.push(rest_tip);
+        let colliders = colliders
+            .iter()
+            .filter(|c| c.enabled && c.radius > 1e-4 && c.bone_index < cur_world.len())
+            .filter(|c| !is_collider_self_or_adjacent(skeleton, check_bone, c.bone_index))
+            .map(|c| {
+                let at = |world: &[Mat4], p: Vec3| world[c.bone_index].transform_point3(p);
+                let (ra, rb) = (at(rest_world, c.offset), at(rest_world, c.end_offset));
+                let away = |s: f32| {
+                    let p = rest_tip + rest_across * (width * s);
+                    p - closest_point_on_segment(p, ra, rb)
+                };
+                let full = c.radius + margin;
+                let gap = away(0.0);
+                let in_front = gap.dot(rest_face);
+                // With the part behind or before the cloth, not beside it, and near enough to lie on it.
+                let near = chain.iter().any(|&p| p.distance(closest_point_on_segment(p, ra, rb)) < 2.0 * full);
+                let lies_on = (near && in_front.abs() > 0.3 * gap.length()).then(|| {
+                    let side = in_front.signum();
+                    let out = (rest_face * side).reject_from_normalized((rb - ra).normalize_or_zero());
+                    let turn = turn(cur_world, c.bone_index);
+                    LiesOn { out: turn * out.normalize_or(rest_face * side), along: turn * dir, side }
+                });
+                ClothCollider {
+                    a: at(cur_world, c.offset),
+                    b: at(cur_world, c.end_offset),
+                    // Cloth modelled lying on the body may touch its capsule; it stays that close.
+                    keep: CLOTH_SAMPLES.map(|s| full.min(away(s).length())),
+                    lies_on,
+                }
+            })
+            .collect();
+        Self { width, across: turn(anim_world, bone) * rest_across, colliders }
+    }
+
+    /// Swings the tip `pos` about `pivot` until the whole line across it is clear of the colliders.
+    fn push_out(&self, pos: &mut Vec3, vel: &mut Vec3, pivot: Vec3, bone_len: f32) {
+        let across_at = |dir: Vec3| self.across.reject_from_normalized(dir).normalize_or(self.across);
+        for _ in 0..CLOTH_PUSH_ROUNDS {
+            let mut moved = false;
+            for col in &self.colliders {
+                let dir = (*pos - pivot).normalize_or(Vec3::NEG_Y);
+                let across = across_at(dir);
+                let deepest = |dir: Vec3| {
+                    CLOTH_SAMPLES
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let p = pivot + dir * bone_len + across * (self.width * s);
+                            (col.depth(i, p), p)
+                        })
+                        .fold((0.0, Vec3::ZERO), |a, b| if b.0 > a.0 { b } else { a })
+                };
+                let (depth, p) = deepest(dir);
+                if depth <= 1e-5 {
+                    continue;
+                }
+                let (new_dir, n) = if let Some(LiesOn { along, side, .. }) = col.lies_on {
+                    // Only toward the side it was modelled on. The shortest way out would slip an
+                    // apron sideways off a raised thigh and leave it hanging behind the leg.
+                    let swung = |deg: f32| Quat::from_axis_angle(across, (deg * side).to_radians()) * dir;
+                    let to_along = (across.dot(dir.cross(along)) * side).atan2(dir.dot(along)).to_degrees();
+                    let limit = to_along + CLOTH_CLIMB_DEG;
+                    let mut deg = 0.0;
+                    // Flung past the limit by a sudden move, it falls back to it.
+                    let mut best = (depth, limit.min(0.0));
+                    while deg < limit && best.0 > 0.0 {
+                        deg = (deg + CLOTH_SWING_STEP_DEG).min(limit);
+                        let d = deepest(swung(deg)).0;
+                        if d < best.0 {
+                            best = (d, deg);
+                        }
+                    }
+                    if best.0 <= 0.0 {
+                        let mut low = (deg - CLOTH_SWING_STEP_DEG).max(0.0);
+                        for _ in 0..6 {
+                            let mid = (low + best.1) * 0.5;
+                            if deepest(swung(mid)).0 <= 0.0 {
+                                best.1 = mid;
+                            } else {
+                                low = mid;
+                            }
+                        }
+                    }
+                    // Cloth pressed on a body is carried by it instead of trailing off to one side.
+                    let new_dir = swung(best.1).reject_from_normalized(self.across).normalize_or(swung(best.1));
+                    *vel -= across * vel.dot(across);
+                    (new_dir, across.cross(new_dir) * side)
+                } else {
+                    let out = (p - closest_point_on_segment(p, col.a, col.b)).normalize_or(across.cross(dir));
+                    ((dir * bone_len + out * depth).normalize_or(dir), out)
+                };
+                moved = true;
+                *pos = pivot + new_dir * bone_len;
+                *vel -= n * vel.dot(n).min(0.0);
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+}
+
 fn apply_world_y_delta(
     skeleton: &Skeleton,
     world: &[Mat4],
@@ -2457,6 +2703,68 @@ mod tests {
         };
         assert_eq!(run(&[capsule(1), capsule(2), capsule(3)]), run(&[]));
         assert_ne!(run(&[capsule(0)]), run(&[]), "the body must still push the chain");
+    }
+
+    /// An apron hanging from a pelvis at x = 0, its bones laid out along `axis`, with a vertical leg
+    /// capsule at x = 0.2 that starts behind it and swings forward through it.
+    fn apron_run(axis: Quat, cloth_width_m: f32, serde_old: bool) -> Vec<[f32; 3]> {
+        let bone = |name: &str, parent, at: Vec3, rot| Bone {
+            name: name.into(),
+            parent,
+            rest_local: Transform::new(at, rot, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let down = axis.inverse() * Vec3::new(0.0, -0.2, 0.0);
+        let skel = Skeleton {
+            bones: vec![
+                bone("pelvis", None, Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY),
+                bone("leg", Some(0), Vec3::new(0.2, 0.0, -0.2), Quat::IDENTITY),
+                bone("apron_01", Some(0), Vec3::ZERO, axis),
+                bone("apron_02", Some(2), down, Quat::IDENTITY),
+                bone("apron_03", Some(3), down, Quat::IDENTITY),
+            ],
+        };
+        let leg = BodyCollider { bone_index: 1, offset: Vec3::ZERO, end_offset: Vec3::NEG_Y, radius: 0.1, enabled: true };
+        let mut cfg = SpringChainConfig { floor_y: None, cloth_width_m, ..SpringChainConfig::default() };
+        if serde_old {
+            let mut v = serde_json::to_value(&cfg).unwrap();
+            v.as_object_mut().unwrap().remove("cloth_width_m").expect("saved with the other settings");
+            cfg = serde_json::from_value(v).unwrap();
+        }
+        let mut live = SpringLiveState::default();
+        let mut pose = skel.rest_pose();
+        let mut tips = vec![];
+        for f in 0..40 {
+            pose[1].translation.z = -0.2 + 0.3 * (f as f32 / 20.0).min(1.0);
+            let out = live.step(&skel, &pose, &[2, 3, 4], &cfg, &[leg.clone()], f as f64 / 30.0, 1.0 / 30.0);
+            tips.push(skel.compute_world_matrices(&out)[4].w_axis.truncate().to_array());
+        }
+        tips
+    }
+
+    #[test]
+    fn a_leg_at_the_edge_of_wide_cloth_pushes_it_forward_and_never_ends_up_before_it() {
+        // The leg passes 0.2 m beside the bone: beyond its 0.1 m capsule, within the half width of 0.2 m.
+        for axis in [Quat::IDENTITY, Quat::from_rotation_z(1.2) * Quat::from_rotation_y(0.7)] {
+            let narrow = apron_run(axis, 0.0, false);
+            assert!(narrow.iter().all(|p| p[2].abs() < 1e-4), "the bone's own line never meets the leg");
+            let wide = apron_run(axis, 0.4, false);
+            let [x, y, z] = *wide.last().unwrap();
+            let edge = Vec3::new(x + 0.2, y, z);
+            let gap = edge.with_y(0.0).distance(Vec3::new(0.2, 0.0, 0.1));
+            assert!(gap > 0.1 - 1e-3, "the edge is still {gap} m from the middle of the leg");
+            assert!(x.abs() < 1e-3, "it must swing forward, not slip {x} m aside");
+            assert!(z > 0.1, "the cloth must lie in front of the leg, not behind it: z = {z}");
+            assert!(wide.iter().flatten().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn without_a_cloth_width_the_spring_is_exactly_what_it_was() {
+        // Numbers saved before the setting existed load as 0 and give the same bits.
+        assert_eq!(apron_run(Quat::IDENTITY, 0.0, false), apron_run(Quat::IDENTITY, 0.0, true));
+        assert_eq!(apron_run(Quat::IDENTITY, 0.4, true), apron_run(Quat::IDENTITY, 0.0, false));
+        assert_eq!(apron_run(Quat::IDENTITY, f32::NAN, false), apron_run(Quat::IDENTITY, 0.0, false));
     }
 
     #[test]

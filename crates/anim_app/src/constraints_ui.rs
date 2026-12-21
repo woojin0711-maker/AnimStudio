@@ -210,7 +210,12 @@ impl ConstraintsUiState {
                                     {
                                         snap_ik_clicked = true;
                                     }
-                                    ui.small(format!("목표 {} · 방향 {}", target_keys.len(), pole_keys.len()));
+                                    if pole_keys.is_empty() {
+                                        ui.small(format!("목표 {} · 방향 자동", target_keys.len()))
+                                            .on_hover_text("무릎이나 팔꿈치가 원래 동작이 향하던 쪽을 프레임마다 그대로 따라갑니다. 방향을 직접 정하려면 '지금 자세에 맞추기'를 누르세요. 지금 방향에 보라색 점이 생기고, 그때부터 그 점을 향합니다.");
+                                    } else {
+                                        ui.small(format!("목표 {} · 방향 {}", target_keys.len(), pole_keys.len()));
+                                    }
                                 });
                             }
                             ConstraintKind::FootRoll {
@@ -354,9 +359,13 @@ impl ConstraintsUiState {
                         .clicked()
                     {
                         let n = bake_constraints_to_layer(skeleton, stack, KEY_EPS);
-                        res.edited = true;
-                        res.undo_label = Some("고정 규칙 굳히기");
-                        res.status_msg = Some(format!("고정 규칙을 레이어로 굳혔습니다 (키 {n}개)."));
+                        if n > 0 {
+                            res.edited = true;
+                            res.undo_label = Some("고정 규칙 굳히기");
+                            res.status_msg = Some(format!("고정 규칙을 레이어로 굳혔습니다 (키 {n}개)."));
+                        } else {
+                            res.status_msg = Some("켜진 규칙이 움직이는 본이 없어 굳힐 것이 없습니다.".to_string());
+                        }
                     }
                 }
             },

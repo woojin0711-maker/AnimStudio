@@ -223,7 +223,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     }
 
     if (u.flags.x > 0.5) {
-        return vec4<f32>(0.10, 0.11, 0.14, u.tint_color.a);
+        return vec4<f32>(0.05, 0.05, 0.07, u.tint_color.a);
     }
 
     var albedo = mat_u.base_color.rgb;

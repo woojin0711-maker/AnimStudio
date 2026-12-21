@@ -9,12 +9,11 @@
 use std::collections::BTreeSet;
 
 use anim_core::{
-    apply_euler_curves_to_track, auto_slope, eval_curve, eval_curve_velocity, extract_euler_curves,
+    apply_euler_curves_to_track, auto_slope, euler_xyz_deg, eval_curve, eval_curve_velocity, extract_euler_curves,
     sample_track_quat, sample_track_vec3, ChannelTangent, CurveKey, EasePreset, Interpolation,
     LayerStack, TangentMode, Track,
 };
 use eframe::egui;
-use glam::EulerRot;
 
 use crate::lang::t;
 
@@ -534,18 +533,15 @@ impl GraphEditorState {
 
         let sampled_eulers: Vec<[f32; 3]> = if let Some(ref tr) = track_snapshot {
             let mut out: Vec<[f32; 3]> = Vec::with_capacity(sample_times.len());
+            // Starts on the branch of the key before the view, so the line runs through the key dots.
+            let eulers = extract_euler_curves(tr);
+            let at = eulers[0].partition_point(|k| k.time <= t0_vis).saturating_sub(1);
+            let first = eulers[0].get(at).map(|_| [0, 1, 2].map(|a| eulers[a][at].value));
             for &t in &sample_times {
                 let Some(q) = sample_track_quat(tr, t, interp, loop_span) else {
                     break;
                 };
-                let (rx, ry, rz) = q.normalize().to_euler(EulerRot::XYZ);
-                let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
-                if let Some(prev) = out.last() {
-                    for a in 0..3 {
-                        deg[a] = anim_core::curve::unwrap_angle_deg(prev[a], deg[a]);
-                    }
-                }
-                out.push(deg);
+                out.push(euler_xyz_deg(q, out.last().copied().or(first)));
             }
             out
         } else {

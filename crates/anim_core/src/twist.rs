@@ -8,6 +8,7 @@
 use glam::{Quat, Vec3};
 
 use crate::clip::Clip;
+use crate::layer::{LayerMode, LayerStack};
 use crate::skeleton::{Skeleton, Transform};
 
 /// One detected twist relationship between a driver bone and a twist helper bone.
@@ -15,11 +16,13 @@ use crate::skeleton::{Skeleton, Transform};
 pub struct TwistBinding {
     pub twist_bone: usize,
     pub driver_bone: usize,
-    /// Fraction of the driver's longitudinal roll applied to `twist_bone` (typically 0.45..0.55,
-    /// or negative for counter-twist on upperarm/thigh).
+    /// Fraction of the driver's longitudinal roll applied to `twist_bone`: how far down the limb it
+    /// sits (0.15..0.85), or negative for counter-twist on upperarm/thigh.
     pub weight: f32,
-    /// Local unit axis along the limb segment in `twist_bone`'s local space.
-    pub local_axis: Vec3,
+    /// Unit axis along the limb segment in `driver_bone`'s local space.
+    pub driver_local_axis: Vec3,
+    /// The same axis in `twist_bone`'s local space; the two bones may be oriented differently.
+    pub twist_local_axis: Vec3,
 }
 
 /// Decomposes quaternion `q` into `(swing, twist)` around unit `axis`, such that `q == swing * twist`.
@@ -36,6 +39,13 @@ pub fn swing_twist_decompose(q: Quat, axis: Vec3) -> (Quat, Quat) {
     }
     let swing = (q * twist.conjugate()).normalize();
     (swing, twist)
+}
+
+/// How far `q` turns about unit `axis`, in radians from -pi to pi.
+pub fn signed_twist(q: Quat, axis: Vec3) -> f32 {
+    let (_, twist) = swing_twist_decompose(q, axis);
+    let along = twist.xyz().dot(axis);
+    2.0 * (along * twist.w.signum()).atan2(twist.w.abs())
 }
 
 fn is_twist_bone_name(name: &str) -> bool {
@@ -68,40 +78,41 @@ pub fn detect_twist_bindings(skeleton: &Skeleton) -> Vec<TwistBinding> {
             .find(|&(ci, cb)| ci != bi && cb.parent == Some(parent) && !is_twist_bone_name(&cb.name))
             .map(|(ci, _)| ci);
 
-        // Determine driver & roll fraction:
-        // - Lower arm / calf twist: driven by distal child (hand / foot) with +0.5 roll
-        // - Upper arm / thigh twist: counter-driven by parent itself with -0.5 roll (cancels proximal pinch)
+        // Longitudinal limb axis, and how far along it the twist bone sits (0 = parent, 1 = next joint).
+        let p_world = rest_world[parent].transform_point3(Vec3::ZERO);
+        let twist_world = rest_world[bi].transform_point3(Vec3::ZERO);
+        let target_world = distal_sibling.map_or(twist_world, |s| rest_world[s].transform_point3(Vec3::ZERO));
+        let seg = target_world - p_world;
+        let seg_len = seg.length();
+        let world_dir = seg.normalize_or(Vec3::Y);
+        let along = (distal_sibling.is_some() && seg_len >= 1e-4).then(|| (twist_world - p_world).dot(world_dir) / seg_len);
+
+        // Determine driver & roll fraction. Names say nothing about the place: `twist_01` is next to
+        // the hand on UE5 rigs and next to the elbow on others.
+        // - Lower arm / calf twist: driven by distal child (hand / foot), more the nearer to it
+        // - Upper arm / thigh twist: counter-driven by parent itself, more the nearer to the shoulder / hip
         let is_proximal = low.contains("upperarm") || low.contains("thigh") || low.contains("upper_arm");
         let (driver_bone, weight) = if is_proximal {
-            (parent, -0.5_f32)
+            (parent, along.map_or(-0.5, |t| -(1.0 - t).clamp(0.15, 0.85)))
         } else if let Some(sib) = distal_sibling {
-            // Multiple twist bones (twist_01, twist_02) scale progressively
-            let w = if low.contains("02") || low.contains("_2") {
-                0.75
-            } else {
-                0.5
+            let w = match along.filter(|&t| t >= 0.05) {
+                Some(t) => t.clamp(0.15, 0.85),
+                // All helpers sit on the elbow: only the name is left to go by.
+                None if low.contains("02") || low.contains("_2") => 0.75,
+                None => 0.5,
             };
             (sib, w)
         } else {
             continue;
         };
 
-        // Infer longitudinal bone axis in `twist_bone`'s local space from parent -> distal_sibling vector.
-        let p_world = rest_world[parent].transform_point3(Vec3::ZERO);
-        let target_world = distal_sibling
-            .map(|s| rest_world[s].transform_point3(Vec3::ZERO))
-            .unwrap_or_else(|| rest_world[bi].transform_point3(Vec3::ZERO));
-        let world_dir = (target_world - p_world).normalize_or(Vec3::Y);
-        let local_axis = rest_world[bi]
-            .inverse()
-            .transform_vector3(world_dir)
-            .normalize_or(Vec3::Y);
-
+        let axis_in = |b: usize| rest_world[b].inverse().transform_vector3(world_dir).normalize_or(Vec3::Y);
         bindings.push(TwistBinding {
             twist_bone: bi,
             driver_bone,
             weight,
-            local_axis,
+            driver_local_axis: axis_in(driver_bone),
+            twist_local_axis: axis_in(bi),
         });
     }
     bindings
@@ -113,6 +124,31 @@ pub fn apply_auto_twist_bones(skeleton: &Skeleton, pose: &mut [Transform]) -> us
     apply_twist_bindings(skeleton, pose, &bindings)
 }
 
+/// Like `apply_auto_twist_bones`, but a twist bone the playing clip keys itself plays those keys, so
+/// the window shows what an export holds. Two rotation keys, or one that is not the rest pose, count.
+pub fn apply_auto_twist_bones_unkeyed(skeleton: &Skeleton, stack: Option<&LayerStack>, pose: &mut [Transform]) -> usize {
+    let mut bindings = detect_twist_bindings(skeleton);
+    if let Some(stack) = stack {
+        bindings.retain(|b| !has_own_twist_keys(skeleton, stack, b.twist_bone));
+    }
+    apply_twist_bindings(skeleton, pose, &bindings)
+}
+
+fn has_own_twist_keys(skeleton: &Skeleton, stack: &LayerStack, bone: usize) -> bool {
+    let keyed = |clip: &Clip, still: Quat| {
+        clip.tracks
+            .iter()
+            .filter(|t| t.bone_index == bone)
+            .any(|t| t.rotations.len() >= 2 || t.rotations.iter().any(|(_, q)| q.angle_between(still) > 0.01))
+    };
+    let rest = skeleton.bones[bone].rest_local.rotation;
+    keyed(&stack.base, rest)
+        || stack.layers.iter().filter(|l| l.enabled && (l.bone_mask.is_empty() || l.bone_mask.contains(&bone))).any(|l| {
+            keyed(&l.clip, if l.mode == LayerMode::Additive { Quat::IDENTITY } else { rest })
+        })
+}
+
+/// Returns how many twist bones are, or were, off their rest rotation.
 pub fn apply_twist_bindings(
     skeleton: &Skeleton,
     pose: &mut [Transform],
@@ -125,43 +161,41 @@ pub fn apply_twist_bindings(
         }
         let driver_rest = skeleton.bones[b.driver_bone].rest_local.rotation;
         let driver_delta = (driver_rest.conjugate() * pose[b.driver_bone].rotation).normalize();
-        let (_, twist_q) = swing_twist_decompose(driver_delta, b.local_axis);
-        let (ax, ang) = twist_q.to_axis_angle();
-        if !ax.is_finite() || ang.abs() < 1e-5 {
-            continue;
-        }
-        // Shortest signed angle in [-pi, pi]
-        let signed = if ang > std::f32::consts::PI {
-            ang - std::f32::consts::TAU
-        } else {
-            ang
-        };
-        let half = Quat::from_axis_angle(ax, signed * b.weight);
+        let roll = signed_twist(driver_delta, b.driver_local_axis);
+        let share = Quat::from_axis_angle(b.twist_local_axis, roll * b.weight);
         let twist_rest = skeleton.bones[b.twist_bone].rest_local.rotation;
-        pose[b.twist_bone].rotation = (twist_rest * half).normalize();
-        updated += 1;
+        let was = pose[b.twist_bone].rotation;
+        // Written even with no roll, or baking again would leave an old wrong key in place.
+        pose[b.twist_bone].rotation = (twist_rest * share).normalize();
+        updated += usize::from(roll.abs() > 1e-5 || was.angle_between(twist_rest) > 0.01);
     }
     updated
 }
 
-/// Bakes automatic twist bone keys into `clip` at every existing driver keyframe time.
-pub fn bake_auto_twist_to_clip(skeleton: &Skeleton, clip: &mut Clip, eps: f64) -> usize {
-    let bindings = detect_twist_bindings(skeleton);
-    if bindings.is_empty() {
+/// Bakes automatic twist bone keys into `clip` at every key time it has. `only` limits it to those
+/// twist bones. A clip where nothing rolls gets no keys.
+pub fn bake_auto_twist_to_clip(skeleton: &Skeleton, clip: &mut Clip, only: Option<&[usize]>, eps: f64) -> usize {
+    let mut bindings = detect_twist_bindings(skeleton);
+    bindings.retain(|b| only.is_none_or(|only| only.contains(&b.twist_bone)));
+    let mut turned = 0;
+    let poses: Vec<(f64, Vec<Transform>)> = clip
+        .all_key_times()
+        .into_iter()
+        .map(|t| {
+            let mut pose = crate::clip::sample_pose(skeleton, clip, t);
+            turned += apply_twist_bindings(skeleton, &mut pose, &bindings);
+            (t, pose)
+        })
+        .collect();
+    if turned == 0 {
         return 0;
     }
-    let times = clip.all_key_times();
-    let mut written = 0usize;
-    for t in times {
-        let mut pose = crate::clip::sample_pose(skeleton, clip, t);
-        if apply_twist_bindings(skeleton, &mut pose, &bindings) > 0 {
-            for b in &bindings {
-                clip.set_bone_key(b.twist_bone, t, pose[b.twist_bone], eps);
-                written += 1;
-            }
+    for (t, pose) in &poses {
+        for b in &bindings {
+            clip.set_bone_key(b.twist_bone, *t, pose[b.twist_bone], eps);
         }
     }
-    written
+    poses.len() * bindings.len()
 }
 
 #[cfg(test)]
@@ -209,6 +243,94 @@ mod tests {
         let (sw, tw) = swing_twist_decompose(combined, Vec3::Y);
         assert!(tw.angle_between(twist_in) < 1e-4);
         assert!(sw.angle_between(swing_in) < 1e-4);
+    }
+
+    /// A forearm along +X with its helpers this far down it, then the hand; each bone's rest rotation given.
+    fn forearm(helpers: &[(&str, f32, Quat)], hand: Quat) -> Skeleton {
+        let at = |name: &str, parent, x: f32, q| Bone {
+            name: name.into(),
+            parent,
+            rest_local: Transform::new(Vec3::new(x, 0.0, 0.0), q, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let mut bones = vec![at("lowerarm_r", None, 0.0, Quat::IDENTITY)];
+        bones.extend(helpers.iter().map(|(name, t, q)| at(name, Some(0), 0.3 * t, *q)));
+        bones.push(at("hand_r", Some(0), 0.3, hand));
+        Skeleton { bones }
+    }
+
+    #[test]
+    fn twist_weights_follow_physical_position_along_forearm() {
+        let still = Quat::IDENTITY;
+        let weights = |helpers: &[(&str, f32, Quat)]| detect_twist_bindings(&forearm(helpers, still)).iter().map(|b| b.weight).collect::<Vec<_>>();
+        let near = |got: Vec<f32>, want: &[f32]| assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?} instead of {want:?}");
+        // UE5: 01 is next to the hand. The other way round follows the place too.
+        near(weights(&[("lowerarm_twist_01_r", 0.67, still), ("lowerarm_twist_02_r", 0.33, still)]), &[0.67, 0.33]);
+        near(weights(&[("lowerarm_twist_01_r", 0.33, still), ("lowerarm_twist_02_r", 0.67, still)]), &[0.33, 0.67]);
+        near(weights(&[("lowerarm_twist_01_r", 0.1, still), ("lowerarm_twist_02_r", 1.0, still)]), &[0.15, 0.85]);
+        // All on the elbow: the name decides.
+        near(weights(&[("lowerarm_twist_01_r", 0.0, still), ("lowerarm_twist_02_r", 0.0, still)]), &[0.5, 0.75]);
+
+        // An upper arm undoes its own roll, most at the shoulder.
+        let mut arm = forearm(&[("upperarm_twist_01_r", 0.0, still), ("upperarm_twist_02_r", 0.67, still)], still);
+        arm.bones[0].name = "upperarm_r".into();
+        arm.bones[3].name = "lowerarm_r".into();
+        let got = detect_twist_bindings(&arm);
+        assert!(got.iter().all(|b| b.driver_bone == 0));
+        near(got.iter().map(|b| b.weight).collect(), &[-0.85, -0.33]);
+    }
+
+    #[test]
+    fn twist_respects_distinct_driver_and_twist_local_axes() {
+        // The hand's own Y and the helper's own -Z run down the forearm.
+        let hand = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+        let helper = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+        let skel = forearm(&[("lowerarm_twist_01_r", 0.67, helper)], hand);
+        let b = detect_twist_bindings(&skel)[0];
+        assert!(b.driver_local_axis.distance(Vec3::Y) < 1e-5 && b.twist_local_axis.distance(Vec3::NEG_Z) < 1e-5, "{b:?}");
+        for deg in [80.0_f32, -80.0, 170.0] {
+            // Rolled about the forearm, and bent: the bend must not reach the helper.
+            let mut pose = skel.rest_pose();
+            pose[2].rotation = Quat::from_rotation_x(deg.to_radians()) * Quat::from_rotation_z(0.4) * hand;
+            apply_auto_twist_bones(&skel, &mut pose);
+            let turned = pose[1].rotation * helper.inverse();
+            assert!(turned.angle_between(Quat::from_rotation_x((deg * 0.67).to_radians())) < 0.01, "{deg}: {turned:?}");
+        }
+    }
+
+    #[test]
+    fn live_twist_leaves_keyed_twist_bones_alone_and_bake_takes_a_filter() {
+        let still = Quat::IDENTITY;
+        let skel = forearm(&[("lowerarm_twist_01_r", 0.67, still), ("lowerarm_twist_02_r", 0.33, still)], still);
+        let roll = |b: usize, deg: f32| Transform { rotation: Quat::from_rotation_x(deg.to_radians()), ..skel.bones[b].rest_local };
+        let angle = |pose: &[Transform], b: usize| signed_twist(pose[b].rotation, Vec3::X).to_degrees();
+        let mut clip = Clip::new_empty("c", 1.0, 30.0);
+        clip.set_bone_key(3, 0.0, roll(3, 0.0), 1e-5);
+        clip.set_bone_key(3, 1.0, roll(3, 60.0), 1e-5);
+        clip.set_bone_key(2, 0.0, roll(2, 0.0), 1e-5);
+        let live = |clip: &Clip| {
+            let stack = LayerStack::from_base(clip.clone());
+            let mut pose = stack.evaluate(&skel, 1.0);
+            apply_auto_twist_bones_unkeyed(&skel, Some(&stack), &mut pose);
+            [angle(&pose, 1), angle(&pose, 2)]
+        };
+        let near = |got: [f32; 2], want: [f32; 2]| assert!((got[0] - want[0]).abs() < 0.1 && (got[1] - want[1]).abs() < 0.1, "{got:?} instead of {want:?}");
+        // One key at rest is no choice of the animator's; a second one, or one off rest, is.
+        near(live(&clip), [40.2, 19.8]);
+        let mut keyed = clip.clone();
+        keyed.set_bone_key(2, 1.0, roll(2, 5.0), 1e-5);
+        near(live(&keyed), [40.2, 5.0]);
+        let mut one = clip.clone();
+        one.set_bone_key(2, 0.0, roll(2, 5.0), 1e-5);
+        near(live(&one), [40.2, 5.0]);
+
+        // An old wrong key on a frame where the hand is still goes too.
+        let mut baked = one.clone();
+        assert_eq!(bake_auto_twist_to_clip(&skel, &mut baked, Some(&[2]), 1e-5), 2);
+        assert!(baked.tracks.iter().all(|t| t.bone_index != 1));
+        let at = |t: f64| angle(&crate::clip::sample_pose(&skel, &baked, t), 2);
+        assert!(at(0.0).abs() < 0.1 && (at(1.0) - 19.8).abs() < 0.1, "{} {}", at(0.0), at(1.0));
+        assert_eq!(bake_auto_twist_to_clip(&skel, &mut baked, None, 1e-5), 4);
     }
 
     #[test]

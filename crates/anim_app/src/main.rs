@@ -133,7 +133,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             .map_err(|e| format!("오버레이 형식 오류: {e}"))?,
         None => Default::default(),
     };
-    let mut extra = RenderOptions::default();
+    let mut extra = RenderOptions { silhouette: cli.silhouette, ..Default::default() };
     let (model, poses, first_pose) = if let Some(proj_path) = &cli.project {
         let mut proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
         let model = proj.load_model(&locate(proj_path, &proj.model_path)).map_err(|e| format!("모델 로드 실패: {e}"))?;

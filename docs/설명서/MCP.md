@@ -147,15 +147,16 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 95개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
+AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
 | 파일과 내보내기 | 모델·동작·프로젝트 열기, 저장, IK 리타겟, GLB·FBX·BVH·OpenUSD·일괄 내보내기, 노티파이 | `load_model`, `load_anim`, `retarget_anim`, `export_glb`, `export_fbx`, `export_bvh`, `export_usda`, `batch_export`, `export_notifies` |
 | 클립 | 고르기, 복제, 이름 바꾸기, 지우기, 자르기, 잇기, 구간 복사 | `select_clip`, `duplicate_clip`, `rename_clip`, `delete_clip`, `trim_clip`, `stitch_clips`, `copy_range` |
 | 포즈와 커브 | 본 움직이기, 점 표시(주요 관절 지정), IK, 좌우 뒤집기, 손가락 그립, 체인 커브, 키 이징, 역경직, 체인 오프셋, 과장·완화 | `set_bone_pose`, `set_main_joint`, `get_main_joints`, `solve_ik`, `apply_finger_grip`, `apply_chain_curve`, `set_key_ease`, `apply_hitstop`, `offset_chain_keys`, `push_pull_pose` |
+| 성긴 키 동작 | 골든 키 속도 맞추기, 키 기울기, 정해진 구간만 발·손 고정, 본마다 시간차, 움직임 수치로 재기 | `fit_speed_bezier`, `set_key_tangent`, `get_key_tangent`, `set_key_ease`, `add_constraint`, `offset_chain_keys`, `analyze_dynamics` |
 | 자동 보정 | 활성 클립의 보정 설정과 결과 확인 | `set_auto_fix`, `get_auto_fix` |
-| 컨스트레인트와 레이어 | 실시간 IK·풋롤·시선·공간전환 컨스트레인트, 레이어 추가·세기·합치기 | `add_constraint`, `list_constraints`, `bake_constraints`, `add_layer`, `set_layer_weight`, `bake_layers` |
+| 컨스트레인트와 레이어 | 실시간 IK·풋롤·시선·공간전환 컨스트레인트, 레이어 추가·고르기·세기·합치기 | `add_constraint`, `list_constraints`, `bake_constraints`, `add_layer`, `select_layer`, `set_layer_weight`, `bake_layers` |
 | 표정과 음성 | 모프 타겟 조회·키 찍기, 자동 눈 깜빡임, WAV 자동 립싱크 | `list_morphs`, `set_morph`, `auto_blink`, `auto_lipsync` |
 | 다듬기와 물리 | 발 붙이기, 바닥 맞추기, 루프, 자동 트위스트, 스프링 물리, 전신 AutoPhysics | `auto_foot_lock`, `make_seamless_loop`, `extract_root_motion`, `bake_auto_twist`, `bake_spring_physics`, `bake_auto_physics` |
 | AI 제작과 검사 | 공격 합성·다듬기, 장르별 채점, 스타일 전이, 스마트 인비트윈, 신체 한계 검사 | `compose_motion`, `refine_motion`, `score_motion`, `score_genre`, `apply_style_transfer`, `smart_inbetween`, `check_body_limits` |
@@ -220,6 +221,244 @@ AI가 쓰는 명령은 95개입니다. 이름을 외울 필요는 없고 하고 
 ```
 
 보정 전 동작으로 돌아가려면 분리하기 전에 `set_auto_fix`에 `{"enabled":false}`를 보냅니다. **활성 클립이 없습니다.** 오류가 나면 동작을 먼저 고릅니다.
+
+## 성긴 키로 공격 만들기
+
+### 무엇을 하나
+
+48프레임짜리 공격을 매 프레임이 아니라 **골든 포즈**(동작의 뼈대가 되는 큰 자세) 6~8개만 키로 찍어 만듭니다. 키가 적어서 사람이 나중에 고치기 쉽습니다. 대신 키 사이의 빠르기, 디딘 발, 부위별 시간차를 따로 정해야 하는데, 아래 명령이 그 일을 합니다.
+
+| 명령 | 하는 일 | 주요 인자 |
+|------|------|------|
+| `fit_speed_bezier` | 골든 키를 지날 때의 속도(m/s)를 정하면 그 사이 이징을 계산해 넣음 | `bone`(잴 본 또는 무기 끝 `prop_tip`), `points`(`[{time, speed}]`), `target_bones`(생략하면 두 시각에 키가 있는 모든 본), `max_slope`(처음 3) |
+| `set_key_ease` | 키 하나의 이징을 정하거나 `clear: true`로 지움 | `bones`, `time` 또는 `start_time`/`end_time`, `preset`, `bezier`, `clear` |
+| `set_key_tangent` | 키를 지나는 기울기를 채널별로 정함 | `mode`(`auto`, `flat`, `linear`, `step`, `aligned`, `free`), `channels`(`tx`~`tz`, `rx`~`rz`, `sx`~`sz`), `in_tangent`, `out_tangent`. 단위는 위치 m/초, 회전 도/초 |
+| `get_key_tangent` | 키에 넣어 둔 기울기와 이징을 읽음 | `bone`, `time`. 둘 다 생략하면 손댄 키만 |
+| `add_constraint` | 발·손 고정을 정해진 구간에만 켬 | `start_time`, `end_time`, `blend_frames`(켜지고 꺼지는 프레임 수, 처음 1), `pole_world`(무릎·팔꿈치가 향할 점), `auto_pole`. `pole_world`를 안 주면 구간 내내 무릎이 원래 동작의 방향을 따라감 |
+| `offset_chain_keys` | 본마다 키 시각을 앞뒤로 밂 | `bone_offsets`(`{"본 이름": 프레임}`). 음수는 먼저, 양수는 나중 |
+| `bake_auto_twist` | 손목의 비틀림을 팔뚝 보조 본(트위스트 본)에 나눠 모든 키 시각에 구움 | `bones`(구울 트위스트 본. 생략하면 전부) |
+| `analyze_dynamics` | 활성 클립의 속도와 자세를 숫자로 잼. 아무것도 바꾸지 않음 | `strike_bone`(본 또는 `prop_tip`), `reference_clip`(서 있는 클립) |
+
+### 따라 하기: 내디디며 베기 다듬기
+
+30FPS, 48프레임 클립입니다. 골든 키는 0(준비), 12(당김), 18(당김 끝), 21(타격 직전), 24(타격), 28(팔로우), 48(복귀)프레임에 있고 무기는 손에 붙어 있습니다.
+
+1. `list_keys`로 키 시각을 확인합니다. 아래 `time`에는 그 값을 그대로 넣습니다.
+2. 무기 끝이 타격 직전에 가장 빠르도록 속도를 정합니다. 21프레임에서 9m/s, 24프레임에서 1.5m/s입니다.
+
+```json
+{ "name": "fit_speed_bezier", "arguments": { "bone": "prop_tip", "points": [
+  { "time": 0.0, "speed": 0 }, { "time": 0.4, "speed": 0.6 }, { "time": 0.6, "speed": 2 },
+  { "time": 0.7, "speed": 9 }, { "time": 0.8, "speed": 1.5 }, { "time": 0.9333, "speed": 0.5 }, { "time": 1.6, "speed": 0 } ] } }
+```
+
+3. 답의 `segments`에서 구간마다 `start_speed`와 `end_speed`를 봅니다. 시킨 값이 아니라 **실제로 나온 속도**입니다. 이 예의 18~21프레임 구간은 2→9를 시켰고 1.84→9.48이 나왔습니다. 두 값은 구간 평균으로 계산하므로 20~30%쯤 어긋날 수 있습니다.
+4. 디딘 오른발을 24프레임부터 끝까지 묶습니다. 21프레임에서 24프레임까지 서서히 켜집니다.
+
+```json
+{ "name": "add_constraint", "arguments": { "kind": "ik_target", "bone": "foot_r", "start_time": 0.8, "end_time": 1.6, "blend_frames": 3, "lock_rotation": true } }
+```
+
+5. 골반이 손보다 먼저 나가게 합니다. 골반은 1.5프레임, 척추는 1프레임 앞당기고 손은 그대로입니다. 1.5처럼 소수로 밀면 키가 프레임 사이에 놓입니다. 바로 옆 프레임에 다른 키가 있는 동작이면 정수를 쓰세요.
+
+```json
+{ "name": "offset_chain_keys", "arguments": { "bone_offsets": { "pelvis": -1.5, "spine_01": -1.0 }, "start_time": 0.5, "end_time": 0.95 } }
+```
+
+6. 숫자로 확인합니다. `Stand`는 서 있는 기본 자세 클립입니다.
+
+```json
+{ "name": "analyze_dynamics", "arguments": { "strike_bone": "prop_tip", "reference_clip": "Stand" } }
+```
+
+7. `capture_viewport`에 `"silhouette": true`와 `"times": [0.6, 0.7, 0.8]`을 주어 밝은 바탕의 검은 윤곽으로 자세가 읽히는지 봅니다.
+8. 마음에 들면 `bake_constraints`로 고정을 굳힙니다. 고정한 다리 본에만 키가 생기고 팔과 무기는 그대로입니다.
+
+순서를 지키세요. 키 시각을 미는 5번을 먼저 하면 본마다 키 시각이 달라져 2번이 그 본을 건너뜁니다. 8번 뒤에는 새 레이어가 골라져 있으므로, 원래 키를 고치려면 `select_layer`에 `"layer": "base"`를 줍니다(아래 "레이어 고르기").
+
+### `analyze_dynamics` 답 읽기
+
+`_h`는 선 골반 높이로 나눈 값이라 키가 다른 캐릭터끼리 견줄 수 있습니다. `_hs`는 1초에 골반 높이의 몇 배를 가는지입니다. 잴 본이 없으면 `null`입니다.
+
+| 항목 | 뜻 |
+|------|------|
+| `standing_pelvis_h` | 선 골반 높이(m) |
+| `strike_rel_peak_hs`, `strike_world_peak_hs` | 때리는 본의 최고 속도. 앞은 골반에서 본 속도, 뒤는 바닥에서 본 속도 |
+| `strike_peak_frame`, `pelvis_peak_frame` | 때리는 본과 골반이 가장 빠른 프레임 |
+| `pelvis_lead_frames` | 골반이 몇 프레임 먼저 가장 빨라지는지. 음수면 손이 먼저라 팔로만 때리는 느낌 |
+| `accel_1f_ratio` | 최고 속도 직전 한 프레임에 몇 배 빨라지는지. 크면 갑자기 튐 |
+| `pelvis_advance_h`, `pelvis_drop_pct` | 타격까지 골반이 앞으로 간 거리, 가장 낮아진 정도(%) |
+| `stance_width_hit_h` | 타격 때 두 발 사이 거리 |
+| `follow_hold_frames` | 때린 자세가 몇 프레임 남아 있는지 |
+| `ball_min_y_m` | 발볼의 가장 낮은 높이(m). 바닥 뚫림 확인용 |
+| `body_keys_median`, `body_key_density_pct` | 몸 본 하나의 키 수(가운데 값), 전체 프레임 대비 비율 |
+| `layer_keys_max`, `constraint_target_keys_max` | 레이어의 본 하나, 고정의 목표점 하나에 든 키의 최대 수. `body_keys_median`이 10이어도 여기가 61이면 키가 숨어 있는 것 |
+| `isolated_spikes`, `isolated_spikes_count` | 한 프레임만 튀는 곳(앞의 8개)과 그 수 |
+| `subframe_spikes`, `subframe_spikes_count` | 모든 본을 0.5프레임 간격으로 보아 튀었다 돌아오는 곳(심한 순 8개)과 그 수. `frame_f32`가 24.5면 24와 25프레임 사이. `value`는 위치면 cm, 회전이면 도. 망토와 손가락도 봄 |
+| `one_way_snaps`, `one_way_snaps_count` | 몸의 본이 한 프레임에 다른 자리로 옮겨 가 **그대로 머문** 곳(큰 순 8개)과 그 수. `frame`은 옮겨 간 첫 프레임, `step_cm`은 그 거리, `prev_cm`·`next_cm`은 바로 앞뒤 프레임의 거리. 30FPS에서 골반 높이의 8%(약 10cm)보다 크고 앞뒤의 3.5배 이상이면 셈. 때리는 본과 거기 달린 본은 뺌 |
+| `wrist_roll_warnings` | 손이 아래팔을 축으로 기본 자세에서 너무 돌아간 곳(8개까지). `kind`가 `excessive_roll`이면 75도를 넘은 가장 심한 프레임 하나, `large_roll_span`이면 클립 안에서 가장 큰 각도와 작은 각도의 차이가 110도를 넘음, `fast_roll_step`이면 앞 프레임에서 28도(30FPS 기준, 60FPS면 14도) 넘게 돎. `deg`는 그 각도 |
+| `euler_flip_warnings` | `set_key_tangent`로 회전 기울기를 준 두 키 사이에서, 본이 두 자세를 잇는 가장 짧은 길에서 20도 넘게 벗어난 곳(심한 순 8개). 손이 빙글 돌아 보임. 일부러 크게 지나치게 한 회전도 걸림 |
+| `twist_order_warnings` | 팔뚝의 트위스트 본이 비틀림을 잘못 나눈 곳(심한 순 8개). `opposite_sign`은 손(`driver_deg`)이 20도 넘게 도는데 보조 본(`twist_deg`)은 반대로 5도 넘게 돎, `inverted_order`는 팔꿈치 쪽 보조 본이 손목 쪽보다 10도 넘게 더 돎 |
+| `pre_hit_speed_dips` | 타격 직전 3프레임 안에서 속도가 앞 프레임의 75% 밑으로 떨어진 곳. `prev_ms`에서 `curr_ms`(m/s)로 멈칫함 |
+| `ball_ground_slip_cm` | 땅에 닿은 발볼이 한 프레임 사이에 가장 많이 밀린 거리(cm). `reference_clip` 자세의 발볼 높이보다 1cm 넘게 뜨면 세지 않음 |
+
+### 따라 하기: 30FPS에서 안 보이는 튐 잡기
+
+기사의 방패 치기 클립이 그림으로는 멀쩡한데 게임(60FPS)에서 손이 번쩍입니다.
+
+1. `analyze_dynamics`에 `"strike_bone": "hand_l"`, `"reference_clip": "Stand"`를 줍니다.
+2. 답의 `subframe_spikes`에 `{"bone": "hand_r", "frame_f32": 24.5, "kind": "position", "value": 13.26}`이 있습니다. 24와 25프레임 사이에서 오른손이 13cm 나갔다 돌아온다는 뜻입니다.
+3. `list_keys`로 `hand_r`, 그 위의 팔 본, 골반의 키를 봅니다. 팔에는 24프레임과 25프레임에 키가 붙어 있고, 골반 키는 23.5와 24.5프레임에 있습니다. 팔과 몸이 반 프레임씩 엇갈려 달려서 튀는 것입니다.
+4. 붙은 두 키 중 뒤의 것을 팔 본에서 지웁니다.
+
+```json
+{ "name": "delete_keys", "arguments": { "bones": ["clavicle_r", "upperarm_r", "lowerarm_r", "hand_r"], "time": 0.83333 } }
+```
+
+5. 다시 재면 `subframe_spikes_count`가 7에서 0이 됩니다. 앞의 24프레임 키를 지우면 오히려 19로 늘어나므로, 지운 뒤에는 꼭 다시 잽니다.
+
+### 따라 하기: 꼬인 손목 찾아 고치기
+
+`wrist_roll_warnings`, `euler_flip_warnings`, `twist_order_warnings`가 **모두 빈 목록이어야 합격**입니다. 창 기사 클립에서 창을 앞으로 겨누는 순간 팔뚝이 빨래처럼 꼬여 보입니다.
+
+1. `analyze_dynamics`에 `"strike_bone": "prop_tip"`을 줍니다.
+2. 답의 `wrist_roll_warnings`에 `{"bone": "hand_r", "kind": "large_roll_span", "frame": 60, "deg": 160.0}`이 있습니다. 클립 안에서 오른손이 아래팔 둘레로 160도 뒤집힌다는 뜻입니다. 사람 손목이 따라갈 수 없는 각도입니다.
+3. `upperarm_r`과 `lowerarm_r`을 `set_bone_pose`로 돌려 손등이 향할 쪽을 먼저 맞춥니다. 그다음 `hand_r`을 기본 자세 쪽으로 되돌립니다. 손의 비틀림은 ±45도 안에 둡니다.
+4. 팔뚝 보조 본에 비틀림을 다시 나눕니다. 오른팔만 하려면 본을 고릅니다.
+
+```json
+{ "name": "bake_auto_twist", "arguments": { "bones": ["lowerarm_twist_01_r", "lowerarm_twist_02_r"] } }
+```
+
+5. 다시 재서 세 목록이 비었는지 봅니다. 손이 60도 돌았다면 손목 쪽 보조 본은 약 40도, 팔꿈치 쪽은 약 20도입니다. 비율은 본의 이름이 아니라 팔뚝에서 놓인 자리로 정합니다.
+
+`excessive_roll`이 0프레임부터 나오면 시작 자세가 이미 비틀려 있는 것입니다. 대기 클립(`Stand`)을 재 보고, 거기서도 나오면 대기 자세의 손목부터 고칩니다.
+
+### 따라 하기: 고정이 풀릴 때 순간 이동하는 발 잡기
+
+창 기사의 30FPS 공격 클립에서 오른발을 0.8~1.3333초(24~40프레임) 동안 `blend_frames: 1`로 묶었는데, 풀리는 순간 발이 딴 자리로 옮겨 갑니다. 갔다가 돌아오지 않으므로 `subframe_spikes`는 0입니다.
+
+1. `analyze_dynamics`에 `"strike_bone": "prop_tip"`, `"reference_clip": "Stand"`를 줍니다.
+2. 답의 `one_way_snaps`에 `{"bone": "foot_r", "frame": 41, "step_cm": 32.475, "prev_cm": 0.2033, "next_cm": 0.0}`이 있습니다. 40프레임까지 묶여 있던 발이 41프레임에 32.5cm 옮겨 가 그대로 있다는 뜻입니다. 묶은 자리와 원래 동작의 발 자리가 그만큼 떨어져 있는 것입니다.
+3. `remove_constraint`로 그 고정을 지우고 `blend_frames`를 4로 다시 겁니다.
+
+```json
+{ "name": "add_constraint", "arguments": { "kind": "ik_target", "bone": "foot_r", "start_time": 0.8, "end_time": 1.3333, "blend_frames": 4, "lock_rotation": true } }
+```
+
+4. 다시 재면 `one_way_snaps_count`가 3에서 0이 됩니다. 그래도 미끄러져 보이면 발이 떨어지기 시작하는 프레임에서 `end_time`을 끝내거나, 원래 키의 발 자리를 고칩니다.
+
+**두 프레임에 나뉘어 옮겨 가면 안 잡힙니다.** 예를 들어 2 → 17 → 12 → 4cm는 바로 다음 프레임도 크게 움직여서 세지 않습니다. 0건이어도 고정이 켜지고 꺼지는 프레임은 `sample_bone_curve`나 그림으로 한 번 더 보세요. 구간 **안에서** 무릎이나 발목이 옆으로 돌아가면 `list_constraints`에서 `pole_keys`를 봅니다. 점이 하나 있으면 그 점만 보는 것이니, 지우고 `pole_world` 없이 다시 겁니다.
+
+### 잘 안 될 때
+
+- **`skipped`에 본이 나옵니다.** 그 본은 `points`의 두 시각에 이어진 키가 없거나, 채널별 기울기를 넣어 두었습니다. 앞의 것은 `list_keys`로 시각을 맞추고, 뒤의 것은 `set_key_tangent`에 `mode: "auto"`를 주어 지웁니다. 채널별 기울기는 이징보다 앞섭니다.
+- **`pre_hit_speed_dips`에 느린 값이 나옵니다.** 1m/s 밑이면 준비 자세에서 일부러 멈춘 것일 수 있습니다. 4m/s 넘는 데서 뚝 떨어지면 멈칫하는 것이니 그 프레임의 키를 지우거나 속도를 올리세요.
+- **걷기에서 `ball_ground_slip_cm`가 큽니다.** 제자리에서 걷는 클립은 디딘 발이 뒤로 가는 것이 맞습니다. 몸이 실제로 나아가는 클립과 공격에서만 보세요.
+- **`capped`가 `true`입니다.** 그 구간의 거리가 짧아 시킨 속도를 못 냅니다. 구간 프레임을 줄이거나 자세 사이의 거리를 늘리세요. `max_slope`를 3보다 크게 하면 동작이 잠깐 거꾸로 갈 수 있습니다.
+- **`euler_flip_warnings`가 나옵니다.** 그 본의 `rx`, `ry`, `rz` 기울기를 `set_key_tangent`의 `mode: "auto"`로 지웁니다. 두 자세가 120도 넘게 떨어져 있으면 중간에 키를 하나 더 찍습니다.
+- **창에서 본 팔뚝과 내보낸 팔뚝이 다릅니다.** 창의 **팔 비틀림 나누기**는 키가 없는 보조 본에만 보여 주기용으로 걸립니다. `bake_auto_twist`로 구운 뒤 내보내면 같아집니다.
+- **고정한 발이 켜질 때 툭 튑니다.** `blend_frames`를 3~4로 늘립니다. 구간이 클립의 처음이나 끝에 닿으면 그쪽은 처음부터 켜져 있습니다.
+- **`bones`와 `frames_per_bone`을 줬더니 손가락이 모두 같은 만큼 늦습니다.** 몸에서 같은 깊이에 있는 본은 한 단계로 칩니다. 손가락마다 다르게 하려면 `bone_offsets`를 씁니다.
+
+## 천과 머리카락 흔들기: `bake_spring_physics`
+
+### 무엇을 하나
+
+망토, 앞치마, 머리카락, 꼬리의 본을 용수철처럼 흔들어 새 덮어쓰기 레이어에 굽습니다. 물리 탭의 **1. 흔들림**과 같은 계산입니다. 값마다 무엇이 달라지는지는 설명서의 **물리 시뮬레이션**에 있습니다.
+
+### 인자
+
+모두 생략할 수 있습니다. 생략하면 아래 기본값을 씁니다.
+
+| 인자 | 기본값 | 뜻 |
+|------|------|------|
+| `bones` | 창에서 고른 본 | 흔들 본 이름이나 번호. **넣은 본만** 흔들리므로 사슬의 본을 모두 넣습니다 |
+| `stiffness`, `damping` | 18, 0.25 | 탄성, 잦아듦 |
+| `tip_stiffness_scale` | 1 | 끝 본의 탄성을 첫 본의 몇 배로 할지 |
+| `gravity_y`, `gravity_scale` | -9.81, 1 | 중력(m/s²)과 거기에 곱하는 값 |
+| `wind_dir`, `wind_strength`, `wind_turbulence` | `[1,0,0]`, 0, 0.35 | 바람이 불어 가는 방향, 세기, 흐트러짐. 세기가 0이면 바람이 없습니다 |
+| `use_colliders` | `true` | 몸의 충돌 캡슐 밖으로 밀어낼지 |
+| `cloth_width_m` | 0 | 본 하나가 끄는 천의 좌우 폭(m). 0이면 본 중심만 검사합니다 |
+| `floor_y` | 0 | 바닥 높이(m). **`null`을 주면** 바닥 막기를 끕니다 |
+| `loop_warmup_passes` | 1 | 굽기 전에 미리 돌려 보는 횟수(0~8) |
+| `seamless_loop` | `true` | 반복 동작의 끝을 처음에 맞춥니다. 클립 전체를 구울 때만 쓰입니다 |
+| `start_time`, `end_time` | 0, 클립 끝 | 둘 중 하나라도 주면 그 구간에만 굽습니다 |
+| `blend_sec` | 0.08 | 구간 양끝을 원본과 섞는 시간. 구간을 줬을 때만 쓰입니다 |
+| `layer_name` | `Physics: Spring Chain` | 만들어질 레이어 이름 |
+
+답은 `{"layer_index": 1, "layer_name": "Physics: Tabard", "keyed_frames": 61}` 모양입니다. 모르는 인자, 음수 폭, 빈 레이어 이름은 거절합니다. `undo` 한 번으로 되돌립니다.
+
+### 따라 하기: 기사의 앞천이 허벅지를 뚫지 않게
+
+무릎을 들며 치는 2초짜리 공격 클립이고, 앞천은 폭 30cm에 본이 한 줄입니다.
+
+1. 굽습니다.
+
+```json
+{ "name": "bake_spring_physics", "arguments": {
+  "bones": ["phys_tabard_f_01", "phys_tabard_f_02", "phys_tabard_f_03", "phys_tabard_f_04"],
+  "stiffness": 900, "damping": 0.4, "tip_stiffness_scale": 0.6,
+  "cloth_width_m": 0.30, "seamless_loop": false, "layer_name": "Physics: Tabard" } }
+```
+
+2. 무릎이 가장 높은 때와 그 앞뒤를 가까이 찍어 봅니다.
+
+```json
+{ "name": "capture_viewport", "arguments": {
+  "path": "D:\\Work\\tabard.png", "times": [0.5, 0.7, 0.833, 1.0], "yaw_deg": 35, "focus": "calf_l", "focus_radius": 0.6 } }
+```
+
+3. 가장자리가 박히면 `undo`하고 `cloth_width_m`을 0.35로 올려 다시 굽습니다.
+
+### 따라 하기: 뛰어내리는 동안만 망토 날리기
+
+바닥이 없는 절벽에서 0.4~1.2초에 떨어진다면 바닥 막기를 끄고 그 구간에만 굽습니다.
+
+```json
+{ "name": "bake_spring_physics", "arguments": {
+  "bones": ["cape_01", "cape_02", "cape_03"], "start_time": 0.4, "end_time": 1.2, "blend_sec": 0.15,
+  "floor_y": null, "wind_dir": [0, 1, 0], "wind_strength": 12, "layer_name": "Physics: Fall Cape" } }
+```
+
+### 잘 안 될 때
+
+- **`cloth_width_m`을 줬는데 똑같습니다.** `use_colliders`가 `false`이거나, 천이 닿는 곳에 충돌 캡슐이 없습니다. 물리 탭에서 캡슐을 직접 고친 프로젝트는 그 캡슐을 씁니다.
+- **천이 클립 처음부터 몸에서 떠 있습니다.** 폭이 실제 천보다 넓습니다. 여러 줄 망토에는 한 줄이 맡은 폭만 넣습니다.
+- **옆 치마가 이상하게 밀립니다.** 폭은 캐릭터의 좌우 방향으로만 잽니다. 골반 옆에 늘어진 천은 `cloth_width_m`을 0으로 두세요.
+- **구간만 굽자 이음매가 튑니다.** `seamless_loop`는 클립 전체를 구울 때만 듣습니다. `blend_sec`을 0.15~0.3으로 늘립니다.
+
+## 레이어 고르기
+
+### 무엇을 하나
+
+`list_keys`, `set_bone_pose`, `delete_keys` 같은 명령은 **지금 고른 레이어**의 키를 읽고 고칩니다. `bake_spring_physics`, `bake_constraints`, `add_layer`를 쓰면 새 레이어가 골라진 채로 남습니다. 원래 키로 돌아가거나 다른 레이어를 고칠 때 `select_layer`를 씁니다.
+
+### 인자
+
+| 인자 | 뜻 |
+|------|------|
+| `layer` | 레이어 번호(0부터), 이름, 또는 `"base"`. 생략하거나 `null`이어도 기본 클립 |
+
+답은 `{"active_layer": 0, "layer_name": "망토"}` 모양입니다. 기본 클립이면 `active_layer`가 `null`, `layer_name`이 `"base"`입니다. 고르는 것만으로는 되돌리기 단계가 생기지 않고, 앞서 한 편집은 그대로 `undo`로 되돌릴 수 있습니다.
+
+### 따라 하기: 망토를 굳힌 뒤 팔 키 고치기
+
+1. `bake_spring_physics`로 망토를 굳힙니다. 답의 `layer_index`가 0입니다. 이때 `list_keys`를 부르면 망토 키만 나옵니다.
+2. 기본 클립으로 돌아갑니다.
+
+```json
+{ "name": "select_layer", "arguments": { "layer": "base" } }
+```
+
+3. `list_keys`에 팔과 골반의 키가 다시 나옵니다. 0.8초의 `upperarm_r`을 `set_bone_pose`로 고칩니다.
+4. 망토를 다시 손보려면 `{"layer": 0}`을 줍니다.
+
+### 잘 안 될 때
+
+- **"이름이 …인 레이어가 여러 개입니다"가 나옵니다.** 같은 물리를 두 번 굳히면 이름이 같습니다. 답에 적힌 번호로 고르세요. 번호는 `get_scene_info`의 `layers`에도 있습니다.
+- **자동 보정 레이어가 안 골라집니다.** 다시 계산될 때마다 덮어써지므로 막아 두었습니다. 기본 클립이나 다른 레이어를 고치세요.
+- **고쳤는데 화면이 그대로입니다.** 위의 덮어쓰기 레이어가 그 본을 가리고 있습니다. `set_layer_weight`에 `"enabled": false`를 주어 잠깐 끄고 봅니다.
 
 ## 본 움직이기: 관절 제한과 `clamped`
 

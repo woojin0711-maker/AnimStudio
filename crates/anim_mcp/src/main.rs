@@ -328,6 +328,14 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "select_layer",
+            "description": "키를 찍고 읽을 레이어를 고릅니다. layer는 번호, 이름, 또는 \"base\"(생략·null도 같음)로 기본 클립입니다. bake_spring_physics·bake_constraints·add_layer 뒤에는 새 레이어가 골라져 있으므로, 원래 키를 list_keys로 보거나 고치기 전에 \"base\"로 돌리세요. 고르기만 하며 되돌리기 단계를 만들지 않습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "layer": { "description": "레이어 번호(정수), 이름(문자열), \"base\" 또는 null" } }
+            }
+        },
+        {
             "name": "delete_layer",
             "description": "활성 클립의 레이어 하나를 지웁니다. undo로 되돌릴 수 있습니다.",
             "inputSchema": {
@@ -548,7 +556,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture_viewport",
-            "description": "현재 포즈를 PNG로 찍습니다. path를 주면 파일로 저장하고, 안 주면 그림을 답에 바로 담습니다. path가 .gif로 끝나면 멈춘 그림 대신 움직이는 GIF를 저장합니다(창 없이 일할 때만): times를 안 주면 지금 클립 전체를 fps(기본 15)로, 주면 그 시각들을 준 간격대로 재생합니다. 사람이 움직임을 직접 보게 하려면 이것을 쓰세요. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍으니 여러 번 부르지 말고 한 번에 찍으세요. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다(top은 위에서, 그림 위쪽이 캐릭터 앞). view는 프레임마다 캐릭터를 따라 돌므로, 돌아서는 동작은 fixed_view:true로 0초 방향에 카메라를 고정해야 도는 것이 보입니다. 직접 정하려면 yaw_deg(0은 +Z쪽에서, 90은 +X쪽에서 봄)와 pitch_deg(위에서 내려다보는 각, 90이 바로 위)를 쓰세요. yaw, pitch는 같은 값의 라디안입니다. 손이나 발을 자세히 보려면 focus에 본 이름을 주세요(focus_radius는 보일 반경 m, 기본 0.3). width, height는 시트 한 칸의 크기입니다. 정지 그림 한 장으로 움직임을 읽으려면: trail에 본 이름이나 \"tip\"·\"butt\"(쥔 무기의 양 끝)를 주면 그 점이 지나는 길이 그려지고 프레임마다 눈금이 찍힙니다(눈금 간격이 넓으면 빠른 구간, 긴 눈금은 5프레임마다, 흐린 쪽이 시작). trail_range [시작, 끝]으로 구간을 좁힙니다. ghosts에 시각들을 주면 그 순간의 뼈대와 무기가 옅게 겹쳐 그려집니다. target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리를 빨간 기둥으로 세웁니다(시작 위치에서 m, 오른쪽 +도, 뒤는 180). 결과의 legend가 색의 뜻입니다.",
+            "description": "현재 포즈를 PNG로 찍습니다. path를 주면 파일로 저장하고, 안 주면 그림을 답에 바로 담습니다. path가 .gif로 끝나면 멈춘 그림 대신 움직이는 GIF를 저장합니다(창 없이 일할 때만): times를 안 주면 지금 클립 전체를 fps(기본 15)로, 주면 그 시각들을 준 간격대로 재생합니다. 사람이 움직임을 직접 보게 하려면 이것을 쓰세요. times를 주면 그 시간들을 한 장의 비교 시트(왼쪽 위부터 행 순서)로 찍으니 여러 번 부르지 말고 한 번에 찍으세요. view는 캐릭터가 보는 방향 기준 카메라이며 yaw보다 우선합니다(top은 위에서, 그림 위쪽이 캐릭터 앞). view는 프레임마다 캐릭터를 따라 돌므로, 돌아서는 동작은 fixed_view:true로 0초 방향에 카메라를 고정해야 도는 것이 보입니다. 직접 정하려면 yaw_deg(0은 +Z쪽에서, 90은 +X쪽에서 봄)와 pitch_deg(위에서 내려다보는 각, 90이 바로 위)를 쓰세요. yaw, pitch는 같은 값의 라디안입니다. 손이나 발을 자세히 보려면 focus에 본 이름을 주세요(focus_radius는 보일 반경 m, 기본 0.3). width, height는 시트 한 칸의 크기입니다. 정지 그림 한 장으로 움직임을 읽으려면: trail에 본 이름이나 \"tip\"·\"butt\"(쥔 무기의 양 끝)를 주면 그 점이 지나는 길이 그려지고 프레임마다 눈금이 찍힙니다(눈금 간격이 넓으면 빠른 구간, 긴 눈금은 5프레임마다, 흐린 쪽이 시작). silhouette:true는 밝은 배경에 캐릭터를 까맣게 칠해 자세가 윤곽만으로 읽히는지 보여 줍니다(bones:false와 함께 쓰세요). trail_range [시작, 끝]으로 구간을 좁힙니다. ghosts에 시각들을 주면 그 순간의 뼈대와 무기가 옅게 겹쳐 그려집니다. target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리를 빨간 기둥으로 세웁니다(시작 위치에서 m, 오른쪽 +도, 뒤는 180). 결과의 legend가 색의 뜻입니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -891,18 +899,28 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "bake_spring_physics",
-            "description": "선택한 본 체인에 스프링 물리 시뮬레이션을 계산해 비파괴 Override 레이어로 베이크합니다.",
+            "description": "선택한 본 체인에 스프링 물리 시뮬레이션을 계산해 비파괴 Override 레이어로 베이크합니다. 망토·앞치마·머리카락·꼬리의 본을 bones에 모두 넣으세요(넣은 본만 흔들립니다). 앞치마나 망토처럼 본 하나가 넓은 천을 끌면 cloth_width_m에 천의 좌우 폭(m)을 넣어야 허벅지나 팔이 천의 가장자리를 뚫지 않습니다. 0이면 본 중심만 검사합니다. floor_y를 null로 주면 바닥 막기를 끕니다. start_time이나 end_time을 주면 그 구간에만 굽고 양끝을 blend_sec만큼 원본과 섞습니다. 답의 layer_name으로 어느 레이어에 들어갔는지 확인하세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bones": { "type": "array" },
-                    "stiffness": { "type": "number" },
-                    "damping": { "type": "number" },
-                    "gravity_y": { "type": "number" },
-                    "wind_strength": { "type": "number" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
-                    "blend_sec": { "type": "number" }
+                    "stiffness": { "type": "number", "description": "원래 자세로 돌아가는 힘. 기본 18. 클수록 뻣뻣합니다." },
+                    "tip_stiffness_scale": { "type": "number", "description": "끝 본의 stiffness를 첫 본의 몇 배로 할지. 기본 1. 1보다 작으면 끝자락이 더 흔들립니다." },
+                    "damping": { "type": "number", "description": "흔들림이 잦아드는 정도. 기본 0.25. 1이면 출렁이지 않습니다." },
+                    "gravity_y": { "type": "number", "description": "중력 m/s². 기본 -9.81." },
+                    "gravity_scale": { "type": "number", "description": "중력에 곱하는 값. 기본 1." },
+                    "wind_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "바람이 불어 가는 방향 [x, y, z]. 기본 [1, 0, 0](캐릭터 왼쪽). wind_strength가 0이면 효과가 없습니다." },
+                    "wind_strength": { "type": "number", "description": "바람 세기. 기본 0. 9.8이면 중력만큼 셉니다." },
+                    "wind_turbulence": { "type": "number", "description": "바람이 흐트러지는 정도. 기본 0.35." },
+                    "use_colliders": { "type": "boolean", "description": "몸의 충돌 캡슐 밖으로 밀어낼지. 기본 true." },
+                    "cloth_width_m": { "type": "number", "description": "본 하나가 끄는 천의 좌우 폭(m). 기본 0(본 중심만 검사). use_colliders가 true일 때만 쓰입니다." },
+                    "floor_y": { "type": ["number", "null"], "description": "바닥 높이(m). 기본 0. null이면 바닥 막기를 끕니다." },
+                    "loop_warmup_passes": { "type": "integer", "description": "굽기 전에 미리 돌려 보는 횟수, 0~8. 기본 1." },
+                    "seamless_loop": { "type": "boolean", "description": "반복 동작이면 끝 프레임을 첫 프레임에 맞춥니다. 기본 true. 클립 전체를 구울 때만 쓰입니다." },
+                    "start_time": { "type": "number", "description": "구울 구간의 시작(초). 생략하면 0." },
+                    "end_time": { "type": "number", "description": "구울 구간의 끝(초). 생략하면 클립 끝." },
+                    "blend_sec": { "type": "number", "description": "구간 양끝을 원본과 섞는 시간(초). 기본 0.08. 구간을 줬을 때만 쓰입니다." },
+                    "layer_name": { "type": "string", "description": "만들어질 레이어 이름. 기본 \"Physics: Spring Chain\"." }
                 }
             }
         },
@@ -961,7 +979,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_key_ease",
-            "description": "키프레임별 이징 프리셋(12종) 또는 커스텀 3차 베지어 [x1,y1,x2,y2]를 적용합니다. bones·time·start_time/end_time으로 범위를 좁힐 수 있습니다.",
+            "description": "키프레임별 이징 프리셋(12종) 또는 커스텀 3차 베지어 [x1,y1,x2,y2]를 적용합니다. 이징은 그 키에서 다음 키까지의 빠르기입니다. clear:true는 넣어 둔 이징을 지워 클립 보간으로 되돌립니다. bones·time·start_time/end_time으로 범위를 좁힐 수 있습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -976,8 +994,73 @@ fn tool_definitions() -> Value {
                             "snappy_strike", "heavy_weight", "overshoot", "anticipate", "bounce", "moving_hold"
                         ]
                     },
+                    "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                    "clear": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "set_key_tangent",
+            "description": "키를 지나는 기울기(탄젠트)를 채널별로 정합니다. mode: auto(지움, 자동), flat(그 키에서 멈춤), linear, step, aligned(앞뒤 기울기 같음), free(앞뒤 따로). in_tangent는 키로 들어오는 속도, out_tangent는 나가는 속도이며 숫자 하나 또는 [x,y,z]입니다. 단위는 위치 m/초, 회전 도/초(XYZ 오일러), 크기 1/초(본의 로컬 값). mode 없이 기울기만 주면 free가 됩니다. channels: t, r, s 또는 tx~sz(생략하면 모두). ease·bezier로 같은 키의 이징도 함께 정할 수 있지만, 탄젠트를 준 채널에는 이징이 듣지 않습니다. 클립 보간이 smooth일 때 가장 잘 듣습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone": {},
+                    "bones": { "type": "array" },
+                    "time": { "type": "number" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "channels": { "type": "array", "items": { "type": "string", "enum": ["t", "r", "s", "tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"] } },
+                    "mode": { "type": "string", "enum": ["auto", "aligned", "free", "linear", "step", "flat"] },
+                    "in_tangent": {},
+                    "out_tangent": {},
+                    "in_weight": { "type": "number" },
+                    "out_weight": { "type": "number" },
+                    "ease": {
+                        "type": "string",
+                        "enum": [
+                            "auto_smooth", "linear", "step", "ease_in", "ease_out", "ease_in_out",
+                            "snappy_strike", "heavy_weight", "overshoot", "anticipate", "bounce", "moving_hold"
+                        ]
+                    },
                     "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
                 }
+            }
+        },
+        {
+            "name": "get_key_tangent",
+            "description": "키의 탄젠트(channels: 손댄 채널만), 이징(ease), 베지어(bezier)를 조회합니다(읽기 전용). 본도 시각도 주지 않으면 손댄 키만 돌려줍니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone": {},
+                    "bones": { "type": "array" },
+                    "time": { "type": "number" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "fit_speed_bezier",
+            "description": "골든 키를 지날 때의 속도를 정하면 키 사이 이징(베지어)을 계산해 넣습니다. 성긴 키 동작의 가속·감속은 프리셋 대신 이것으로 맞추세요. bone은 속도를 잴 본(예: hand_l) 또는 prop_tip(무기 끝), points는 [{time, speed(m/s)}]로 골든 키 시각을 list_keys의 값 그대로 넣습니다. target_bones를 생략하면 그 시각들에 키가 있는 모든 본에 같은 이징을 넣습니다. 답의 capped가 true면 그 구간은 거리가 짧아 원한 속도를 못 냅니다(start_speed·end_speed가 실제 값). skipped는 사이에 다른 키가 있어 건너뛴 본입니다. offset_chain_keys보다 먼저 쓰세요.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone": {},
+                    "target_bones": { "type": "array" },
+                    "points": {
+                        "type": "array",
+                        "minItems": 2,
+                        "items": {
+                            "type": "object",
+                            "properties": { "time": { "type": "number" }, "speed": { "type": "number" } },
+                            "required": ["time", "speed"]
+                        }
+                    },
+                    "max_slope": { "type": "number" }
+                },
+                "required": ["bone", "points"]
             }
         },
         {
@@ -996,16 +1079,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "offset_chain_keys",
-            "description": "본 체인의 계층 깊이에 따라 키 시각을 단계적으로 밀어(frames_per_bone) 팔로우스루·오버래핑 액션을 만듭니다.",
+            "description": "본마다 키 시각을 밀어 팔로우스루·오버래핑 액션을 만듭니다. bones와 frames_per_bone을 주면 몸에서 먼 순서로 한 본에 한 단계씩 더 늦춥니다. 사이에 고르지 않은 본이 있어도 한 단계이고, 손가락처럼 나란한 본은 함께 움직입니다. bone_offsets는 {\"pelvis\": -1.5, \"spine_01\": -1}처럼 본마다 프레임 수를 직접 정합니다(음수는 앞당김). 둘 다 주면 bone_offsets에 적은 본은 그 값을 따릅니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bones": { "type": "array", "minItems": 2 },
                     "frames_per_bone": { "type": "number" },
+                    "bone_offsets": { "type": "object" },
                     "start_time": { "type": "number" },
                     "end_time": { "type": "number" }
-                },
-                "required": ["bones", "frames_per_bone"]
+                }
             }
         },
         {
@@ -1024,8 +1107,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "bake_auto_twist",
-            "description": "스켈레톤의 트위스트/롤 본(twist, roll)을 자동 감지해 스윙-트위스트 분해 결과를 활성 클립에 베이크합니다.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "스켈레톤의 트위스트/롤 본(twist, roll)을 자동 감지해, 손목·어깨·고관절·발목의 비틀림을 나눠 활성 클립의 모든 키 시각에 굽습니다. 나누는 비율은 본의 이름이 아니라 팔다리에서 놓인 자리로 정합니다(손목에 가까울수록 손을 많이 따라감). bones로 트위스트 본만 골라 구울 수 있고(예: [\"lowerarm_twist_01_r\"]) 생략하면 전부입니다. 그 본에 있던 키는 덮어씁니다.",
+            "inputSchema": { "type": "object", "properties": { "bones": { "type": "array", "items": { "type": "string" } } } }
         },
         {
             "name": "list_constraints",
@@ -1034,7 +1117,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "add_constraint",
-            "description": "활성 클립에 실시간 비파괴 컨스트레인트(ik_target, foot_roll, aim, space_switch)를 추가합니다. 평가 시 자동으로 적용되며 bake_constraints로 레이어에 구울 수 있습니다.",
+            "description": "활성 클립에 실시간 비파괴 컨스트레인트(ik_target, foot_roll, aim, space_switch)를 추가합니다. 평가 시 자동으로 적용되며 bake_constraints로 레이어에 구울 수 있습니다. start_time·end_time을 주면 그 구간에서만 걸리고, 앞뒤 blend_frames(기본 1)프레임 동안 서서히 켜지고 꺼집니다. 발을 디딘 구간만 고정하려면 kind:ik_target, lock_rotation:true와 함께 쓰세요. 이때 고정할 자세는 time을 따로 주지 않으면 start_time의 자세입니다. 무릎·팔꿈치 방향은 pole_world를 주면 그 점으로 고정되고, 구간을 주면서 생략하면 구간 내내 원래 동작의 방향을 따라갑니다(auto_pole:false면 첫 자세의 방향으로 고정).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1042,9 +1125,13 @@ fn tool_definitions() -> Value {
                     "bone": {},
                     "name": { "type": "string" },
                     "time": { "type": "number" },
+                    "start_time": { "type": "number" },
+                    "end_time": { "type": "number" },
+                    "blend_frames": { "type": "number" },
                     "weight": { "type": "number" },
                     "target_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "pole_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "auto_pole": { "type": "boolean" },
                     "lock_rotation": { "type": "boolean" },
                     "toe_bone": {},
                     "roll_deg": { "type": "number" },
@@ -1228,6 +1315,17 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "analyze_dynamics",
+            "description": "활성 클립의 움직임을 수치로 잽니다(읽기 전용). strike_bone은 때리는 본(예: hand_l) 또는 prop_tip(무기 끝)이고, reference_clip은 서 있는 키를 잴 클립 이름(예: Stand, 0초 자세. 생략하면 모델의 기준 자세)입니다. _h는 선 골반 높이로 나눈 값, _hs는 초당 골반 높이입니다. standing_pelvis_h(m), strike_rel_peak_hs(골반에서 본 최고 속도), strike_world_peak_hs, strike_peak_frame, accel_1f_ratio(타격 직전 한 프레임에 빨라진 배수. 크면 툭 튐), pelvis_peak_frame, pelvis_lead_frames(+면 골반이 손보다 먼저), pelvis_advance_h(타격까지 앞으로 간 거리), pelvis_drop_pct, stance_width_hit_h(타격 때 발 사이), follow_hold_frames(끝까지 뻗은 뒤 버틴 프레임), ball_min_y_m(발끝 최저 높이), body_keys_median·body_key_density_pct(본마다 찍은 키의 가운데 값과 전체 프레임 대비 비율. 성긴지 확인), isolated_spikes_count(한 프레임만 튄 곳), subframe_spikes_count·subframe_spikes(모든 본을 0.5프레임 간격으로 보아 튀었다 돌아온 곳. 심한 순 8개, value는 position이면 cm, rotation이면 도. 0이어야 정상), one_way_snaps_count·one_way_snaps(때리는 본과 거기 달린 본을 뺀 몸의 본이 한 프레임에 다른 자리로 옮겨 가 그대로 머문 곳. 큰 순 8개, frame은 옮겨 간 첫 프레임, step_cm과 앞뒤 프레임의 prev_cm·next_cm. 0이어야 정상), wrist_roll_warnings(손이 아래팔을 축으로 기준 자세에서 돌아간 각도가 이상한 곳. kind는 excessive_roll=한 프레임에 75도 초과, large_roll_span=클립 안의 최대와 최소 차이 110도 초과, fast_roll_step=한 프레임에 28도(30fps) 넘게 돎), euler_flip_warnings(set_key_tangent로 회전 기울기를 준 구간에서 키 사이의 회전이 두 키를 잇는 가장 짧은 길에서 20도 넘게 벗어난 곳. 빙글 돎), twist_order_warnings(팔뚝 트위스트 본이 손과 반대로 돌거나(opposite_sign) 팔꿈치 쪽이 손목 쪽보다 10도 넘게 더 돈(inverted_order) 곳), 이 세 목록은 각각 최대 8개이고 모두 비어 있어야 합격, pre_hit_speed_dips(타격 직전 3프레임 안에서 속도가 앞 프레임의 75% 밑으로 떨어진 곳. 멈칫함), ball_ground_slip_cm(땅에 닿은 발볼이 한 프레임에 밀린 최대 거리), layer_keys_max·constraint_target_keys_max(레이어와 고정 목표점에 숨은 키의 최대 수). 없는 본의 값은 null입니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "strike_bone": {},
+                    "reference_clip": { "type": "string" }
+                }
+            }
+        },
+        {
             "name": "score_genre",
             "description": "활성 클립을 장르별(locomotion 이동, idle_acting 대기·연기, hit_reaction 피격, quadruped 사족보행) 기준으로 채점하고 개선 조언을 돌려줍니다(읽기 전용).",
             "inputSchema": {
@@ -1297,7 +1395,8 @@ fn check_args(schema: &Value, args: &Value) -> Result<(), String> {
 }
 
 fn check_value(name: &str, want: &Value, v: &Value) -> Result<(), String> {
-    let kind = want["type"].as_str().unwrap_or("");
+    // `["number", "null"]`: a null argument never gets here, so the first type decides.
+    let kind = want["type"].as_str().or(want["type"][0].as_str()).unwrap_or("");
     let fits = match kind {
         "string" => v.is_string(),
         "number" => v.is_number(),
@@ -1667,6 +1766,12 @@ mod tests {
             assert!(!ok && text.contains(says), "{name}: {text}");
         }
         assert!(call("animation_guide", json!({ "topic": "general" })).1.contains("retarget_anim"));
+        for topic in ["attack", "general"] {
+            let guide = call("animation_guide", json!({ "topic": topic })).1;
+            for word in ["fit_speed_bezier", "set_key_tangent", "bone_offsets", "blend_frames", "analyze_dynamics", "subframe_spikes", "one_way_snaps", "select_layer", "wrist_roll_warnings", "euler_flip_warnings", "twist_order_warnings"] {
+                assert!(guide.contains(word), "{topic} guide does not tell about {word}");
+            }
+        }
         let two = json!({ "quiet": true, "calls": [{ "name": "set_time", "arguments": { "time": 0.5 } }, { "name": "get_scene_info" }] });
         assert!(call("batch", two).1.contains("\"ran\":2"));
 
@@ -1826,7 +1931,9 @@ mod tests {
         assert!(hs["duration"].as_f64().unwrap() > 1.2);
 
         // M2: Auto twist bake
-        call_ok("bake_auto_twist", json!({}));
+        let all = call_ok("bake_auto_twist", json!({}))["written_keys"].as_u64().unwrap();
+        assert!(all > 0);
+        assert_eq!(call_ok("bake_auto_twist", json!({ "bones": ["Forearm_Twist_R"] }))["written_keys"], all, "the only twist bone here");
 
         // M3: Live constraints add/list/bake/remove
         call_ok("add_constraint", json!({ "kind": "ik_target", "bone": "Hand_R", "target_world": [0.4, 1.4, 0.2] }));
@@ -1932,6 +2039,290 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    /// Drives the sparse-key workflow the way an agent does: a few golden keys, speeds, a planted foot, a check.
+    #[test]
+    fn mcp_sparse_workflow_roundtrip() {
+        use anim_core::{Bone, Clip, LayerStack, Model, Skeleton, Transform};
+        use glam::{Quat, Vec3};
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+        let bone = |name: &str, parent: Option<usize>, x: f32, y: f32| Bone {
+            name: name.to_string(),
+            parent,
+            rest_local: Transform::new(Vec3::new(x, y, 0.0), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: glam::Mat4::IDENTITY,
+        };
+        let mut skel = Skeleton {
+            bones: vec![
+                bone("pelvis", None, 0.0, 1.0),
+                bone("spine_01", Some(0), 0.0, 0.2),
+                bone("upperarm_l", Some(1), 0.2, 0.3),
+                bone("lowerarm_l", Some(2), 0.3, 0.0),
+                bone("hand_l", Some(3), 0.3, 0.0),
+                bone("thigh_l", Some(0), 0.1, -0.05),
+                bone("calf_l", Some(5), 0.0, -0.42),
+                bone("foot_l", Some(6), 0.0, -0.42),
+            ],
+        };
+        // Knees bent, so the planted foot stays in reach.
+        skel.bones[5].rest_local.rotation = Quat::from_rotation_x(-0.7);
+        skel.bones[6].rest_local.rotation = Quat::from_rotation_x(1.4);
+        let mut clip = Clip::new_empty("Atk", 1.0, 30.0);
+        for (f, z, turn) in [(0.0, 0.0, 0.0), (12.0, -0.05, 0.6), (18.0, 0.2, -1.0), (30.0, 0.1, 0.0)] {
+            let t = f / 30.0;
+            let at = |b: usize| skel.bones[b].rest_local;
+            clip.set_bone_key(0, t, Transform { translation: Vec3::new(0.0, 0.95, z), ..at(0) }, 1e-4);
+            clip.set_bone_key(2, t, Transform { rotation: Quat::from_rotation_y(turn), ..at(2) }, 1e-4);
+            clip.set_bone_key(3, t, Transform { rotation: Quat::from_rotation_y(turn), ..at(3) }, 1e-4);
+        }
+        server.session.model = Some(Model {
+            name: "Sparse".to_string(),
+            skeleton: skel.clone(),
+            primitives: vec![],
+            materials: vec![],
+            clips: vec![],
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ONE,
+        });
+        let mut stand = Clip::new_empty("Stand", 1.0, 30.0);
+        stand.set_bone_key(0, 0.0, skel.bones[0].rest_local, 1e-4);
+        server.session.stacks = vec![LayerStack::from_base(clip), LayerStack::from_base(stand)];
+        server.session.active_stack = Some(0);
+        server.session.sync_working_pose();
+
+        let mut call = |name: &str, args: Value| -> Result<Value, String> {
+            let resp = server
+                .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }))
+                .unwrap();
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+            if resp["result"]["isError"] == true { Err(text) } else { Ok(serde_json::from_str(&text).unwrap_or(json!(text))) }
+        };
+        call("set_interpolation", json!({ "mode": "smooth" })).unwrap();
+
+        // An ease goes on, comes off, and undo brings it back.
+        call("set_key_ease", json!({ "bones": ["pelvis"], "time": 0.0, "preset": "ease_in" })).unwrap();
+        let key = |v: Value| v["bones"]["pelvis"][0].clone();
+        let ask = json!({ "bone": "pelvis", "time": 0.0 });
+        assert_eq!(key(call("get_key_tangent", ask.clone()).unwrap())["ease"], "ease_in");
+        assert_eq!(call("set_key_ease", json!({ "clear": true })).unwrap()["updated_keys"], 1);
+        assert_eq!(key(call("get_key_tangent", ask.clone()).unwrap())["ease"], Value::Null);
+        call("undo", json!({})).unwrap();
+        assert_eq!(key(call("get_key_tangent", ask.clone()).unwrap())["ease"], "ease_in");
+        call("set_key_ease", json!({ "clear": true })).unwrap();
+        assert!(call("set_key_ease", json!({ "clear": true, "preset": "linear" })).is_err());
+        assert!(call("set_key_ease", json!({})).is_err());
+
+        // Slopes: one axis, both sides apart, then played, undone and cleared.
+        let t12 = 0.4;
+        let z_at = |v: Value| v["bones"]["pelvis"]["world_position"][0][2].as_f64().unwrap();
+        let just_after = json!({ "bone": "pelvis", "start_time": 0.42, "end_time": 0.42, "include": ["world_position"] });
+        let before = z_at(call("sample_bone_curve", just_after.clone()).unwrap());
+        let set = call("set_key_tangent", json!({ "bone": "pelvis", "time": t12, "channels": ["tz"], "in_tangent": 0.0, "out_tangent": 2.0 })).unwrap();
+        assert_eq!((&set["updated_keys"], &set["warning"]), (&json!(1), &Value::Null));
+        let got = key(call("get_key_tangent", json!({ "bone": "pelvis", "time": t12 })).unwrap());
+        assert_eq!(got["channels"].as_object().unwrap().len(), 1);
+        assert_eq!((&got["mode"], &got["channels"]["tz"]["out_tangent"]), (&json!("free"), &json!(2.0)));
+        assert!(z_at(call("sample_bone_curve", just_after.clone()).unwrap()) > before + 0.01, "the hips leave the key faster");
+        call("undo", json!({})).unwrap();
+        assert!((z_at(call("sample_bone_curve", just_after).unwrap()) - before).abs() < 1e-3);
+        call("set_key_tangent", json!({ "bones": ["pelvis", "upperarm_l"], "mode": "flat" })).unwrap();
+        assert!(call("fit_speed_bezier", json!({ "bone": "hand_l", "target_bones": ["pelvis"], "points": [{ "time": 0.0, "speed": 0 }, { "time": 0.4, "speed": 1 }] })).is_err());
+        call("set_key_tangent", json!({ "mode": "auto" })).unwrap();
+        assert_eq!(call("get_key_tangent", json!({})).unwrap()["bones"], json!({}));
+        assert!(call("set_key_tangent", json!({ "mode": "flat", "in_tangent": 1.0 })).is_err());
+        assert!(call("set_key_tangent", json!({ "mode": "aligned", "in_tangent": 1.0, "out_tangent": 2.0 })).is_err());
+        assert!(call("set_key_tangent", json!({ "bone": "pelvis", "time": 0.77, "mode": "flat" })).is_err(), "no key there");
+
+        // The hand passes each golden key at the speed the reply names, near the one asked for.
+        let fit = call("fit_speed_bezier", json!({ "bone": "hand_l", "points": [
+            { "time": 0.0, "speed": 0.0 }, { "time": 0.4, "speed": 0.5 }, { "time": 0.6, "speed": 6.0 }, { "time": 1.0, "speed": 0.0 }
+        ] })).unwrap();
+        assert_eq!((&fit["updated_keys"], fit["segments"].as_array().unwrap().len(), &fit["skipped"]), (&json!(9), 3, &json!([])));
+        for s in fit["segments"].as_array().unwrap() {
+            assert_eq!(s["capped"], false, "{s}");
+        }
+        for (seg, side, from, want) in [(0, "end_speed", 0.4, 0.5), (1, "start_speed", 0.4, 0.5), (1, "end_speed", 0.6, 6.0), (2, "start_speed", 0.6, 6.0)] {
+            let start = if side == "end_speed" { from - 0.02 } else { from };
+            let c = call("sample_bone_curve", json!({ "bone": "hand_l", "start_time": start, "end_time": start + 0.02, "step": 0.01, "include": ["world_position"] })).unwrap();
+            let mut p: Vec<Vec3> = c["bones"]["hand_l"]["world_position"].as_array().unwrap().iter().map(|p| Vec3::from_array([0, 1, 2].map(|i| p[i].as_f64().unwrap() as f32))).collect();
+            if side == "end_speed" { p.reverse(); }
+            let played = ((p[1] * 4.0 - p[0] * 3.0 - p[2]) / 0.02).length();
+            let said = fit["segments"][seg][side].as_f64().unwrap() as f32;
+            assert!((played - said).abs() < 0.05 * said + 0.1, "{seg} {side}: said {said}, played {played}");
+            // The arm swings on an arc, faster in the middle than next to a key.
+            assert!((said - want).abs() < 0.25 * want, "{seg} {side}: said {said}, asked {want}");
+        }
+        // Too fast for the distance: held to the steepest slope, and said so.
+        let hot = call("fit_speed_bezier", json!({ "bone": "hand_l", "points": [{ "time": 0.0, "speed": 0 }, { "time": 0.4, "speed": 90 }] })).unwrap();
+        assert_eq!((&hot["segments"][0]["capped"], &hot["segments"][0]["bezier"][3]), (&json!(true), &json!(0.0)));
+        assert!(call("fit_speed_bezier", json!({ "bone": "prop_tip", "points": [{ "time": 0.0, "speed": 0 }, { "time": 0.4, "speed": 1 }] })).unwrap_err().contains("attach_prop"));
+
+        // Hips lead, the hand stays: one call.
+        assert_eq!(call("offset_chain_keys", json!({ "bone_offsets": { "pelvis": -1.0, "upperarm_l": -0.5 }, "start_time": 0.4, "end_time": 0.6 })).unwrap()["shifted_keys"], 4);
+        let keys = call("list_keys", json!({ "bones": ["pelvis", "lowerarm_l"] })).unwrap();
+        assert!((keys["bones"]["pelvis"][2]["time"].as_f64().unwrap() - 17.0 / 30.0).abs() < 1e-3);
+        assert!((keys["bones"]["lowerarm_l"][2]["time"].as_f64().unwrap() - 0.6).abs() < 1e-3);
+        assert!(call("offset_chain_keys", json!({ "bones": ["pelvis", "hand_l"] })).is_err());
+
+        // A foot planted for part of the clip: held inside, free outside. The playhead does not matter.
+        let foot = |v: Value| -> Vec<f64> { v["bones"]["foot_l"]["world_position"].as_array().unwrap().iter().map(|p| p[2].as_f64().unwrap()).collect() };
+        let curve = json!({ "bone": "foot_l", "include": ["world_position"] });
+        let free = foot(call("sample_bone_curve", curve.clone()).unwrap());
+        call("set_time", json!({ "time": 0.9 })).unwrap();
+        let added = call("add_constraint", json!({ "kind": "ik_target", "bone": "foot_l", "start_time": 0.4, "end_time": 0.6, "lock_rotation": true })).unwrap();
+        assert_eq!(added["weight_keys"].as_array().unwrap().len(), 4, "{added}");
+        let held = foot(call("sample_bone_curve", curve).unwrap());
+        for f in 0..=30 {
+            let want = if (12..=18).contains(&f) { free[12] } else { free[f] };
+            assert!((held[f] - want).abs() < 2e-3, "frame {f}: {} instead of {want}", held[f]);
+        }
+        // From the very start or to the very end there is no fade to be caught in.
+        let whole = call("add_constraint", json!({ "kind": "ik_target", "bone": "foot_l", "start_time": 0.0, "end_time": 5.0 })).unwrap();
+        assert_eq!(whole["weight_keys"], json!([[0.0, 1.0], [1.0, 1.0]]));
+        assert!(call("add_constraint", json!({ "kind": "ik_target", "bone": "foot_l", "start_time": 0.6, "end_time": 0.4 })).is_err());
+
+        let d = call("analyze_dynamics", json!({ "strike_bone": "hand_l", "reference_clip": "Stand" })).unwrap();
+        assert!((d["standing_pelvis_h"].as_f64().unwrap() - 1.0).abs() < 1e-3, "{d}");
+        assert!((d["pelvis_drop_pct"].as_f64().unwrap() - 5.0).abs() < 0.1, "{d}");
+        assert!((12..=18).contains(&d["strike_peak_frame"].as_u64().unwrap()), "the swing runs from frame 12 to 18: {d}");
+        assert_eq!((&d["body_keys_median"], &d["stance_width_hit_h"], &d["isolated_spikes_count"]), (&json!(4), &Value::Null, &json!(0)), "{d}");
+        assert!(d["strike_world_peak_hs"].as_f64().unwrap() > 4.0, "{d}");
+        assert_eq!((&d["subframe_spikes_count"], &d["layer_keys_max"], &d["constraint_target_keys_max"]), (&json!(0), &json!(0), &json!(1)), "{d}");
+        assert!(d["pre_hit_speed_dips"].is_array() && d["ball_ground_slip_cm"].is_number(), "{d}");
+        for list in ["wrist_roll_warnings", "euler_flip_warnings", "twist_order_warnings"] {
+            assert_eq!(d[list], json!([]), "{d}");
+        }
+        assert!(call("bake_auto_twist", json!({ "bones": ["hand_l"] })).is_err(), "not a twist bone");
+        assert!(d["one_way_snaps"].is_array() && d["one_way_snaps_count"].is_number(), "{d}");
+
+        // Baking leaves the new layer picked; `base` brings the real keys back.
+        call("bake_constraints", json!({})).unwrap();
+        let shown = |v: Value| v["bones"].as_object().map_or(0, |b| usize::from(b.contains_key("pelvis")));
+        assert_eq!(shown(call("list_keys", json!({})).unwrap()), 0);
+        assert_eq!(call("select_layer", json!({ "layer": "base" })).unwrap(), json!({ "active_layer": null, "layer_name": "base" }));
+        assert_eq!(shown(call("list_keys", json!({})).unwrap()), 1);
+        assert!(call("analyze_dynamics", json!({ "reference_clip": "Nope" })).unwrap_err().contains("Stand"));
+        assert_eq!(call("analyze_dynamics", json!({})).unwrap()["strike_peak_frame"], Value::Null);
+    }
+
+    /// Every spring setting reaches the solver, and leaving them all out bakes what it always did.
+    #[test]
+    fn mcp_spring_bake_takes_every_setting() {
+        use anim_core::{BodyCollider, Bone, Clip, LayerStack, Model, Skeleton, Transform};
+        use glam::{Mat4, Quat, Vec3};
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+        let bone = |name: &str, parent: Option<usize>, at: [f32; 3]| Bone {
+            name: name.to_string(),
+            parent,
+            rest_local: Transform::new(Vec3::from_array(at), Quat::IDENTITY, Vec3::ONE),
+            inverse_bind: Mat4::IDENTITY,
+        };
+        // An apron whose hem hangs below the floor, in front of a leg that kicks past its edge.
+        let skel = Skeleton {
+            bones: vec![
+                bone("pelvis", None, [0.0, 0.5, 0.0]),
+                bone("leg_l", Some(0), [0.15, 0.0, 0.0]),
+                bone("apron_01", Some(0), [0.0, 0.0, 0.12]),
+                bone("apron_02", Some(2), [0.0, -0.2, 0.0]),
+                bone("apron_03", Some(3), [0.0, -0.2, 0.0]),
+            ],
+        };
+        let mut clip = Clip::new_empty("Kick", 1.0, 30.0);
+        for (t, x, kick) in [(0.0, 0.0, 0.0), (0.25, 0.1, 0.0), (0.5, 0.0, -1.2), (0.75, -0.1, 0.0), (1.0, 0.0, 0.0)] {
+            clip.set_bone_key(0, t, Transform { translation: Vec3::new(x, 0.5, 0.0), ..skel.bones[0].rest_local }, 1e-4);
+            clip.set_bone_key(1, t, Transform { rotation: Quat::from_rotation_x(kick), ..skel.bones[1].rest_local }, 1e-4);
+        }
+        server.session.working_pose = skel.rest_pose();
+        server.session.model = Some(Model {
+            name: "Apron".into(),
+            skeleton: skel.clone(),
+            primitives: vec![],
+            materials: vec![],
+            clips: vec![],
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ONE,
+        });
+        server.session.stacks = vec![LayerStack::from_base(clip)];
+        server.session.active_stack = Some(0);
+        server.session.colliders = Some(vec![BodyCollider {
+            bone_index: 1,
+            offset: Vec3::ZERO,
+            end_offset: Vec3::new(0.0, -0.4, 0.0),
+            radius: 0.1,
+            enabled: true,
+        }]);
+
+        let mut call = |name: &str, args: Value| -> Result<Value, String> {
+            let r = server.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } })).unwrap();
+            let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+            if r["result"]["isError"] == false { Ok(serde_json::from_str(&text).unwrap()) } else { Err(text) }
+        };
+        // Bakes with `extra`, reads where the hem goes, and takes the bake back.
+        let mut bake = |extra: Value| -> (Value, Vec<Vec3>) {
+            let mut args = json!({ "bones": ["apron_01", "apron_02", "apron_03"] });
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let said = call("bake_spring_physics", args).unwrap_or_else(|e| panic!("{extra}: {e}"));
+            let c = call("sample_bone_curve", json!({ "bone": "apron_03", "include": ["world_position"] })).unwrap();
+            let hem = c["bones"]["apron_03"]["world_position"].as_array().unwrap().iter().map(|p| Vec3::from_array([0, 1, 2].map(|i| p[i].as_f64().unwrap() as f32))).collect();
+            call("undo", json!({})).unwrap();
+            (said, hem)
+        };
+        let apart = |a: &[Vec3], b: &[Vec3]| a.iter().zip(b).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
+
+        let (said, plain) = bake(json!({}));
+        assert_eq!((&said["layer_name"], &said["keyed_frames"], plain.len()), (&json!("Physics: Spring Chain"), &json!(31), 31));
+        let (_, spelled_out) = bake(json!({
+            "use_colliders": true, "tip_stiffness_scale": 1.0, "gravity_scale": 1.0, "cloth_width_m": 0.0, "loop_warmup_passes": 1,
+            "seamless_loop": true, "floor_y": 0.0, "wind_dir": [1, 0, 0], "wind_strength": 0.0, "wind_turbulence": 0.35
+        }));
+        assert_eq!(plain, spelled_out, "the documented defaults are the real ones");
+        for extra in [
+            json!({ "tip_stiffness_scale": 0.3 }),
+            json!({ "gravity_scale": 3.0, "floor_y": null }),
+            json!({ "loop_warmup_passes": 0 }),
+            json!({ "seamless_loop": false, "loop_warmup_passes": 0 }),
+            json!({ "floor_y": 0.2 }),
+            json!({ "wind_strength": 8.0, "wind_dir": [0, 0, 1] }),
+            json!({ "cloth_width_m": 0.3 }),
+        ] {
+            assert!(apart(&plain, &bake(extra.clone()).1) > 1e-3, "{extra} changes nothing");
+        }
+        let hem_low = |v: &[Vec3]| v.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+        assert!(hem_low(&bake(json!({ "floor_y": null })).1) < hem_low(&bake(json!({ "floor_y": 0.2 })).1));
+        let mut wind = |dir: Value, rough: f64| bake(json!({ "wind_strength": 8.0, "wind_dir": dir, "wind_turbulence": rough })).1;
+        assert!(wind(json!([0, 0, 1]), 0.0)[15].z > wind(json!([0, 0, -1]), 0.0)[15].z + 0.01);
+        assert!(apart(&wind(json!([0, 0, 1]), 0.0), &wind(json!([0, 0, 1]), 5.0)) > 1e-3);
+        // The width only counts while the colliders do.
+        let off = bake(json!({ "use_colliders": false })).1;
+        assert_eq!(off, bake(json!({ "use_colliders": false, "cloth_width_m": 0.3 })).1);
+        assert!(bake(json!({ "cloth_width_m": 0.3 })).1[15].z > off[15].z + 0.05, "the kick lifts the apron");
+
+        let (said, part) = bake(json!({ "start_time": 0.3, "end_time": 0.7, "blend_sec": 0.1, "cloth_width_m": 0.3, "layer_name": " Physics: Apron " }));
+        assert_eq!(said["layer_name"], "Physics: Apron");
+        let rest = |t: usize| (part[t] - Vec3::new(plain[t].x, 0.1, 0.12)).with_x(0.0).length();
+        assert!(rest(0) < 1e-3 && rest(30) < 1e-3 && rest(15) > 0.05, "only the given span moves");
+        assert!(rest(6) < 1e-3, "end_time or start_time alone is a span too");
+        assert_eq!(bake(json!({ "start_time": 0.5 })).0["keyed_frames"], 16);
+        assert_eq!(bake(json!({ "end_time": 0.5 })).0["keyed_frames"], 16);
+
+        for (bad, says) in [
+            (json!({ "cloth_width": 0.3 }), "cloth_width_m"),
+            (json!({ "cloth_width_m": -0.1 }), "cloth_width_m"),
+            (json!({ "floor_y": "off" }), "floor_y"),
+            (json!({ "wind_dir": [1, 0] }), "3개"),
+            (json!({ "loop_warmup_passes": 1.5 }), "integer"),
+            (json!({ "layer_name": "  " }), "layer_name"),
+        ] {
+            let mut args = bad.clone();
+            args["bones"] = json!(["apron_01"]);
+            let e = call("bake_spring_physics", args).expect_err(&bad.to_string());
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
     #[test]
     fn mcp_gui_tcp_forwarding_roundtrip() {
         let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1980,7 +2371,7 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 95, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 100, "unexpected MCP tool count: {}", arr.len());
         for t in arr {
             let name = t["name"].as_str().unwrap();
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {

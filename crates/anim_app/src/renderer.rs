@@ -61,7 +61,9 @@ pub fn apply_capture_overlay(opts: &mut RenderOptions, overlay: &anim_core::Capt
     opts.overlay_lines.extend(overlay.lines.iter().map(|l| LineVertex { position: [l[0], l[1], l[2]], color: [l[3], l[4], l[5], l[6]] }));
     for &t in stack.iter().flat_map(|_| &overlay.ghost_times) {
         let pose = stack.unwrap().evaluate(skel, t);
-        opts.ghost_poses.push((skel.compute_world_matrices(&pose), [0.95, 0.95, 0.95, 0.45]));
+        // White would vanish on the light background of a silhouette.
+        let color = if opts.silhouette { [0.35, 0.35, 0.4, 0.6] } else { [0.95, 0.95, 0.95, 0.45] };
+        opts.ghost_poses.push((skel.compute_world_matrices(&pose), color));
     }
 }
 
@@ -1050,11 +1052,11 @@ impl ViewportRenderer {
                     depth_slice: None,
                     resolve_target: Some(&self.color_view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 30.0 / 255.0,
-                            g: 33.0 / 255.0,
-                            b: 40.0 / 255.0,
-                            a: 1.0,
+                        // A black silhouette needs a light background to stand out.
+                        load: wgpu::LoadOp::Clear(if opts.silhouette {
+                            wgpu::Color { r: 0.92, g: 0.92, b: 0.94, a: 1.0 }
+                        } else {
+                            wgpu::Color { r: 30.0 / 255.0, g: 33.0 / 255.0, b: 40.0 / 255.0, a: 1.0 }
                         }),
                         store: wgpu::StoreOp::Discard,
                     },
@@ -1687,6 +1689,31 @@ mod tests {
             .filter(|px| px[0] != 30 || px[1] != 33 || px[2] != 40)
             .count();
         assert_eq!(non_bg, 0, "props and prop ghosts must be hidden in weight view");
+    }
+
+    #[test]
+    fn a_silhouette_is_black_on_a_light_background() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+        let mut renderer = ViewportRenderer::new(&device, &queue, 128, 128);
+        renderer.upload_props(&device, &queue, &[create_builtin_weapon_prop(BuiltinPropKind::Shield, 0)]);
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::new(0.0, 0.3, 0.0);
+        cam.distance = 1.6;
+        let opts = RenderOptions {
+            silhouette: true,
+            show_bones: false,
+            show_grid: false,
+            prop_world_matrices: vec![Some(Mat4::from_translation(Vec3::Y * 0.4))],
+            ..Default::default()
+        };
+        renderer.render(&device, &queue, cam.view_proj(1.0), cam.eye(), None, &[], &[], &opts);
+        let rgba = renderer.readback_rgba(&device, &queue);
+        let count = |low: u8, high: u8| rgba.chunks_exact(4).filter(|p| p[..3].iter().all(|c| (low..=high).contains(c))).count();
+        let (black, light, all) = (count(10, 20), count(230, 242), 128 * 128);
+        assert!(black > 200 && light > all / 2, "black {black}, light {light}");
+        assert!(black + light > all * 95 / 100, "only the edges are in between: black {black}, light {light}");
     }
 
     #[test]

@@ -7,11 +7,10 @@
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::clip::slerp_shortest;
 use crate::ik::{auto_detect_two_bone_chain, solve_two_bone_ik};
-use crate::layer::{LayerMode, LayerStack};
+use crate::layer::LayerStack;
 use crate::motion_ops::bone_for_role;
-use crate::pose_tools::{compute_com_and_support, find_pelvis_or_root_bone};
+use crate::pose_tools::{compute_com_and_support, find_pelvis_or_root_bone, shift_bone_world};
 use crate::skeleton::{Skeleton, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -45,6 +44,7 @@ impl Default for AutoPhysicsConfig {
 
 /// Computes full-body physical corrections (airborne gravity parabola, grounded fulcrum balance,
 /// and Newtonian inertial acceleration lean) and writes them into an `"AutoPhysics"` override layer.
+/// Returns 0 and makes no layer when the settings change nothing.
 pub fn bake_auto_physics_to_layer(
     skeleton: &Skeleton,
     stack: &mut LayerStack,
@@ -63,11 +63,17 @@ pub fn bake_auto_physics_to_layer(
     let dt = (1.0 / fps) as f32;
     let n = ((dur * fps).round() as usize).max(2) + 1;
 
-    // 1. Sample all frames first before mutating stack.
+    // The old result goes first, so running again replaces it instead of adding to it.
+    while let Some(old) = stack.layers.iter().position(|l| l.name == "AutoPhysics") {
+        stack.remove_layer(old);
+    }
+    if cfg.blend <= 0.0 {
+        return Ok(0);
+    }
+
+    // 1. Sample all frames.
     let mut poses = Vec::with_capacity(n);
     let mut coms = Vec::with_capacity(n);
-    let mut grounded = Vec::with_capacity(n);
-    let mut support_centers = Vec::with_capacity(n);
     let mut foot_worlds = Vec::with_capacity(n);
 
     for i in 0..n {
@@ -88,32 +94,38 @@ pub fn bake_auto_physics_to_layer(
 
         let fl_pos = foot_l.and_then(|b| w.get(b)).map(|m| m.transform_point3(Vec3::ZERO));
         let fr_pos = foot_r.and_then(|b| w.get(b)).map(|m| m.transform_point3(Vec3::ZERO));
-        let min_foot_y = [fl_pos, fr_pos]
-            .into_iter()
-            .flatten()
-            .map(|v| v.y)
-            .fold(f32::INFINITY, f32::min);
-        let is_ground = !min_foot_y.is_finite() || (min_foot_y - cfg.floor_y) <= 0.14;
-
-        let mut sup = Vec3::ZERO;
-        let mut sup_cnt = 0.0_f32;
-        for fp in [fl_pos, fr_pos].into_iter().flatten() {
-            if (fp.y - cfg.floor_y) <= 0.14 {
-                sup += fp;
-                sup_cnt += 1.0;
-            }
-        }
-        let sup_center = if sup_cnt > 0.0 {
-            sup / sup_cnt
-        } else {
-            Vec3::new(com.x, cfg.floor_y, com.z)
-        };
-
         poses.push((t, p));
         coms.push(com);
-        grounded.push(is_ground);
-        support_centers.push(sup_center);
-        foot_worlds.push((fl_pos, fr_pos));
+        foot_worlds.push([fl_pos, fr_pos]);
+    }
+
+    // A foot joint stands as high as the rig puts it (0.16 m in an armoured boot), so "on the ground"
+    // is measured from its height at rest. A rest pose that does not stand on the floor says nothing
+    // about that; then the lowest the feet get in this clip does.
+    let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let rest_foot_y = [foot_l, foot_r]
+        .into_iter()
+        .flatten()
+        .map(|b| rest_world[b].w_axis.y)
+        .fold(f32::INFINITY, f32::min);
+    let baseline_foot_y = if (0.0..=0.4).contains(&(rest_foot_y - cfg.floor_y)) {
+        rest_foot_y
+    } else {
+        foot_worlds.iter().flatten().flatten().map(|v| v.y).fold(f32::INFINITY, f32::min)
+    };
+    let ground_thresh = (baseline_foot_y - cfg.floor_y).max(0.05) + 0.08;
+    let on_ground = |fp: &Vec3| fp.y - cfg.floor_y <= ground_thresh;
+
+    let mut grounded = Vec::with_capacity(n);
+    let mut support_centers = Vec::with_capacity(n);
+    for (feet, com) in foot_worlds.iter().zip(&coms) {
+        let planted: Vec<Vec3> = feet.iter().flatten().copied().filter(|fp| on_ground(fp)).collect();
+        grounded.push(!planted.is_empty() || feet.iter().all(Option::is_none));
+        support_centers.push(if planted.is_empty() {
+            Vec3::new(com.x, cfg.floor_y, com.z)
+        } else {
+            planted.iter().sum::<Vec3>() / planted.len() as f32
+        });
     }
 
     // 2. Compute physically corrected CoM vertical parabola on airborne spans
@@ -121,11 +133,14 @@ pub fn bake_auto_physics_to_layer(
     let mut i = 0;
     while i < n {
         if !grounded[i] {
-            let start = i.saturating_sub(1);
+            let takeoff = i.checked_sub(1);
             while i < n && !grounded[i] {
                 i += 1;
             }
-            let end = i.min(n - 1);
+            // A stretch that never leaves or never lands (a flyer, a falling loop) has no jump to
+            // compute: an arc across the whole clip would throw the body metres up.
+            let Some(start) = takeoff.filter(|_| i < n && cfg.gravity > 0.0) else { continue };
+            let end = i;
             if end > start + 1 {
                 let flight_t = ((end - start) as f32) * dt;
                 let y0 = coms[start].y;
@@ -145,17 +160,16 @@ pub fn bake_auto_physics_to_layer(
     }
 
     // 3. Grounded fulcrum balance + Newtonian horizontal acceleration lean
-    let mut spine_lean = vec![Quat::IDENTITY; n];
+    // Rotation vectors (axis * radians), so they can be averaged like the shifts.
+    let mut spine_lean = vec![Vec3::ZERO; n];
     for k in 0..n {
         let prev = k.saturating_sub(1);
         let next = (k + 1).min(n - 1);
-        let span = ((next - prev).max(1) as f32) * dt;
         let a_world = if k > 0 && k + 1 < n {
             (coms[next] - 2.0 * coms[k] + coms[prev]) / (dt * dt)
         } else {
             Vec3::ZERO
         };
-        let _ = span;
 
         if grounded[k] {
             // Pull horizontal CoM subtly toward support fulcrum for weight & stability
@@ -181,42 +195,32 @@ pub fn bake_auto_physics_to_layer(
                     .min(22.0_f32.to_radians())
                     * cfg.lean_strength.clamp(0.0, 1.5);
                 let axis = Vec3::Y.cross(a_xz / a_mag).normalize_or(Vec3::X);
-                spine_lean[k] = Quat::from_axis_angle(axis, lean_rad);
+                spine_lean[k] = axis * lean_rad;
             }
         }
     }
 
     // Smooth deltas across 3 frames to prevent frame-to-frame jitter
-    let raw_delta = com_delta.clone();
-    for k in 1..n.saturating_sub(1) {
-        com_delta[k] = raw_delta[k - 1] * 0.25 + raw_delta[k] * 0.5 + raw_delta[k + 1] * 0.25;
+    for values in [&mut com_delta, &mut spine_lean] {
+        let raw = values.clone();
+        for k in 1..n.saturating_sub(1) {
+            values[k] = raw[k - 1] * 0.25 + raw[k] * 0.5 + raw[k + 1] * 0.25;
+        }
     }
 
     // 4. Write corrected poses into an "AutoPhysics" Override layer
-    stack.layers.retain(|l| l.name != "AutoPhysics");
-    let li = stack.add_layer("AutoPhysics", LayerMode::Override);
-    stack.layers[li].weight = cfg.blend.clamp(0.0, 1.0);
-
-    let mut written = 0usize;
+    let mut corrected = Vec::with_capacity(n);
     for (k, (t, orig_pose)) in poses.into_iter().enumerate() {
         let mut pose = orig_pose.clone();
         let shift = com_delta[k];
         if shift.length_squared() > 1e-7 {
-            let world = skeleton.compute_world_matrices(&pose);
-            let parent_inv = skeleton.bones[pelvis]
-                .parent
-                .and_then(|p| world.get(p))
-                .map(|m| m.inverse())
-                .unwrap_or(glam::Mat4::IDENTITY);
-            let local_shift = parent_inv.transform_vector3(shift);
-            pose[pelvis].translation += local_shift;
+            shift_bone_world(skeleton, &mut pose, pelvis, shift);
 
             // Keep grounded feet planted via 2-bone IK after pelvis counterbalance shift
             if grounded[k] {
-                let (fl, fr) = foot_worlds[k];
-                for (foot_opt, pos_opt) in [(foot_l, fl), (foot_r, fr)] {
+                for (foot_opt, pos_opt) in [foot_l, foot_r].into_iter().zip(foot_worlds[k]) {
                     if let (Some(fb), Some(fp)) = (foot_opt, pos_opt) {
-                        if (fp.y - cfg.floor_y) <= 0.14 {
+                        if on_ground(&fp) {
                             if let Some((r, m, e)) = auto_detect_two_bone_chain(skeleton, fb) {
                                 let w2 = skeleton.compute_world_matrices(&pose);
                                 let pole = w2[m].transform_point3(Vec3::ZERO) + Vec3::Z * 0.35;
@@ -229,25 +233,22 @@ pub fn bake_auto_physics_to_layer(
         }
 
         if let Some(sb) = spine {
-            if spine_lean[k].angle_between(Quat::IDENTITY) > 1e-4 {
-                pose[sb].rotation = slerp_shortest(
-                    pose[sb].rotation,
-                    (spine_lean[k] * pose[sb].rotation).normalize(),
-                    1.0,
-                );
+            if spine_lean[k].length() > 1e-4 {
+                // The lean is about a world axis; the bone's own rotation is in its parent's.
+                let parent = skeleton.bones[sb].parent.map_or(Quat::IDENTITY, |p| {
+                    skeleton.compute_world_matrices(&pose)[p].to_scale_rotation_translation().1
+                });
+                let lean = Quat::from_scaled_axis(spine_lean[k]);
+                pose[sb].rotation = (parent.inverse() * lean * parent * pose[sb].rotation).normalize();
             }
         }
-
-        for (bi, (&old_tf, &new_tf)) in orig_pose.iter().zip(pose.iter()).enumerate() {
-            if old_tf.translation.distance(new_tf.translation) > 1e-5
-                || old_tf.rotation.angle_between(new_tf.rotation) > 1e-5
-            {
-                stack.layers[li].clip.set_bone_key(bi, t, new_tf, eps);
-                written += 1;
-            }
-        }
+        corrected.push((t, orig_pose, pose));
     }
 
+    let written = stack.add_changed_bones_layer("AutoPhysics", &corrected, eps);
+    if let Some(layer) = stack.layers.last_mut().filter(|_| written > 0) {
+        layer.weight = cfg.blend.clamp(0.0, 1.0);
+    }
     Ok(written)
 }
 
@@ -438,6 +439,105 @@ mod tests {
         let y_mid = stairs.surface_y_at(0.0, 1.4).unwrap();
         let y_top = stairs.surface_y_at(0.0, 2.2).unwrap();
         assert!(y_start < y_mid && y_mid < y_top);
+    }
+
+    /// A knight in thick boots: the ankle stands `lift` metres above the floor.
+    fn raised(lift: f32) -> Skeleton {
+        let mut skel = humanoid_skeleton();
+        let pelvis = find_pelvis_or_root_bone(&skel).unwrap();
+        skel.bones[pelvis].rest_local.translation.y += lift;
+        skel
+    }
+
+    /// Steps forward and back over a second, the hips dipping, both feet down all the while.
+    fn lunge(skel: &Skeleton) -> Clip {
+        let pelvis = find_pelvis_or_root_bone(skel).unwrap();
+        let mut clip = Clip::new_empty("lunge", 1.0, 30.0);
+        for (t, z, y) in [(0.0, 0.0, 0.0), (0.4, 0.15, -0.04), (0.6, 0.18, -0.05), (1.0, 0.0, 0.0)] {
+            let mut tf = skel.bones[pelvis].rest_local;
+            tf.translation += Vec3::new(0.0, y, z);
+            clip.set_bone_key(pelvis, t, tf, 1e-4);
+        }
+        clip
+    }
+
+    fn drift(skel: &Skeleton, a: &LayerStack, b: &LayerStack, bone: usize) -> f32 {
+        let at = |s: &LayerStack, t: f64| skel.compute_world_matrices(&s.evaluate(skel, t))[bone].w_axis.truncate();
+        (0..=60).map(|i| i as f64 / 60.0).map(|t| at(a, t).distance(at(b, t))).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn bake_auto_physics_zero_params_zero_drift() {
+        for lift in [0.0, 0.18] {
+            let skel = raised(lift);
+            let pelvis = find_pelvis_or_root_bone(&skel).unwrap();
+            let feet = ["foot_l", "foot_r"].map(|n| skel.find_bone_by_name(n).unwrap());
+            let before = LayerStack::from_base(lunge(&skel));
+            let default = AutoPhysicsConfig::default();
+            let zero = AutoPhysicsConfig { lean_strength: 0.0, balance_strength: 0.0, ..default };
+            for cfg in [zero, AutoPhysicsConfig { gravity: 0.0, blend: 0.0, ..zero }, AutoPhysicsConfig { blend: 0.0, ..default }] {
+                let mut stack = before.clone();
+                assert_eq!(bake_auto_physics_to_layer(&skel, &mut stack, &cfg, 1e-4).unwrap(), 0);
+                assert_eq!(stack, before, "nothing to correct leaves no layer");
+            }
+
+            let mut stack = before.clone();
+            assert!(bake_auto_physics_to_layer(&skel, &mut stack, &default, 1e-4).unwrap() > 0);
+            assert!(drift(&skel, &before, &stack, pelvis) < 0.15, "the hips stay with the feet on the ground");
+            for f in feet {
+                assert!(drift(&skel, &before, &stack, f) < 0.02, "planted feet stay");
+            }
+            // Bones it does not move are left alone, and a second run replaces the first.
+            let layer = &stack.layers[0];
+            let hand = skel.find_bone_by_name("hand_r").unwrap();
+            assert!(!layer.bone_mask.contains(&hand) && layer.clip.tracks.iter().all(|t| t.key_times().len() == 31));
+            let once = stack.clone();
+            bake_auto_physics_to_layer(&skel, &mut stack, &default, 1e-4).unwrap();
+            assert_eq!(stack, once);
+        }
+    }
+
+    #[test]
+    fn a_clip_that_never_lands_is_not_thrown_up() {
+        let skel = humanoid_skeleton();
+        let pelvis = find_pelvis_or_root_bone(&skel).unwrap();
+        let mut clip = Clip::new_empty("hover", 1.5, 30.0);
+        let mut up = skel.bones[pelvis].rest_local;
+        up.translation.y += 1.0;
+        clip.set_bone_key(pelvis, 0.0, up, 1e-4);
+        let before = LayerStack::from_base(clip);
+        let mut stack = before.clone();
+        bake_auto_physics_to_layer(&skel, &mut stack, &AutoPhysicsConfig::default(), 1e-4).unwrap();
+        assert!(drift(&skel, &before, &stack, pelvis) < 1e-4);
+    }
+
+    #[test]
+    fn the_lean_goes_with_the_push_however_the_spine_is_turned() {
+        // A UE rig has its hips turned a quarter; the lean must still be toward the acceleration.
+        for turn in [Quat::IDENTITY, Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Quat::from_rotation_y(2.0)] {
+            let mut skel = humanoid_skeleton();
+            let pelvis = find_pelvis_or_root_bone(&skel).unwrap();
+            skel.bones[pelvis].rest_local.rotation = turn;
+            for b in skel.bones.iter_mut().filter(|b| b.parent == Some(pelvis)) {
+                b.rest_local.translation = turn.inverse() * b.rest_local.translation;
+                b.rest_local.rotation = turn.inverse() * b.rest_local.rotation;
+            }
+            let mut clip = Clip::new_empty("dash", 1.0, 30.0);
+            for f in 0..=30 {
+                let t = f as f64 / 30.0;
+                let mut tf = skel.bones[pelvis].rest_local;
+                tf.translation.z += 1.5 * (t * t) as f32;
+                clip.set_bone_key(pelvis, t, tf, 1e-4);
+            }
+            let before = LayerStack::from_base(clip);
+            let mut stack = before.clone();
+            let cfg = AutoPhysicsConfig { blend: 1.0, balance_strength: 0.0, ..Default::default() };
+            bake_auto_physics_to_layer(&skel, &mut stack, &cfg, 1e-4).unwrap();
+            let head = skel.find_bone_by_name("head").unwrap();
+            let at = |s: &LayerStack| skel.compute_world_matrices(&s.evaluate(&skel, 0.5))[head].w_axis.truncate();
+            let moved = at(&stack) - at(&before);
+            assert!(moved.z > 0.05 && moved.x.abs() < 0.005, "{turn}: the head moved {moved}");
+        }
     }
 
     #[test]

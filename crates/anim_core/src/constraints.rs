@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::clip::{sample_quat, sample_vec3, slerp_shortest};
 use crate::ik::{auto_detect_two_bone_chain, solve_two_bone_ik};
 use crate::layer::{weight_curve_at, LayerStack};
-use crate::pose_tools::set_world_rotation;
+use crate::pose_tools::{character_forward, set_world_rotation};
 use crate::skeleton::{Skeleton, Transform};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +33,7 @@ pub enum ConstraintKind {
     IkTarget {
         end_bone: usize,
         target_keys: Vec<(f64, Vec3)>,
+        /// Empty: the knee or elbow keeps pointing where the animation under the constraint has it.
         #[serde(default)]
         pole_keys: Vec<(f64, Vec3)>,
         #[serde(default)]
@@ -247,15 +248,36 @@ fn infer_pole_world(skeleton: &Skeleton, world: &[Mat4], end_bone: usize) -> Vec
             return p1 + bend.normalize() * 0.45;
         }
         // Fallback: knees bend forward (+Z), elbows bend backward (-Z)
-        let n = skeleton.bones[mid_b].name.to_ascii_lowercase();
-        let dir = if n.contains("knee") || n.contains("calf") || n.contains("shin") || n.contains("leg") {
-            Vec3::Z
-        } else {
-            Vec3::NEG_Z
-        };
+        let dir = if is_knee(skeleton, mid_b) { Vec3::Z } else { Vec3::NEG_Z };
         return p1 + dir * 0.45;
     }
     world.get(end_bone).map(|m| m.transform_point3(Vec3::Z * 0.4)).unwrap_or(Vec3::Z)
+}
+
+fn is_knee(skeleton: &Skeleton, mid_bone: usize) -> bool {
+    let n = skeleton.bones[mid_bone].name.to_ascii_lowercase();
+    n.contains("knee") || n.contains("calf") || n.contains("shin") || n.contains("leg")
+}
+
+/// The pole of a constraint without `pole_keys`, read again on every frame: the side the limb bends
+/// to in `world`. A straight limb shows no side, so there the upper bone carries the one from the rest pose.
+fn follow_pole_world(skeleton: &Skeleton, world: &[Mat4], (root_b, mid_b, end_b): (usize, usize, usize)) -> Vec3 {
+    let bend = |w: &[Mat4]| {
+        let [p0, p1, p2] = [root_b, mid_b, end_b].map(|b| w[b].w_axis.truncate());
+        let out = (p1 - p0).reject_from_normalized((p2 - p0).normalize_or(Vec3::Y));
+        (out.length() > 0.01 * (p0.distance(p1) + p1.distance(p2))).then(|| out.normalize())
+    };
+    let dir = bend(world).unwrap_or_else(|| {
+        let rest_pose = skeleton.rest_pose();
+        let rest = skeleton.compute_world_matrices(&rest_pose);
+        let at_rest = bend(&rest).unwrap_or_else(|| {
+            let ahead = character_forward(skeleton, &rest_pose);
+            if is_knee(skeleton, mid_b) { ahead } else { -ahead }
+        });
+        let rot = |w: &[Mat4]| w[root_b].to_scale_rotation_translation().1;
+        rot(world) * rot(&rest).inverse() * at_rest
+    });
+    world[mid_b].w_axis.truncate() + dir * 0.45
 }
 
 pub fn upsert_sorted<T>(keys: &mut Vec<(f64, T)>, time: f64, val: T, eps: f64) {
@@ -317,7 +339,7 @@ pub fn apply_constraints(
                 };
                 let world = skeleton.compute_world_matrices(pose);
                 let pole = sample_vec3(pole_keys, time_sec)
-                    .unwrap_or_else(|| infer_pole_world(skeleton, &world, *end_bone));
+                    .unwrap_or_else(|| follow_pole_world(skeleton, &world, (root_b, mid_b, end_b)));
                 let fk_pose = pose.to_vec();
                 let mut ik_pose = solve_two_bone_ik(skeleton, &fk_pose, root_b, mid_b, end_b, target, pole);
                 if *lock_rotation {
@@ -479,7 +501,8 @@ pub fn apply_constraints(
     }
 }
 
-/// Bakes all enabled constraints on `stack` into a new Override layer (or base clip) and disables them.
+/// Bakes all enabled constraints on `stack` into a new Override layer and disables them.
+/// Returns 0 and changes nothing when the constraints move no bone.
 pub fn bake_constraints_to_layer(
     skeleton: &Skeleton,
     stack: &mut LayerStack,
@@ -493,29 +516,18 @@ pub fn bake_constraints_to_layer(
     let frames = ((dur * fps).round() as usize).max(1);
 
     // Sample all constrained poses first before mutating the stack.
-    let mut baked_poses = Vec::with_capacity(frames + 1);
-    let mut unconstrained_poses = Vec::with_capacity(frames + 1);
-    for f in 0..=frames {
-        let t = (f as f64 / fps).min(dur);
-        baked_poses.push((t, stack.evaluate(skeleton, t)));
-        unconstrained_poses.push(stack.evaluate_layers_only(skeleton, t));
-    }
+    let poses: Vec<_> = (0..=frames)
+        .map(|f| {
+            let t = (f as f64 / fps).min(dur);
+            (t, stack.evaluate_layers_only(skeleton, t), stack.evaluate(skeleton, t))
+        })
+        .collect();
 
-    let li = stack.add_layer("Baked Constraints", crate::layer::LayerMode::Override);
-    let mut written = 0usize;
-    for ((t, bp), up) in baked_poses.into_iter().zip(unconstrained_poses) {
-        for (bi, (&b_tf, &u_tf)) in bp.iter().zip(up.iter()).enumerate() {
-            if b_tf.translation.distance(u_tf.translation) > 1e-4
-                || b_tf.rotation.angle_between(u_tf.rotation) > 1e-4
-                || b_tf.scale.distance(u_tf.scale) > 1e-4
-            {
-                stack.layers[li].clip.set_bone_key(bi, t, b_tf, eps);
-                written += 1;
-            }
+    let written = stack.add_changed_bones_layer("Baked Constraints", &poses, eps);
+    if written > 0 {
+        for c in &mut stack.constraints {
+            c.enabled = false;
         }
-    }
-    for c in &mut stack.constraints {
-        c.enabled = false;
     }
     written
 }
@@ -547,6 +559,76 @@ mod tests {
             "expected IK target within 3cm, got dist={}",
             after.distance(goal)
         );
+    }
+
+    #[test]
+    fn follow_pole_of_a_straight_leg_turns_with_the_body() {
+        let mut skel = humanoid_skeleton();
+        let bone = |n: &str| skel.find_bone_by_name(n).unwrap();
+        let (pelvis, thigh, calf, foot) = (bone("pelvis"), bone("thigh_l"), bone("calf_l"), bone("foot_l"));
+        // Straight and of unequal lengths, first in the pose only, then in the rest pose as well.
+        for rest_too in [false, true] {
+            let mut pose = skel.rest_pose();
+            pose[calf].translation = Vec3::new(0.0, -0.46, 0.0);
+            pose[foot].translation = Vec3::new(0.0, -0.42, 0.0);
+            if rest_too {
+                (skel.bones[calf].rest_local, skel.bones[foot].rest_local) = (pose[calf], pose[foot]);
+            }
+            for deg in [0.0_f32, 60.0, 120.0, 180.0] {
+                let turn = Quat::from_rotation_y(deg.to_radians());
+                pose[pelvis].rotation = turn;
+                let world = skel.compute_world_matrices(&pose);
+                let pole = follow_pole_world(&skel, &world, (thigh, calf, foot)) - world[calf].w_axis.truncate();
+                assert!(pole.normalize().dot(turn * Vec3::Z) > 0.99, "{deg} degrees, rest_too {rest_too}: {pole}");
+            }
+        }
+    }
+
+    #[test]
+    fn bake_constraints_only_touches_constrained_bones() {
+        let skel = humanoid_skeleton();
+        let bone = |n: &str| skel.find_bone_by_name(n).unwrap();
+        let mut clip = crate::clip::Clip::new_empty("c", 1.0, 30.0);
+        // The hips sway and the arm, neck and hand turn all the while; only the left foot is planted, for part of it.
+        for f in 0..=6 {
+            let t = f as f64 / 6.0;
+            for n in ["pelvis", "upperarm_r", "hand_r", "neck_01"] {
+                let r = skel.bones[bone(n)].rest_local;
+                let mut tf = Transform { rotation: r.rotation * Quat::from_euler(glam::EulerRot::XYZ, 0.3 * f as f32, 0.2, 0.1 * f as f32), ..r };
+                if n == "pelvis" {
+                    tf = Transform { translation: r.translation + Vec3::new(0.03 * f as f32, -0.05, 0.0), ..r };
+                }
+                clip.set_bone_key(bone(n), t, tf, 1e-4);
+            }
+        }
+        let mut stack = LayerStack::from_base(clip);
+        let pose = stack.evaluate(&skel, 0.5);
+        let mut plant = RigConstraint::new_ik_from_pose("plant", &skel, &pose, bone("foot_l"), 0.5);
+        plant.weight_keys = vec![(0.3, 0.0), (0.4, 1.0), (0.7, 1.0), (0.8, 0.0)];
+        stack.constraints.push(plant);
+        let live = stack.clone();
+
+        let keys = bake_constraints_to_layer(&skel, &mut stack, 1e-4);
+        let layer = &stack.layers[0];
+        let leg = [bone("thigh_l"), bone("calf_l"), bone("foot_l")];
+        assert!(!layer.bone_mask.is_empty() && layer.bone_mask.iter().all(|b| leg.contains(b)), "{:?}", layer.bone_mask);
+        assert_eq!(keys, layer.bone_mask.len() * 31);
+        assert!(stack.constraints.iter().all(|c| !c.enabled));
+        for f in 0..=30 {
+            let t = f as f64 / 30.0;
+            let [a, b] = [&live, &stack].map(|s| skel.compute_world_matrices(&s.evaluate(&skel, t)));
+            for bi in 0..skel.bones.len() {
+                let gap = a[bi].w_axis.truncate().distance(b[bi].w_axis.truncate());
+                assert!(gap < 1e-4, "frame {f}: {} is {gap} m off the live constraint", skel.bones[bi].name);
+            }
+        }
+
+        // A constraint that moves nothing leaves no layer behind and stays on.
+        let mut idle = LayerStack::from_base(crate::clip::Clip::new_empty("i", 1.0, 30.0));
+        idle.constraints.push(RigConstraint::new_foot_roll("flat", bone("foot_l"), None, 0.0));
+        let same = idle.clone();
+        assert_eq!(bake_constraints_to_layer(&skel, &mut idle, 1e-4), 0);
+        assert_eq!(idle, same);
     }
 
     #[test]

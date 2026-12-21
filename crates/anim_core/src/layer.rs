@@ -208,6 +208,40 @@ impl LayerStack {
         idx
     }
 
+    /// Writes a tool's result into a new Override layer: `frames` holds `(time, pose without it, pose with it)`.
+    /// Only the bones the tool moved are masked in, and those get a key on every frame, because an
+    /// Override layer holds a bone at its nearest key wherever it has none. Returns the number of keys;
+    /// when nothing moved no layer is made.
+    pub(crate) fn add_changed_bones_layer(
+        &mut self,
+        name: &str,
+        frames: &[(f64, Vec<Transform>, Vec<Transform>)],
+        eps: f64,
+    ) -> usize {
+        let moved: BTreeSet<usize> = frames
+            .iter()
+            .flat_map(|(_, before, after)| before.iter().zip(after).enumerate())
+            .filter(|(_, (a, b))| {
+                a.translation.distance(b.translation) > 1e-5
+                    || rotation_gap(a.rotation, b.rotation) > 1e-4
+                    || a.scale.distance(b.scale) > 1e-4
+            })
+            .map(|(bi, _)| bi)
+            .collect();
+        if moved.is_empty() {
+            return 0;
+        }
+        let li = self.add_layer(name, LayerMode::Override);
+        for (t, _, after) in frames {
+            for &bi in &moved {
+                self.layers[li].clip.set_bone_key(bi, *t, after[bi], eps);
+            }
+        }
+        let keys = moved.len() * frames.len();
+        self.layers[li].bone_mask = moved.into_iter().collect();
+        keys
+    }
+
     pub fn remove_layer(&mut self, idx: usize) {
         if idx >= self.layers.len() {
             return;
@@ -237,6 +271,21 @@ impl LayerStack {
         match self.active_layer {
             Some(i) if i < self.layers.len() => &mut self.layers[i].clip,
             _ => &mut self.base,
+        }
+    }
+
+    /// Keys `bone` in the active clip. A layer limited to other bones takes this one in as well, or
+    /// the new pose would be written down and never shown.
+    pub fn key_active(&mut self, bone: usize, t: f64, tf: Transform, eps: f64) {
+        self.let_active_layer_move(bone);
+        self.active_clip_mut().set_bone_key(bone, t, tf, eps);
+    }
+
+    fn let_active_layer_move(&mut self, bone: usize) {
+        if let Some(layer) = self.active_layer.and_then(|i| self.layers.get_mut(i)) {
+            if !layer.bone_mask.is_empty() && !layer.bone_mask.contains(&bone) {
+                layer.bone_mask.push(bone);
+            }
         }
     }
 
@@ -345,6 +394,13 @@ impl LayerStack {
                     .map(|b| b.rest_local)
                     .unwrap_or(Transform::IDENTITY)
             });
+        // Keying a pose as it already is must not widen a layer the user limited to some bones.
+        if target.translation.distance(under.translation) > 1e-5
+            || rotation_gap(target.rotation, under.rotation) > 1e-4
+            || target.scale.distance(under.scale) > 1e-4
+        {
+            self.let_active_layer_move(bone_index);
+        }
         let additive = active.is_some_and(|i| self.layers[i].mode == LayerMode::Additive);
         let mut key = if additive {
             Transform::new(
@@ -543,6 +599,13 @@ impl LayerStack {
     }
 }
 
+/// Angle between two rotations in radians. `Quat::angle_between` goes through `acos`, which reads
+/// two equal 32-bit rotations as up to 7e-4 apart; this stays exact near zero.
+fn rotation_gap(a: Quat, b: Quat) -> f32 {
+    let (a, b) = (a.normalize(), b.normalize());
+    4.0 * (0.5 * (a - b).length().min((a + b).length())).min(1.0).asin()
+}
+
 fn safe_div(a: f32, b: f32) -> f32 {
     if b.abs() > 1e-5 {
         a / b
@@ -573,6 +636,21 @@ mod tests {
         assert!(stack.holds_between_keys(), "a muted layer does not play");
         stack.base.interpolation = Interpolation::Smooth;
         assert!(!stack.holds_between_keys());
+    }
+
+    #[test]
+    fn a_new_pose_shows_even_outside_the_bones_a_layer_is_limited_to() {
+        let skel = test_skeleton();
+        let mut stack = LayerStack::from_base(Clip::new_empty("c", 1.0, 30.0));
+        let li = stack.add_layer("upper", LayerMode::Override);
+        stack.layers[li].bone_mask = vec![1];
+        let rest = skel.bones[0].rest_local;
+        stack.set_bone_pose_at(&skel, 0.5, 0, rest, 1e-4);
+        assert_eq!(stack.layers[li].bone_mask, vec![1], "keying a bone as it stands does not widen the layer");
+        let moved = Transform { translation: rest.translation + Vec3::X, ..rest };
+        stack.set_bone_pose_at(&skel, 0.5, 0, moved, 1e-4);
+        assert_eq!(stack.layers[li].bone_mask, vec![1, 0]);
+        assert!(stack.evaluate(&skel, 0.5)[0].translation.distance(moved.translation) < 1e-5);
     }
 
     fn test_skeleton() -> Skeleton {

@@ -24,6 +24,26 @@ impl TangentMode {
         TangentMode::Step,
     ];
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TangentMode::Auto => "auto",
+            TangentMode::Flat => "flat",
+            TangentMode::Aligned => "aligned",
+            TangentMode::Free => "free",
+            TangentMode::Linear => "linear",
+            TangentMode::Step => "step",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| s.trim().eq_ignore_ascii_case(m.as_str()))
+    }
+
+    /// True for the modes that play the slopes stored in the key.
+    pub fn has_own_slopes(self) -> bool {
+        matches!(self, TangentMode::Aligned | TangentMode::Free)
+    }
+
     /// Korean name; `graph_editor.rs` shows this one.
     pub fn label(self) -> &'static str {
         match self {
@@ -82,6 +102,32 @@ impl EasePreset {
         EasePreset::Bounce,
         EasePreset::MovingHold,
     ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoSmooth => "auto_smooth",
+            Self::Linear => "linear",
+            Self::Step => "step",
+            Self::EaseIn => "ease_in",
+            Self::EaseOut => "ease_out",
+            Self::EaseInOut => "ease_in_out",
+            Self::SnappyStrike => "snappy_strike",
+            Self::HeavyWeight => "heavy_weight",
+            Self::Overshoot => "overshoot",
+            Self::Anticipate => "anticipate",
+            Self::Bounce => "bounce",
+            Self::MovingHold => "moving_hold",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::AutoSmooth),
+            "snappy" => Some(Self::SnappyStrike),
+            "heavy" => Some(Self::HeavyWeight),
+            name => Self::ALL.into_iter().find(|p| p.as_str() == name),
+        }
+    }
 
     pub fn label_ko(self) -> &'static str {
         match self {
@@ -199,6 +245,14 @@ pub fn eval_cubic_bezier_easing(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f
         }
     }
     sample_y(t)
+}
+
+/// The easing that crosses `distance` metres in `seconds`, leaving at `v0` and arriving at `v1` m/s.
+/// With the handles a third in, the curve is a cubic Hermite in time, so two segments given the same
+/// speed at the key they share pass it without a jolt. A slope over 3 would run the move backwards.
+pub fn speed_bezier(distance: f32, seconds: f32, v0: f32, v1: f32, max_slope: f32) -> [f32; 4] {
+    let slope = |v: f32| (v * seconds / distance.max(1e-4)).clamp(0.0, max_slope);
+    [1.0 / 3.0, slope(v0) / 3.0, 2.0 / 3.0, 1.0 - slope(v1) / 3.0]
 }
 
 fn eval_bounce_out(u: f32) -> f32 {
@@ -515,6 +569,16 @@ pub fn auto_slope(keys: &[CurveKey], idx: usize) -> f32 {
     }
 }
 
+/// The keys of one channel (`group` 0 = T, 1 = R in Euler degrees, 2 = S) as a scalar curve.
+pub fn channel_keys(track: &Track, group: u8, axis: usize) -> Vec<CurveKey> {
+    let of = |keys: &[(f64, glam::Vec3)]| keys.iter().map(|&(t, v)| CurveKey::new(t, v[axis], TangentMode::Auto)).collect();
+    match group {
+        0 => of(&track.translations),
+        1 => std::mem::take(&mut extract_euler_curves(track)[axis]),
+        _ => of(&track.scales),
+    }
+}
+
 pub fn unwrap_angle_deg(prev_deg: f32, mut cur_deg: f32) -> f32 {
     while cur_deg - prev_deg > 180.0 {
         cur_deg -= 360.0;
@@ -525,18 +589,36 @@ pub fn unwrap_angle_deg(prev_deg: f32, mut cur_deg: f32) -> f32 {
     cur_deg
 }
 
+/// The Euler angles closest to `prev` that turn a bone the same way as `raw` (XYZ order, degrees).
+/// Every rotation has two such triples, whole turns aside: without the second one X and Z jump half
+/// a turn when Y passes 90 degrees, and a curve drawn through the jump spins the bone around.
+pub fn closest_euler_xyz_deg(prev: [f32; 3], mut raw: [f32; 3]) -> [f32; 3] {
+    // At Y = +-90 only the sum (or difference) of X and Z is known, and `to_euler` puts it all in X.
+    if raw[1].abs() > 89.9998 {
+        raw[0] += raw[1].signum() * (raw[2] - prev[2]);
+        raw[2] = prev[2];
+    }
+    let near = |deg: [f32; 3]| [0, 1, 2].map(|a| unwrap_angle_deg(prev[a], deg[a]));
+    let gap = |deg: &[f32; 3]| (0..3).map(|a| (deg[a] - prev[a]).powi(2)).sum::<f32>();
+    let same = near(raw);
+    let other = near([raw[0] + 180.0, 180.0 - raw[1], raw[2] + 180.0]);
+    if gap(&other) < gap(&same) { other } else { same }
+}
+
+/// `q` as XYZ Euler degrees, on the branch closest to `prev` when there is one.
+pub fn euler_xyz_deg(q: Quat, prev: Option<[f32; 3]>) -> [f32; 3] {
+    // In f64: next to Y = 90 the f32 angles are a thousandth of a degree off.
+    let (rx, ry, rz) = q.as_dquat().normalize().to_euler(EulerRot::XYZ);
+    let raw = [rx, ry, rz].map(|a| a.to_degrees() as f32);
+    prev.map_or(raw, |p| closest_euler_xyz_deg(p, raw))
+}
+
 pub fn extract_euler_curves(track: &Track) -> [Vec<CurveKey>; 3] {
     let mut out = [Vec::new(), Vec::new(), Vec::new()];
-    let mut prev = [0.0_f32; 3];
-    for (idx, &(t, q)) in track.rotations.iter().enumerate() {
-        let (rx, ry, rz) = q.normalize().to_euler(EulerRot::XYZ);
-        let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
-        if idx > 0 {
-            for a in 0..3 {
-                deg[a] = unwrap_angle_deg(prev[a], deg[a]);
-            }
-        }
-        prev = deg;
+    let mut prev = None;
+    for &(t, q) in &track.rotations {
+        let deg = euler_xyz_deg(q, prev);
+        prev = Some(deg);
         let tset = track.key_tangent_at(t, 1e-3);
         for a in 0..3 {
             let key = match tset.and_then(|ts| ts.r[a]) {
@@ -551,7 +633,7 @@ pub fn extract_euler_curves(track: &Track) -> [Vec<CurveKey>; 3] {
 
 /// The rotation a track plays at each of `times` (in order), as XYZ Euler degrees for the curve
 /// editor. Sampled from the quaternion keys with the clip's interpolation, the same way playback
-/// does, then unwrapped along the samples so the drawn line has no 360 degree jumps.
+/// does, then kept on one branch along the samples so the drawn line has no 180 or 360 degree jumps.
 pub fn sample_euler_curves_deg(
     rotations: &[(f64, Quat)],
     times: &[f64],
@@ -563,14 +645,7 @@ pub fn sample_euler_curves_deg(
         let Some(q) = sample_quat_looped(rotations, t, mode, loop_span) else {
             break;
         };
-        let (rx, ry, rz) = q.normalize().to_euler(EulerRot::XYZ);
-        let mut deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
-        if let Some(prev) = out.last() {
-            for a in 0..3 {
-                deg[a] = unwrap_angle_deg(prev[a], deg[a]);
-            }
-        }
-        out.push(deg);
+        out.push(euler_xyz_deg(q, out.last().copied()));
     }
     out
 }
@@ -617,6 +692,47 @@ mod tests {
             let t = i as f64 / 100.0;
             let v = eval_curve(&keys, t, true).unwrap();
             assert!((-1e-4..=10.0 + 1e-4).contains(&v), "overshoot at t={t}: {v}");
+        }
+    }
+
+    #[test]
+    fn euler_filter_prevents_180_branch_flip_near_gimbal_lock() {
+        let turn = |d: [f32; 3]| Quat::from_euler(EulerRot::XYZ, d[0].to_radians(), d[1].to_radians(), d[2].to_radians());
+        // `angle_between` is too coarse for a thousandth of a degree.
+        let off = |a: Quat, b: Quat| (2.0 * (a.inverse() * b).normalize().xyz().length().asin()).to_degrees();
+        let track = |rotations: Vec<(f64, Quat)>| Track { rotations, ..Track::new(0) };
+        let far = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|i| (a[i] - b[i]).abs());
+
+        // Two real keys whose plain angles lie 150, 129 and 165 degrees apart.
+        let [a, b] = [[-166.7, 78.3, 171.0], [-16.2, -50.8, -24.1]];
+        let c = closest_euler_xyz_deg(a, b);
+        assert!(off(turn(b), turn(c)) < 1e-3);
+        let gap = far(a, c);
+        assert!(gap[0] < 30.0 && gap[1] < 153.0 && gap[2] < 16.0, "{c:?}");
+        let back = closest_euler_xyz_deg(b, a);
+        assert!(off(turn(a), turn(back)) < 1e-3 && far(b, back).iter().all(|&g| g < 153.0), "{back:?}");
+
+        // Y runs through +90 and -90, right on them included: X and Z stay where they are.
+        for (x, side, z) in [(10.0, 1.0, 20.0), (100.0, 1.0, -80.0), (-140.0, -1.0, 65.0)] {
+            let keys: Vec<_> = (0..=40).map(|i| (i as f64 / 60.0, turn([x, side * (85.0 + i as f32 * 0.25), z]))).collect();
+            let curves = extract_euler_curves(&track(keys.clone()));
+            let sampled = sample_euler_curves_deg(&keys, &keys.iter().map(|k| k.0).collect::<Vec<_>>(), Interpolation::Linear, None);
+            for (i, (_, q)) in keys.iter().enumerate() {
+                let deg = [0, 1, 2].map(|a| curves[a][i].value);
+                assert!(off(*q, turn(deg)) < 1e-3, "key {i}: {} degrees off", off(*q, turn(deg)));
+                assert!(far(deg, [x, side * (85.0 + i as f32 * 0.25), z]).iter().all(|&g| g < 1.0), "key {i}: {deg:?}");
+                assert!(far(sampled[i], deg).iter().all(|&g| g < 1e-3));
+            }
+        }
+        // Any rotation after any other: the same turn, and never further than the plain angles.
+        for i in 0..2000 {
+            let r = |k: i32| ((i * 7919 + k * 104729) % 3600) as f32 / 10.0 - 180.0;
+            let (prev, q) = ([r(1), r(2), r(3)], turn([r(4), r(5) / 2.0, r(6)]));
+            let deg = euler_xyz_deg(q, Some(prev));
+            assert!(off(q, turn(deg)) < 1e-3, "{prev:?} {deg:?}: {}", off(q, turn(deg)));
+            let plain = euler_xyz_deg(q, None);
+            let gap = |d: [f32; 3]| (0..3).map(|a| (unwrap_angle_deg(prev[a], d[a]) - prev[a]).powi(2)).sum::<f32>();
+            assert!(gap(deg) <= gap(plain) + 1.0);
         }
     }
 

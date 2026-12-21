@@ -6,7 +6,7 @@ use anim_core::{char_scale, detect_humanoid_chains, find_mirror_bone, project_po
 use eframe::egui;
 use glam::{Mat4, Vec2, Vec3};
 
-use crate::lang::{grid_slider, t};
+use crate::lang::{grid_slider, slider_widget, t};
 
 pub struct PhysicsUiState {
     pub mode: PhysicsToolMode,
@@ -191,6 +191,16 @@ pub fn draw_physics_panel(
                     grid_slider(ui, t("바람 방향 Y", "Wind Y"), &mut state.spring_cfg.wind_dir.y, -1.0..=1.0, egui::SliderClamping::Never, Some(2), false, "", "바람이 불어 가는 위아래 방향입니다. +면 위로 붑니다.");
                     grid_slider(ui, t("바람 방향 Z", "Wind Z"), &mut state.spring_cfg.wind_dir.z, -1.0..=1.0, egui::SliderClamping::Never, Some(2), false, "", "바람이 불어 가는 앞뒤 방향입니다. +면 캐릭터 앞쪽으로 붑니다.");
                     grid_slider(ui, t("반복 예열", "Loop warmup"), &mut state.spring_cfg.loop_warmup_passes, 0..=4, egui::SliderClamping::Always, Some(0), false, t("회", "x"), "반복 동작에서 첫 프레임이 튀지 않게 미리 흔들어 두는 횟수입니다.");
+                    let cloth_tip = "앞치마·망토처럼 뼈 하나가 넓은 천을 끌 때, 천의 좌우 폭만큼 함께 충돌을 검사해 허벅지나 팔을 뚫지 않게 밀어냅니다. 0이면 뼈 중심만 검사합니다.";
+                    ui.label(t("천 폭", "Cloth width")).on_hover_text(cloth_tip);
+                    ui.add_enabled(
+                        state.spring_cfg.use_colliders,
+                        slider_widget(&mut state.spring_cfg.cloth_width_m, 0.0..=2.0, egui::SliderClamping::Always, Some(2), false),
+                    )
+                    .on_hover_text(cloth_tip)
+                    .on_disabled_hover_text("아래의 몸 뚫림 막기가 꺼져 있어 쓰이지 않습니다. 먼저 몸 뚫림 막기를 켜세요.");
+                    ui.label("m");
+                    ui.end_row();
                     if let Some(fy) = &mut state.spring_cfg.floor_y {
                         grid_slider(ui, t("바닥 높이", "Floor Y"), fy, -1.0..=1.0, egui::SliderClamping::Never, Some(2), false, "m", "천이나 꼬리가 이 높이 아래로 내려가지 않게 막습니다.");
                     }

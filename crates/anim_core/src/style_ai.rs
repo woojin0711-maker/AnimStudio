@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::clip::{slerp_extrapolate, KeyKind};
 use crate::layer::{LayerMode, LayerStack};
 use crate::motion_ops::bone_for_role;
-use crate::pose_tools::{compute_com_and_support, find_pelvis_or_root_bone};
+use crate::pose_tools::{compute_com_and_support, find_pelvis_or_root_bone, shift_bone_world};
 use crate::skeleton::{Skeleton, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -265,7 +265,7 @@ impl Default for StyleTransferConfig {
 }
 
 /// Applies procedural style transfer (Heavy / Agile / Fatigued / Exaggerated) into a non-destructive
-/// `"StyleTransfer"` override layer.
+/// `"StyleTransfer"` override layer. Returns 0 and makes no layer when the settings change nothing.
 pub fn apply_style_transfer_layer(
     skeleton: &Skeleton,
     stack: &mut LayerStack,
@@ -281,18 +281,15 @@ pub fn apply_style_transfer_layer(
     let chest = bone_for_role(skeleton, "Chest");
     let head = bone_for_role(skeleton, "Head");
 
-    // Sample all poses before modifying stack.
-    let mut sampled = Vec::with_capacity(frames + 1);
+    // The old result goes first, so running again replaces it instead of adding to it.
+    while let Some(old) = stack.layers.iter().position(|l| l.name == "StyleTransfer") {
+        stack.remove_layer(old);
+    }
+    let mut styled = Vec::with_capacity(frames + 1);
+
     for f in 0..=frames {
         let t = (f as f64 / fps).min(dur);
-        sampled.push((t, stack.evaluate(skeleton, t)));
-    }
-
-    stack.layers.retain(|l| l.name != "StyleTransfer");
-    let li = stack.add_layer("StyleTransfer", LayerMode::Override);
-    let mut written = 0usize;
-
-    for (t, orig) in sampled {
+        let orig = stack.evaluate(skeleton, t);
         let mut pose = orig.clone();
         let exag = (cfg.exaggeration + cfg.agile * 0.25 - cfg.fatigued * 0.2).clamp(0.4, 2.0);
         if (exag - 1.0).abs() > 1e-3 {
@@ -303,7 +300,7 @@ pub fn apply_style_transfer_layer(
         // Heavy lowers CoM; agile raises posture slightly
         let pel_dy = -0.10 * cfg.heavy + 0.04 * cfg.agile - 0.06 * cfg.fatigued;
         if pel_dy.abs() > 1e-4 && pelvis < pose.len() {
-            pose[pelvis].translation.y += pel_dy;
+            shift_bone_world(skeleton, &mut pose, pelvis, Vec3::Y * pel_dy);
         }
         // Fatigue & heavy hunch spine/head slightly with breathing sway
         let sway = (t as f32 * 2.4).sin() * 0.05 * cfg.fatigued;
@@ -321,16 +318,9 @@ pub fn apply_style_transfer_layer(
             pose[hb].rotation = (pose[hb].rotation * Quat::from_rotation_x(head_drop)).normalize();
         }
 
-        for (bi, (&old_tf, &new_tf)) in orig.iter().zip(&pose).enumerate() {
-            if old_tf.translation.distance(new_tf.translation) > 1e-5
-                || old_tf.rotation.angle_between(new_tf.rotation) > 1e-5
-            {
-                stack.layers[li].clip.set_bone_key(bi, t, new_tf, eps);
-                written += 1;
-            }
-        }
+        styled.push((t, orig, pose));
     }
-    written
+    stack.add_changed_bones_layer("StyleTransfer", &styled, eps)
 }
 
 /// Smart Key-to-Key In-Betweener: given sparse blocking keys on `stack`, synthesizes anticipation,
@@ -405,6 +395,56 @@ mod tests {
             assert!((0.0..=100.0).contains(&r.total_score));
             assert!(!r.metrics.is_empty());
         }
+    }
+
+    fn swing(skel: &Skeleton) -> LayerStack {
+        let mut clip = Clip::new_empty("swing", 1.0, 30.0);
+        for name in ["upperarm_r", "spine_02", "pelvis"] {
+            let b = skel.find_bone_by_name(name).unwrap();
+            for (t, a) in [(0.0, 0.0), (0.5, 0.9), (1.0, 0.1)] {
+                let r = skel.bones[b].rest_local;
+                clip.set_bone_key(b, t, Transform { rotation: r.rotation * Quat::from_rotation_y(a), ..r }, 1e-4);
+            }
+        }
+        LayerStack::from_base(clip)
+    }
+
+    #[test]
+    fn apply_style_transfer_zero_params_zero_drift() {
+        let skel = humanoid_skeleton();
+        let before = swing(&skel);
+        let mut stack = before.clone();
+        assert_eq!(apply_style_transfer_layer(&skel, &mut stack, &StyleTransferConfig::default(), 1e-4), 0);
+        assert_eq!(stack, before, "no style, no layer");
+
+        // Only what the style moves is on the layer, on every frame, and running it again changes nothing more.
+        let heavy = StyleTransferConfig { heavy: 0.8, ..Default::default() };
+        apply_style_transfer_layer(&skel, &mut stack, &heavy, 1e-4);
+        let layer = &stack.layers[0];
+        assert!(!layer.bone_mask.contains(&skel.find_bone_by_name("upperarm_r").unwrap()));
+        assert!(layer.clip.tracks.iter().all(|t| t.key_times().len() == 31));
+        let once = stack.clone();
+        apply_style_transfer_layer(&skel, &mut stack, &heavy, 1e-4);
+        assert_eq!(stack, once);
+        apply_style_transfer_layer(&skel, &mut stack, &StyleTransferConfig::default(), 1e-4);
+        assert_eq!(stack, before, "back to no style takes the old layer off");
+    }
+
+    #[test]
+    fn heavy_lowers_world_y() {
+        // Blender-made FBX files lay the armature down and scale it, so the hips' own Y is not up.
+        let mut skel = humanoid_skeleton();
+        skel.bones[0].rest_local = Transform::new(Vec3::ZERO, Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2), Vec3::splat(0.01));
+        for b in &mut skel.bones[1..] {
+            b.rest_local.translation *= 100.0;
+        }
+        let pelvis = find_pelvis_or_root_bone(&skel).unwrap();
+        let before = LayerStack::from_base(Clip::new_empty("still", 1.0, 30.0));
+        let mut stack = before.clone();
+        apply_style_transfer_layer(&skel, &mut stack, &StyleTransferConfig { heavy: 1.0, ..Default::default() }, 1e-4);
+        let at = |s: &LayerStack| skel.compute_world_matrices(&s.evaluate(&skel, 0.5))[pelvis].w_axis.truncate();
+        let moved = at(&stack) - at(&before);
+        assert!(moved.distance(Vec3::new(0.0, -0.10, 0.0)) < 1e-3, "the hips moved {moved}");
     }
 
     #[test]
