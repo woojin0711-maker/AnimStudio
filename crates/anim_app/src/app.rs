@@ -5646,7 +5646,7 @@ impl AnimApp {
                 let method = req.method.as_str();
                 let before = matches!(method, "delete_clip" | "rename_clip" | "compose_motion" | "refine_motion")
                     .then(|| sess.stacks.clone());
-                let rpc_res = sess.execute_rpc(&req.method, &req.params);
+                let rpc_res = sess.execute_rpc_in_mode(&req.method, &req.params, !self.basic());
                 let new_props = sess.props.clone();
                 let reload_gpu = rpc_res.is_ok()
                     && matches!(req.method.as_str(), "load_model" | "open_project");
@@ -5682,6 +5682,9 @@ impl AnimApp {
                         self.history.record(format!("MCP {method}"), added);
                     }
                     // Main-joint marks are recorded by `track_side_edits`; only the clip is taken here.
+                    if method == "set_auto_fix" && !steps.is_empty() {
+                        self.simple.manual = true;
+                    }
                     for (label, snap) in steps {
                         if let Some(clip) = snap.stack {
                             self.record_clip(label, clip);
@@ -9849,6 +9852,24 @@ impl AnimApp {
 
             if self.shown(Feature::LayersTab) {
                 self.draw_timeline_layer_controls(ui);
+                if !self.basic() {
+                    if let Some(idx) = self.active_stack.filter(|&i| self.stacks.get(i).is_some_and(|s| s.auto_fix.enabled)) {
+                        let mut cfg = self.stacks[idx].auto_fix.clone();
+                        let (label, hint) = if cfg.expert_enabled {
+                            (t("자동 보정 켜짐 · 끄기", "Auto fix on · Disable"),
+                             t("편집 뒤 자동으로 고칩니다. 누르면 자동 보정을 끄고 보정 레이어를 지웁니다.",
+                               "Corrections run after edits. Click to disable and remove the fix layer."))
+                        } else {
+                            (t("일반 보정 일시정지 · 끄기", "Simple fixes paused · Disable"),
+                             t("기존 결과는 다음 편집까지 남습니다. 누르면 지금 지우고 일반 모드에서도 자동 보정을 끕니다.",
+                               "Previous fixes stay until the next edit. Click to remove them now and disable simple fixes."))
+                        };
+                        if simple::button(ui, label, hint) {
+                            cfg.enabled = false;
+                            self.set_fixes(idx, cfg);
+                        }
+                    }
+                }
             }
         });
 
@@ -12116,7 +12137,12 @@ impl AnimApp {
                             self.gizmo_drag_snapshot = self.current_stack().cloned();
                             self.mute_drag();
                             self.ik_drag_start_pose = Some(self.working_pose.clone());
-                            self.gizmo_drag_start_world = Some(world_mats.clone());
+                            // Use the same uncorrected pose for IK and its world-space target.
+                            self.gizmo_drag_start_world = Some(if self.simple.muted.is_some() {
+                                skel_clone.compute_world_matrices(&self.working_pose)
+                            } else {
+                                world_mats.clone()
+                            });
                         }
                         GizmoOutcome::Dragging {
                             bone_index,
@@ -13526,7 +13552,7 @@ impl AnimApp {
                 "Fix turns, floor, feet and overlap. Review joint warnings manually.",
             ),
         ) {
-            cfg = Default::default();
+            cfg = anim_core::AutoFixConfig { fix_self_collision: true, ..Default::default() };
             apply = true;
         }
         if apply {
@@ -13539,6 +13565,7 @@ impl AnimApp {
 
     fn set_fixes(&mut self, idx: usize, mut cfg: anim_core::AutoFixConfig) {
         cfg.floor_y = self.floor_y;
+        cfg.expert_enabled = false;
         if self.stacks[idx].auto_fix == cfg {
             if cfg.enabled {
                 let c = self.simple.clips.entry(idx).or_default();
@@ -13550,7 +13577,7 @@ impl AnimApp {
         }
         self.record_history(t("자동 보정 설정", "Auto fix settings"));
         self.simple.manual = true;
-        if !cfg.enabled {
+        if !cfg.enabled || (self.stacks[idx].auto_fix.fix_self_collision && !cfg.fix_self_collision) {
             simple::replace_fix(&mut self.stacks[idx], None);
         }
         self.stacks[idx].auto_fix = cfg;
@@ -13609,13 +13636,9 @@ impl AnimApp {
         if let Some(i) = self.simple.edit.take().filter(|&i| i < self.stacks.len()) {
             let c = self.simple.clips.entry(i).or_default();
             let st = &mut self.stacks[i];
-            if std::mem::take(&mut self.simple.manual) {
-                c.opted_out = !st.auto_fix.enabled;
-            } else if basic && !c.opted_out && !st.auto_fix.enabled {
-                st.auto_fix.enabled = true;
-                st.auto_fix.floor_y = self.floor_y;
-            }
-            c.due = st.auto_fix.enabled.then_some(now + delay);
+            let had_fix = st.auto_fix_layer_index().is_some();
+            c.after_edit(st, basic, std::mem::take(&mut self.simple.manual), self.floor_y, now + delay);
+            let removed = had_fix && st.auto_fix_layer_index().is_none();
             if let Some(li) = st.auto_fix_layer_index() {
                 if st.active_layer == Some(li) {
                     st.active_layer = None;
@@ -13629,6 +13652,9 @@ impl AnimApp {
             c.last_auto_fix_report = None;
             if c.inspection.is_some() && !c.opted_out {
                 c.inspect_pending = true;
+            }
+            if removed && self.active_stack == Some(i) {
+                self.sync_working_pose();
             }
         }
         let Some(model) = &self.model else {
@@ -13646,6 +13672,13 @@ impl AnimApp {
             let Some(st) = self.stacks.get_mut(i) else {
                 continue;
             };
+            // Undo, reopening a project and queued results all pass through this gate.
+            if !basic && !st.auto_fix.expert_enabled {
+                c.task = None;
+                c.due = None;
+                c.inspect_pending = false;
+                continue;
+            }
             if let Some(rx) = &c.task {
                 match rx.try_recv() {
                     Ok((g, layer, report, findings)) => {
@@ -13686,6 +13719,7 @@ impl AnimApp {
             if c.check_only {
                 copy.auto_fix = anim_core::AutoFixConfig {
                     enabled: true,
+                    fix_self_collision: true,
                     floor_y: self.floor_y,
                     ..Default::default()
                 };
@@ -13762,6 +13796,35 @@ mod simple_mode_tests {
             let loaded: UiPrefs = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
             assert_eq!(resolve_initial_mode(loaded.mode, true), mode);
         }
+    }
+
+    #[test]
+    fn expert_edit_discards_pending_and_previous_simple_fixes() {
+        let (sk, mut st) = animated();
+        let mut state = simple::State::default();
+        let (mut key, mut k, mut floor, mut twist) = (false, PartKinematicConfig::default(), false, false);
+        state.enter(&mut key, &mut k, &mut floor, &mut twist);
+        let c = state.clips.entry(0).or_default();
+        c.after_edit(&mut st, true, false, 0.25, Instant::now());
+        assert!(c.due.is_some());
+        anim_core::refresh_auto_fix(&sk, &mut st, None, &[]);
+        let shown = st.evaluate(&sk, 0.);
+        assert_eq!(shown[0].translation.y, 0.25);
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.task = Some(rx);
+        state.leave(&mut key, &mut k, &mut floor, &mut twist);
+        assert!(tx.send((0, None, Default::default(), None)).is_err());
+        assert_eq!(shown, st.evaluate(&sk, 0.));
+        let c = state.clips.get_mut(&0).unwrap();
+        assert!(c.due.is_none());
+        let edit = Transform { translation: Vec3::Y * 0.1, ..Transform::IDENTITY };
+        st.base.set_bone_key(0, 0., edit, KEY_EPS);
+        c.after_edit(&mut st, false, false, 0.25, Instant::now());
+        assert!(c.due.is_none() && st.auto_fix_layer_index().is_none());
+        assert_eq!(st.evaluate(&sk, 0.)[0], edit);
+        st.auto_fix.expert_enabled = true;
+        c.after_edit(&mut st, false, false, 0.25, Instant::now());
+        assert!(c.due.is_some());
     }
 
     fn animated() -> (anim_core::Skeleton, LayerStack) {

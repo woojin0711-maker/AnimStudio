@@ -562,6 +562,11 @@ impl Default for WeaponInertiaConfig {
     }
 }
 
+fn is_physics_helper(name: &str) -> bool {
+    let lower = name.rsplit([':', '|']).next().unwrap_or(name).to_ascii_lowercase();
+    ["phys_", "cape", "tabard", "cloth", "skirt"].iter().any(|prefix| lower.starts_with(prefix))
+}
+
 /// Automatically generates capsule/sphere body colliders from skeleton hierarchy and the skin of each
 /// bone (`Model::bone_local_skin`, empty without a mesh).
 pub fn auto_generate_colliders(skeleton: &Skeleton, bone_skin: &[Vec<Vec3>]) -> Vec<BodyCollider> {
@@ -571,8 +576,9 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_skin: &[Vec<Vec3>]) -> 
         return colliders;
     }
     let scale = ScaleInfo::of(skeleton);
+    let excluded: Vec<_> = skeleton.bones.iter().map(|b| is_physics_helper(&b.name)).collect();
     let skin_of = |i: usize| bone_skin.get(i).filter(|pts| pts.iter().any(|&p| p != Vec3::ZERO));
-    let has_mesh = (0..n).any(|i| skin_of(i).is_some());
+    let has_mesh = (0..n).any(|i| !excluded[i] && skin_of(i).is_some());
     let above_hips: Vec<usize> = find_pelvis_or_root_bone(skeleton)
         .map_or_else(Vec::new, |p| ancestor_path(skeleton, p)[1..].to_vec());
     let is_helper = |name_l: &str| name_l.contains("twist") || name_l.contains("ik") || name_l.contains("ctrl");
@@ -581,7 +587,7 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_skin: &[Vec<Vec3>]) -> 
         // Size limits below are in metres for a 1.7 m body; `k` converts them to this bone's units.
         let k = scale.local(i);
         let name_l = bone.name.to_ascii_lowercase();
-        if is_helper(&name_l)
+        if excluded[i] || is_helper(&name_l)
             || name_l.contains("finger")
             || name_l.contains("thumb")
             || name_l.contains("index")
@@ -605,7 +611,7 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_skin: &[Vec<Vec3>]) -> 
             .bones
             .iter()
             .enumerate()
-            .filter_map(|(ci, cb)| (cb.parent == Some(i)).then_some(ci))
+            .filter_map(|(ci, cb)| (cb.parent == Some(i) && !excluded[ci]).then_some(ci))
             .collect();
         // The capsule runs to the next joint, which a twist helper is not.
         direct_children.sort_by_key(|&c| is_helper(&skeleton.bones[c].name.to_ascii_lowercase()));
@@ -700,10 +706,24 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_skin: &[Vec<Vec3>]) -> 
         c.radius *= scale.body / scale.local(c.bone_index);
     }
 
+    // Broad armour can make a spine capsule wider than both shoulders together.
+    let chains = detect_humanoid_chains(skeleton);
+    if let (Some(left), Some(right)) = (chains.left_arm, chains.right_arm) {
+        let rest = skeleton.compute_world_matrices(&skeleton.rest_pose());
+        let shoulder = |i: usize| rest[i].w_axis.truncate();
+        let half_width = shoulder(left.upper).distance(shoulder(right.upper)) * 0.5;
+        if half_width > 1e-4 && !read_body(skeleton).four_legged {
+            for c in colliders.iter_mut().filter(|c| chains.spine_chain.contains(&c.bone_index)) {
+                c.radius = c.radius.min(half_width);
+            }
+        }
+    }
+
     // Guarantee at least one collider for minimal test skeletons if none matched above.
     if colliders.is_empty() {
+        let Some(bone_index) = excluded.iter().position(|&skip| !skip) else { return colliders };
         colliders.push(BodyCollider {
-            bone_index: 0,
+            bone_index,
             offset: Vec3::ZERO,
             end_offset: Vec3::ZERO,
             radius: 0.1,
@@ -768,6 +788,7 @@ impl<'a> CollisionSolver<'a> {
         }
         let rest = skeleton.compute_world_matrices(&skeleton.rest_pose());
         let default_radius = SELF_COLLISION_DEFAULT_OWN_RADIUS_M * body_scale_from_rest(skeleton, &rest);
+        let body = read_body(skeleton);
         for b in self_collision_targets(skeleton, selected_bones, n) {
             let p = rest[b].transform_point3(Vec3::ZERO);
             let own = enabled.iter().find(|c| c.bone_index == b).map_or(default_radius, |c| c.radius * 0.5);
@@ -786,7 +807,12 @@ impl<'a> CollisionSolver<'a> {
                 }
                 pairs.push((col, min_d));
             }
-            solver.targets.push(CollisionTarget { bone: b, movers: two_bone_movers(skeleton, b), pairs });
+            // An elbow may swing its upper arm, never the clavicle or spine above it.
+            let movers = two_bone_movers(skeleton, b).filter(|&(root, mid)| {
+                !selected_bones.is_empty() || body.limb_of(b)
+                    .is_some_and(|l| l.joints.contains(&root) && l.joints.contains(&mid))
+            });
+            solver.targets.push(CollisionTarget { bone: b, movers, pairs });
         }
         solver
     }
@@ -807,6 +833,7 @@ impl<'a> CollisionSolver<'a> {
                 let p_b = world[b].transform_point3(Vec3::ZERO);
 
                 let mut push_accum = Vec3::ZERO;
+                let mut deepest = 0.0_f32;
                 for &(col, min_d) in &target.pairs {
                     let wm = world[col.bone_index];
                     let a = wm.transform_point3(col.offset);
@@ -821,6 +848,7 @@ impl<'a> CollisionSolver<'a> {
                             let col_origin = wm.transform_point3(Vec3::ZERO);
                             (p_b - col_origin).normalize_or(Vec3::X)
                         };
+                        deepest = deepest.max(min_d - dist);
                         push_accum += n_dir * (min_d - dist);
                     }
                 }
@@ -829,7 +857,8 @@ impl<'a> CollisionSolver<'a> {
                     continue;
                 }
                 any_moved = true;
-                let target_world = p_b + push_accum * strength;
+                // Overlapping spine capsules describe one surface, not additive forces.
+                let target_world = p_b + push_accum.clamp_length_max(deepest) * strength;
 
                 let before = out.clone();
                 let moved: Vec<usize> = if let Some((root_b, mid_b)) = target.movers {
@@ -867,14 +896,24 @@ fn carries_the_body(skeleton: &Skeleton, bone: usize) -> bool {
     find_pelvis_or_root_bone(skeleton).is_some_and(|p| ancestor_path(skeleton, p).contains(&bone))
 }
 
-/// The bones self-collision may push: the selected ones, or the whole body. A push turns a bone's
-/// parent, so the hips, the bones above them and the bones hanging right on the hips stay out.
+/// Automatic pushes stay inside a detected limb. Its first joint carries the limb and
+/// cannot itself move without rotating the torso. Manual selections retain their scope.
 fn self_collision_targets(skeleton: &Skeleton, selected_bones: &[usize], n: usize) -> Vec<usize> {
-    let mut targets = if !selected_bones.is_empty() {
-        collect_unique_sorted_bones(selected_bones, n)
-    } else {
-        find_pelvis_or_root_bone(skeleton).map_or_else(Vec::new, |p| collect_subtree_bones(skeleton, p))
-    };
+    if selected_bones.is_empty() {
+        let body = read_body(skeleton);
+        let mut joints = Vec::new();
+        for limb in &body.limbs {
+            for b in limb.joints.iter().copied().skip(1).chain(limb.tip) {
+                if b < n && !body.hangs[b] && !is_physics_helper(&skeleton.bones[b].name)
+                    && skeleton.bones[b].parent.is_some_and(|p| limb.joints.contains(&p))
+                {
+                    joints.push(b);
+                }
+            }
+        }
+        return collect_unique_sorted_bones(&joints, n);
+    }
+    let mut targets = collect_unique_sorted_bones(selected_bones, n);
     let carriers = find_pelvis_or_root_bone(skeleton)
         .map(|hip| ancestor_path(skeleton, hip))
         .unwrap_or_default();
@@ -2021,17 +2060,18 @@ fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     a + ab * t
 }
 
+// A spring or ragdoll still needs contact with the body it hangs from.
+fn shares_joint(skeleton: &Skeleton, a: usize, b: usize) -> bool {
+    a == b || skeleton.bones.get(a).and_then(|x| x.parent) == Some(b)
+        || skeleton.bones.get(b).and_then(|x| x.parent) == Some(a)
+}
+
 fn is_collider_self_or_adjacent(skeleton: &Skeleton, bone_idx: usize, col_bone: usize) -> bool {
-    if bone_idx == col_bone {
-        return true;
-    }
-    if skeleton.bones.get(bone_idx).and_then(|b| b.parent) == Some(col_bone) {
-        return true;
-    }
-    if skeleton.bones.get(col_bone).and_then(|b| b.parent) == Some(bone_idx) {
-        return true;
-    }
-    false
+    let parent = |i: usize| skeleton.bones.get(i).and_then(|b| b.parent);
+    let (a, b) = (parent(bone_idx), parent(col_bone));
+    shares_joint(skeleton, bone_idx, col_bone)
+        || (a.is_some() && a == b)
+        || a.and_then(parent) == Some(col_bone) || b.and_then(parent) == Some(bone_idx)
 }
 
 fn push_point_out_of_colliders(
@@ -2047,7 +2087,7 @@ fn push_point_out_of_colliders(
         if !col.enabled || col.radius <= 1e-4 || col.bone_index >= world_mats.len() {
             continue;
         }
-        if is_collider_self_or_adjacent(skeleton, bone_idx, col.bone_index) {
+        if shares_joint(skeleton, bone_idx, col.bone_index) {
             continue;
         }
         let wm = world_mats[col.bone_index];
@@ -2161,7 +2201,7 @@ impl ClothSpan {
         let colliders = colliders
             .iter()
             .filter(|c| c.enabled && c.radius > 1e-4 && c.bone_index < cur_world.len())
-            .filter(|c| !is_collider_self_or_adjacent(skeleton, check_bone, c.bone_index))
+            .filter(|c| !shares_joint(skeleton, check_bone, c.bone_index))
             .map(|c| {
                 let at = |world: &[Mat4], p: Vec3| world[c.bone_index].transform_point3(p);
                 let (ra, rb) = (at(rest_world, c.offset), at(rest_world, c.end_offset));
@@ -2451,6 +2491,48 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn automatic_colliders_exclude_cloth_even_with_skin_and_skip_two_hops() {
+        let mut skel = crate::ik::tests::humanoid_skeleton();
+        let count = skel.bones.len();
+        for name in ["phys_cape_l_01", "phys_tabard_f_01", "Cape01", "tabard", "cloth01", "rig:Skirt_L"] {
+            let mut bone = skel.bones[6].clone();
+            bone.name = name.into();
+            skel.bones.push(bone);
+        }
+        let skin = vec![vec![Vec3::X, Vec3::Z]; skel.bones.len()];
+        let cols = auto_generate_colliders(&skel, &skin);
+        assert!(cols.iter().all(|c| c.bone_index < count));
+        assert!(cols.iter().any(|c| c.bone_index == 5 && c.radius <= 0.181));
+        for (a, b) in [(3, 5), (5, 3), (6, 8), (8, 12)] {
+            assert!(is_collider_self_or_adjacent(&skel, a, b));
+        }
+        assert!(!is_collider_self_or_adjacent(&skel, 5, 10));
+    }
+
+    #[test]
+    fn automatic_collision_moves_only_the_arm_and_does_not_sum_duplicate_contacts() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let rest = skel.rest_pose();
+        let target = world_p(&skel, &rest, 5) - Vec3::X * 0.08;
+        let pose = solve_limb_ik(&skel, &rest, &[13, 14, 15], target, None, None, true);
+        let sphere = |bone_index| BodyCollider {
+            bone_index, offset: Vec3::ZERO, end_offset: Vec3::ZERO, radius: 0.15, enabled: true,
+        };
+        let cfg = SelfCollisionConfig::default();
+        let solve = |cols: &[BodyCollider]| resolve_self_collision_pose(&skel, &pose, &[], cols, &cfg);
+        let fixed = solve(&[sphere(5), sphere(15)]);
+        let gap = |p: &[Transform]| world_p(&skel, p, 5).distance(world_p(&skel, p, 15));
+        assert!(gap(&fixed) > gap(&pose) + 0.03);
+        for i in 0..pose.len() {
+            if !(13..=15).contains(&i) {
+                assert_eq!(fixed[i], pose[i], "{}", skel.bones[i].name);
+            }
+        }
+        let duplicate = solve(&[sphere(5), sphere(5), sphere(15)]);
+        assert!((gap(&duplicate) - gap(&fixed)).abs() < 1e-4);
     }
 
     #[test]

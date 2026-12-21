@@ -204,13 +204,15 @@ AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고
 
 모델을 열고 고칠 클립을 활성화합니다. `get_auto_fix`는 인자 없이 현재 설정(`config`)과 보정 레이어 존재 여부(`layer_present`)를 돌려줍니다. `set_auto_fix`는 지정한 값만 바꿉니다. 설정은 클립별로 프로젝트에 저장됩니다.
 
+예를 들어 15프레임에서 양손으로 칼을 잡을 때는 `set_auto_fix`에 `{"enabled":true,"fix_self_collision":false}`를 줍니다. `enabled`를 직접 켜면 `get_auto_fix`의 `config.expert_enabled`가 참이 되어 전문가 창에서도 다음 편집 때 계산합니다. 일반 모드에서 켠 보정은 전문가 창에서 일시정지됩니다. 창 없이 작업하면 기존처럼 `enabled`를 따릅니다.
+
 | `set_auto_fix` 인자 | 형식과 처음 값 | 하는 일 |
 |---|---|---|
 | `enabled` | 불리언 `false` | 켜면 보정을 다시 계산하고 이후 MCP 편집에도 반영합니다. 끄면 자동 보정 레이어를 제거합니다. |
 | `fix_flips` | 불리언 `true` | 갑자기 한 바퀴 도는 회전을 고칩니다. |
 | `fix_floor` | 불리언 `true` | 바닥 아래로 내려간 몸을 올립니다. |
 | `fix_foot_slide` | 불리언 `true` | 바닥에 닿은 발이 밀리지 않게 합니다. |
-| `fix_self_collision` | 불리언 `true` | 충돌 캡슐을 이용해 몸이 겹친 곳을 고칩니다. |
+| `fix_self_collision` | 불리언 `false` | 충돌 캡슐을 이용해 몸이 겹친 곳을 고칩니다. |
 | `floor_y` | 숫자 `0` | 바닥의 Y 높이입니다. 단위는 m입니다. |
 | `detach` | 불리언, 생략 시 분리 안 함 | `true`면 보정 결과를 편집용 일반 레이어로 분리하고 자동 계산을 끕니다. |
 

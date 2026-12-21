@@ -1279,7 +1279,10 @@ pub fn solve_full_body_limb_pull(
                 let p_clav = world_pos(&base_world, clav);
                 let cur_dir = (p_root0 - p_clav).normalize_or(Vec3::X);
                 let goal_dir = (target_world - p_clav).normalize_or(cur_dir);
-                let (axis, angle) = Quat::from_rotation_arc(cur_dir, goal_dir).to_axis_angle();
+                // At an opposite target the rotation axis flips. Fade the turn there.
+                let axis = cur_dir.cross(goal_dir);
+                let angle = axis.length().min(1.0).asin();
+                let axis = axis.normalize_or_zero();
                 let clamped_angle = (angle * t1 * strength).min(22.0_f32.to_radians() * strength);
                 if clamped_angle > 1e-5 && axis.is_finite() {
                     let dq = Quat::from_axis_angle(axis, clamped_angle);
@@ -1303,25 +1306,22 @@ pub fn solve_full_body_limb_pull(
                     Vec3::Y
                 };
 
-                // Axial yaw twist around spine_up
-                let sh_rel = p_upper1 - spine_top_pos;
-                let tg_rel = target_world - spine_top_pos;
-                let sh_horiz = sh_rel - spine_up * sh_rel.dot(spine_up);
-                let tg_horiz = tg_rel - spine_up * tg_rel.dot(spine_up);
-                let yaw_angle = if sh_horiz.length_squared() > 1e-6 && tg_horiz.length_squared() > 1e-6 {
-                    let sh_n = sh_horiz.normalize();
-                    let tg_n = tg_horiz.normalize();
-                    let raw_yaw = spine_up.dot(sh_n.cross(tg_n)).atan2(sh_n.dot(tg_n).clamp(-1.0, 1.0));
-                    let max_yaw = 32.0_f32.to_radians() * strength;
-                    (raw_yaw * t2 * strength).clamp(-max_yaw, max_yaw)
-                } else {
-                    0.0
-                };
+                // A signed angle jumps from +pi to -pi across the body. The signed
+                // lateral component instead fades at both the opposite and overhead axes.
+                // Use the original shoulder so clavicle movement cannot flip the yaw.
+                let sh_rel = p_root0 - spine_top_pos;
+                let shoulder = (sh_rel - spine_up * sh_rel.dot(spine_up)).normalize_or_zero();
+                let direction = (target_world - spine_top_pos).normalize_or_zero();
+                let lateral = spine_up.dot(shoulder.cross(direction));
+                let max_yaw = 32.0_f32.to_radians() * strength;
+                let yaw_angle = (lateral * t2 * strength).clamp(-max_yaw, max_yaw);
 
-                // Spine bend/lean from spine base toward target
-                let cur_v = (p_upper1 - spine_base_pos).normalize_or(spine_up);
-                let goal_v = (target_world - spine_base_pos).normalize_or(cur_v);
-                let (bend_axis, bend_raw) = Quat::from_rotation_arc(cur_v, goal_v).to_axis_angle();
+                // Lean the spine itself toward the target. The shoulder's lateral offset
+                // belongs to the yaw calculation, not the spine's neutral axis.
+                let goal_v = (target_world - spine_base_pos).normalize_or(spine_up);
+                let bend = spine_up.cross(goal_v);
+                let bend_axis = bend.normalize_or_zero();
+                let bend_raw = bend.length().min(1.0).asin();
                 let bend_angle = (bend_raw * t2 * strength).min(38.0_f32.to_radians() * strength);
 
                 let n = chains.spine_chain.len() as f32;
@@ -1687,6 +1687,43 @@ pub(crate) mod tests {
             parent,
             rest_local: Transform::new(translation, rotation, Vec3::ONE),
             inverse_bind: Mat4::IDENTITY,
+        }
+    }
+
+    #[test]
+    fn high_reach_leans_toward_the_grabbed_side_or_stays_centered() {
+        let skel = humanoid_skeleton();
+        let rest = skel.rest_pose();
+        let w = skel.compute_world_matrices(&rest);
+        let cfg = PartKinematicConfig::default();
+        for (upper, hand, sign) in [(13, 15, -1.0), (9, 11, 1.0)] {
+            for x in [0.0, world_pos(&w, upper).x] {
+                let target = Vec3::new(x, 2.5, 0.0);
+                let pose = solve_full_body_limb_pull(&skel, &rest, hand, target, None, &cfg);
+                let out = skel.compute_world_matrices(&pose);
+                let lean = world_pos(&out, 7).x - world_pos(&out, 3).x;
+                if x == 0.0 {
+                    assert!(lean.abs() < 1e-4, "{lean}");
+                } else {
+                    assert!(sign * lean > 0.01, "{lean}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_body_pull_is_continuous_across_the_shoulder_axis() {
+        let skel = humanoid_skeleton();
+        let rest = skel.rest_pose();
+        let reach = |z| {
+            let target = Vec3::new(0.65, 1.49, z);
+            let pose = solve_full_body_limb_pull(&skel, &rest, 15, target, None, &PartKinematicConfig::default());
+            skel.compute_world_matrices(&pose)
+        };
+        let (a, b) = (reach(-0.001), reach(0.001));
+        for bone in [5, 12] {
+            let turn = world_rot(&a, bone).angle_between(world_rot(&b, bone)).to_degrees();
+            assert!(turn < 1.0, "2 mm caused a {turn} degree turn at {bone}");
         }
     }
 

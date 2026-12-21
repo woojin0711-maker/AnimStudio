@@ -641,6 +641,11 @@ impl AnimSession {
     }
 
     pub fn execute_rpc(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.execute_rpc_in_mode(method, params, false)
+    }
+
+    /// Live expert edits must not restart a correction owned by the simple UI.
+    pub fn execute_rpc_in_mode(&mut self, method: &str, params: &Value, expert: bool) -> Result<Value, String> {
         self.use_own_limits();
         let before = self.history.revision();
         // With auto fix on, the old fix layer would cover an edit: hide it while editing, then recompute it.
@@ -665,7 +670,12 @@ impl AnimSession {
                         self.history.record(label, snap);
                     }
                 }
-                if let (Some(report), Ok(Value::Object(o))) = (self.refresh_auto_fix_at(i), out.as_mut()) {
+                if expert && self.stacks.get(i).is_some_and(|st| !st.auto_fix.expert_enabled) {
+                    if let Some(li) = self.stacks[i].auto_fix_layer_index() {
+                        self.stacks[i].remove_layer(li);
+                        self.sync_working_pose();
+                    }
+                } else if let (Some(report), Ok(Value::Object(o))) = (self.refresh_auto_fix_at(i), out.as_mut()) {
                     o.insert("auto_fix".into(), json!(report.summary_ko()));
                 }
             }
@@ -691,6 +701,9 @@ impl AnimSession {
                 self.record_history("MCP Auto Fix");
                 let stack = &mut self.stacks[idx];
                 let c = &mut stack.auto_fix;
+                if let Some(enabled) = params["enabled"].as_bool() {
+                    c.expert_enabled = enabled;
+                }
                 for (key, flag) in [
                     ("enabled", &mut c.enabled),
                     ("fix_flips", &mut c.fix_flips),
@@ -3564,6 +3577,7 @@ mod tests {
         }
         let r = s.execute_rpc("set_auto_fix", &json!({ "enabled": true })).unwrap();
         eprintln!("set_auto_fix: {r}");
+        assert_eq!(r["config"]["expert_enabled"], true);
         let layer = s.stacks[0].auto_fix_layer_index().expect("a fix layer");
         assert!(s.stacks[0].layers[layer].bone_mask.contains(&16), "{:?}", s.stacks[0].layers[layer].bone_mask);
         assert_eq!(s.execute_rpc("get_auto_fix", &json!({})).unwrap()["layer_present"], true);
@@ -3590,7 +3604,25 @@ mod tests {
         let r = s.execute_rpc("set_auto_fix", &json!({ "detach": true })).unwrap();
         assert_eq!(r["detached"], true);
         assert!(s.stacks[0].auto_fix_layer_index().is_none() && !s.stacks[0].auto_fix.enabled);
+        assert!(!s.stacks[0].auto_fix.expert_enabled);
         assert_eq!(s.stacks[0].layers[0].name, "자동 보정 (편집용)");
+    }
+
+    #[test]
+    fn live_expert_rpc_does_not_reapply_simple_fixes() {
+        let mut s = session();
+        s.stacks[0].auto_fix.enabled = true;
+        s.stacks[0].auto_fix.floor_y = 0.25;
+        s.refresh_auto_fix_at(0).unwrap();
+        assert!(s.stacks[0].auto_fix_layer_index().is_some());
+        let args = json!({ "bone": "spine_01", "time": 1.0, "rotation_deg": [0.0, 10.0, 0.0] });
+        let r = s.execute_rpc_in_mode("set_bone_pose", &args, true).unwrap();
+        assert!(r.get("auto_fix").is_none() && s.stacks[0].auto_fix_layer_index().is_none());
+        s.execute_rpc_in_mode("undo", &json!({}), true).unwrap();
+        assert!(s.stacks[0].auto_fix_layer_index().is_some());
+        s.execute_rpc_in_mode("set_auto_fix", &json!({ "enabled": true }), true).unwrap();
+        let r = s.execute_rpc_in_mode("set_bone_pose", &args, true).unwrap();
+        assert!(r.get("auto_fix").is_some());
     }
 
     #[test]

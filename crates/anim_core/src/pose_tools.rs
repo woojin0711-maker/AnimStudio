@@ -891,7 +891,11 @@ fn floor_protected_bones(skeleton: &Skeleton, slide: bool) -> Vec<bool> {
     if !slide {
         return Vec::new();
     }
-    (0..skeleton.bones.len()).map(|p| is_pelvis_or_root_bone(skeleton, p)).collect()
+    // A hand below the floor may swing its arm, not the entire spine above it.
+    let body = read_body(skeleton);
+    (0..skeleton.bones.len())
+        .map(|p| is_pelvis_or_root_bone(skeleton, p) || body.carries(skeleton, p))
+        .collect()
 }
 
 fn resolve_floor(
@@ -1565,6 +1569,17 @@ mod tests {
         let (rmin, rmax) = model.compute_posed_bounds(&model.skeleton.compute_skin_matrices(&rest));
         let (mmin, mmax) = model.compute_posed_bounds(&model.skeleton.compute_skin_matrices(&mir));
         assert!(((rmax.y - rmin.y) - (mmax.y - mmin.y)).abs() < 0.02);
+    }
+
+    #[test]
+    fn floor_contact_at_the_hand_does_not_turn_the_spine() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let rest = skel.rest_pose();
+        let mut hulls = vec![Vec::new(); rest.len()];
+        hulls[15].push(Vec3::new(-1.6, 0.0, 0.0));
+        let fixed = enforce_floor_collision(&skel, &rest, Some(&hulls), 0.0, true, false);
+        assert_eq!(&fixed[3..=7], &rest[3..=7]);
+        assert_ne!(&fixed[13..=15], &rest[13..=15]);
     }
 
     #[test]

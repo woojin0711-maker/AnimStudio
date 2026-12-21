@@ -137,6 +137,7 @@ impl LayerStack {
         layer.is_auto_fix = false;
         layer.name = format!("{AUTO_FIX_LAYER_NAME} (편집용)");
         self.auto_fix.enabled = false;
+        self.auto_fix.expert_enabled = false;
         true
     }
 

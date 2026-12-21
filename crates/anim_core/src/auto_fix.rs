@@ -26,6 +26,8 @@ pub const AUTO_FIX_LAYER_NAME: &str = "자동 보정";
 #[serde(default)]
 pub struct AutoFixConfig {
     pub enabled: bool,
+    /// Only an explicit MCP opt-in runs after edits in the expert UI.
+    pub expert_enabled: bool,
     pub fix_flips: bool,
     pub fix_floor: bool,
     pub fix_foot_slide: bool,
@@ -37,10 +39,11 @@ impl Default for AutoFixConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            expert_enabled: false,
             fix_flips: true,
             fix_floor: true,
             fix_foot_slide: true,
-            fix_self_collision: true,
+            fix_self_collision: false,
             floor_y: 0.0,
         }
     }
@@ -267,6 +270,13 @@ mod tests {
     use crate::ik::tests::humanoid_skeleton;
     use glam::{Quat, Vec3};
 
+    #[test]
+    fn overlap_requires_explicit_opt_in() {
+        assert!(!AutoFixConfig::default().fix_self_collision);
+        let legacy: AutoFixConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(!legacy.fix_self_collision);
+    }
+
     fn frames(skel: &Skeleton, stack: &LayerStack) -> Vec<Vec<Transform>> {
         frame_times(stack).iter().map(|&t| stack.evaluate(skel, t)).collect()
     }
@@ -406,6 +416,10 @@ mod tests {
         let gap = |stack: &LayerStack| skel.compute_world_matrices(&stack.evaluate(&skel, 0.5))[15].w_axis.truncate().distance(ball);
         let gap0 = gap(&stack);
         stack.auto_fix.enabled = true;
+        let off = refresh_auto_fix(&skel, &mut stack, None, std::slice::from_ref(&col));
+        assert_eq!(off.self_collision_frames_fixed, 0);
+        assert!((gap(&stack) - gap0).abs() < 1e-5);
+        stack.auto_fix.fix_self_collision = true;
         let report = refresh_auto_fix(&skel, &mut stack, None, &[col]);
         let gap1 = gap(&stack);
         eprintln!("hand to ball centre {gap0:.3} -> {gap1:.3} m; {} ({report:?})", report.summary_ko());

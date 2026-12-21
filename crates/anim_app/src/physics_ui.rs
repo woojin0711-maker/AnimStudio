@@ -257,11 +257,12 @@ pub fn draw_physics_panel(
         }
         PhysicsToolMode::SelfCollision => {
             ui.small(format!(
-                "대상: {}",
+                "{} {}",
+                t("대상", "Target"),
                 if selected_bones.is_empty() {
-                    "골반을 뺀 온몸 (고른 본이 없음)".to_string()
+                    t("팔다리 (고른 본이 없음)", "Limbs (no selection)").to_string()
                 } else {
-                    format!("선택한 본 {}개", selected_bones.len())
+                    format!("{} {}", t("선택한 본", "Selected bones"), selected_bones.len())
                 }
             ));
             egui::Grid::new("physics_selfcol_grid")

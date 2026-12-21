@@ -49,6 +49,24 @@ pub struct ClipState {
     pub check_only: bool,
     pub findings: Option<usize>,
 }
+impl ClipState {
+    pub fn after_edit(&mut self, st: &mut LayerStack, basic: bool, manual: bool, floor_y: f32, due: Instant) {
+        if manual {
+            self.opted_out = !st.auto_fix.enabled;
+        } else if basic && !self.opted_out && !st.auto_fix.enabled {
+            st.auto_fix.enabled = true;
+            st.auto_fix.expert_enabled = false;
+            st.auto_fix.floor_y = floor_y;
+        }
+        let paused = !basic && !st.auto_fix.expert_enabled;
+        self.due = (st.auto_fix.enabled && !paused).then_some(due);
+        if paused && !manual && st.auto_fix.enabled {
+            // Keep the last result on a mere mode switch, never over a new expert key.
+            replace_fix(st, None);
+        }
+    }
+}
+
 impl State {
     pub fn invalidate(&mut self) {
         self.generation += 1;
@@ -96,6 +114,13 @@ impl State {
     ) {
         if let Some(snapshot) = self.expert.take() {
             (*key, *k, *floor, *twist) = snapshot;
+        }
+        // Dropping the receivers also rejects results already sent by a simple-mode worker.
+        for c in self.clips.values_mut() {
+            c.task = None;
+            c.due = None;
+            c.inspect_pending = false;
+            c.check_only = false;
         }
         self.notice = false;
     }
@@ -230,8 +255,8 @@ pub fn fixes(ui: &mut egui::Ui, cfg: &mut AutoFixConfig, c: &ClipState) -> bool 
                 &mut cfg.fix_self_collision,
                 t("몸 뚫림", "Overlap"),
                 t(
-                    "팔과 몸이 겹친 곳을 밀어냅니다.",
-                    "Separate overlapping body parts.",
+                    "겹친 팔다리만 밀어냅니다. 양손으로 무기를 잡거나 팔을 교차할 때는 꺼 두세요.",
+                    "Push overlapping limbs out. Leave off for two-handed grips or crossed arms.",
                 ),
             ),
         ] {
