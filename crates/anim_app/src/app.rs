@@ -2919,13 +2919,13 @@ impl AnimApp {
         if let Some(rx) = &self.update_check {
             match rx.try_recv() {
                 Ok(Ok(found)) => {
-                    if self.update_check_manual {
-                        self.status_msg = match &found {
-                            Some(r) => format!("새 버전 v{}이 있습니다. 상단의 업데이트 버튼을 누르세요.", r.version),
-                            None => format!("최신 버전입니다 (v{}).", updater::CURRENT_VERSION),
-                        };
-                    }
-                    self.update_available = found;
+                    apply_update_check(
+                        found,
+                        self.update_check_manual,
+                        &mut self.update_available,
+                        &mut self.show_update_window,
+                        &mut self.status_msg,
+                    );
                     self.update_check = None;
                     self.update_check_manual = false;
                 }
@@ -2968,40 +2968,59 @@ impl AnimApp {
             return;
         };
         let installing = self.update_install.is_some();
-        let (mut open, mut start) = (true, false);
-        egui::Window::new("업데이트")
+        let (mut open, mut start, mut dismiss) = (true, false, false);
+        egui::Window::new(t("새 업데이트 안내", "Update Available"))
             .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(420.0)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.strong(format!("새 버전 v{} (현재 v{})", rel.version, updater::CURRENT_VERSION));
+                ui.strong(format!(
+                    "{} v{} ({} v{})",
+                    t("새 버전", "New version"),
+                    rel.version,
+                    t("현재", "current"),
+                    updater::CURRENT_VERSION
+                ));
                 if !rel.notes.trim().is_empty() {
+                    ui.add_space(4.0);
                     egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                         ui.label(&rel.notes);
                     });
                 }
-                ui.add_space(4.0);
-                ui.label("업데이트하면 앱이 다시 시작됩니다. 저장하지 않은 작업은 자동 저장되어 재시작 후 복구할 수 있습니다.");
+                ui.add_space(6.0);
+                ui.label(t(
+                    "업데이트하면 앱이 다시 시작됩니다. 저장하지 않은 작업은 자동 저장되어 재시작 후 복구할 수 있습니다.",
+                    "The app will restart after updating. Unsaved work is auto-saved and can be restored on restart.",
+                ));
                 if let Some(e) = &self.update_error {
                     ui.colored_label(egui::Color32::LIGHT_RED, e);
                 }
+                ui.add_space(6.0);
                 if installing {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("내려받는 중...");
+                        ui.label(t("내려받는 중...", "Downloading..."));
                     });
                 } else {
-                    start = ui
-                        .button("업데이트 후 재시작")
-                        .on_hover_text("새 버전을 내려받고 앱을 다시 켭니다. 저장하지 않은 작업은 자동 저장되어 다시 켠 뒤 되살릴 수 있습니다.")
-                        .clicked();
+                    ui.horizontal(|ui| {
+                        start = ui
+                            .button(t("업데이트 후 재시작", "Update & Restart"))
+                            .on_hover_text("새 버전을 내려받고 앱을 다시 켭니다. 저장하지 않은 작업은 자동 저장되어 다시 켠 뒤 되살릴 수 있습니다.")
+                            .clicked();
+                        dismiss = ui
+                            .button(t("나중에", "Later"))
+                            .on_hover_text("지금은 닫고 계속 작업합니다. 위쪽의 업데이트 단추를 누르면 언제든 다시 열 수 있습니다.")
+                            .clicked();
+                    });
                 }
             });
         if start {
             self.update_error = None;
             self.update_install = Some(updater::spawn_install(rel, ctx.clone()));
         }
-        if !open && !installing {
+        if (!open || dismiss) && !installing {
             self.show_update_window = false;
         }
     }
@@ -13814,4 +13833,45 @@ mod simple_mode_tests {
         assert!(tx.send((0, None, Default::default(), None)).is_err());
         assert!(state.clips[&0].due.is_some());
     }
+
+    #[test]
+    fn update_check_opens_popup_when_newer_release_exists() {
+        let mut avail = None;
+        let mut show = false;
+        let mut status = String::new();
+
+        apply_update_check(None, true, &mut avail, &mut show, &mut status);
+        assert!(avail.is_none());
+        assert!(!show);
+        assert!(status.contains("최신 버전"));
+
+        let rel = updater::Release {
+            version: "9.9.9".to_string(),
+            notes: "test notes".to_string(),
+            app_url: "https://example.com/AnimStudio.exe".to_string(),
+            mcp_url: None,
+        };
+        apply_update_check(Some(rel.clone()), false, &mut avail, &mut show, &mut status);
+        assert_eq!(avail.as_ref().map(|r| r.version.as_str()), Some("9.9.9"));
+        assert!(show);
+    }
+}
+
+fn apply_update_check(
+    found: Option<updater::Release>,
+    manual: bool,
+    available: &mut Option<updater::Release>,
+    show_window: &mut bool,
+    status_msg: &mut String,
+) {
+    if manual {
+        *status_msg = match &found {
+            Some(r) => format!("새 버전 v{}이 있습니다.", r.version),
+            None => format!("최신 버전입니다 (v{}).", updater::CURRENT_VERSION),
+        };
+    }
+    if found.is_some() {
+        *show_window = true;
+    }
+    *available = found;
 }
