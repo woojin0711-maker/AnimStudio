@@ -834,8 +834,7 @@ impl AnimApp {
             close_prompt: false,
             close_confirmed: false,
             rig_ui: RigUiState::default(),
-            update_check: prefs
-                .check_updates_on_start
+            update_check: (!cfg!(test) && prefs.check_updates_on_start)
                 .then(|| updater::spawn_check(cc.egui_ctx.clone())),
             update_available: None,
             show_update_window: false,
@@ -12083,7 +12082,7 @@ impl AnimApp {
                 (Some(a), Some(b)) => Some(egui::Rect::from_two_pos(a, b)),
                 _ => None,
             };
-            let mut gizmo_busy = self.gizmo.is_dragging() || capsule_busy || arc_busy || constraint_busy || grease_busy;
+            let mut gizmo_busy = capsule_busy || arc_busy || constraint_busy || grease_busy;
             // A ring was pressed and let go without moving: a click on the joint under it, if there is one.
             let mut ring_click = false;
             // Placing joints or painting weights owns the left mouse button.
@@ -12110,46 +12109,52 @@ impl AnimApp {
                         draw_pinned_bone_markers(&vp_painter, &world_mats, view_proj, rect, &pinned);
                     }
 
+                    let selected = effective_bone.filter(|_| !capsule_busy);
+                    // Commit only when the pending press crosses the threshold. Snap and sample
+                    // the source pose before the gizmo computes its first delta.
+                    let gizmo_world = if self.gizmo.starts_drag(ctx, selected) {
+                        let was_playing = self.playing;
+                        self.stop_playing();
+                        self.ensure_active_stack();
+                        self.gizmo_drag_snapshot = self.current_stack().cloned();
+                        self.mute_drag();
+                        self.ik_drag_start_pose = Some(self.working_pose.clone());
+                        let base = if was_playing || self.simple.muted.is_some() {
+                            skel_clone.compute_world_matrices(&self.working_pose)
+                        } else {
+                            world_mats.clone()
+                        };
+                        self.gizmo_drag_start_world.insert(base).as_slice()
+                    } else {
+                        world_mats.as_slice()
+                    };
                     let outcome = draw_and_interact_gizmo(
                         ctx,
                         &vp_painter,
                         &mut self.gizmo,
                         &skel_clone,
                         &self.working_pose,
-                        &world_mats,
+                        gizmo_world,
                         view_proj,
                         self.camera.eye(),
                         self.camera.target,
                         rect,
-                        effective_bone.filter(|_| !capsule_busy),
+                        selected,
                     );
-                    ring_click = matches!(outcome, GizmoOutcome::DragEnded { changed: false });
-                    if !matches!(outcome, GizmoOutcome::Idle) && !ring_click {
-                        gizmo_busy = true;
-                    }
+                    ring_click = matches!(outcome, GizmoOutcome::DragEnded { changed: false })
+                        && ctx.input(|i| i.pointer.primary_released());
+                    gizmo_busy |= self.gizmo.is_dragging() || (!matches!(outcome, GizmoOutcome::Idle) && !ring_click);
 
                     match outcome {
                         GizmoOutcome::Idle => {}
                         GizmoOutcome::DragStarted => {
                             self.gizmo.limit_hit = false;
-                            self.stop_playing();
-                            self.ensure_active_stack();
-                            self.gizmo_drag_snapshot = self.current_stack().cloned();
-                            self.mute_drag();
-                            self.ik_drag_start_pose = Some(self.working_pose.clone());
-                            // Use the same uncorrected pose for IK and its world-space target.
-                            self.gizmo_drag_start_world = Some(if self.simple.muted.is_some() {
-                                skel_clone.compute_world_matrices(&self.working_pose)
-                            } else {
-                                world_mats.clone()
-                            });
                         }
                         GizmoOutcome::Dragging {
                             bone_index,
                             new_local,
                             delta,
                         } => {
-                            self.playing = false;
                             let targets = self.gizmo_target_bones();
                             let base_pose = self
                                 .ik_drag_start_pose
@@ -12245,7 +12250,7 @@ impl AnimApp {
                 self.vp_box_select_start = None;
                 self.vp_box_select_cur = None;
             } else {
-                if self.vp_box_select_start.is_none()
+                if !ring_click && self.vp_box_select_start.is_none()
                     && response.drag_started_by(egui::PointerButton::Primary)
                 {
                     let origin = ctx
@@ -12353,9 +12358,12 @@ impl AnimApp {
                 && !vp_box_finished_this_frame
                 && !alt
                 && !rig_mode
-                && response.clicked_by(egui::PointerButton::Primary)
+                && (ring_click || response.clicked_by(egui::PointerButton::Primary))
             {
-                if let Some(pos) = response.interact_pointer_pos() {
+                if let Some(pos) = response.interact_pointer_pos()
+                    .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+                    .filter(|p| rect.contains(*p))
+                {
                     let rmin = Vec2::new(rect.min.x, rect.min.y);
                     let rsize = Vec2::new(rect.width(), rect.height());
                     let (ids, mats) = shown_bones(&world_mats, self.render_opts.visible_bones.as_deref());
@@ -12798,6 +12806,87 @@ fn install_korean_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gizmo_click_keeps_playback_and_keys_and_picks_under_arrow() {
+        let ctx = egui::Context::default();
+        let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let config = egui_wgpu::WgpuConfiguration::default();
+        let instance = pollster::block_on(config.wgpu_setup.new_instance());
+        cc.wgpu_render_state = Some(pollster::block_on(egui_wgpu::RenderState::create(
+            &config, &instance, None, Default::default(),
+        )).unwrap());
+        let mut frame = eframe::Frame::_new_kittest();
+        frame.wgpu_render_state = cc.wgpu_render_state.clone();
+        let mut app = AnimApp::new(&cc, None, None, None);
+        app.change_mode(UiMode::Expert);
+        ctx.set_zoom_factor(1.0);
+        app.prefs.show_aux_bones = true;
+        app.camera = OrbitCamera {
+            target: Vec3::ZERO, yaw: 0.0, pitch: 0.0, distance: 3.0,
+            fov_y_rad: std::f32::consts::FRAC_PI_2, ..Default::default()
+        };
+        let bone = |name: &str, x| anim_core::Bone {
+            name: name.into(), parent: None, inverse_bind: Mat4::IDENTITY,
+            rest_local: Transform::new(Vec3::X * x, glam::Quat::IDENTITY, Vec3::ONE),
+        };
+        let skeleton = anim_core::Skeleton { bones: vec![bone("hand_r", 0.0), bone("hand_l", 0.3)] };
+        app.working_pose = skeleton.rest_pose();
+        app.model = Some(Model {
+            name: "test".into(), skeleton, primitives: vec![], materials: vec![], clips: vec![],
+            bounds_min: -Vec3::ONE, bounds_max: Vec3::ONE,
+        });
+        app.ensure_active_stack();
+        app.select_single_bone(Some(0));
+        app.gizmo.mode = GizmoMode::Translate;
+        app.kinematics.set_all(KinematicMode::Ik);
+        app.auto_key = true;
+        app.symmetry = true;
+        app.playing = true;
+        app.play_time = 0.5;
+        let before = serde_json::to_vec(&app.stacks).unwrap();
+        let mut draw = |app: &mut AnimApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 800.0))),
+                events, ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw_viewport_panel(ui, &ctx, &mut frame));
+            output.textures_delta.clear();
+        };
+        let click = |app: &AnimApp| {
+            assert!(app.playing);
+            assert_eq!(serde_json::to_vec(&app.stacks).unwrap(), before);
+            assert!(app.gizmo_drag_snapshot.is_none() && app.simple.muted.is_none());
+        };
+        draw(&mut app, vec![]); // Apply the test zoom before measuring the viewport.
+        draw(&mut app, vec![]);
+        let rect = app.last_viewport_rect.unwrap();
+        let p = rect.center() + egui::vec2(rect.height() * 0.05, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(p), button(p, true)]);
+        click(&app);
+        assert!(app.gizmo.is_dragging());
+        let q = p + egui::vec2(2.0, 0.0);
+        draw(&mut app, vec![egui::Event::PointerMoved(q)]);
+        click(&app);
+        draw(&mut app, vec![button(q, false)]);
+        click(&app);
+        assert!(!app.gizmo.is_dragging());
+        assert_eq!(app.render_opts.selected_bone, Some(1));
+
+        app.select_single_bone(Some(0));
+        draw(&mut app, vec![egui::Event::PointerMoved(p), button(p, true)]);
+        click(&app);
+        let r = p + egui::vec2(8.0, 0.0);
+        draw(&mut app, vec![egui::Event::PointerMoved(r)]);
+        assert!(!app.playing);
+        assert!(app.gizmo_drag_snapshot.is_some() && app.ik_drag_start_pose.is_some());
+        draw(&mut app, vec![button(r, false)]);
+        assert!(app.gizmo_drag_snapshot.is_none() && app.ik_drag_start_pose.is_none());
+        assert_eq!(app.render_opts.selected_bone, Some(0));
+    }
 
     #[test]
     fn a_frame_step_from_between_frames_lands_on_the_next_whole_frame() {

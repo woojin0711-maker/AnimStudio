@@ -113,7 +113,20 @@ impl Default for GizmoState {
     }
 }
 
+const DRAG_THRESHOLD_PX: f32 = 4.0;
+
 impl GizmoState {
+    // Check before sampling the drag pose: stopping playback can snap to a different frame.
+    pub fn starts_drag(&self, ctx: &egui::Context, selected: Option<usize>) -> bool {
+        self.active_drag.as_ref().is_some_and(|d| {
+            !d.dirty && Some(d.bone_index) == selected && ctx.input(|i| {
+                i.pointer.primary_down() && !i.pointer.secondary_pressed()
+                    && !i.key_pressed(egui::Key::Escape)
+                    && i.pointer.interact_pos().is_some_and(|p| p.distance(d.start_mouse) > DRAG_THRESHOLD_PX)
+            })
+        })
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.active_drag.is_some()
     }
@@ -297,6 +310,43 @@ pub fn draw_and_interact_gizmo(
     let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
     let primary_down = ctx.input(|i| i.pointer.primary_down());
 
+    let starts_drag = state.starts_drag(ctx, selected_bone);
+    let anchor = |axis: GizmoAxis, mpos: egui::Pos2, dirty: bool| {
+        let axis_world = axes[axis.index()].1;
+        let start_angle = project_point(pivot_world, view_proj, rmin, rsize)
+            .map(|(ps, _)| (mpos.y - ps.y).atan2(mpos.x - ps.x))
+            .unwrap_or(0.0);
+        let start_ray_param = screen_ray(Vec2::new(mpos.x, mpos.y), rmin, rsize, view_proj)
+            .and_then(|(ro, rd)| closest_param_on_axis(pivot_world, axis_world, ro, rd));
+        // A ring whose axis is nearly perpendicular to the view shows as a line through the
+        // pivot, where the angle around the pivot is stuck at 0 or 180 degrees.
+        let view = view_to(cam_eye, pivot_world, cam_forward);
+        let edge_on = (state.mode == GizmoMode::Rotate && axis_world.dot(view).abs() < 0.2)
+            .then(|| {
+                let side = axis_world.cross(view).normalize_or_zero();
+                let a = project_point(pivot_world, view_proj, rmin, rsize)?.0;
+                let b = project_point(pivot_world + side * gizmo_scale, view_proj, rmin, rsize)?.0;
+                let v = b - a;
+                (v.length() > 1.0).then(|| (v.normalize(), v.length()))
+            })
+            .flatten();
+
+        ActiveDrag {
+            bone_index: bone_idx,
+            axis,
+            axis_world,
+            pivot_world,
+            parent_world,
+            start_local: cur_local,
+            start_mouse: mpos,
+            start_angle,
+            start_ray_param,
+            last_delta_world: Vec3::ZERO,
+            edge_on,
+            dirty,
+        }
+    };
+
     // Continue active drag if one is in progress
     if let Some(drag) = &mut state.active_drag {
         let cancelled =
@@ -304,7 +354,7 @@ pub fn draw_and_interact_gizmo(
         if cancelled {
             let outcome = GizmoOutcome::DragCancelled {
                 bone_index: drag.bone_index,
-                restore_local: drag.start_local,
+                restore_local: if drag.dirty { drag.start_local } else { cur_local },
             };
             state.active_drag = None;
             draw_gizmo_visuals(
@@ -356,6 +406,13 @@ pub fn draw_and_interact_gizmo(
             rsize,
         );
 
+        if !drag.dirty {
+            if !starts_drag {
+                return GizmoOutcome::Idle;
+            }
+            // Keep the press point, but measure the entire gesture against the current pose.
+            *drag = anchor(drag.axis, drag.start_mouse, true);
+        }
         let mut new_local = drag.start_local;
         let delta = match state.mode {
             GizmoMode::Rotate => {
@@ -441,13 +498,6 @@ pub fn draw_and_interact_gizmo(
             }
         };
 
-        if (mpos - drag.start_mouse).length() > 0.5 {
-            drag.dirty = true;
-        }
-        // Until the mouse moves it may still be a click on the joint under the ring: no key yet.
-        if !drag.dirty {
-            return GizmoOutcome::Idle;
-        }
         return GizmoOutcome::Dragging {
             bone_index: bone_idx,
             new_local,
@@ -488,39 +538,7 @@ pub fn draw_and_interact_gizmo(
     let alt_down = ctx.input(|i| i.modifiers.alt);
     if primary_pressed && !alt_down {
         if let (Some(axis), Some(mpos)) = (hovered_axis, pointer_pos) {
-            let axis_world = axes[axis.index()].1;
-            let start_angle = project_point(pivot_world, view_proj, rmin, rsize)
-                .map(|(ps, _)| (mpos.y - ps.y).atan2(mpos.x - ps.x))
-                .unwrap_or(0.0);
-            let start_ray_param = screen_ray(Vec2::new(mpos.x, mpos.y), rmin, rsize, view_proj)
-                .and_then(|(ro, rd)| closest_param_on_axis(pivot_world, axis_world, ro, rd));
-            // A ring whose axis is nearly perpendicular to the view shows as a line through the
-            // pivot, where the angle around the pivot is stuck at 0 or 180 degrees.
-            let view = view_to(cam_eye, pivot_world, cam_forward);
-            let edge_on = (state.mode == GizmoMode::Rotate && axis_world.dot(view).abs() < 0.2)
-                .then(|| {
-                    let side = axis_world.cross(view).normalize_or_zero();
-                    let a = project_point(pivot_world, view_proj, rmin, rsize)?.0;
-                    let b = project_point(pivot_world + side * gizmo_scale, view_proj, rmin, rsize)?.0;
-                    let v = b - a;
-                    (v.length() > 1.0).then(|| (v.normalize(), v.length()))
-                })
-                .flatten();
-
-            state.active_drag = Some(ActiveDrag {
-                bone_index: bone_idx,
-                axis,
-                axis_world,
-                pivot_world,
-                parent_world,
-                start_local: cur_local,
-                start_mouse: mpos,
-                start_angle,
-                start_ray_param,
-                last_delta_world: Vec3::ZERO,
-                edge_on,
-                dirty: false,
-            });
+            state.active_drag = Some(anchor(axis, mpos, false));
             return GizmoOutcome::DragStarted;
         }
     }
@@ -826,6 +844,76 @@ mod tests {
                 },
             ],
         }
+    }
+
+    fn gesture(mode: GizmoMode, distance: f32, advance_pose: bool) -> Vec<GizmoOutcome> {
+        let ctx = egui::Context::default();
+        let mut state = GizmoState { mode, space: GizmoSpace::World, ..Default::default() };
+        let skeleton = three_bone_chain();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 800.0));
+        let mut pose = skeleton.rest_pose();
+        pose[0] = Transform::new(Vec3::Z * 0.5, Quat::IDENTITY, Vec3::ONE);
+        pose[1].translation = Vec3::ZERO;
+        // Radius = 0.14 * 2 world units, or 112 pixels. Hit the face-on ring at 45 degrees.
+        let p = rect.center() + if mode == GizmoMode::Rotate {
+            egui::vec2(79.2, 79.2)
+        } else {
+            egui::vec2(50.0, 0.0)
+        };
+        let q = p + egui::vec2(distance, 0.0);
+        let mut outcomes = Vec::new();
+        for (pos, button) in [(p, Some(true)), (q, None), (q, Some(false))] {
+            if advance_pose && button.is_none() {
+                pose[0].translation.y = 0.2;
+                pose[1].translation.x = 0.1;
+            }
+            let world = skeleton.compute_world_matrices(&pose);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = button {
+                events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                outcomes.push(draw_and_interact_gizmo(
+                    &ctx, ui.painter(), &mut state, &skeleton, &pose, &world, Mat4::IDENTITY,
+                    Vec3::Z * 2.5, Vec3::ZERO, rect, Some(1),
+                ));
+            });
+            output.textures_delta.clear();
+            if advance_pose && button.is_none() {
+                let drag = state.active_drag.as_ref().unwrap();
+                assert_eq!(drag.parent_world, world[0]);
+                assert_eq!(drag.pivot_world, world[1].transform_point3(Vec3::ZERO));
+                assert_eq!(drag.start_local.translation, pose[1].translation);
+                let angle = (p.y - 320.0).atan2(p.x - 440.0);
+                assert!((drag.start_angle - angle).abs() < 1e-5);
+            }
+        }
+        outcomes
+    }
+
+    #[test]
+    fn gizmo_arrow_and_ring_distinguish_clicks_from_drags() {
+        use GizmoOutcome::*;
+        for mode in [GizmoMode::Translate, GizmoMode::Rotate] {
+            for d in [2.5, 4.0] {
+                let events = gesture(mode, d, false);
+                assert!(matches!(events.as_slice(), [DragStarted, Idle, DragEnded { changed: false }]), "{events:?}");
+            }
+            let events = gesture(mode, 8.0, false);
+            assert!(matches!(events.as_slice(), [DragStarted, Dragging { .. }, DragEnded { changed: true }]), "{events:?}");
+        }
+    }
+
+    #[test]
+    fn gizmo_drag_uses_pose_at_threshold_after_playback_advances() {
+        let events = gesture(GizmoMode::Translate, 8.0, true);
+        let GizmoOutcome::Dragging { new_local, .. } = events[1] else { panic!("{events:?}") };
+        // 8 pixels add 0.02 to the new 0.1 position, without undoing playback.
+        assert!((new_local.translation.x - 0.12).abs() < 1e-5, "{events:?}");
+        let events = gesture(GizmoMode::Rotate, 8.0, true);
+        assert!(matches!(events[1], GizmoOutcome::Dragging { .. }));
     }
 
     #[test]
