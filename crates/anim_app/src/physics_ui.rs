@@ -120,7 +120,7 @@ pub fn draw_physics_panel(
                 t("양끝 이음", "Blend at ends"),
                 &mut state.range.blend_sec,
                 0.0..=2.0,
-                egui::SliderClamping::Always,
+                egui::SliderClamping::Edits,
                 Some(2),
                 false,
                 "s",
@@ -180,22 +180,22 @@ pub fn draw_physics_panel(
                 .num_columns(3)
                 .spacing([6.0, 3.0])
                 .show(ui, |ui| {
-                    grid_slider(ui, t("탄성 (강성)", "Stiffness"), &mut state.spring_cfg.stiffness, 0.5..=200.0, egui::SliderClamping::Always, Some(1), true, "", "원래 자세로 돌아오려는 힘입니다. 클수록 팽팽하고 작을수록 천처럼 부드럽게 펄럭입니다.");
-                    grid_slider(ui, t("잦아듦 (감쇠)", "Damping"), &mut state.spring_cfg.damping, 0.0..=3.0, egui::SliderClamping::Always, Some(2), false, "", "흔들림이 얼마나 빨리 멈출지 정합니다. 1 이상이면 출렁이지 않고 바로 멈춥니다.");
-                    grid_slider(ui, t("중력", "Gravity Y"), &mut state.spring_cfg.gravity_y, -30.0..=10.0, egui::SliderClamping::Always, Some(2), false, "m/s²", "아래로 끌어당기는 중력 세기입니다. 보통 -9.81을 씁니다.");
-                    grid_slider(ui, t("중력 배율", "Gravity Scale"), &mut state.spring_cfg.gravity_scale, 0.0..=3.0, egui::SliderClamping::Always, Some(2), false, "x", "1이면 몸이 기울 때 자연스럽게 처집니다. 꼬리나 귀를 더 늘어뜨리려면 1보다 크게 하세요.");
-                    grid_slider(ui, t("끝 탄성", "Tip Stiffness"), &mut state.spring_cfg.tip_stiffness_scale, 0.1..=2.0, egui::SliderClamping::Always, Some(2), false, "x", "끝부분이 뿌리보다 얼마나 단단할지 정합니다. 1보다 작으면 끝이 더 낭창하게 흔들립니다.");
-                    grid_slider(ui, t("바람 세기", "Wind"), &mut state.spring_cfg.wind_strength, 0.0..=25.0, egui::SliderClamping::Always, Some(1), false, "", "바람이 미는 힘입니다. 0이면 바람이 없고, 9.8이면 중력만큼 강합니다.");
-                    grid_slider(ui, t("바람 흔들림", "Turbulence"), &mut state.spring_cfg.wind_turbulence, 0.0..=10.0, egui::SliderClamping::Always, Some(1), false, "", "바람 세기가 불규칙하게 바뀌는 정도입니다. 0이면 한결같이 붑니다.");
+                    grid_slider(ui, t("탄성 (강성)", "Stiffness"), &mut state.spring_cfg.stiffness, 0.5..=200.0, egui::SliderClamping::Edits, Some(1), true, "", "원래 자세로 돌아오려는 힘입니다. 클수록 팽팽하고 작을수록 천처럼 부드럽게 펄럭입니다.");
+                    grid_slider(ui, t("잦아듦 (감쇠)", "Damping"), &mut state.spring_cfg.damping, 0.0..=3.0, egui::SliderClamping::Edits, Some(2), false, "", "흔들림이 얼마나 빨리 멈출지 정합니다. 1 이상이면 출렁이지 않고 바로 멈춥니다.");
+                    grid_slider(ui, t("중력", "Gravity Y"), &mut state.spring_cfg.gravity_y, -30.0..=10.0, egui::SliderClamping::Edits, Some(2), false, "m/s²", "아래로 끌어당기는 중력 세기입니다. 보통 -9.81을 씁니다.");
+                    grid_slider(ui, t("중력 배율", "Gravity Scale"), &mut state.spring_cfg.gravity_scale, 0.0..=3.0, egui::SliderClamping::Edits, Some(2), false, "x", "1이면 몸이 기울 때 자연스럽게 처집니다. 꼬리나 귀를 더 늘어뜨리려면 1보다 크게 하세요.");
+                    grid_slider(ui, t("끝 탄성", "Tip Stiffness"), &mut state.spring_cfg.tip_stiffness_scale, 0.1..=2.0, egui::SliderClamping::Edits, Some(2), false, "x", "끝부분이 뿌리보다 얼마나 단단할지 정합니다. 1보다 작으면 끝이 더 낭창하게 흔들립니다.");
+                    grid_slider(ui, t("바람 세기", "Wind"), &mut state.spring_cfg.wind_strength, 0.0..=25.0, egui::SliderClamping::Edits, Some(1), false, "", "바람이 미는 힘입니다. 0이면 바람이 없고, 9.8이면 중력만큼 강합니다.");
+                    grid_slider(ui, t("바람 흔들림", "Turbulence"), &mut state.spring_cfg.wind_turbulence, 0.0..=10.0, egui::SliderClamping::Edits, Some(1), false, "", "바람 세기가 불규칙하게 바뀌는 정도입니다. 0이면 한결같이 붑니다.");
                     grid_slider(ui, t("바람 방향 X", "Wind X"), &mut state.spring_cfg.wind_dir.x, -1.0..=1.0, egui::SliderClamping::Never, Some(2), false, "", "바람이 불어 가는 좌우 방향입니다. +면 캐릭터 왼쪽으로 붑니다.");
                     grid_slider(ui, t("바람 방향 Y", "Wind Y"), &mut state.spring_cfg.wind_dir.y, -1.0..=1.0, egui::SliderClamping::Never, Some(2), false, "", "바람이 불어 가는 위아래 방향입니다. +면 위로 붑니다.");
                     grid_slider(ui, t("바람 방향 Z", "Wind Z"), &mut state.spring_cfg.wind_dir.z, -1.0..=1.0, egui::SliderClamping::Never, Some(2), false, "", "바람이 불어 가는 앞뒤 방향입니다. +면 캐릭터 앞쪽으로 붑니다.");
-                    grid_slider(ui, t("반복 예열", "Loop warmup"), &mut state.spring_cfg.loop_warmup_passes, 0..=4, egui::SliderClamping::Always, Some(0), false, t("회", "x"), "반복 동작에서 첫 프레임이 튀지 않게 미리 흔들어 두는 횟수입니다.");
+                    grid_slider(ui, t("반복 예열", "Loop warmup"), &mut state.spring_cfg.loop_warmup_passes, 0..=4, egui::SliderClamping::Edits, Some(0), false, t("회", "x"), "반복 동작에서 첫 프레임이 튀지 않게 미리 흔들어 두는 횟수입니다.");
                     let cloth_tip = "앞치마·망토처럼 뼈 하나가 넓은 천을 끌 때, 천의 좌우 폭만큼 함께 충돌을 검사해 허벅지나 팔을 뚫지 않게 밀어냅니다. 0이면 뼈 중심만 검사합니다.";
                     ui.label(t("천 폭", "Cloth width")).on_hover_text(cloth_tip);
                     ui.add_enabled(
                         state.spring_cfg.use_colliders,
-                        slider_widget(&mut state.spring_cfg.cloth_width_m, 0.0..=2.0, egui::SliderClamping::Always, Some(2), false),
+                        slider_widget(&mut state.spring_cfg.cloth_width_m, 0.0..=2.0, egui::SliderClamping::Edits, Some(2), false),
                     )
                     .on_hover_text(cloth_tip)
                     .on_disabled_hover_text("아래의 몸 뚫림 막기가 꺼져 있어 쓰이지 않습니다. 먼저 몸 뚫림 막기를 켜세요.");
@@ -225,10 +225,10 @@ pub fn draw_physics_panel(
                 .num_columns(3)
                 .spacing([6.0, 3.0])
                 .show(ui, |ui| {
-                    grid_slider(ui, t("중력 배율", "Gravity Scale"), &mut state.ballistic_cfg.gravity_scale, 0.1..=3.0, egui::SliderClamping::Always, Some(2), false, "x", "공중에 떠 있을 때 떨어지는 중력 크기입니다. 1.0이 보통 중력입니다.");
-                    grid_slider(ui, t("착지 시간", "Impact Dur"), &mut state.ballistic_cfg.impact_duration, 0.04..=1.5, egui::SliderClamping::Always, Some(2), false, "s", "땅에 닿은 뒤 무릎을 굽혀 충격을 받고 다시 일어나는 시간입니다.");
-                    grid_slider(ui, t("주저앉는 깊이", "Impact Depth"), &mut state.ballistic_cfg.impact_depth_m, 0.0..=0.60, egui::SliderClamping::Always, Some(2), false, "m", "착지 순간 골반이 얼마나 아래로 가라앉는지 정합니다.");
-                    grid_slider(ui, t("상체 숙임", "Spine Pitch"), &mut state.ballistic_cfg.spine_pitch_deg, -45.0..=60.0, egui::SliderClamping::Always, Some(1), false, "°", "착지 순간 상체가 앞으로 숙여지는 각도입니다.");
+                    grid_slider(ui, t("중력 배율", "Gravity Scale"), &mut state.ballistic_cfg.gravity_scale, 0.1..=3.0, egui::SliderClamping::Edits, Some(2), false, "x", "공중에 떠 있을 때 떨어지는 중력 크기입니다. 1.0이 보통 중력입니다.");
+                    grid_slider(ui, t("착지 시간", "Impact Dur"), &mut state.ballistic_cfg.impact_duration, 0.04..=1.5, egui::SliderClamping::Edits, Some(2), false, "s", "땅에 닿은 뒤 무릎을 굽혀 충격을 받고 다시 일어나는 시간입니다.");
+                    grid_slider(ui, t("주저앉는 깊이", "Impact Depth"), &mut state.ballistic_cfg.impact_depth_m, 0.0..=0.60, egui::SliderClamping::Edits, Some(2), false, "m", "착지 순간 골반이 얼마나 아래로 가라앉는지 정합니다.");
+                    grid_slider(ui, t("상체 숙임", "Spine Pitch"), &mut state.ballistic_cfg.spine_pitch_deg, -45.0..=60.0, egui::SliderClamping::Edits, Some(1), false, "°", "착지 순간 상체가 앞으로 숙여지는 각도입니다.");
                 });
             ui.checkbox(&mut state.ballistic_cfg.lock_feet_on_land, t("착지 때 발 고정", "Lock Feet on Land"))
                 .on_hover_text("착지 충격을 받는 동안 양발이 바닥에서 미끄러지지 않게 붙잡아 둡니다.");
@@ -243,14 +243,14 @@ pub fn draw_physics_panel(
                 .num_columns(3)
                 .spacing([6.0, 3.0])
                 .show(ui, |ui| {
-                    grid_slider(ui, t("중력", "Gravity Y"), &mut state.ragdoll_cfg.gravity_y, -30.0..=5.0, egui::SliderClamping::Always, Some(2), false, "m/s²", "쓰러질 때 아래로 떨어지는 중력 크기입니다.");
-                    grid_slider(ui, t("원본 따라가기", "Active Follow"), &mut state.ragdoll_cfg.active_follow, 0.0..=1.0, egui::SliderClamping::Always, Some(2), false, "", "0이면 힘을 완전히 빼고 쓰러지고, 1에 가까울수록 원래 동작을 버티며 반응합니다.");
-                    grid_slider(ui, t("잦아듦 (감쇠)", "Damping"), &mut state.ragdoll_cfg.damping, 0.0..=5.0, egui::SliderClamping::Always, Some(2), false, "", "관절 움직임이 얼마나 빨리 느려질지 정합니다. 클수록 물속처럼 천천히 움직입니다.");
+                    grid_slider(ui, t("중력", "Gravity Y"), &mut state.ragdoll_cfg.gravity_y, -30.0..=5.0, egui::SliderClamping::Edits, Some(2), false, "m/s²", "쓰러질 때 아래로 떨어지는 중력 크기입니다.");
+                    grid_slider(ui, t("원본 따라가기", "Active Follow"), &mut state.ragdoll_cfg.active_follow, 0.0..=1.0, egui::SliderClamping::Edits, Some(2), false, "", "0이면 힘을 완전히 빼고 쓰러지고, 1에 가까울수록 원래 동작을 버티며 반응합니다.");
+                    grid_slider(ui, t("잦아듦 (감쇠)", "Damping"), &mut state.ragdoll_cfg.damping, 0.0..=5.0, egui::SliderClamping::Edits, Some(2), false, "", "관절 움직임이 얼마나 빨리 느려질지 정합니다. 클수록 물속처럼 천천히 움직입니다.");
                     grid_slider(ui, t("충격량 X", "Impulse X"), &mut state.ragdoll_cfg.impulse_world.x, -20.0..=20.0, egui::SliderClamping::Never, Some(1), false, "m/s", "시작 순간 좌우로 밀리는 속도입니다. +면 왼쪽으로 밀립니다.");
                     grid_slider(ui, t("충격량 Y", "Impulse Y"), &mut state.ragdoll_cfg.impulse_world.y, -20.0..=20.0, egui::SliderClamping::Never, Some(1), false, "m/s", "시작 순간 위아래로 뜨거나 눌리는 속도입니다. +면 위로 뜹니다.");
                     grid_slider(ui, t("충격량 Z", "Impulse Z"), &mut state.ragdoll_cfg.impulse_world.z, -20.0..=20.0, egui::SliderClamping::Never, Some(1), false, "m/s", "시작 순간 앞뒤로 밀리는 속도입니다. -3.5는 앞에서 맞아 뒤로 날아가는 힘입니다.");
                     grid_slider(ui, t("바닥 높이", "Floor Y"), &mut state.ragdoll_cfg.floor_y, -1.0..=1.0, egui::SliderClamping::Never, Some(2), false, "m", "쓰러질 때 부딪히는 바닥의 높이입니다.");
-                    grid_slider(ui, t("튀어오름", "Bounce"), &mut state.ragdoll_cfg.bounce, 0.0..=0.95, egui::SliderClamping::Always, Some(2), false, "", "바닥에 부딪혔을 때 되튀는 정도입니다. 0이면 그대로 멈추고 클수록 많이 튑니다.");
+                    grid_slider(ui, t("튀어오름", "Bounce"), &mut state.ragdoll_cfg.bounce, 0.0..=0.95, egui::SliderClamping::Edits, Some(2), false, "", "바닥에 부딪혔을 때 되튀는 정도입니다. 0이면 그대로 멈추고 클수록 많이 튑니다.");
                 });
             ui.checkbox(&mut state.ragdoll_cfg.apply_joint_limits, t("관절 제한", "Joint Limits"))
                 .on_hover_text("쓰러질 때 무릎이나 팔꿈치가 반대쪽으로 꺾이지 않게 막습니다.");
@@ -269,9 +269,9 @@ pub fn draw_physics_panel(
                 .num_columns(3)
                 .spacing([6.0, 3.0])
                 .show(ui, |ui| {
-                    grid_slider(ui, t("여유 거리", "Margin"), &mut state.self_col_cfg.margin, 0.0..=0.15, egui::SliderClamping::Always, Some(3), false, "m", "팔다리와 몸통 캡슐 사이에 남겨 둘 최소 간격입니다.");
-                    grid_slider(ui, t("세기", "Strength"), &mut state.self_col_cfg.strength, 0.05..=1.0, egui::SliderClamping::Always, Some(2), false, "", "겹친 부위를 바깥으로 밀어내는 힘입니다.");
-                    grid_slider(ui, t("반복 횟수", "Iterations"), &mut state.self_col_cfg.iterations, 1..=12, egui::SliderClamping::Always, Some(0), false, t("회", "x"), "프레임마다 겹침을 몇 번씩 확인해 밀어낼지 정합니다. 클수록 깔끔하지만 계산이 조금 느려집니다.");
+                    grid_slider(ui, t("여유 거리", "Margin"), &mut state.self_col_cfg.margin, 0.0..=0.15, egui::SliderClamping::Edits, Some(3), false, "m", "팔다리와 몸통 캡슐 사이에 남겨 둘 최소 간격입니다.");
+                    grid_slider(ui, t("세기", "Strength"), &mut state.self_col_cfg.strength, 0.05..=1.0, egui::SliderClamping::Edits, Some(2), false, "", "겹친 부위를 바깥으로 밀어내는 힘입니다.");
+                    grid_slider(ui, t("반복 횟수", "Iterations"), &mut state.self_col_cfg.iterations, 1..=12, egui::SliderClamping::Edits, Some(0), false, t("회", "x"), "프레임마다 겹침을 몇 번씩 확인해 밀어낼지 정합니다. 클수록 깔끔하지만 계산이 조금 느려집니다.");
                 });
             ui.checkbox(&mut state.self_col_cfg.apply_joint_limits, t("관절 제한", "Joint Limits"))
                 .on_hover_text("밀어낼 때 관절 각도 제한을 지킵니다 (무릎·팔꿈치가 반대로 꺾이지 않게).");
@@ -319,11 +319,11 @@ pub fn draw_physics_panel(
                 .num_columns(3)
                 .spacing([6.0, 3.0])
                 .show(ui, |ui| {
-                    grid_slider(ui, t("무게", "Mass"), &mut state.weapon_cfg.mass_kg, 0.2..=40.0, egui::SliderClamping::Always, Some(1), true, "kg", "무기가 무거울수록 휘두를 때 늦게 따라오고 멈출 때 더 크게 출렁입니다.");
-                    grid_slider(ui, t("손목 힘 (강성)", "Stiffness"), &mut state.weapon_cfg.stiffness, 5.0..=300.0, egui::SliderClamping::Always, Some(1), true, "", "손목이 무기를 버티고 원래 각도로 되돌리는 힘입니다.");
-                    grid_slider(ui, t("잦아듦 (감쇠비)", "Damping"), &mut state.weapon_cfg.damping_ratio, 0.05..=2.0, egui::SliderClamping::Always, Some(2), false, "", "1보다 작으면 멈출 때 반동으로 살짝 흔들리고, 1 이상이면 묵직하게 바로 멈춥니다.");
-                    grid_slider(ui, t("최대 처짐", "Max Lag"), &mut state.weapon_cfg.max_lag_deg, 1.0..=90.0, egui::SliderClamping::Always, Some(0), false, "°", "무기가 뒤로 처질 수 있는 최대 각도입니다.");
-                    grid_slider(ui, t("무기 길이", "Length"), &mut state.weapon_cfg.weapon_length_m, 0.1..=3.0, egui::SliderClamping::Always, Some(2), false, "m", "무기 끝까지의 길이입니다. 길수록 끝이 더 무겁게 흔들립니다.");
+                    grid_slider(ui, t("무게", "Mass"), &mut state.weapon_cfg.mass_kg, 0.2..=40.0, egui::SliderClamping::Edits, Some(1), true, "kg", "무기가 무거울수록 휘두를 때 늦게 따라오고 멈출 때 더 크게 출렁입니다.");
+                    grid_slider(ui, t("손목 힘 (강성)", "Stiffness"), &mut state.weapon_cfg.stiffness, 5.0..=300.0, egui::SliderClamping::Edits, Some(1), true, "", "손목이 무기를 버티고 원래 각도로 되돌리는 힘입니다.");
+                    grid_slider(ui, t("잦아듦 (감쇠비)", "Damping"), &mut state.weapon_cfg.damping_ratio, 0.05..=2.0, egui::SliderClamping::Edits, Some(2), false, "", "1보다 작으면 멈출 때 반동으로 살짝 흔들리고, 1 이상이면 묵직하게 바로 멈춥니다.");
+                    grid_slider(ui, t("최대 처짐", "Max Lag"), &mut state.weapon_cfg.max_lag_deg, 1.0..=90.0, egui::SliderClamping::Edits, Some(0), false, "°", "무기가 뒤로 처질 수 있는 최대 각도입니다.");
+                    grid_slider(ui, t("무기 길이", "Length"), &mut state.weapon_cfg.weapon_length_m, 0.1..=3.0, egui::SliderClamping::Edits, Some(2), false, "m", "무기 끝까지의 길이입니다. 길수록 끝이 더 무겁게 흔들립니다.");
                 });
         }
     }
@@ -462,7 +462,7 @@ fn draw_bulk_tools(ui: &mut egui::Ui, state: &mut PhysicsUiState, skeleton: &Ske
                     .scope(|ui| {
                         ui.spacing_mut().slider_width = 56.0;
                         ui.add(
-                            egui::Slider::new(pct, 10.0..=500.0)
+                            egui::Slider::new(pct, 10.0..=500.0).clamping(egui::SliderClamping::Edits)
                                 .fixed_decimals(0)
                                 .update_while_editing(false),
                         )
@@ -558,7 +558,7 @@ fn draw_collider_list(
                             ui.scope(|ui| {
                                 ui.spacing_mut().slider_width = 64.0;
                                 ui.add(
-                                    egui::Slider::new(&mut col.radius, MIN_RADIUS..=MAX_RADIUS)
+                                    egui::Slider::new(&mut col.radius, MIN_RADIUS..=MAX_RADIUS).clamping(egui::SliderClamping::Edits)
                                         .logarithmic(true)
                                         .fixed_decimals(3),
                                 )

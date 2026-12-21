@@ -1961,7 +1961,7 @@ impl AnimApp {
         }
         ui.add_enabled_ui(self.camera_nav_mode == CameraNavMode::Unreal, |ui| {
             changed |= ui
-                .add(egui::Slider::new(&mut self.fly_speed, 0.3..=20.0).text(t("비행 속도 (m/s)", "Fly speed (m/s)")))
+                .add(egui::Slider::new(&mut self.fly_speed, 0.3..=20.0).clamping(egui::SliderClamping::Edits).text(t("비행 속도 (m/s)", "Fly speed (m/s)")))
                 .on_hover_text("오른쪽 버튼을 누른 채 WASD·QE로 카메라를 날아다닐 때의 빠르기(초당 m)입니다.")
                 .on_disabled_hover_text("카메라 조작을 Unreal 방식으로 고르면 날아다니는 빠르기를 바꿀 수 있습니다.")
                 .changed();
@@ -5209,10 +5209,10 @@ impl AnimApp {
             .num_columns(3)
             .spacing([6.0, 3.0])
             .show(ui, |ui| {
-                grid_slider(ui, t("거리", "Distance"), &mut r.distance, 0.2..=10.0, egui::SliderClamping::Always, Some(2), false, "m", "캐릭터가 시작하는 자리에서 적까지의 거리입니다.");
-                grid_slider(ui, t("방향", "Angle"), &mut r.angle, -180.0..=180.0, egui::SliderClamping::Always, Some(0), false, "°", "적이 서 있는 방향입니다. 0은 정면, 90은 오른쪽, 180은 뒤, -90은 왼쪽입니다.");
-                grid_slider(ui, t("맞힐 높이 (아래)", "Hit low"), &mut r.height[0], 0.0..=3.0, egui::SliderClamping::Always, Some(2), false, "m", "적의 맞힐 범위 중 가장 낮은 높이입니다.");
-                grid_slider(ui, t("맞힐 높이 (위)", "Hit high"), &mut r.height[1], 0.0..=3.0, egui::SliderClamping::Always, Some(2), false, "m", "적의 맞힐 범위 중 가장 높은 높이입니다.");
+                grid_slider(ui, t("거리", "Distance"), &mut r.distance, 0.2..=10.0, egui::SliderClamping::Edits, Some(2), false, "m", "캐릭터가 시작하는 자리에서 적까지의 거리입니다.");
+                grid_slider(ui, t("방향", "Angle"), &mut r.angle, -180.0..=180.0, egui::SliderClamping::Edits, Some(0), false, "°", "적이 서 있는 방향입니다. 0은 정면, 90은 오른쪽, 180은 뒤, -90은 왼쪽입니다.");
+                grid_slider(ui, t("맞힐 높이 (아래)", "Hit low"), &mut r.height[0], 0.0..=3.0, egui::SliderClamping::Edits, Some(2), false, "m", "적의 맞힐 범위 중 가장 낮은 높이입니다.");
+                grid_slider(ui, t("맞힐 높이 (위)", "Hit high"), &mut r.height[1], 0.0..=3.0, egui::SliderClamping::Edits, Some(2), false, "m", "적의 맞힐 범위 중 가장 높은 높이입니다.");
             });
         ui.checkbox(&mut r.trail, t("무기 끝이 지나간 길 보이기", "Show the Weapon's Path"))
             .on_hover_text("눈금 하나가 1프레임이라, 눈금 사이가 넓을수록 빠른 곳입니다. 흐린 쪽이 시작입니다. 무기가 없으면 오른손, 손이 없는 캐릭터는 고른 본(안 골랐으면 머리)의 길을 그립니다. 작업 구간이 켜져 있으면 그 구간만 그립니다.");
@@ -6213,14 +6213,14 @@ impl eframe::App for AnimApp {
                     ui.separator();
                     prefs_dirty |= ui
                         .add(
-                            egui::Slider::new(&mut self.ghost_settings.before_count, 0..=8)
+                            egui::Slider::new(&mut self.ghost_settings.before_count, 0..=8).clamping(egui::SliderClamping::Edits)
                                 .text(t("이전 잔상 수", "Before")),
                         )
                         .on_hover_text("지금보다 앞 시각의 흐린 모습을 몇 개 보일지 정합니다.")
                         .changed();
                     prefs_dirty |= ui
                         .add(
-                            egui::Slider::new(&mut self.ghost_settings.after_count, 0..=8)
+                            egui::Slider::new(&mut self.ghost_settings.after_count, 0..=8).clamping(egui::SliderClamping::Edits)
                                 .text(t("이후 잔상 수", "After")),
                         )
                         .on_hover_text("지금보다 뒤 시각의 흐린 모습을 몇 개 보일지 정합니다.")
@@ -6228,7 +6228,7 @@ impl eframe::App for AnimApp {
                     if self.ghost_settings.mode == GhostStepMode::Frames {
                         prefs_dirty |= ui
                             .add(
-                                egui::Slider::new(&mut self.ghost_settings.frame_step, 1..=15)
+                                egui::Slider::new(&mut self.ghost_settings.frame_step, 1..=15).clamping(egui::SliderClamping::Edits)
                                     .text(t("프레임 간격", "Frame step")),
                             )
                             .on_hover_text("흐린 모습 사이의 프레임 간격입니다. 2면 2프레임마다 하나씩 보입니다.")
@@ -6236,7 +6236,7 @@ impl eframe::App for AnimApp {
                     }
                     prefs_dirty |= ui
                         .add(
-                            egui::Slider::new(&mut self.ghost_settings.opacity, 0.10..=0.85)
+                            egui::Slider::new(&mut self.ghost_settings.opacity, 0.10..=0.85).clamping(egui::SliderClamping::Edits)
                                 .fixed_decimals(2)
                                 .text(t("진하기", "Opacity")),
                         )
@@ -6448,10 +6448,10 @@ impl eframe::App for AnimApp {
                                                 .num_columns(3)
                                                 .spacing([6.0, 3.0])
                                                 .show(ui, |ui| {
-                                                    grid_slider(ui, t("반영 세기", "Blend"), &mut self.auto_physics_cfg.blend, 0.0..=1.0, egui::SliderClamping::Always, Some(2), false, "", "보정을 얼마나 넣을지 정합니다. 0이면 원래 동작 그대로, 1이면 보정을 모두 넣습니다.");
-                                                    grid_slider(ui, t("가속 기울기", "Lean"), &mut self.auto_physics_cfg.lean_strength, 0.0..=1.5, egui::SliderClamping::Always, Some(2), false, "", "출발하거나 급히 멈출 때 윗몸이 앞뒤로 쏠리는 정도입니다. 클수록 많이 기울어집니다.");
-                                                    grid_slider(ui, t("균형 보정", "Balance"), &mut self.auto_physics_cfg.balance_strength, 0.0..=1.0, egui::SliderClamping::Always, Some(2), false, "", "딛고 선 발 위로 몸의 무게가 오게 몸을 당겨 줍니다. 넘어질 듯한 자세를 바로잡을 때 올립니다.");
-                                                    grid_slider(ui, t("무기 무게", "Weapon"), &mut self.auto_physics_cfg.weapon_mass_kg, 0.0..=25.0, egui::SliderClamping::Always, Some(1), false, "kg", "손에 든 무기의 무게입니다. 무거울수록 휘두를 때 몸이 반대쪽으로 버티며 균형을 잡습니다.");
+                                                    grid_slider(ui, t("반영 세기", "Blend"), &mut self.auto_physics_cfg.blend, 0.0..=1.0, egui::SliderClamping::Edits, Some(2), false, "", "보정을 얼마나 넣을지 정합니다. 0이면 원래 동작 그대로, 1이면 보정을 모두 넣습니다.");
+                                                    grid_slider(ui, t("가속 기울기", "Lean"), &mut self.auto_physics_cfg.lean_strength, 0.0..=1.5, egui::SliderClamping::Edits, Some(2), false, "", "출발하거나 급히 멈출 때 윗몸이 앞뒤로 쏠리는 정도입니다. 클수록 많이 기울어집니다.");
+                                                    grid_slider(ui, t("균형 보정", "Balance"), &mut self.auto_physics_cfg.balance_strength, 0.0..=1.0, egui::SliderClamping::Edits, Some(2), false, "", "딛고 선 발 위로 몸의 무게가 오게 몸을 당겨 줍니다. 넘어질 듯한 자세를 바로잡을 때 올립니다.");
+                                                    grid_slider(ui, t("무기 무게", "Weapon"), &mut self.auto_physics_cfg.weapon_mass_kg, 0.0..=25.0, egui::SliderClamping::Edits, Some(1), false, "kg", "손에 든 무기의 무게입니다. 무거울수록 휘두를 때 몸이 반대쪽으로 버티며 균형을 잡습니다.");
                                                 });
                                             ui.add_space(4.0);
                                             if ui
@@ -6515,7 +6515,7 @@ impl eframe::App for AnimApp {
                                                         .spacing([6.0, 2.0])
                                                         .show(ui, |ui| {
                                                             grid_slider(ui, t("앞뒤 자리", "Pos Z"), &mut blk.center.z, -5.0..=5.0, egui::SliderClamping::Never, Some(2), false, "m", "지형을 캐릭터 앞이나 뒤로 옮깁니다.");
-                                                            grid_slider(ui, t("높이", "Height"), &mut blk.size.y, 0.1..=5.0, egui::SliderClamping::Always, Some(2), false, "m", "지형의 높이입니다.");
+                                                            grid_slider(ui, t("높이", "Height"), &mut blk.size.y, 0.1..=5.0, egui::SliderClamping::Edits, Some(2), false, "m", "지형의 높이입니다.");
                                                         });
                                                 });
                                             }
@@ -7483,7 +7483,7 @@ impl AnimApp {
                             lbl,
                             v,
                             0.05..=10.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(3),
                             true,
                             "x",
@@ -7556,7 +7556,7 @@ impl AnimApp {
                         (t("옆", "Side"), &mut lim.swing_deg, "옆으로 몇 도까지 기울어지는지 정합니다. 어깨와 고관절처럼 여러 방향으로 도는 관절에 씁니다."),
                         (t("돌림", "Twist"), &mut lim.twist_deg, "뼈를 축으로 몇 도까지 비틀리는지 정합니다. 180이면 막지 않습니다."),
                     ] {
-                        changed |= grid_slider(ui, lbl, v, 0.0..=180.0, egui::SliderClamping::Always, Some(0), false, "°", tip).changed();
+                        changed |= grid_slider(ui, lbl, v, 0.0..=180.0, egui::SliderClamping::Edits, Some(0), false, "°", tip).changed();
                     }
                 });
                 if changed {
@@ -7758,7 +7758,7 @@ impl AnimApp {
                     let r = ui
                         .scope(|ui| {
                             ui.spacing_mut().slider_width = 68.0;
-                            ui.add(egui::Slider::new(&mut weight, 0.0..=1.0).fixed_decimals(2))
+                            ui.add(egui::Slider::new(&mut weight, 0.0..=1.0).clamping(egui::SliderClamping::Edits).fixed_decimals(2))
                         })
                         .inner
                         .on_hover_text("0이면 이 레이어가 보이지 않고, 1이면 100% 그대로 반영됩니다.");
@@ -7772,7 +7772,7 @@ impl AnimApp {
                 let mut dummy = 1.0_f32;
                 ui.add_enabled_ui(false, |ui| {
                     ui.spacing_mut().slider_width = 68.0;
-                    ui.add(egui::Slider::new(&mut dummy, 0.0..=1.0).fixed_decimals(2))
+                    ui.add(egui::Slider::new(&mut dummy, 0.0..=1.0).clamping(egui::SliderClamping::Edits).fixed_decimals(2))
                         .on_disabled_hover_text(if has_stack {
                             "바탕 동작은 항상 그대로 적용되므로 세기를 바꿀 수 없습니다. 추가한 레이어를 고르면 조절할 수 있습니다."
                         } else {
@@ -8080,7 +8080,7 @@ impl AnimApp {
                                 .on_disabled_hover_text("위에서 '상체·팔 늦게 따라오기'를 켜면 조절할 수 있습니다.");
                         });
                         ui.add_enabled_ui(c.overlap, |ui| {
-                            ui.add(egui::Slider::new(&mut c.overlap_frames, 0.0..=3.0).fixed_decimals(2))
+                            ui.add(egui::Slider::new(&mut c.overlap_frames, 0.0..=3.0).clamping(egui::SliderClamping::Edits).fixed_decimals(2))
                                 .on_hover_text("관절이 하나 멀어질수록 몇 프레임씩 늦어질지 정합니다.")
                                 .on_disabled_hover_text("위에서 '상체·팔 늦게 따라오기'를 켜면 조절할 수 있습니다.");
                         });
@@ -8093,7 +8093,7 @@ impl AnimApp {
                                 .on_disabled_hover_text("위에서 '숨쉬기·미세 흔들림'을 켜면 조절할 수 있습니다.");
                         });
                         ui.add_enabled_ui(c.life, |ui| {
-                            ui.add(egui::Slider::new(&mut c.life_strength, 0.0..=3.0).fixed_decimals(2))
+                            ui.add(egui::Slider::new(&mut c.life_strength, 0.0..=3.0).clamping(egui::SliderClamping::Edits).fixed_decimals(2))
                                 .on_hover_text("숨쉬기와 흔들림의 크기입니다. 1.0이 자연스러운 기본 크기입니다.")
                                 .on_disabled_hover_text("위에서 '숨쉬기·미세 흔들림'을 켜면 조절할 수 있습니다.");
                         });
@@ -8106,7 +8106,7 @@ impl AnimApp {
                                 .on_disabled_hover_text("위에서 '양팔 어긋나게 움직이기'를 켜면 조절할 수 있습니다.");
                         });
                         ui.add_enabled_ui(c.detwin, |ui| {
-                            ui.add(egui::Slider::new(&mut c.detwin_frames, 0.0..=8.0).fixed_decimals(1))
+                            ui.add(egui::Slider::new(&mut c.detwin_frames, 0.0..=8.0).clamping(egui::SliderClamping::Edits).fixed_decimals(1))
                                 .on_hover_text("오른팔이 왼팔보다 몇 프레임 늦게 움직일지 정합니다.")
                                 .on_disabled_hover_text("위에서 '양팔 어긋나게 움직이기'를 켜면 조절할 수 있습니다.");
                         });
@@ -8175,7 +8175,7 @@ impl AnimApp {
                             t("빠르기", "Speed"),
                             &mut self.cleanup_speed,
                             0.1..=10.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(2),
                             true,
                             t("배", "x"),
@@ -8245,7 +8245,7 @@ impl AnimApp {
                             t("부드럽게 범위", "Smooth ±"),
                             &mut radius,
                             1..=10,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(0),
                             false,
                             t("프레임", "F"),
@@ -8260,7 +8260,7 @@ impl AnimApp {
                             t("부드럽게 세기", "Strength"),
                             &mut self.cleanup_smooth_strength,
                             0.1..=1.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(2),
                             false,
                             "",
@@ -8312,7 +8312,7 @@ impl AnimApp {
                             t("이어 붙일 길이", "Loop Blend"),
                             &mut self.loop_blend_time,
                             0.03..=2.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(2),
                             false,
                             "s",
@@ -8413,7 +8413,7 @@ impl AnimApp {
                             t("위치 오차", "Pos tol"),
                             &mut self.reduce_pos_tol,
                             0.0..=1.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(4),
                             true,
                             "m",
@@ -8424,7 +8424,7 @@ impl AnimApp {
                             t("회전 오차", "Rot tol"),
                             &mut self.reduce_rot_tol_deg,
                             0.0..=45.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(2),
                             true,
                             "°",
@@ -8482,7 +8482,7 @@ impl AnimApp {
                             t("관절마다 늦춤", "Delay"),
                             &mut self.overlap_frames,
                             -15.0..=15.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(1),
                             false,
                             t("프레임", "F"),
@@ -8538,7 +8538,7 @@ impl AnimApp {
                         let r = ui
                             .add_enabled(
                                 has_model && has_clip,
-                                egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25)
+                                egui::Slider::new(&mut self.tween_alpha, -0.25..=1.25).clamping(egui::SliderClamping::Edits)
                                     .fixed_decimals(2)
                                     .update_while_editing(false),
                             )
@@ -8617,7 +8617,7 @@ impl AnimApp {
                             t("멈추는 길이", "Hold"),
                             &mut hold,
                             1..=12,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(0),
                             false,
                             t("프레임", "F"),
@@ -8632,7 +8632,7 @@ impl AnimApp {
                             t("떨림", "Shake"),
                             &mut self.hitstop_cfg.shake_amplitude,
                             0.0..=0.08,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(3),
                             false,
                             "m",
@@ -8643,7 +8643,7 @@ impl AnimApp {
                             t("찌그러짐", "Squash"),
                             &mut self.hitstop_cfg.squash_amount,
                             -0.3..=0.4,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(2),
                             false,
                             "",
@@ -8692,10 +8692,10 @@ impl AnimApp {
                     .num_columns(3)
                     .spacing([6.0, 3.0])
                     .show(ui, |ui| {
-                        grid_slider(ui, t("무게감", "Heavy"), &mut self.style_cfg.heavy, 0.0..=1.0, egui::SliderClamping::Always, Some(2), false, "", "골반을 낮추고 윗몸을 숙여 무거워 보이게 합니다. 갑옷 입은 기사나 큰 무기를 든 캐릭터에 씁니다.");
-                        grid_slider(ui, t("날렵함", "Agile"), &mut self.style_cfg.agile, 0.0..=1.0, egui::SliderClamping::Always, Some(2), false, "", "자세를 세우고 움직임을 또렷하게 해 가볍고 날렵해 보이게 합니다.");
-                        grid_slider(ui, t("피로·부상", "Fatigued"), &mut self.style_cfg.fatigued, 0.0..=1.0, egui::SliderClamping::Always, Some(2), false, "", "등과 고개를 숙이고 미세하게 흔들리게 해 지치거나 다친 느낌을 더합니다.");
-                        grid_slider(ui, t("과장", "Exaggerate"), &mut self.style_cfg.exaggeration, 0.5..=1.7, egui::SliderClamping::Always, Some(2), false, "x", "1.0보다 작으면 동작을 작고 차분하게, 크면 크고 과장되게 만듭니다.");
+                        grid_slider(ui, t("무게감", "Heavy"), &mut self.style_cfg.heavy, 0.0..=1.0, egui::SliderClamping::Edits, Some(2), false, "", "골반을 낮추고 윗몸을 숙여 무거워 보이게 합니다. 갑옷 입은 기사나 큰 무기를 든 캐릭터에 씁니다.");
+                        grid_slider(ui, t("날렵함", "Agile"), &mut self.style_cfg.agile, 0.0..=1.0, egui::SliderClamping::Edits, Some(2), false, "", "자세를 세우고 움직임을 또렷하게 해 가볍고 날렵해 보이게 합니다.");
+                        grid_slider(ui, t("피로·부상", "Fatigued"), &mut self.style_cfg.fatigued, 0.0..=1.0, egui::SliderClamping::Edits, Some(2), false, "", "등과 고개를 숙이고 미세하게 흔들리게 해 지치거나 다친 느낌을 더합니다.");
+                        grid_slider(ui, t("과장", "Exaggerate"), &mut self.style_cfg.exaggeration, 0.5..=1.7, egui::SliderClamping::Edits, Some(2), false, "x", "1.0보다 작으면 동작을 작고 차분하게, 크면 크고 과장되게 만듭니다.");
                     });
                 ui.add_space(4.0);
                 if ui
@@ -8768,7 +8768,7 @@ impl AnimApp {
                                 t("양끝 이음", "Blend"),
                                 &mut self.pin_blend,
                                 0.0..=1.0,
-                                egui::SliderClamping::Always,
+                                egui::SliderClamping::Edits,
                                 Some(2),
                                 false,
                                 "s",
@@ -8911,7 +8911,7 @@ impl AnimApp {
                                 .on_disabled_hover_text("위쪽 도구 줄에서 '전신 당김'을 켜면 조절할 수 있습니다.");
                         });
                         ui.add_enabled_ui(self.kinematics.full_body_pull, |ui| {
-                            ui.add(egui::Slider::new(&mut self.kinematics.body_pull_strength, 0.0..=1.0).fixed_decimals(2))
+                            ui.add(egui::Slider::new(&mut self.kinematics.body_pull_strength, 0.0..=1.0).clamping(egui::SliderClamping::Edits).fixed_decimals(2))
                                 .on_hover_text("0이면 팔다리만 따라오고, 1이면 몸통 전체가 함께 따라갑니다.")
                                 .on_disabled_hover_text("위쪽 도구 줄에서 '전신 당김'을 켜면 조절할 수 있습니다.");
                         });
@@ -9308,7 +9308,7 @@ impl AnimApp {
                             let r = ui
                                 .add_enabled(
                                     has_model && has_clip,
-                                    egui::Slider::new(&mut self.push_pull_factor, 0.0..=1.8).fixed_decimals(2),
+                                    egui::Slider::new(&mut self.push_pull_factor, 0.0..=1.8).clamping(egui::SliderClamping::Edits).fixed_decimals(2),
                                 )
                                 .on_hover_text("1.0이 지금 자세입니다. 줄이면 힘이 빠지고 키우면 자세가 더 크게 과장됩니다.")
                                 .on_disabled_hover_text("먼저 모델과 클립을 여세요.");
@@ -9548,7 +9548,7 @@ impl AnimApp {
                                 t("초당 프레임", "FPS"),
                                 &mut fps,
                                 1.0..=240.0,
-                                egui::SliderClamping::Always,
+                                egui::SliderClamping::Edits,
                                 Some(0),
                                 false,
                                 "fps",
@@ -12807,8 +12807,7 @@ fn install_korean_fonts(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn gizmo_click_keeps_playback_and_keys_and_picks_under_arrow() {
+    fn viewport_fixture() -> (egui::Context, eframe::Frame, AnimApp) {
         let ctx = egui::Context::default();
         let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let config = egui_wgpu::WgpuConfiguration::default();
@@ -12822,6 +12821,62 @@ mod tests {
         app.change_mode(UiMode::Expert);
         ctx.set_zoom_factor(1.0);
         app.prefs.show_aux_bones = true;
+        (ctx, frame, app)
+    }
+
+    #[test]
+    fn idle_precision_bone_inspector_preserves_playback_keys_and_history() {
+        let (ctx, mut frame, mut app) = viewport_fixture();
+        let bone = |name: &str, x| anim_core::Bone {
+            name: name.into(), parent: None, inverse_bind: Mat4::IDENTITY,
+            rest_local: Transform::new(
+                Vec3::new(x, 0.3399123, 0.0),
+                glam::Quat::from_euler(glam::EulerRot::XYZ, 0.123, -0.456, 0.789),
+                Vec3::new(1.0, 0.99999994, 1.0),
+            ),
+        };
+        let skeleton = anim_core::Skeleton { bones: vec![bone("lowerarm_r", 0.0), bone("lowerarm_l", 0.3)] };
+        app.working_pose = skeleton.rest_pose();
+        app.model = Some(Model {
+            name: "test".into(), skeleton, primitives: vec![], materials: vec![], clips: vec![],
+            bounds_min: -Vec3::ONE, bounds_max: Vec3::ONE,
+        });
+        app.stacks.push(LayerStack::from_base(Clip::new_empty("base", 2.0, 60.0)));
+        app.active_stack = Some(0);
+        let stack = &mut app.stacks[0];
+        let layer = stack.add_layer("edit", LayerMode::Additive);
+        stack.active_layer = Some(layer);
+        app.playing = true;
+        app.auto_key = true;
+        app.symmetry = true;
+        app.play_time = 0.5;
+        let before = serde_json::to_vec(&app.stacks).unwrap();
+        app.select_single_bone(Some(0));
+        for _ in 0..5 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1200.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                ui.columns(2, |cols| {
+                    let ui = &mut cols[0];
+                    let id = ui.make_persistent_id("joint_limit_editor");
+                    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+                        .store(ui.ctx());
+                    app.draw_bone_inspector(ui);
+                    app.draw_viewport_panel(&mut cols[1], &ctx, &mut frame);
+                });
+            }).textures_delta.clear();
+            assert!(app.playing);
+            assert!(!app.history.can_undo());
+            assert_eq!(app.working_pose[0].scale.y, 0.99999994);
+            assert_eq!(serde_json::to_vec(&app.stacks).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn gizmo_click_keeps_playback_and_keys_and_picks_under_arrow() {
+        let (ctx, mut frame, mut app) = viewport_fixture();
         app.camera = OrbitCamera {
             target: Vec3::ZERO, yaw: 0.0, pitch: 0.0, distance: 3.0,
             fov_y_rad: std::f32::consts::FRAC_PI_2, ..Default::default()

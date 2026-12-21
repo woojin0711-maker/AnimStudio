@@ -348,7 +348,7 @@ pub fn speed(ui: &mut egui::Ui, value: &mut f64) -> bool {
             t("빠르기", "Speed"),
             value,
             0.25..=4.,
-            egui::SliderClamping::Always,
+            egui::SliderClamping::Edits,
             Some(2),
             false,
             t("배", "×"),

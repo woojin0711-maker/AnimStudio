@@ -134,7 +134,7 @@ pub fn draw_retarget_settings(
                 "",
                 scale,
                 0.05..=5.0,
-                egui::SliderClamping::Always,
+                egui::SliderClamping::Edits,
                 Some(2),
                 true,
                 "x",
@@ -272,7 +272,7 @@ pub fn draw_production_panel(
                                 rot_changed |= grid_slider(ui, t("회전 X", "Rot X"), &mut deg[0], -180.0..=180.0, egui::SliderClamping::Never, Some(1), false, "°", "붙인 본을 기준으로 소품을 X축(옆으로 누운 축)으로 돌립니다.").changed();
                                 rot_changed |= grid_slider(ui, t("회전 Y", "Rot Y"), &mut deg[1], -180.0..=180.0, egui::SliderClamping::Never, Some(1), false, "°", "붙인 본을 기준으로 소품을 Y축(위아래 축)으로 돌립니다.").changed();
                                 rot_changed |= grid_slider(ui, t("회전 Z", "Rot Z"), &mut deg[2], -180.0..=180.0, egui::SliderClamping::Never, Some(1), false, "°", "붙인 본을 기준으로 소품을 Z축(앞뒤 축)으로 돌립니다.").changed();
-                                scale_changed |= grid_slider(ui, t("크기", "Scale"), &mut uni_scale, 0.05..=5.0, egui::SliderClamping::Always, Some(2), true, "x", "소품 전체 크기를 키우거나 줄입니다.").changed();
+                                scale_changed |= grid_slider(ui, t("크기", "Scale"), &mut uni_scale, 0.05..=5.0, egui::SliderClamping::Edits, Some(2), true, "x", "소품 전체 크기를 키우거나 줄입니다.").changed();
                                 grid_slider(ui, t("잡는 자리 X", "Grip X"), &mut prop.grip_local_pos.x, -1.0..=1.0, egui::SliderClamping::Never, Some(3), false, "m", "양손으로 잡을 때 다른 손이 쥘 자루 위치를 좌우로 옮깁니다.");
                                 grid_slider(ui, t("잡는 자리 Y", "Grip Y"), &mut prop.grip_local_pos.y, -1.0..=1.0, egui::SliderClamping::Never, Some(3), false, "m", "양손으로 잡을 때 다른 손이 쥘 자루 위치를 위아래로 옮깁니다.");
                                 grid_slider(ui, t("잡는 자리 Z", "Grip Z"), &mut prop.grip_local_pos.z, -1.0..=1.0, egui::SliderClamping::Never, Some(3), false, "m", "양손으로 잡을 때 다른 손이 쥘 자루 위치를 앞뒤로 옮깁니다.");
@@ -313,7 +313,7 @@ pub fn draw_production_panel(
                             t("양끝 이음", "Blend"),
                             &mut state.two_hand_blend,
                             0.0..=1.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(2),
                             false,
                             "s",
@@ -351,10 +351,10 @@ pub fn draw_production_panel(
                     .spacing([6.0, 3.0])
                     .show(ui, |ui| {
                         grid_slider(ui, t("바닥 높이", "Floor Y"), &mut state.foot_cfg.floor_y, -1.0..=1.0, egui::SliderClamping::Never, Some(2), false, "m", "발이 닿는 바닥의 높이입니다.");
-                        grid_slider(ui, t("닿았다고 볼 높이", "Height"), &mut state.foot_cfg.height_threshold, 0.005..=0.5, egui::SliderClamping::Always, Some(3), true, "m", "발이 바닥에서 이 높이 안에 들어오면 땅에 닿은 것으로 봅니다.");
-                        grid_slider(ui, t("멈췄다고 볼 속도", "Speed"), &mut state.foot_cfg.speed_threshold, 0.01..=2.0, egui::SliderClamping::Always, Some(2), false, "m/s", "발이 이 속도보다 느리게 움직이면 땅을 딛고 서 있는 것으로 봅니다.");
-                        grid_slider(ui, t("최소 길이", "Min dur"), &mut state.foot_cfg.min_duration, 0.01..=1.0, egui::SliderClamping::Always, Some(2), false, "s", "이 시간보다 짧게 스친 구간은 발을 디딘 것으로 보지 않습니다.");
-                        grid_slider(ui, t("양끝 이음", "Blend"), &mut state.foot_cfg.blend_time, 0.0..=0.5, egui::SliderClamping::Always, Some(2), false, "s", "발 고정 구간 앞뒤를 원래 동작과 부드럽게 이어 주는 시간입니다.");
+                        grid_slider(ui, t("닿았다고 볼 높이", "Height"), &mut state.foot_cfg.height_threshold, 0.005..=0.5, egui::SliderClamping::Edits, Some(3), true, "m", "발이 바닥에서 이 높이 안에 들어오면 땅에 닿은 것으로 봅니다.");
+                        grid_slider(ui, t("멈췄다고 볼 속도", "Speed"), &mut state.foot_cfg.speed_threshold, 0.01..=2.0, egui::SliderClamping::Edits, Some(2), false, "m/s", "발이 이 속도보다 느리게 움직이면 땅을 딛고 서 있는 것으로 봅니다.");
+                        grid_slider(ui, t("최소 길이", "Min dur"), &mut state.foot_cfg.min_duration, 0.01..=1.0, egui::SliderClamping::Edits, Some(2), false, "s", "이 시간보다 짧게 스친 구간은 발을 디딘 것으로 보지 않습니다.");
+                        grid_slider(ui, t("양끝 이음", "Blend"), &mut state.foot_cfg.blend_time, 0.0..=0.5, egui::SliderClamping::Edits, Some(2), false, "s", "발 고정 구간 앞뒤를 원래 동작과 부드럽게 이어 주는 시간입니다.");
                     });
                 ui.add_space(4.0);
 
@@ -464,7 +464,7 @@ pub fn draw_production_panel(
                             t("겹치는 길이", "Crossfade"),
                             &mut state.crossfade_cfg.crossfade_sec,
                             0.02..=2.0,
-                            egui::SliderClamping::Always,
+                            egui::SliderClamping::Edits,
                             Some(2),
                             false,
                             "s",

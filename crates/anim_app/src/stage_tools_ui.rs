@@ -277,7 +277,7 @@ impl StageToolsUiState {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.small(format!("🖼 {}", self.ref_name));
-                        ui.add(egui::Slider::new(&mut self.ref_opacity, 0.1..=1.0).show_value(false))
+                        ui.add(egui::Slider::new(&mut self.ref_opacity, 0.1..=1.0).clamping(egui::SliderClamping::Edits).show_value(false))
                             .on_hover_text("참고 그림을 얼마나 진하게 보일지 정합니다. 왼쪽으로 끌면 흐려집니다.");
                         ui.checkbox(&mut self.ref_flip_x, t("좌우 뒤집기", "Flip"))
                             .on_hover_text("참고 그림을 좌우로 뒤집어 보여 줍니다. 그림과 캐릭터가 반대쪽을 볼 때 씁니다.");
@@ -619,7 +619,7 @@ impl StageToolsUiState {
                                     t("겹치는 길이", "Blend"),
                                     &mut stp.blend_in,
                                     0.0..=2.0,
-                                    egui::SliderClamping::Always,
+                                    egui::SliderClamping::Edits,
                                     Some(2),
                                     false,
                                     "s",
@@ -630,7 +630,7 @@ impl StageToolsUiState {
                                     t("빠르기", "Speed"),
                                     &mut stp.speed,
                                     0.2..=4.0,
-                                    egui::SliderClamping::Always,
+                                    egui::SliderClamping::Edits,
                                     Some(2),
                                     false,
                                     "x",

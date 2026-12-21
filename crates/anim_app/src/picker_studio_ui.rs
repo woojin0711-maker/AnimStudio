@@ -288,7 +288,7 @@ impl PickerStudioUiState {
                         t("전체 굽힘", "Curl"),
                         &mut all_curl,
                         -0.2..=1.1,
-                        egui::SliderClamping::Always,
+                        egui::SliderClamping::Edits,
                         Some(2),
                         false,
                         "",
@@ -307,7 +307,7 @@ impl PickerStudioUiState {
                         t("엄지 굽힘", "Thumb"),
                         &mut self.grip.thumb_curl,
                         -0.2..=1.1,
-                        egui::SliderClamping::Always,
+                        egui::SliderClamping::Edits,
                         Some(2),
                         false,
                         "",
@@ -322,7 +322,7 @@ impl PickerStudioUiState {
                         t("손가락 벌림", "Spread"),
                         &mut self.grip.spread,
                         -0.6..=1.0,
-                        egui::SliderClamping::Always,
+                        egui::SliderClamping::Edits,
                         Some(2),
                         false,
                         "",
@@ -368,7 +368,7 @@ impl PickerStudioUiState {
                         t("앞뒤 굽힘", "Bend"),
                         &mut self.chain_pitch,
                         -140.0..=140.0,
-                        egui::SliderClamping::Always,
+                        egui::SliderClamping::Edits,
                         Some(1),
                         false,
                         "°",
@@ -380,7 +380,7 @@ impl PickerStudioUiState {
                         t("좌우 비틀기", "Turn"),
                         &mut self.chain_yaw,
                         -140.0..=140.0,
-                        egui::SliderClamping::Always,
+                        egui::SliderClamping::Edits,
                         Some(1),
                         false,
                         "°",
@@ -392,7 +392,7 @@ impl PickerStudioUiState {
                         t("물결 굽힘", "Wave"),
                         &mut self.chain_s_curve,
                         -120.0..=120.0,
-                        egui::SliderClamping::Always,
+                        egui::SliderClamping::Edits,
                         Some(1),
                         false,
                         "°",
@@ -404,7 +404,7 @@ impl PickerStudioUiState {
                         t("물결 위치", "Phase"),
                         &mut self.chain_phase,
                         0.0..=std::f32::consts::TAU,
-                        egui::SliderClamping::Always,
+                        egui::SliderClamping::Edits,
                         Some(2),
                         false,
                         "",
@@ -529,7 +529,7 @@ impl PickerStudioUiState {
                 .map(|(_, a, _)| *a)
                 .unwrap_or(0.0);
             let sl = ui
-                .add(egui::Slider::new(&mut alpha, 0.0..=1.0).text(t("섞기", "Blend")))
+                .add(egui::Slider::new(&mut alpha, 0.0..=1.0).clamping(egui::SliderClamping::Edits).text(t("섞기", "Blend")))
                 .on_hover_text("지금 자세에서 저장한 포즈 쪽으로 원하는 비율(0~1)만큼 자연스럽게 섞습니다. 본을 고르면 그 부위만 섞입니다.");
             if sl.drag_started() {
                 self.active_blend = Some((ei, 0.0, working_pose.clone()));

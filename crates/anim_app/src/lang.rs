@@ -70,6 +70,7 @@ pub fn slider_widget<Num: egui::emath::Numeric>(
     decimals: Option<usize>,
     logarithmic: bool,
 ) -> egui::Slider<'_> {
+    // Clamp only on edits: egui 0.38 can round values on display and report a false change.
     let mut s = egui::Slider::new(value, range).clamping(clamping);
     if let Some(d) = decimals {
         s = s.fixed_decimals(d);
@@ -193,6 +194,38 @@ pub fn keep_euler(ui: &egui::Ui, id: egui::Id, deg: [f32; 3]) -> glam::Quat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_precision_grid_slider_preserves_bits_and_clamps_drag() {
+        let ctx = egui::Context::default();
+        let mut value = 0.99999994_f32;
+        let mut draw = |events| {
+            let mut rect = egui::Rect::NOTHING;
+            let mut changed = false;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                egui::Grid::new("scale").show(ui, |ui| {
+                    let r = grid_slider(ui, "Y", &mut value, 0.05..=10.0,
+                        egui::SliderClamping::Edits, Some(3), true, "x", "");
+                    rect = r.rect;
+                    changed |= r.changed();
+                });
+            }).textures_delta.clear();
+            (rect, changed, value)
+        };
+        for _ in 0..3 {
+            let (_, changed, v) = draw(vec![]);
+            assert!(!changed);
+            assert_eq!(v.to_bits(), 0.99999994_f32.to_bits());
+        }
+        let rect = draw(vec![]).0;
+        let pos = rect.left_center() + egui::vec2(20.0, 0.0);
+        draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, pressed: true, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        }]);
+        let (_, changed, v) = draw(vec![egui::Event::PointerMoved(rect.right_center() + egui::vec2(100.0, 0.0))]);
+        assert!(changed);
+        assert_eq!(v, 10.0);
+    }
 
     #[test]
     fn a_rotation_box_can_be_dragged_past_90_degrees() {

@@ -222,9 +222,9 @@ pub fn draw_rig_panel(
                 ui.radio_value(&mut st.brush_subtract, true, t("빼기", "Subtract"))
                     .on_hover_text("칠한 곳이 고른 본을 덜 따라가게 합니다.");
             });
-            ui.add(egui::Slider::new(&mut st.brush_size, 0.01..=0.25).text(t("크기", "Size")))
+            ui.add(egui::Slider::new(&mut st.brush_size, 0.01..=0.25).clamping(egui::SliderClamping::Edits).text(t("크기", "Size")))
                 .on_hover_text("붓의 크기(반지름, m)입니다.");
-            ui.add(egui::Slider::new(&mut st.brush_strength, 0.05..=1.0).text(t("세기", "Strength")))
+            ui.add(egui::Slider::new(&mut st.brush_strength, 0.05..=1.0).clamping(egui::SliderClamping::Edits).text(t("세기", "Strength")))
                 .on_hover_text("한 번 칠할 때 얼마나 많이 바뀌는지입니다.");
             ui.horizontal_wrapped(|ui| {
                 if ui
