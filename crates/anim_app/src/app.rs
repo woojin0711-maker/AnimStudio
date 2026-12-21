@@ -1712,7 +1712,7 @@ impl AnimApp {
     }
 
     fn clip_fps(&self) -> f64 {
-        self.current_stack().map_or(30.0, |s| f64::from(s.fps().max(1.0)))
+        self.current_stack().map_or(60.0, |s| f64::from(s.fps().max(1.0)))
     }
 
     /// Which span the range tools act on, in words.
@@ -3059,7 +3059,7 @@ impl AnimApp {
         let name = format!("Clip_{}", self.stacks.len() + 1);
         let idx = self.stacks.len();
         self.record_added_clips("새 클립", 1);
-        self.stacks.push(LayerStack::from_base(Clip::new_empty(name, 2.0, 30.0)));
+        self.stacks.push(LayerStack::from_base(Clip::new_empty(name, 2.0, 60.0)));
         self.active_stack = Some(idx);
         self.play_time = 0.0;
         Some(idx)
@@ -4548,7 +4548,7 @@ impl AnimApp {
     fn snap_time_if_enabled(&self, t: f64, alt_bypass: bool) -> f64 {
         let t = t.max(0.0);
         if self.timeline_snap_frames && !alt_bypass {
-            let fps = self.current_stack().map(|s| s.fps()).unwrap_or(30.0).max(1.0) as f64;
+            let fps = self.current_stack().map(|s| s.fps()).unwrap_or(60.0).max(1.0) as f64;
             (t * fps).round() / fps
         } else {
             t
@@ -9548,7 +9548,7 @@ impl AnimApp {
                 {
                     ui.close();
                     let name = format!("Clip_{}", self.stacks.len() + 1);
-                    self.add_clips("새 클립", vec![LayerStack::from_base(Clip::new_empty(name, 2.0, 30.0))]);
+                    self.add_clips("새 클립", vec![LayerStack::from_base(Clip::new_empty(name, 2.0, 60.0))]);
                 }
                 if ui
                     .add_enabled(has_stack, egui::Button::new(t("복제", "Duplicate")))
@@ -9845,7 +9845,7 @@ impl AnimApp {
         );
 
         let dur = self.current_stack().map(|s| s.duration()).unwrap_or(2.0).max(0.1);
-        let fps = self.current_stack().map(|s| s.fps()).unwrap_or(30.0).max(1.0) as f64;
+        let fps = self.current_stack().map(|s| s.fps()).unwrap_or(60.0).max(1.0) as f64;
         if self.tl_view_end <= self.tl_view_start + 0.05 {
             self.tl_view_start = 0.0;
             self.tl_view_end = dur.max(0.2);
@@ -12015,7 +12015,7 @@ impl AnimApp {
                 }
             }
 
-            let cur_f = (self.play_time * self.current_stack().map(|s| s.fps()).unwrap_or(30.0) as f64).round() as i64;
+            let cur_f = (self.play_time * self.current_stack().map(|s| s.fps()).unwrap_or(60.0) as f64).round() as i64;
             let grease_busy = self.stage_tools.draw_grease_pencil(ctx, &vp_painter, rect, cur_f);
             self.stage_tools.draw_reference_overlay(ctx, rect);
             self.stage_tools.draw_game_cam_pip(

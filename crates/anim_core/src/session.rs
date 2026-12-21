@@ -174,7 +174,7 @@ impl AnimSession {
         }
         let name = format!("Clip_{}", self.stacks.len() + 1);
         self.stacks
-            .push(LayerStack::from_base(Clip::new_empty(name, 2.0, 30.0)));
+            .push(LayerStack::from_base(Clip::new_empty(name, 2.0, 60.0)));
         let idx = self.stacks.len() - 1;
         self.active_stack = Some(idx);
         self.play_time = 0.0;
@@ -2079,13 +2079,17 @@ impl AnimSession {
             "new_clip" => {
                 let model = self.model.as_ref().ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
                 let skel = &model.skeleton;
-                let duration = params["duration"].as_f64().unwrap_or(1.0).max(1.0 / 30.0);
+                let duration = params["duration"].as_f64().unwrap_or(1.0).max(1.0 / 60.0);
                 // The pose it holds: a moment of the clip that is open, or the model as it was made.
                 let from = params["from_time"].as_f64().unwrap_or(self.play_time);
-                let (pose, fps) = match self.current_stack() {
+                let (pose, inherited_fps) = match self.current_stack() {
                     Some(st) if params["rest"] != true => (st.evaluate(skel, from), st.fps()),
-                    _ => (skel.rest_pose(), 30.0),
+                    _ => (skel.rest_pose(), 60.0),
                 };
+                let fps = params["fps"]
+                    .as_f64()
+                    .map(|v| v.clamp(1.0, 240.0) as f32)
+                    .unwrap_or(inherited_fps);
                 let name = params["name"].as_str().map_or_else(|| format!("Clip_{}", self.stacks.len() + 1), str::to_string);
                 let mut clip = Clip::new_empty(name.clone(), duration, fps);
                 for (bi, tf) in pose.into_iter().enumerate() {
@@ -2097,7 +2101,7 @@ impl AnimSession {
                 self.play_time = 0.0;
                 self.history.clear();
                 self.sync_working_pose();
-                Ok(json!({ "clip_index": idx, "name": name, "duration": duration }))
+                Ok(json!({ "clip_index": idx, "name": name, "duration": duration, "fps": fps }))
             }
             "select_clip" => {
                 let i = params["index"]

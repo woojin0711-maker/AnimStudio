@@ -37,7 +37,7 @@ pub fn export_fbx(
 
     // One rate for the whole file: the finest, so no clip is thinned out.
     let fps = stacks.iter().map(|s| s.fps()).fold(0.0_f32, f32::max);
-    let top = scene.into_file(preset, if fps >= 1.0 { fps as f64 } else { 30.0 }, takes);
+    let top = scene.into_file(preset, if fps >= 1.0 { fps as f64 } else { 60.0 }, takes);
     let bytes = file_bytes(&top)
         .ok_or_else(|| LoadError::Fbx("파일이 4GB를 넘어 FBX로 쓸 수 없습니다. 클립을 나눠 내보내세요.".to_string()))?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

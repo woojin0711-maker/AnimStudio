@@ -406,7 +406,7 @@ pub fn compose(
     if !(0.3..=30.0).contains(&duration) {
         return Err("duration은 0.3~30초입니다.".to_string());
     }
-    let fps = plan["fps"].as_f64().unwrap_or(30.0).clamp(10.0, 120.0) as f32;
+    let fps = plan["fps"].as_f64().unwrap_or(60.0).clamp(10.0, 120.0) as f32;
     let frames = (duration * fps).round() as usize + 1;
     let overlap = plan["overlap"].as_f64().unwrap_or(1.0).clamp(0.0, 3.0) as f32;
     let alive = plan["life"].as_f64().unwrap_or(1.0).clamp(0.0, 3.0) as f32;

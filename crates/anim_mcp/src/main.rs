@@ -972,6 +972,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string" },
                     "duration": { "type": "number" },
+                    "fps": { "type": "number" },
                     "from_time": { "type": "number" },
                     "rest": { "type": "boolean" }
                 }
