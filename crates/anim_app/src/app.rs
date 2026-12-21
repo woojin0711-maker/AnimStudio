@@ -5,7 +5,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
 
 use anim_core::{
-    adapt_pose_to_terrain, align_bone_with_parent, apply_auto_twist_bones_unkeyed, apply_hitstop_impact, apply_pinned_limbs_ik,
+    adapt_pose_to_terrain, align_bone_with_parent, anim_only_model, apply_auto_twist_bones_unkeyed, apply_hitstop_impact, apply_pinned_limbs_ik,
     apply_style_transfer_layer, apply_world_pin_to_range, attach_model_as_prop, auto_generate_colliders, auto_map_skeletons,
     bake_auto_physics_to_layer, bake_ballistic_impact_to_layer, bake_detected_foot_plants, bake_floor_collision_to_stack,
     bake_partial_ragdoll_to_layer, bake_self_collision_to_layer, bake_spring_chains_to_layer,
@@ -15,7 +15,7 @@ use anim_core::{
     enforce_floor_collision, evaluate_morph_weights, export_bvh, export_engine_notifies_json, export_fbx, export_glb, export_usda,
     extract_root_motion, filter_leaf_selected_bones, find_hand_pair, find_mirror_bone,
     find_pelvis_or_root_bone, fix_rotation_flips, generate_smart_inbetweens, load_and_retarget_clips, load_animpack,
-    autosave_work, body_travel, load_clips_for_skeleton, load_model, load_project, locate, make_in_place, make_seamless_loop, model_for_export, offset_chain_keys, travel_clip,
+    autosave_work, body_travel, load_clips_for_skeleton, load_model, load_project, locate, make_in_place, make_seamless_loop, offset_chain_keys, travel_clip,
     mirror_edit, mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
     project_point, push_pull_pose, read_body, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_stack,
     sample_bone_motion_arc, save_animpack, save_project, save_project_compressed, score_motion_genre, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
@@ -528,6 +528,8 @@ pub struct AnimApp {
     push_pull_start_pose: Option<Vec<Transform>>,
     overlap_frames: f64,
     hitstop_cfg: HitstopConfig,
+    /// Frames typed in for the stop; `None` is 0.1 second of the open clip.
+    hitstop_hold: Option<u32>,
     /// Active drag on a 3D motion arc keyframe diamond: `(bone_index, key_time, drag_plane_world)`.
     arc_drag_key: Option<(usize, f64, Vec3)>,
     /// Background worker for non-blocking FBX / Batch / Video exports.
@@ -542,7 +544,8 @@ pub struct AnimApp {
     style_cfg: StyleTransferConfig,
 
     cleanup_speed: f64,
-    cleanup_smooth_radius: usize,
+    /// Frames typed in; `None` is 1/15 second of the open clip.
+    cleanup_smooth_radius: Option<usize>,
     cleanup_smooth_strength: f32,
     loop_blend_time: f64,
     in_place_lock_y: bool,
@@ -741,6 +744,7 @@ impl AnimApp {
             push_pull_start_pose: None,
             overlap_frames: 2.0,
             hitstop_cfg: HitstopConfig::default(),
+            hitstop_hold: None,
             arc_drag_key: None,
             async_export_rx: None,
             async_export_label: None,
@@ -752,7 +756,7 @@ impl AnimApp {
             genre_report: None,
             style_cfg: StyleTransferConfig::default(),
             cleanup_speed: 2.0,
-            cleanup_smooth_radius: 2,
+            cleanup_smooth_radius: None,
             cleanup_smooth_strength: 0.7,
             loop_blend_time: 0.15,
             in_place_lock_y: false,
@@ -952,6 +956,7 @@ impl AnimApp {
                 let mpath = locate(path, &proj.model_path);
                 match proj.load_model(&mpath) {
                     Ok(model) => {
+                        let lost_props = proj.drop_lost_props(model.skeleton.bones.len());
                         self.renderer
                             .upload_model(&render_state.device, &render_state.queue, &model);
                         self.stacks = proj.stacks;
@@ -997,7 +1002,7 @@ impl AnimApp {
                         self.mark_saved();
                         self.add_recent(path);
                         self.status_msg = format!("프로젝트 로드 완료: {}{}", path.display(), moved.unwrap_or_default());
-                        if let Some(w) = prop_warning {
+                        for w in lost_props.into_iter().chain(prop_warning) {
                             self.status_msg = format!("{} (주의: {w})", self.status_msg);
                         }
                     }
@@ -1912,7 +1917,7 @@ impl AnimApp {
             ui.checkbox(&mut self.render_opts.use_dqs, t("관절 찌그러짐 막기 (DQS)", "Preserve Volume (DQS)"))
                 .on_hover_text("손목이나 어깨를 크게 비틀 때 살이 홀쭉하게 찌그러지지 않게 보여 줍니다.");
             ui.checkbox(&mut self.auto_twist, t("팔 비틀림 나누기 (트위스트)", "Auto Twist"))
-                .on_hover_text("손목이나 어깨를 돌릴 때 팔뚝 보조 본에 비틀림을 자연스럽게 나누어 줍니다. 보조 본에 직접 찍은 키가 있으면 그 키대로 보여 줍니다.");
+                .on_hover_text("손목이나 어깨를 돌릴 때 팔뚝 보조 본에 비틀림을 자연스럽게 나누어 줍니다. 보조 본에 직접 찍은 키가 있으면 그 키대로 보여 줍니다. 켜 두면 내보낸 파일에도 보이는 그대로 들어갑니다.");
             if ui
                 .checkbox(&mut self.prefs.show_aux_bones, t("보조 본 점 모두 보기", "Show Auxiliary Bones"))
                 .on_hover_text("손가락, 옷자락, 비틀림을 나누는 본의 점도 모두 보여 줍니다.")
@@ -2127,7 +2132,7 @@ impl AnimApp {
                     }
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new(t("GLB (애니메이션 전용)...", "GLB (Anim-Only)...")))
-                        .on_hover_text("겉모습과 그림은 빼고 뼈대와 동작만 가벼운 GLB 파일로 저장합니다. 게임에 동작만 더 넣을 때 씁니다. 표정은 겉모습에 딸린 것이라 함께 빠집니다.")
+                        .on_hover_text("겉모습과 그림은 빼고 뼈대와 동작만 가벼운 GLB 파일로 저장합니다. 게임에 동작만 더 넣을 때 씁니다. 표정 키가 있으면 표정이 움직이는 얼굴 부분만 남겨 표정도 함께 들어갑니다.")
                         .on_disabled_hover_text(if busy { "다른 내보내기가 진행 중입니다." } else { "먼저 모델을 불러오세요." })
                         .clicked()
                     {
@@ -2209,7 +2214,7 @@ impl AnimApp {
                     ui.menu_button(t("클립별 일괄 내보내기", "Batch Export Clips"), |ui| {
                         for (fmt, anim_only, lbl, tip) in [
                             (BatchExportFormat::Glb, false, "GLB (클립별 개별 파일)...", "모든 동작을 모델과 함께 동작마다 GLB 파일 하나씩 한 번에 저장합니다."),
-                            (BatchExportFormat::Glb, true, "GLB 동작만 (클립별)...", "겉모습 없이 뼈대와 동작만, 동작마다 GLB 파일 하나씩 한 번에 저장합니다. 표정은 빠집니다."),
+                            (BatchExportFormat::Glb, true, "GLB 동작만 (클립별)...", "겉모습 없이 뼈대와 동작만, 동작마다 GLB 파일 하나씩 한 번에 저장합니다. 표정 키가 있는 동작에는 표정이 움직이는 얼굴 부분도 함께 들어갑니다."),
                             (BatchExportFormat::FbxUnreal, false, "FBX 언리얼용 (클립별)...", "모든 동작을 언리얼에 맞춘 FBX 파일로, 동작마다 하나씩 한 번에 저장합니다."),
                             (BatchExportFormat::FbxUnity, false, "FBX 유니티용 (클립별)...", "모든 동작을 유니티에 맞춘 FBX 파일로, 동작마다 하나씩 한 번에 저장합니다."),
                             (BatchExportFormat::Bvh, true, "BVH (클립별)...", "모든 동작을 BVH 파일로, 동작마다 하나씩 한 번에 저장합니다."),
@@ -2263,14 +2268,18 @@ impl AnimApp {
                 })
                 .response
                 .on_hover_text("만든 동작을 게임 엔진이나 다른 프로그램이 읽는 파일, 그림, 영상으로 저장합니다.");
-                if self.shown(Feature::RigTab)
+                // The top menu is the same in both modes. The tab itself is only in expert mode, so this goes there.
+                if is_feature_shown(UiMode::Expert, &self.prefs.hidden_features, Feature::RigTab)
                     && ui
                         .add_enabled(has_model, egui::Button::new(t("리그 만들기 (본 넣기)...", "Rig a Mesh...")))
-                        .on_hover_text("뼈가 없는 모델에 뼈를 넣는 탭을 오른쪽에 엽니다. 움직일 수 없는 모델을 처음 가져왔을 때 한 번 씁니다.")
+                        .on_hover_text("뼈가 없는 모델에 뼈를 넣는 탭을 오른쪽에 엽니다. 움직일 수 없는 모델을 처음 가져왔을 때 한 번 씁니다. 일반 모드에서 누르면 전문가 모드로 바뀝니다.")
                         .on_disabled_hover_text("먼저 메시를 불러오세요.")
                         .clicked()
                 {
                     ui.close();
+                    if self.basic() {
+                        self.choose_mode(UiMode::Expert);
+                    }
                     self.right_tab = RightPanelTab::Rig;
                     self.prefs.show_right_panel = true;
                     self.persist_ui_prefs();
@@ -2361,22 +2370,28 @@ impl AnimApp {
         let Some(model) = self.model.clone() else {
             return;
         };
-        let stacks = self.stacks.clone();
+        let (stacks, twist) = (self.stacks.clone(), self.auto_twist);
         match preset {
             None => {
-                self.status_msg = match export_glb(&path, &model, &stacks) {
+                self.status_msg = match export_glb(&path, &model, &as_shown(&model, &stacks, twist)) {
                     Ok(()) => format!("{label} 내보내기 완료: {}", path.display()),
                     Err(e) => format!("{label} 내보내기 실패: {e}"),
                 };
             }
             Some(p) => {
                 self.spawn_async_export(format!("{label} 내보내는 중..."), move || {
-                    export_fbx(&path, &model, &stacks, p)
+                    export_fbx(&path, &model, &as_shown(&model, &stacks, twist), p)
                         .map(|()| format!("{label} 내보내기 완료: {}", path.display()))
                         .map_err(|e| format!("{label} 내보내기 실패: {e}"))
                 });
             }
         }
+    }
+
+    /// `frames` of a 30 fps clip as frames of the open one, at least one.
+    fn frames_at_30(&self, frames: f32) -> usize {
+        let fps = self.current_stack().map_or(60.0, |s| s.fps());
+        ((frames * fps / 30.0).round() as usize).max(1)
     }
 
     fn spawn_async_export<F>(&mut self, label: String, job: F)
@@ -2408,6 +2423,7 @@ impl AnimApp {
                 self.async_export_label = None;
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "내보내기 실패: 작업이 중간에 멈췄습니다. 다시 내보내 주세요.".to_string();
                 self.async_export_rx = None;
                 self.async_export_label = None;
             }
@@ -2424,8 +2440,8 @@ impl AnimApp {
             return;
         };
         let Some(model) = &self.model else { return };
-        let stripped = model_for_export(model, true);
-        self.status_msg = match export_glb(&path, &stripped, &self.stacks) {
+        let stripped = anim_only_model(model, &self.stacks);
+        self.status_msg = match export_glb(&path, &stripped, &as_shown(model, &self.stacks, self.auto_twist)) {
             Ok(()) => format!("GLB (애니메이션 전용) 내보내기 완료: {}", path.display()),
             Err(e) => format!("GLB 내보내기 실패: {e}"),
         };
@@ -2442,7 +2458,7 @@ impl AnimApp {
             return;
         };
         let Some(model) = &self.model else { return };
-        self.status_msg = match export_bvh(&path, &model.skeleton, st) {
+        self.status_msg = match export_bvh(&path, &model.skeleton, &as_shown(model, std::slice::from_ref(st), self.auto_twist)[0]) {
             Ok(()) => format!("BVH 내보내기 완료: {}", path.display()),
             Err(e) => format!("BVH 내보내기 실패: {e}"),
         };
@@ -2459,7 +2475,7 @@ impl AnimApp {
             return;
         };
         let Some(model) = &self.model else { return };
-        self.status_msg = match export_usda(&path, model, st, false) {
+        self.status_msg = match export_usda(&path, model, &as_shown(model, std::slice::from_ref(st), self.auto_twist)[0], false) {
             Ok(()) => format!("USDA 내보내기 완료: {}", path.display()),
             Err(e) => format!("USDA 내보내기 실패: {e}"),
         };
@@ -2552,7 +2568,7 @@ impl AnimApp {
             return;
         };
         let Some(model) = self.model.clone() else { return };
-        let stacks = self.stacks.clone();
+        let (stacks, twist) = (self.stacks.clone(), self.auto_twist);
         let cfg = BatchExportConfig {
             format,
             template: "{char}_{clip}".to_string(),
@@ -2560,7 +2576,7 @@ impl AnimApp {
         };
         let lbl = format!("배치 내보내기 중 ({}개 클립, {})...", stacks.len(), format.label());
         self.spawn_async_export(lbl, move || {
-            batch_export_clips(&dir, &model, &stacks, &cfg)
+            batch_export_clips(&dir, &model, &as_shown(&model, &stacks, twist), &cfg)
                 .map(|files| format!("배치 내보내기 완료: {}개 파일 → {}", files.len(), dir.display()))
                 .map_err(|e| format!("배치 내보내기 실패: {e}"))
         });
@@ -2593,6 +2609,8 @@ impl AnimApp {
         let fps = if is_gif { st.fps().clamp(10.0, 24.0) } else { st.fps().clamp(15.0, 60.0) };
         let dur = st.duration().max(0.1);
         let frame_count = ((dur * fps as f64).round() as usize).clamp(2, if is_gif { 120 } else { 600 });
+        // A clip with more frames than that is shown with fewer a second, not faster.
+        let fps = fps.min((frame_count as f64 / dur) as f32);
 
         let mut off = ViewportRenderer::new(&rs.device, &rs.queue, w, h);
         off.upload_model(&rs.device, &rs.queue, &model);
@@ -2942,7 +2960,8 @@ impl AnimApp {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.update_install {
+        // The app closes when this is done, which would cut off a file still being written.
+        if let Some(rx) = self.update_install.as_ref().filter(|_| self.async_export_rx.is_none()) {
             match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.update_install = None;
@@ -3482,7 +3501,7 @@ impl AnimApp {
                 if stitch_at_time.is_some() && self.current_stack().is_some() {
                     self.record_history("프리셋 이어 붙이기");
                     let mut cur = self.current_stack().unwrap().clone();
-                    let interpolation = cur.base.interpolation;
+                    let (interpolation, auto_fix) = (cur.base.interpolation, cur.auto_fix.clone());
                     let mut markers = std::mem::take(&mut cur.markers);
                     let mut before = cur.into_clip(&skel);
                     let cf = self.production_ui.crossfade_cfg.crossfade_sec;
@@ -3498,8 +3517,7 @@ impl AnimApp {
                     // What came after the drop point is cut away, and its markers with it.
                     markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack::from_base(stitched);
-                        st.markers = markers;
+                        *st = LayerStack { markers, auto_fix, ..LayerStack::from_base(stitched) };
                     }
                     self.reset_clip_view();
                     self.sync_working_pose();
@@ -5443,6 +5461,8 @@ impl AnimApp {
             props: self.saved_props(),
             bone_edits: std::mem::take(&mut self.bone_edits),
             main_joint_overrides: std::mem::take(&mut self.main_joint_overrides),
+            joint_limits: anim_core::joint_limit_overrides(),
+            anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
         };
         let res = sess.execute_rpc(method, params);
         self.model = sess.model;
@@ -5617,6 +5637,8 @@ impl AnimApp {
                     props: self.saved_props(),
                     bone_edits: std::mem::take(&mut self.bone_edits),
                     main_joint_overrides: std::mem::take(&mut self.main_joint_overrides),
+                    joint_limits: anim_core::joint_limit_overrides(),
+                    anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
                 };
 
                 let prev_count = sess.stacks.len();
@@ -6002,11 +6024,8 @@ impl eframe::App for AnimApp {
             self.working_pose = pose;
         }
         if let Some(clip) = nla_baked {
-            self.record_history("NLA 클립 굽기");
             let name = clip.name.clone();
-            self.stacks.push(LayerStack::from_base(clip));
-            self.active_stack = Some(self.stacks.len() - 1);
-            self.sync_working_pose();
+            self.add_clips("NLA 클립 굽기", vec![LayerStack::from_base(clip)]);
             self.status_msg = format!("NLA 시퀀스 클립 생성: {name}");
         }
 
@@ -6089,7 +6108,7 @@ impl eframe::App for AnimApp {
                 // The key was an answer, not a command: nothing else may react to it.
                 ctx.input_mut(|i| i.events.clear());
             }
-        } else if !ctx.egui_wants_keyboard_input() && !self.close_prompt {
+        } else if !ctx.egui_wants_keyboard_input() && !self.close_prompt && !self.overwrite_prompt {
             let in_tl = self.timeline_hovered && self.bottom_tab == BottomTab::Timeline;
             let chord = ctx
                 .input(pressed_chords)
@@ -8214,21 +8233,26 @@ impl AnimApp {
                 });
 
                 ui.separator();
+                let mut radius = self.cleanup_smooth_radius.unwrap_or_else(|| self.frames_at_30(2.0));
                 egui::Grid::new("cleanup_smooth_grid")
                     .num_columns(3)
                     .spacing([6.0, 3.0])
                     .show(ui, |ui| {
-                        grid_slider(
+                        let changed = grid_slider(
                             ui,
                             t("부드럽게 범위", "Smooth ±"),
-                            &mut self.cleanup_smooth_radius,
+                            &mut radius,
                             1..=10,
                             egui::SliderClamping::Always,
                             Some(0),
                             false,
                             t("프레임", "F"),
-                            "앞뒤 몇 프레임을 함께 평균 내어 떨림을 없앨지 정합니다.",
-                        );
+                            "앞뒤 몇 프레임을 함께 평균 내어 떨림을 없앨지 정합니다. 처음 값은 0.07초쯤이라 60프레임 클립에서는 4입니다.",
+                        )
+                        .changed();
+                        if changed {
+                            self.cleanup_smooth_radius = Some(radius);
+                        }
                         grid_slider(
                             ui,
                             t("부드럽게 세기", "Strength"),
@@ -8252,7 +8276,7 @@ impl AnimApp {
                         let targets = self.effective_selected_bones();
                         if !targets.is_empty() {
                             self.record_history("구간 부드럽게");
-                            let ((s, e), r, st_v) = (self.tool_range(), self.cleanup_smooth_radius, self.cleanup_smooth_strength);
+                            let ((s, e), r, st_v) = (self.tool_range(), radius, self.cleanup_smooth_strength);
                             if let Some(st) = self.current_stack_mut() {
                                 for bi in &targets {
                                     smooth_bone_range(st.active_clip_mut(), *bi, s, e, r, st_v);
@@ -8581,21 +8605,26 @@ impl AnimApp {
             .id_salt("polish_hitstop")
             .default_open(false)
             .show(ui, |ui| {
+                let mut hold = self.hitstop_hold.unwrap_or_else(|| self.frames_at_30(3.0) as u32);
                 egui::Grid::new("polish_hitstop_grid")
                     .num_columns(3)
                     .spacing([6.0, 3.0])
                     .show(ui, |ui| {
-                        grid_slider(
+                        let changed = grid_slider(
                             ui,
                             t("멈추는 길이", "Hold"),
-                            &mut self.hitstop_cfg.hold_frames,
+                            &mut hold,
                             1..=12,
                             egui::SliderClamping::Always,
                             Some(0),
                             false,
                             t("프레임", "F"),
-                            "맞는 순간 동작을 몇 프레임 동안 멈춰 둘지 정합니다.",
-                        );
+                            "맞는 순간 동작을 몇 프레임 동안 멈춰 둘지 정합니다. 처음 값은 0.1초라 60프레임 클립에서는 6입니다.",
+                        )
+                        .changed();
+                        if changed {
+                            self.hitstop_hold = Some(hold);
+                        }
                         grid_slider(
                             ui,
                             t("떨림", "Shake"),
@@ -8628,7 +8657,7 @@ impl AnimApp {
                 {
                     if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                         let t_now = self.play_time;
-                        let cfg = self.hitstop_cfg;
+                        let cfg = HitstopConfig { hold_frames: hold, ..self.hitstop_cfg };
                         let bones = self.effective_selected_bones();
                         self.record_history("타격 순간 멈추기");
                         let res = self
@@ -8824,17 +8853,13 @@ impl AnimApp {
     }
 
     fn draw_face_panel(&mut self, ui: &mut egui::Ui) {
-        if let (Some(model_clone), Some(si)) = (
-            self.model.clone(),
-            self.active_stack.filter(|&i| i < self.stacks.len()),
-        ) {
-            let mut st_copy = self.stacks[si].clone();
-            let fa_res = self.facial_audio_ui.draw_panel(ui, &model_clone, &mut st_copy, self.play_time);
+        if let (Some(model), Some(si)) = (&self.model, self.active_stack.filter(|&i| i < self.stacks.len())) {
+            let fa_res = self.facial_audio_ui.draw_panel(ui, model, &self.stacks[si], self.play_time);
             if let Some(lbl) = fa_res.undo_label {
                 self.record_run("facial_audio", lbl);
             }
-            if fa_res.edited {
-                self.stacks[si] = st_copy;
+            if let Some(edited) = fa_res.edited {
+                self.stacks[si] = edited;
                 self.sync_working_pose();
             }
             if let Some(msg) = fa_res.status_msg {
@@ -13673,7 +13698,11 @@ impl AnimApp {
             let wake = ctx.clone();
             let inspect = c.check_only;
             let weapon = weapon.clone();
+            // The user's joint limits belong to the thread they were set on.
+            let limits = (anim_core::joint_limit_overrides(), anim_core::anatomical_limit_overrides());
             std::thread::spawn(move || {
+                anim_core::set_joint_limit_overrides(limits.0);
+                anim_core::set_anatomical_limit_overrides(limits.1);
                 let findings = if inspect {
                     let (times, poses) = anim_core::sample_stack(&sk, &copy, None);
                     anim_core::check_body(&sk, &times, &poses, &Default::default(), weapon)
@@ -13693,6 +13722,12 @@ impl AnimApp {
             ctx.request_repaint();
         }
     }
+}
+
+/// `stacks` for a file: with the twist bones turned as the window shows them when `twist` is on.
+fn as_shown(model: &Model, stacks: &[LayerStack], twist: bool) -> Vec<LayerStack> {
+    let one = |s: &LayerStack| if twist { anim_core::with_auto_twist(&model.skeleton, s) } else { s.clone() };
+    stacks.iter().map(one).collect()
 }
 
 #[cfg(test)]

@@ -121,6 +121,15 @@ pub struct AnimProject {
 }
 
 impl AnimProject {
+    /// Drops the props that hang on a bone the model does not have (its file was replaced by one with fewer bones),
+    /// and says so. `None` when all fit.
+    pub fn drop_lost_props(&mut self, bone_count: usize) -> Option<String> {
+        let before = self.props.len();
+        self.props.retain(|p| p.socket_bone < bone_count);
+        let lost = before - self.props.len();
+        (lost > 0).then(|| format!("소품 {lost}개는 붙어 있던 본이 지금 모델에 없어 뺐습니다. 다시 붙여 주세요."))
+    }
+
     /// The model this project is about, with the bones added and removed in it. `file` is where it lies now.
     pub fn load_model(&mut self, file: &Path) -> Result<Model, String> {
         let mut model = crate::io::load_model(file).map_err(|e| e.to_string())?;
@@ -159,7 +168,18 @@ pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError>
     }
     let json = serde_json::to_string_pretty(project)
         .map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
+    check_reads_back(json.as_bytes())?;
     write_then_rename(path, json.as_bytes())
+}
+
+/// JSON writes a NaN or an infinity as `null`, which no number reads back from: such a project would be lost.
+/// Reading it is the one check that covers every number in it.
+fn check_reads_back(json: &[u8]) -> Result<(), LoadError> {
+    serde_json::from_slice::<AnimProject>(json).map(drop).map_err(|e| {
+        LoadError::Gltf(format!(
+            "프로젝트에 깨진 숫자(NaN)가 있어 저장하지 않았습니다. 원래 파일은 그대로입니다. 되돌리기(Ctrl+Z)로 마지막 편집을 취소한 뒤 다시 저장하세요. ({e})"
+        ))
+    })
 }
 
 /// Gzip-compressed compact JSON, for autosaves: they are written every few minutes and kept
@@ -172,11 +192,13 @@ pub fn save_project_compressed(path: &Path, project: &AnimProject, work: (u64, &
             std::fs::create_dir_all(parent)?;
         }
     }
+    let json = serde_json::to_vec(project).map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
+    check_reads_back(&json)?;
+    use std::io::Write;
     let mut gz = flate2::GzBuilder::new()
         .comment(format!("{} {}", work.0, work.1))
         .write(Vec::new(), flate2::Compression::fast());
-    serde_json::to_writer(&mut gz, project)
-        .map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
+    gz.write_all(&json)?;
     write_then_rename(path, &gz.finish()?)
 }
 

@@ -403,7 +403,7 @@ impl Clip {
     pub fn new_empty(name: impl Into<String>, duration: f64, fps: f32) -> Self {
         Self {
             name: name.into(),
-            duration: duration.max(0.1),
+            duration: duration.max(1.0 / fps.max(1.0) as f64),
             fps: fps.max(1.0),
             tracks: Vec::new(),
             interpolation: Interpolation::Linear,
@@ -439,6 +439,13 @@ impl Clip {
         s: Option<Vec3>,
         eps: f64,
     ) {
+        // A project with a NaN in it is written but cannot be read back, so a broken value is never keyed.
+        let t = t.filter(|v| v.is_finite());
+        let r = r.filter(|q| q.is_finite() && q.length_squared() > 1e-12);
+        let s = s.filter(|v| v.is_finite());
+        if !time.is_finite() || (t.is_none() && r.is_none() && s.is_none()) {
+            return;
+        }
         let time = time.max(0.0);
         if time > self.duration {
             self.duration = time;
@@ -615,7 +622,7 @@ impl Clip {
         let scale = scale.clamp(0.05, 20.0);
         let mut extracted: Vec<(usize, f64, Option<Vec3>, Option<Quat>, Option<Vec3>)> =
             Vec::with_capacity(items.len());
-        let mut kinds: Vec<KeyKind> = Vec::with_capacity(items.len());
+        let mut marks: Vec<(KeyKind, Option<KeyTangentSet>)> = Vec::with_capacity(items.len());
         for &(bi, src_t) in items {
             let Some(tr) = self.tracks.iter().find(|t| t.bone_index == bi) else {
                 continue;
@@ -637,7 +644,7 @@ impl Clip {
                 .map(|&(_, v)| v);
             if t_val.is_some() || r_val.is_some() || s_val.is_some() {
                 extracted.push((bi, src_t, t_val, r_val, s_val));
-                kinds.push(tr.key_kind_at(src_t, eps).unwrap_or_default());
+                marks.push((tr.key_kind_at(src_t, eps).unwrap_or_default(), tr.key_tangent_at(src_t, eps)));
             }
         }
 
@@ -646,7 +653,7 @@ impl Clip {
         }
 
         let mut updated = Vec::with_capacity(extracted.len());
-        for ((bi, src_t, t_val, r_val, s_val), kind) in extracted.into_iter().zip(kinds) {
+        for ((bi, src_t, t_val, r_val, s_val), (kind, tan)) in extracted.into_iter().zip(marks) {
             let mut dst_t = (pivot_time + (src_t - pivot_time) * scale).max(0.0);
             if let Some(fps) = snap_fps {
                 let f = fps.max(1.0) as f64;
@@ -654,6 +661,9 @@ impl Clip {
             }
             self.set_bone_key_channels(bi, dst_t, t_val, r_val, s_val, eps);
             self.set_key_kind(bi, dst_t, kind, eps);
+            if let (Some(ts), Some(tr)) = (tan, self.tracks.iter_mut().find(|t| t.bone_index == bi)) {
+                tr.set_key_tangent(dst_t, ts.stretched(scale, scale), eps);
+            }
             updated.push((bi, dst_t));
         }
         updated
@@ -706,6 +716,11 @@ impl Clip {
         let mode = self.interpolation;
         let loop_span = self.loop_span();
         let mut updated_selected = Vec::new();
+        // Only the inside of the region is stretched: a slope that leads out of it stays.
+        let stretched = |t: f64, ts: KeyTangentSet| {
+            let of = |inside: bool| if inside { scale } else { 1.0 };
+            ts.stretched(of(t > region_start + eps), of(t < region_end - eps))
+        };
         for tr in &mut self.tracks {
             if !affected_bones.contains(&tr.bone_index) {
                 continue;
@@ -762,6 +777,11 @@ impl Clip {
                     mode,
                     loop_span,
                 );
+                for (t, ts) in &mut tr.key_tangents {
+                    if *t >= region_start - eps && *t <= region_end + eps {
+                        *ts = stretched(*t, *ts);
+                    }
+                }
                 tr.remap_key_kinds(
                     |t| {
                         Some(if t < region_start - eps {
@@ -784,7 +804,7 @@ impl Clip {
             } else {
                 let mut extracted: Vec<(f64, Option<Vec3>, Option<Quat>, Option<Vec3>)> =
                     Vec::new();
-                let mut kinds: Vec<KeyKind> = Vec::new();
+                let mut marks: Vec<(KeyKind, Option<KeyTangentSet>)> = Vec::new();
                 for &(sb, src_t) in selected_items {
                     if sb != bi {
                         continue;
@@ -806,7 +826,7 @@ impl Clip {
                         .map(|&(_, v)| v);
                     if t_val.is_some() || r_val.is_some() || s_val.is_some() {
                         extracted.push((src_t, t_val, r_val, s_val));
-                        kinds.push(tr.key_kind_at(src_t, eps).unwrap_or_default());
+                        marks.push((tr.key_kind_at(src_t, eps).unwrap_or_default(), tr.key_tangent_at(src_t, eps)));
                     }
                 }
                 for &(src_t, _, _, _) in &extracted {
@@ -830,8 +850,9 @@ impl Clip {
                     shift_tail(&mut tr.rotations, region_end, eps, ripple_dt, snap_fps);
                     shift_tail(&mut tr.scales, region_end, eps, ripple_dt, snap_fps);
                     shift_tail(&mut tr.key_kinds, region_end, eps, ripple_dt, snap_fps);
+                    shift_tail(&mut tr.key_tangents, region_end, eps, ripple_dt, snap_fps);
                 }
-                for ((src_t, t_val, r_val, s_val), kind) in extracted.into_iter().zip(kinds) {
+                for ((src_t, t_val, r_val, s_val), (kind, tan)) in extracted.into_iter().zip(marks) {
                     let mut dst_t = (new_start + (src_t - region_start) * scale).max(0.0);
                     if let Some(fps_val) = snap_fps {
                         let f = fps_val.max(1.0) as f64;
@@ -847,6 +868,9 @@ impl Clip {
                         tr.upsert_scale(dst_t, v, eps);
                     }
                     tr.set_key_kind(dst_t, kind, eps);
+                    if let Some(ts) = tan {
+                        tr.set_key_tangent(dst_t, stretched(src_t, ts), eps);
+                    }
                     updated_selected.push((bi, dst_t));
                 }
             }

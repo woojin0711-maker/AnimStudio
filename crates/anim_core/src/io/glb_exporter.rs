@@ -59,8 +59,8 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
     for mat in &model.materials {
         let mut pbr = json!({
             "baseColorFactor": mat.base_color,
-            "metallicFactor": 0.05,
-            "roughnessFactor": 0.75,
+            "metallicFactor": mat.metallic,
+            "roughnessFactor": mat.roughness,
         });
         if let Some(tex) = &mat.base_color_texture {
             if let Some(png_bytes) = tex.to_png() {
@@ -81,14 +81,20 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
                 pbr["baseColorTexture"] = json!({ "index": tex_idx });
             }
         }
-        materials_json.push(json!({
+        let mut mj = json!({
             "name": mat.name,
             "pbrMetallicRoughness": pbr,
+            "emissiveFactor": mat.emissive.map(|c| c.clamp(0.0, 1.0)),
             "doubleSided": true,
-        }));
+        });
+        if mat.alpha_cutoff > 0.0 {
+            mj["alphaMode"] = json!("MASK");
+            mj["alphaCutoff"] = json!(mat.alpha_cutoff);
+        }
+        materials_json.push(mj);
     }
 
-    // 2. Nodes (bones 0..N, mesh node at N)
+    // 2. Nodes (bones 0..N, mesh node at N when there is a mesh)
     let bone_count = model.skeleton.bones.len();
     let mut bone_children: Vec<Vec<usize>> = vec![Vec::new(); bone_count];
     let mut root_bones = Vec::new();
@@ -113,19 +119,6 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
         }
         nodes_json.push(n);
     }
-
-    let mesh_node_idx = nodes_json.len();
-    let mut mesh_node = json!({
-        "name": model.name,
-        "mesh": 0,
-    });
-    if bone_count > 0 {
-        mesh_node["skin"] = json!(0);
-    }
-    nodes_json.push(mesh_node);
-
-    let mut scene_nodes = root_bones;
-    scene_nodes.push(mesh_node_idx);
 
     // 3. Skin
     let mut skins_json = Vec::new();
@@ -157,12 +150,12 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
 
     // 4. Mesh primitives
     let mut prims_json = Vec::new();
-    let morph_names = model.morph_target_names();
+    let mut morph_names = model.morph_target_names();
     for prim in &model.primitives {
+        let prim = &prim.welded();
         if prim.vertices.is_empty() || prim.indices.is_empty() {
             continue;
         }
-        let prim = &prim.welded();
         let vcount = prim.vertices.len();
         let mut pos_f = Vec::with_capacity(vcount * 3);
         let mut nrm_f = Vec::with_capacity(vcount * 3);
@@ -314,6 +307,20 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
         }
         prims_json.push(pj);
     }
+    // glTF allows no mesh without a primitive, so a file with only bones has no mesh, and no face to move.
+    let mesh_node_idx = nodes_json.len();
+    let mut scene_nodes = root_bones;
+    let has_mesh = !prims_json.is_empty();
+    if has_mesh {
+        let mut mesh_node = json!({ "name": model.name, "mesh": 0 });
+        if bone_count > 0 {
+            mesh_node["skin"] = json!(0);
+        }
+        nodes_json.push(mesh_node);
+        scene_nodes.push(mesh_node_idx);
+    } else {
+        morph_names.clear();
+    }
     let mut mesh_json = json!({ "name": model.name, "primitives": prims_json });
     if !morph_names.is_empty() {
         mesh_json["weights"] = json!(vec![0.0; morph_names.len()]);
@@ -433,6 +440,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
             "name": stack.base.name,
             "samplers": samplers,
             "channels": channels,
+            "extras": { "fps": stack.fps() },
         }));
     }
 
@@ -445,11 +453,13 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
         "scene": 0,
         "scenes": [{ "nodes": scene_nodes }],
         "nodes": nodes_json,
-        "meshes": [mesh_json],
         "buffers": [{ "byteLength": bin.len() }],
         "bufferViews": buffer_views,
         "accessors": accessors,
     });
+    if has_mesh {
+        root["meshes"] = json!([mesh_json]);
+    }
     if !skins_json.is_empty() {
         root["skins"] = json!(skins_json);
     }

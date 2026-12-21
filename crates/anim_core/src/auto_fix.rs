@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cleanup::{fix_rotation_flips, reduce_keys};
 use crate::clip::Clip;
+use crate::constraints::ConstraintKind;
 use crate::layer::{AnimLayer, LayerMode, LayerStack};
 use crate::limbs::read_body;
 use crate::motion_ops::{bake_detected_foot_plants, detect_foot_plants, AutoFootLockConfig, DetectedFootPlant};
@@ -168,6 +169,9 @@ pub fn refresh_auto_fix(
 
     let mut work = stack.clone();
     remove_old(&mut work);
+    // A foot roll turns the foot further from wherever it is, and it stays live above this layer: taken in here
+    // it would act twice.
+    work.constraints.retain(|c| !matches!(c.kind, ConstraintKind::FootRoll { .. }));
     let times = frame_times(&work);
     let orig = sample(skel, &work, &times);
 

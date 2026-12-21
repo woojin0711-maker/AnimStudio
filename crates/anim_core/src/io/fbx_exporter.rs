@@ -446,7 +446,7 @@ impl<'a> JoinedMesh<'a> {
                 });
                 place.push(at as i32);
             }
-            for tri in prim.indices.chunks_exact(3) {
+            for tri in prim.indices.chunks_exact(3).filter(|tri| tri.iter().all(|&i| (i as usize) < place.len())) {
                 out.corners.extend(tri.iter().map(|&i| place[i as usize]));
                 out.corner_vertices.extend(tri.iter().map(|&i| (pi, i as usize)));
                 out.materials.push(prim.material_index.filter(|&m| m < model.materials.len()));
@@ -839,8 +839,9 @@ fn add_curves(
     scene.objects.push(object("AnimationCurveNode", node, short, "AnimCurveNode", "").with(props(start.collect())));
     scene.link(node, layer);
     scene.link_prop(node, target, prop_name);
-    // Bit 1 holds a key until the next, bit 2 draws a line to it; the rest is how its handles would be made.
-    let flags = 0x6100 | if hold { 2 } else { 4 };
+    // 0x2 holds a key until the next. On such a key 0x100 would mean "already take the next key's value", so it
+    // stands alone. 0x4 draws a line to the next key; the rest is how its handles would be made.
+    let flags = if hold { 0x2 } else { 0x6104 };
     for (part, values) in parts.iter().zip(curves) {
         let curve = scene.id();
         scene.objects.push(

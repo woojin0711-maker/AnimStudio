@@ -6,6 +6,7 @@
 
 use glam::{Quat, Vec3};
 
+use crate::cleanup::HoldKeys;
 use crate::clip::{slerp_extrapolate, Clip, KeyKind};
 use crate::layer::LayerStack;
 use crate::skeleton::{Skeleton, Transform};
@@ -141,7 +142,7 @@ impl Default for HitstopConfig {
 }
 
 /// Inserts an impact hitstop (hold frames + decaying micro-shake + volume-preserving squash & stretch)
-/// at `impact_time` on `stack`'s active clip, shifting later keys & markers cleanly.
+/// at `impact_time` on `stack`'s active clip, shifting later keys, constraints & markers cleanly.
 pub fn apply_hitstop_impact(
     stack: &mut LayerStack,
     skeleton: &Skeleton,
@@ -154,12 +155,22 @@ pub fn apply_hitstop_impact(
     let impact_time = impact_time.clamp(0.0, stack.duration());
     let hold_sec = (cfg.hold_frames as f64) / fps;
 
-    // 1. Sample exact pose at impact_time before shifting anything.
-    let impact_pose = stack.evaluate(skeleton, impact_time);
+    // 1. Sample exact pose at impact_time before shifting anything. The constraints stay live on top of it.
+    let impact_pose = stack.evaluate_layers_only(skeleton, impact_time);
+    // The bones that receive the hitstop pose, shake, and squash.
+    let target_bones: Vec<usize> = if affected_bones.is_empty() {
+        (0..skeleton.bones.len()).collect()
+    } else {
+        affected_bones.to_vec()
+    };
+    let hold_times: Vec<f64> = (0..=cfg.hold_frames.max(1)).map(|f| impact_time + f as f64 / fps).collect();
 
     // 2. Shift keys after impact_time forward by hold_sec (across base, layers, and markers).
     if hold_sec > 1e-6 {
         let shift_clip = |c: &mut Clip| {
+            let moving = c.tracks.iter().filter(|tr| target_bones.contains(&tr.bone_index) && tr.key_times().len() > 1);
+            let still: Vec<_> =
+                moving.filter_map(|tr| Some((tr.bone_index, c.sample_track_transform(tr.bone_index, impact_time)?))).collect();
             let orig_dur = c.duration;
             let tail: Vec<(usize, f64)> = c
                 .tracks
@@ -175,6 +186,12 @@ pub fn apply_hitstop_impact(
                 c.batch_transform_keys(&tail, hold_sec, false, eps);
             }
             c.duration = (orig_dur + hold_sec).max(c.duration);
+            // Every clip stands still, not only the one being edited: another layer would go on moving through the stop.
+            for (bi, (t, r, s)) in still {
+                for &at in &hold_times {
+                    c.set_bone_key_channels(bi, at, t, r, s, eps);
+                }
+            }
         };
         shift_clip(&mut stack.base);
         for layer in &mut stack.layers {
@@ -195,30 +212,29 @@ pub fn apply_hitstop_impact(
                 *t += hold_sec;
             }
         }
+        let hold = HoldKeys { at: impact_time, hold: hold_sec };
+        stack.constraints.iter_mut().for_each(|c| c.edit_times(&hold));
         for m in &mut stack.markers {
-            if m.time > impact_time + eps {
-                m.time += hold_sec;
+            for t in std::iter::once(&mut m.time).chain(&mut m.end_time) {
+                if *t > impact_time + eps {
+                    *t += hold_sec;
+                }
             }
         }
     }
 
-    // 3. Determine which bones receive the hitstop pose, shake, and squash.
-    let target_bones: Vec<usize> = if affected_bones.is_empty() {
-        (0..skeleton.bones.len()).collect()
-    } else {
-        affected_bones.to_vec()
-    };
+    // 3. Write the pose with its shake and squash.
     let pelvis = crate::pose_tools::find_pelvis_or_root_bone(skeleton).unwrap_or(0);
 
-    let clip = stack.active_clip_mut();
     let frames = cfg.hold_frames.max(1);
     let mut written = 0usize;
 
     for f in 0..=frames {
-        let t = impact_time + (f as f64) / fps;
+        let t = hold_times[f as usize];
         let u = (f as f32) / (frames as f32);
         let decay = (1.0 - u).max(0.0);
-        let sign = if f % 2 == 0 { 1.0 } else { -1.0 };
+        // To and fro 15 times a second, whatever the clip's frame rate.
+        let sign = if (f as f64 * 30.0 / fps).round() as u32 % 2 == 0 { 1.0 } else { -1.0 };
         let shake_off = if f == 0 || f == frames {
             Vec3::ZERO
         } else {
@@ -244,12 +260,9 @@ pub fn apply_hitstop_impact(
                 let jitter_rad = (cfg.shake_amplitude * 2.5 * decay).min(0.18) * sign;
                 tf.rotation = (tf.rotation * Quat::from_rotation_z(jitter_rad)).normalize();
             }
-            clip.set_bone_key(bi, t, tf, eps);
-            if f == 0 || f == frames {
-                clip.set_key_kind(bi, t, KeyKind::Extreme, eps);
-            } else {
-                clip.set_key_kind(bi, t, KeyKind::Breakdown, eps);
-            }
+            stack.set_bone_pose_at(skeleton, t, bi, tf, eps);
+            let kind = if f == 0 || f == frames { KeyKind::Extreme } else { KeyKind::Breakdown };
+            stack.active_clip_mut().set_key_kind(bi, t, kind, eps);
             written += 1;
         }
     }

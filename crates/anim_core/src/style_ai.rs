@@ -64,7 +64,9 @@ pub fn score_motion_genre(
     let n = ((dur * fps).round() as usize).clamp(4, 180) + 1;
     let dt = (dur / (n - 1) as f64) as f32;
 
-    let pelvis = find_pelvis_or_root_bone(skeleton).unwrap_or(0);
+    let Some(pelvis) = find_pelvis_or_root_bone(skeleton) else {
+        return GenreReport { genre, total_score: 0.0, metrics: Vec::new() };
+    };
     let chest = bone_for_role(skeleton, "Chest").or_else(|| bone_for_role(skeleton, "Spine"));
     let foot_l = bone_for_role(skeleton, "Foot_L");
     let foot_r = bone_for_role(skeleton, "Foot_R");
@@ -272,7 +274,7 @@ pub fn apply_style_transfer_layer(
     cfg: &StyleTransferConfig,
     eps: f64,
 ) -> usize {
-    let dur = stack.duration().max(0.1);
+    let dur = stack.duration();
     let fps = stack.fps().max(1.0) as f64;
     let frames = ((dur * fps).round() as usize).max(2);
     let rest = skeleton.rest_pose();

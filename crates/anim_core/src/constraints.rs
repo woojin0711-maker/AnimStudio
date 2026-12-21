@@ -10,13 +10,13 @@
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::clip::{sample_quat, sample_vec3, slerp_shortest};
+use crate::clip::{sample_quat, sample_vec3, slerp_shortest, Interpolation};
 use crate::ik::{auto_detect_two_bone_chain, solve_two_bone_ik};
 use crate::layer::{weight_curve_at, LayerStack};
 use crate::pose_tools::{character_forward, set_world_rotation};
 use crate::skeleton::{Skeleton, Transform};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SpaceSwitchKey {
     pub time: f64,
     /// `Some(bone_idx)` attaches to that bone; `None` pins in world space.
@@ -88,7 +88,42 @@ pub struct RigConstraint {
     pub kind: ConstraintKind,
 }
 
+/// A change to the times of any keyed channel, whatever it holds.
+pub(crate) trait TimeEdit {
+    /// `keys` is never empty. `sample` reads the channel as it plays.
+    fn edit<T: Copy + PartialEq>(&self, keys: &mut Vec<(f64, T)>, sample: impl Fn(&[(f64, T)], f64) -> Option<T>);
+}
+
 impl RigConstraint {
+    /// Edits every key this constraint has, so that it stays with the motion when the clip's time changes.
+    pub(crate) fn edit_times(&mut self, how: &impl TimeEdit) {
+        fn run<T: Copy + PartialEq>(how: &impl TimeEdit, keys: &mut Vec<(f64, T)>, sample: impl Fn(&[(f64, T)], f64) -> Option<T>) {
+            if !keys.is_empty() {
+                how.edit(keys, sample);
+            }
+        }
+        run(how, &mut self.weight_keys, |k, t| Some(weight_curve_at(k, t)));
+        match &mut self.kind {
+            ConstraintKind::IkTarget { target_keys, pole_keys, rotation_keys, .. } => {
+                run(how, target_keys, sample_vec3);
+                run(how, pole_keys, sample_vec3);
+                run(how, rotation_keys, sample_quat);
+            }
+            ConstraintKind::FootRoll { roll_keys, bank_keys, .. } => {
+                run(how, roll_keys, sample_f32_linear);
+                run(how, bank_keys, sample_f32_linear);
+            }
+            ConstraintKind::AimLookAt { target_keys, .. } => run(how, target_keys, sample_vec3),
+            ConstraintKind::SpaceSwitch { switches, .. } => {
+                let mut keys: Vec<(f64, SpaceSwitchKey)> = switches.iter().map(|&s| (s.time, s)).collect();
+                run(how, &mut keys, |k, t| Some(k[k.partition_point(|x| x.0 <= t + 1e-6).saturating_sub(1)].1));
+                // Switching to the space it is in already does nothing.
+                keys.dedup_by(|b, a| b.1.parent_bone == a.1.parent_bone && b.1.offset == a.1.offset);
+                *switches = keys.into_iter().map(|(time, s)| SpaceSwitchKey { time, ..s }).collect();
+            }
+        }
+    }
+
     pub fn weight_at(&self, time: f64) -> f32 {
         if !self.enabled {
             return 0.0;
@@ -261,7 +296,7 @@ fn is_knee(skeleton: &Skeleton, mid_bone: usize) -> bool {
 
 /// The pole of a constraint without `pole_keys`, read again on every frame: the side the limb bends
 /// to in `world`. A straight limb shows no side, so there the upper bone carries the one from the rest pose.
-fn follow_pole_world(skeleton: &Skeleton, world: &[Mat4], (root_b, mid_b, end_b): (usize, usize, usize)) -> Vec3 {
+pub(crate) fn follow_pole_world(skeleton: &Skeleton, world: &[Mat4], (root_b, mid_b, end_b): (usize, usize, usize)) -> Vec3 {
     let bend = |w: &[Mat4]| {
         let [p0, p1, p2] = [root_b, mid_b, end_b].map(|b| w[b].w_axis.truncate());
         let out = (p1 - p0).reject_from_normalized((p2 - p0).normalize_or(Vec3::Y));
@@ -291,7 +326,7 @@ pub fn upsert_sorted<T>(keys: &mut Vec<(f64, T)>, time: f64, val: T, eps: f64) {
     keys.insert(pos, (time, val));
 }
 
-fn sample_f32_linear(keys: &[(f64, f32)], t: f64) -> Option<f32> {
+pub(crate) fn sample_f32_linear(keys: &[(f64, f32)], t: f64) -> Option<f32> {
     let first = keys.first()?;
     if keys.len() == 1 || t <= first.0 {
         return Some(first.1);
@@ -511,20 +546,24 @@ pub fn bake_constraints_to_layer(
     if stack.constraints.iter().all(|c| !c.enabled) {
         return 0;
     }
-    let dur = stack.duration().max(0.1);
+    let dur = stack.duration();
+    let hold = stack.holds_between_keys();
     let fps = stack.fps().max(1.0) as f64;
     let frames = ((dur * fps).round() as usize).max(1);
 
     // Sample all constrained poses first before mutating the stack.
     let poses: Vec<_> = (0..=frames)
         .map(|f| {
-            let t = (f as f64 / fps).min(dur);
+            let t = if f == frames { dur } else { f as f64 / fps };
             (t, stack.evaluate_layers_only(skeleton, t), stack.evaluate(skeleton, t))
         })
         .collect();
 
     let written = stack.add_changed_bones_layer("Baked Constraints", &poses, eps);
     if written > 0 {
+        if let Some(layer) = stack.layers.last_mut().filter(|_| hold) {
+            layer.clip.interpolation = Interpolation::Step;
+        }
         for c in &mut stack.constraints {
             c.enabled = false;
         }

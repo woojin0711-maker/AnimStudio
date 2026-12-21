@@ -98,18 +98,19 @@ pub struct DynamicsReport {
     pub strike_rel_peak_hs: Option<f32>,
     pub strike_world_peak_hs: Option<f32>,
     pub strike_peak_frame: Option<usize>,
-    /// The largest one-frame speed-up in the three frames up to the peak.
+    /// The largest speed-up from one 1/30 second to the next in the 0.1 second up to the peak.
     pub accel_1f_ratio: Option<f32>,
     pub pelvis_peak_frame: Option<usize>,
-    /// Positive when the hips peak before the striking part.
+    /// Positive when the hips peak before the striking part. Told in 30 fps frames whatever the clip has.
     pub pelvis_lead_frames: Option<i64>,
     /// How far the hips have gone forward from frame 0 to the strike.
     pub pelvis_advance_h: Option<f32>,
     pub pelvis_drop_pct: Option<f32>,
     pub stance_width_hit_h: Option<f32>,
+    /// In 30 fps frames, like `pelvis_lead_frames`.
     pub follow_hold_frames: Option<usize>,
     pub ball_min_y_m: Option<f32>,
-    /// The furthest a foot tip slides over the floor from one frame to the next.
+    /// The furthest a foot tip slides over the floor from one frame to the next, told for a 1/30 second frame.
     pub ball_ground_slip_cm: Option<f32>,
     pub pre_hit_speed_dips: Vec<SpeedDip>,
     /// Of the base clip only. `layer_keys_max` and `constraint_target_keys_max` show the keys it does not.
@@ -166,6 +167,8 @@ pub fn analyze_dynamics(
     // Windows and thresholds below were set on 30 fps clips.
     let k = fps / 30.0;
     let frames30 = |f: f32| (f * k).round() as usize;
+    // A saved weapon can hang from a bone this skeleton does not have.
+    let strike = strike.filter(|&(b, _)| b < skel.bones.len());
 
     let feet = [bone_for_role(skel, "Foot_L"), bone_for_role(skel, "Foot_R")];
     let balls: Vec<usize> = read_body(skel).feet().map(|l| l.tip.unwrap_or(l.end())).collect();
@@ -205,7 +208,7 @@ pub fn analyze_dynamics(
         .iter()
         .flat_map(|p| p.windows(2))
         .filter(|w| w[0].y <= grounded && w[1].y <= grounded)
-        .map(|w| flat(w[1] - w[0]).length() * 100.0)
+        .map(|w| flat(w[1] - w[0]).length() * 100.0 * k)
         .reduce(f32::max);
 
     let height = stand[pelvis].w_axis.y;
@@ -233,15 +236,20 @@ pub fn analyze_dynamics(
         let hit = i + 1;
         out.strike_peak_frame = Some(hit);
         out.strike_world_peak_hs = in_h(world_speed[i]);
-        out.accel_1f_ratio =
-            (i.saturating_sub(2).max(1)..=i).map(|j| world_speed[j] / world_speed[j - 1].max(0.2)).reduce(f32::max);
+        // The speed over 1/30 second, which is one frame of the clips this number was judged by.
+        let step = frames30(1.0).max(1);
+        let speed_to = |j: usize| world_speed[j + 1 - step..=j].iter().sum::<f32>() / step as f32;
+        out.accel_1f_ratio = (0..3)
+            .filter_map(|back| i.checked_sub(back * step).filter(|&j| j + 1 >= 2 * step))
+            .map(|j| speed_to(j) / speed_to(j - step).max(0.2))
+            .reduce(f32::max);
         // Below 0.2 m/s it is still, and a wobble there is no hesitation.
         let held = 0.75_f32.powf(1.0 / k);
         out.pre_hit_speed_dips = (hit.saturating_sub(frames30(3.0)).max(2)..hit)
             .map(|frame| SpeedDip { frame, prev_ms: world_speed[frame - 2], curr_ms: world_speed[frame - 1] })
             .filter(|d| d.prev_ms > 0.2 && d.curr_ms < held * d.prev_ms)
             .collect();
-        out.pelvis_lead_frames = out.pelvis_peak_frame.map(|p| hit as i64 - p as i64);
+        out.pelvis_lead_frames = out.pelvis_peak_frame.map(|p| ((hit as f32 - p as f32) / k).round() as i64);
         let forward = character_forward(skel, &stack.evaluate(skel, 0.0));
         out.pelvis_advance_h = in_h((hips[hit] - hips[0]).dot(forward));
         out.stance_width_hit_h = stance.get(hit).and_then(|&w| in_h(w));
@@ -251,7 +259,7 @@ pub fn analyze_dynamics(
         let window: Vec<f32> = (hit..(hit + 1 + frames30(6.0)).min(n)).map(reach).collect();
         if let Some(far) = peak(&window).map(|j| hit + j) {
             let back = (far + 1..n).find(|&j| rel[j].distance(rel[far]) >= 0.25 * reach(far));
-            out.follow_hold_frames = Some(back.unwrap_or(n - 1) - far);
+            out.follow_hold_frames = Some(((back.unwrap_or(n - 1) - far) as f32 / k).round() as usize);
         }
     }
 

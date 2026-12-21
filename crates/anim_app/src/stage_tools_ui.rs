@@ -573,10 +573,12 @@ impl StageToolsUiState {
                     if !self.nla.strips.is_empty()
                         && ui
                             .small_button(t("새 클립으로 합치기", "Bake to Clip"))
-                            .on_hover_text("이어 붙인 동작들을 하나의 새 동작으로 합쳐 목록에 더합니다. 원래 동작들은 그대로 남습니다. 내보내거나 더 고칠 때 씁니다.")
+                            .on_hover_text("이어 붙인 동작들을 하나의 새 동작으로 합쳐 목록에 더합니다. 표정도 함께 들어갑니다. 원래 동작들은 그대로 남습니다. 내보내거나 더 고칠 때 씁니다.")
                             .clicked()
                     {
-                        baked_clip = Some(self.nla.bake_to_clip("NLA_Baked", &model.skeleton, stacks, 30.0));
+                        let fps = self.nla.strips.iter().filter_map(|s| stacks.get(s.clip_index)).map(|s| s.fps()).fold(0.0, f32::max);
+                        let fps = if fps > 0.0 { fps } else { 60.0 };
+                        baked_clip = Some(self.nla.bake_to_clip("NLA_Baked", &model.skeleton, stacks, fps));
                     }
                 });
 

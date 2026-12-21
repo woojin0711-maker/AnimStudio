@@ -726,7 +726,7 @@ pub fn retarget_clip(
 ) -> Clip {
     let mut out = Clip::new_empty(
         src_clip.name.clone(),
-        src_clip.duration.max(0.1),
+        src_clip.duration,
         src_clip.fps.max(1.0),
     );
     out.interpolation = src_clip.interpolation;
@@ -1288,8 +1288,10 @@ pub fn compute_prop_world_matrices(bone_world_mats: &[Mat4], props: &[AttachedPr
 /// a shown one before a hidden one, then one in the right hand, then the first attached.
 pub fn pick_weapon(skel: &Skeleton, props: impl Iterator<Item = (usize, bool)>) -> Option<usize> {
     let right = find_hand_pair(skel).map(|(r, _)| r);
-    let in_right = |b: usize| b < skel.bones.len() && right.is_some_and(|r| crate::anatomy::under(skel, b, r));
-    props.enumerate().min_by_key(|&(_, (bone, visible))| (!visible, !in_right(bone))).map(|(i, _)| i)
+    let in_right = |b: usize| right.is_some_and(|r| crate::anatomy::under(skel, b, r));
+    // A prop on a bone this model lacks is nowhere.
+    let held = props.enumerate().filter(|(_, (bone, _))| *bone < skel.bones.len());
+    held.min_by_key(|&(_, (bone, visible))| (!visible, !in_right(bone))).map(|(i, _)| i)
 }
 
 /// The two ends of a prop along its longest axis, in the socket bone's space. The end farther

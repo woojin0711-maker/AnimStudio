@@ -47,7 +47,8 @@ pub fn write_animated_gif(
         idx += 1;
     }
 
-    let delay_cs = ((100.0 / fps.clamp(1.0, 50.0)).round() as u16).max(2);
+    // A GIF counts in 1/100 seconds, so each frame ends on the nearest one and the length stays right.
+    let ends_cs = |frames: usize| (frames as f32 * 100.0 / fps.clamp(0.1, 50.0)).round() as u32;
     let mut buf = Vec::with_capacity(frames.len() * (w as usize * h as usize / 2));
 
     // Header + Logical Screen Descriptor
@@ -75,7 +76,8 @@ pub fn write_animated_gif(
     let pixel_count = w as usize * h as usize;
     let mut indexed = vec![0u8; pixel_count];
 
-    for frame in frames {
+    for (i, frame) in frames.iter().enumerate() {
+        let delay_cs = (ends_cs(i + 1) - ends_cs(i)) as u16;
         if frame.len() < pixel_count * 4 {
             return Err("프레임 크기가 일치하지 않습니다.".into());
         }
@@ -239,7 +241,7 @@ pub fn write_video_ffmpeg(
         "-s",
         &format!("{w}x{h}"),
         "-r",
-        &format!("{:.2}", fps.clamp(1.0, 60.0)),
+        &format!("{:.4}", fps.clamp(0.1, 60.0)),
         "-i",
         "-",
     ]);
@@ -295,5 +297,18 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert!(bytes.starts_with(b"GIF89a"));
         assert_eq!(*bytes.last().unwrap(), 0x3B);
+    }
+
+    #[test]
+    fn a_second_of_frames_plays_for_a_second() {
+        let tmp = std::env::temp_dir().join(format!("animstudio_gif_length_{}.gif", std::process::id()));
+        for fps in [10.0_f32, 24.0, 4.0] {
+            write_animated_gif(&tmp, &vec![vec![128u8; 4]; fps as usize], 1, 1, fps).unwrap();
+            let bytes = std::fs::read(&tmp).unwrap();
+            let waits = bytes.windows(8).filter(|b| b[..4] == [0x21, 0xF9, 4, 4]);
+            let total: u32 = waits.map(|b| u16::from_le_bytes([b[4], b[5]]) as u32).sum();
+            assert_eq!(total, 100, "{fps} fps");
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

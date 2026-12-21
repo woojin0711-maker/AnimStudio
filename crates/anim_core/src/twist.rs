@@ -7,7 +7,7 @@
 
 use glam::{Quat, Vec3};
 
-use crate::clip::Clip;
+use crate::clip::{Clip, Interpolation};
 use crate::layer::{LayerMode, LayerStack};
 use crate::skeleton::{Skeleton, Transform};
 
@@ -50,10 +50,28 @@ pub fn signed_twist(q: Quat, axis: Vec3) -> f32 {
 
 fn is_twist_bone_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    low.contains("twist")
-        || low.contains("roll")
-        || low.contains("supinat")
-        || low.contains("pronat")
+    low.contains("twist") || low.contains("supinat") || low.contains("pronat") || has_roll_word(name, &low)
+}
+
+/// Whether `name` says "roll" as a word of its own (`arm_roll_l`, `ForeArmRoll`, `forearmroll`), not inside
+/// another one (`Troll`, `Controller`, `Scroll`).
+fn has_roll_word(name: &str, low: &str) -> bool {
+    low.match_indices("roll").any(|(i, _)| {
+        let (before, word) = (&name[..i], &name[i..]);
+        let starts = !before.ends_with(|c: char| c.is_ascii_alphabetic())
+            || (before.ends_with(|c: char| c.is_ascii_lowercase()) && word.starts_with('R'))
+            || ["arm", "leg", "thigh", "calf", "shin", "wrist"].iter().any(|limb| low[..i].ends_with(limb));
+        starts && !word[4..].starts_with(|c: char| c.is_ascii_lowercase())
+    })
+}
+
+/// A bone other bones hang from is a joint, and its keys are the animator's. Only small helpers may sit under a
+/// twist bone: MetaHuman hangs correctives from its own.
+fn is_twist_bone(skeleton: &Skeleton, bone: usize) -> bool {
+    let name = &skeleton.bones[bone].name;
+    let children = |b: usize| skeleton.bones.iter().enumerate().filter(move |(_, c)| c.parent == Some(b)).map(|(i, _)| i);
+    is_twist_bone_name(name)
+        && children(bone).all(|c| name.to_ascii_lowercase().contains("twist") && children(c).next().is_none())
 }
 
 /// Detects twist/roll bones in `skeleton` and infers their driver bone and roll fraction.
@@ -62,7 +80,7 @@ pub fn detect_twist_bindings(skeleton: &Skeleton) -> Vec<TwistBinding> {
     let rest_world = skeleton.compute_world_matrices(&skeleton.rest_pose());
 
     for (bi, bone) in skeleton.bones.iter().enumerate() {
-        if !is_twist_bone_name(&bone.name) {
+        if !is_twist_bone(skeleton, bi) {
             continue;
         }
         let Some(parent) = bone.parent else {
@@ -75,7 +93,7 @@ pub fn detect_twist_bindings(skeleton: &Skeleton) -> Vec<TwistBinding> {
             .bones
             .iter()
             .enumerate()
-            .find(|&(ci, cb)| ci != bi && cb.parent == Some(parent) && !is_twist_bone_name(&cb.name))
+            .find(|&(ci, cb)| ci != bi && cb.parent == Some(parent) && !is_twist_bone(skeleton, ci))
             .map(|(ci, _)| ci);
 
         // Longitudinal limb axis, and how far along it the twist bone sits (0 = parent, 1 = next joint).
@@ -172,17 +190,52 @@ pub fn apply_twist_bindings(
     updated
 }
 
-/// Bakes automatic twist bone keys into `clip` at every key time it has. `only` limits it to those
-/// twist bones. A clip where nothing rolls gets no keys.
-pub fn bake_auto_twist_to_clip(skeleton: &Skeleton, clip: &mut Clip, only: Option<&[usize]>, eps: f64) -> usize {
+/// Every frame of `stack`, the last one on its end.
+fn frame_times(stack: &LayerStack) -> Vec<f64> {
+    let (dur, fps) = (stack.duration(), stack.fps() as f64);
+    let steps = ((dur * fps).round() as usize).max(1);
+    (0..=steps).map(|f| if f == steps { dur } else { f as f64 / fps }).collect()
+}
+
+/// `stack` as the window shows it: the twist bones it does not key itself get their share of the roll on a layer
+/// of its own. For files, which play only what is keyed.
+pub fn with_auto_twist(skeleton: &Skeleton, stack: &LayerStack) -> LayerStack {
+    let mut out = stack.clone();
     let mut bindings = detect_twist_bindings(skeleton);
-    bindings.retain(|b| only.is_none_or(|only| only.contains(&b.twist_bone)));
-    let mut turned = 0;
-    let poses: Vec<(f64, Vec<Transform>)> = clip
-        .all_key_times()
+    bindings.retain(|b| !has_own_twist_keys(skeleton, stack, b.twist_bone));
+    if bindings.is_empty() {
+        return out;
+    }
+    let frames: Vec<_> = frame_times(stack)
         .into_iter()
         .map(|t| {
-            let mut pose = crate::clip::sample_pose(skeleton, clip, t);
+            let pose = stack.evaluate(skeleton, t);
+            let mut twisted = pose.clone();
+            apply_twist_bindings(skeleton, &mut twisted, &bindings);
+            (t, pose, twisted)
+        })
+        .collect();
+    if out.add_changed_bones_layer("Auto Twist", &frames, 1e-6) > 0 && stack.holds_between_keys() {
+        out.active_clip_mut().interpolation = Interpolation::Step;
+    }
+    out
+}
+
+/// Bakes automatic twist bone keys into the active clip of `stack`, wherever a clip that plays has a key; on every
+/// frame when a constraint moves the driver between them. The roll is read from the whole stack: a layer alone
+/// does not know how the hand is turned. `only` limits it to those twist bones. Where nothing rolls there are no keys.
+pub fn bake_auto_twist(skeleton: &Skeleton, stack: &mut LayerStack, only: Option<&[usize]>, eps: f64) -> usize {
+    let mut bindings = detect_twist_bindings(skeleton);
+    bindings.retain(|b| only.is_none_or(|only| only.contains(&b.twist_bone)));
+    let mut times = if stack.constraints.iter().any(|c| c.enabled) { frame_times(stack) } else { stack.base.all_key_times() };
+    times.extend(stack.layers.iter().filter(|l| l.enabled).flat_map(|l| l.clip.all_key_times()));
+    times.sort_by(f64::total_cmp);
+    times.dedup_by(|b, a| *b - *a <= eps);
+    let mut turned = 0;
+    let poses: Vec<(f64, Vec<Transform>)> = times
+        .into_iter()
+        .map(|t| {
+            let mut pose = stack.evaluate(skeleton, t);
             turned += apply_twist_bindings(skeleton, &mut pose, &bindings);
             (t, pose)
         })
@@ -192,10 +245,18 @@ pub fn bake_auto_twist_to_clip(skeleton: &Skeleton, clip: &mut Clip, only: Optio
     }
     for (t, pose) in &poses {
         for b in &bindings {
-            clip.set_bone_key(b.twist_bone, *t, pose[b.twist_bone], eps);
+            stack.set_bone_pose_at(skeleton, *t, b.twist_bone, pose[b.twist_bone], eps);
         }
     }
     poses.len() * bindings.len()
+}
+
+/// [`bake_auto_twist`] for a clip that stands alone.
+pub fn bake_auto_twist_to_clip(skeleton: &Skeleton, clip: &mut Clip, only: Option<&[usize]>, eps: f64) -> usize {
+    let mut stack = LayerStack::from_base(clip.clone());
+    let written = bake_auto_twist(skeleton, &mut stack, only, eps);
+    *clip = Clip { morph_tracks: stack.morph_tracks, ..stack.base };
+    written
 }
 
 #[cfg(test)]

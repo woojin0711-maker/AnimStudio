@@ -246,9 +246,9 @@ AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고
 | `set_key_ease` | 키 하나의 이징을 정하거나 `clear: true`로 지움 | `bones`, `time` 또는 `start_time`/`end_time`, `preset`, `bezier`, `clear` |
 | `set_key_tangent` | 키를 지나는 기울기를 채널별로 정함 | `mode`(`auto`, `flat`, `linear`, `step`, `aligned`, `free`), `channels`(`tx`~`tz`, `rx`~`rz`, `sx`~`sz`), `in_tangent`, `out_tangent`. 단위는 위치 m/초, 회전 도/초 |
 | `get_key_tangent` | 키에 넣어 둔 기울기와 이징을 읽음 | `bone`, `time`. 둘 다 생략하면 손댄 키만 |
-| `add_constraint` | 발·손 고정을 정해진 구간에만 켬 | `start_time`, `end_time`, `blend_frames`(켜지고 꺼지는 프레임 수, 처음 1), `pole_world`(무릎·팔꿈치가 향할 점), `auto_pole`. `pole_world`를 안 주면 구간 내내 무릎이 원래 동작의 방향을 따라감 |
+| `add_constraint` | 발·손 고정을 정해진 구간에만 켬 | `start_time`, `end_time`, `blend_frames`(켜지고 꺼지는 프레임 수. 처음 값은 1/30초라 30FPS면 1, 60FPS면 2), `pole_world`(무릎·팔꿈치가 향할 점), `auto_pole`. `pole_world`를 안 주면 구간 내내 무릎이 원래 동작의 방향을 따라감 |
 | `offset_chain_keys` | 본마다 키 시각을 앞뒤로 밂 | `bone_offsets`(`{"본 이름": 프레임}`). 음수는 먼저, 양수는 나중 |
-| `bake_auto_twist` | 손목의 비틀림을 팔뚝 보조 본(트위스트 본)에 나눠 모든 키 시각에 구움 | `bones`(구울 트위스트 본. 생략하면 전부) |
+| `bake_auto_twist` | 손목의 비틀림을 팔뚝 보조 본(트위스트 본)에 나눠 모든 키 시각에 구움 | `bones`(구울 트위스트 본. 생략하면 전부). 레이어를 골라 두었어도 손이 돌아간 정도는 전체를 합친 자세에서 읽음 |
 | `analyze_dynamics` | 활성 클립의 속도와 자세를 숫자로 잼. 아무것도 바꾸지 않음 | `strike_bone`(본 또는 `prop_tip`), `reference_clip`(서 있는 클립) |
 
 ### 따라 하기: 내디디며 베기 다듬기
@@ -297,11 +297,11 @@ AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고
 | `standing_pelvis_h` | 선 골반 높이(m) |
 | `strike_rel_peak_hs`, `strike_world_peak_hs` | 때리는 본의 최고 속도. 앞은 골반에서 본 속도, 뒤는 바닥에서 본 속도 |
 | `strike_peak_frame`, `pelvis_peak_frame` | 때리는 본과 골반이 가장 빠른 프레임 |
-| `pelvis_lead_frames` | 골반이 몇 프레임 먼저 가장 빨라지는지. 음수면 손이 먼저라 팔로만 때리는 느낌 |
-| `accel_1f_ratio` | 최고 속도 직전 한 프레임에 몇 배 빨라지는지. 크면 갑자기 튐 |
+| `pelvis_lead_frames` | 골반이 몇 프레임(30FPS 기준, 60FPS 클립도 같음) 먼저 가장 빨라지는지. 음수면 손이 먼저라 팔로만 때리는 느낌 |
+| `accel_1f_ratio` | 최고 속도 직전 1/30초 사이에 몇 배 빨라지는지. 크면 갑자기 튐 |
 | `pelvis_advance_h`, `pelvis_drop_pct` | 타격까지 골반이 앞으로 간 거리, 가장 낮아진 정도(%) |
 | `stance_width_hit_h` | 타격 때 두 발 사이 거리 |
-| `follow_hold_frames` | 때린 자세가 몇 프레임 남아 있는지 |
+| `follow_hold_frames` | 때린 자세가 몇 프레임(30FPS 기준) 남아 있는지. 15면 0.5초 |
 | `ball_min_y_m` | 발볼의 가장 낮은 높이(m). 바닥 뚫림 확인용 |
 | `body_keys_median`, `body_key_density_pct` | 몸 본 하나의 키 수(가운데 값), 전체 프레임 대비 비율 |
 | `layer_keys_max`, `constraint_target_keys_max` | 레이어의 본 하나, 고정의 목표점 하나에 든 키의 최대 수. `body_keys_median`이 10이어도 여기가 61이면 키가 숨어 있는 것 |
@@ -312,7 +312,7 @@ AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고
 | `euler_flip_warnings` | `set_key_tangent`로 회전 기울기를 준 두 키 사이에서, 본이 두 자세를 잇는 가장 짧은 길에서 20도 넘게 벗어난 곳(심한 순 8개). 손이 빙글 돌아 보임. 일부러 크게 지나치게 한 회전도 걸림 |
 | `twist_order_warnings` | 팔뚝의 트위스트 본이 비틀림을 잘못 나눈 곳(심한 순 8개). `opposite_sign`은 손(`driver_deg`)이 20도 넘게 도는데 보조 본(`twist_deg`)은 반대로 5도 넘게 돎, `inverted_order`는 팔꿈치 쪽 보조 본이 손목 쪽보다 10도 넘게 더 돎 |
 | `pre_hit_speed_dips` | 타격 직전 3프레임 안에서 속도가 앞 프레임의 75% 밑으로 떨어진 곳. `prev_ms`에서 `curr_ms`(m/s)로 멈칫함 |
-| `ball_ground_slip_cm` | 땅에 닿은 발볼이 한 프레임 사이에 가장 많이 밀린 거리(cm). `reference_clip` 자세의 발볼 높이보다 1cm 넘게 뜨면 세지 않음 |
+| `ball_ground_slip_cm` | 땅에 닿은 발볼이 1/30초 사이에 가장 많이 밀린 거리(cm). `reference_clip` 자세의 발볼 높이보다 1cm 넘게 뜨면 세지 않음 |
 
 ### 따라 하기: 30FPS에서 안 보이는 튐 잡기
 
@@ -370,7 +370,7 @@ AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고
 - **`capped`가 `true`입니다.** 그 구간의 거리가 짧아 시킨 속도를 못 냅니다. 구간 프레임을 줄이거나 자세 사이의 거리를 늘리세요. `max_slope`를 3보다 크게 하면 동작이 잠깐 거꾸로 갈 수 있습니다.
 - **`euler_flip_warnings`가 나옵니다.** 그 본의 `rx`, `ry`, `rz` 기울기를 `set_key_tangent`의 `mode: "auto"`로 지웁니다. 두 자세가 120도 넘게 떨어져 있으면 중간에 키를 하나 더 찍습니다.
 - **창에서 본 팔뚝과 내보낸 팔뚝이 다릅니다.** 창의 **팔 비틀림 나누기**는 키가 없는 보조 본에만 보여 주기용으로 걸립니다. `bake_auto_twist`로 구운 뒤 내보내면 같아집니다.
-- **고정한 발이 켜질 때 툭 튑니다.** `blend_frames`를 3~4로 늘립니다. 구간이 클립의 처음이나 끝에 닿으면 그쪽은 처음부터 켜져 있습니다.
+- **고정한 발이 켜질 때 툭 튑니다.** `blend_frames`를 30FPS면 3~4, 60FPS면 6~8로 늘립니다. 구간이 클립의 처음이나 끝에 닿으면 그쪽은 처음부터 켜져 있습니다.
 - **`bones`와 `frames_per_bone`을 줬더니 손가락이 모두 같은 만큼 늦습니다.** 몸에서 같은 깊이에 있는 본은 한 단계로 칩니다. 손가락마다 다르게 하려면 `bone_offsets`를 씁니다.
 
 ## 천과 머리카락 흔들기: `bake_spring_physics`

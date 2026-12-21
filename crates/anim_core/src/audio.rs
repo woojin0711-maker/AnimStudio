@@ -153,7 +153,8 @@ pub fn analyze_lipsync_frames(audio: &AudioTrack, fps: f32) -> Vec<LipSyncViseme
         return Vec::new();
     }
     let sr = audio.sample_rate as f64;
-    let win = ((sr / fps).round() as usize).max(32);
+    // Never shorter than 1/30 second: a lower voice would come and go inside one.
+    let win = ((sr / fps.min(30.0)).round() as usize).max(32);
     let total_frames = (dur * fps).ceil() as usize;
 
     let mut raw = Vec::with_capacity(total_frames);
@@ -186,6 +187,8 @@ pub fn analyze_lipsync_frames(audio: &AudioTrack, fps: f32) -> Vec<LipSyncViseme
     let mut smooth_open = 0.0_f32;
     let mut smooth_wide = 0.0_f32;
     let mut smooth_round = 0.0_f32;
+    // How much of the last mouth is left after 1/30 second, told for one frame.
+    let [keep_open, keep_shape] = [0.35_f32, 0.45].map(|k| k.powf(30.0 / fps as f32));
     for (time, rms, zcr) in raw {
         let norm = ((rms / peak_rms) - 0.06).max(0.0) / 0.94;
         let open_target = (norm.powf(0.75) * 0.92).clamp(0.0, 1.0);
@@ -193,9 +196,9 @@ pub fn analyze_lipsync_frames(audio: &AudioTrack, fps: f32) -> Vec<LipSyncViseme
         let wide_target = (norm * ((zcr - 0.08) * 6.0).clamp(0.0, 1.0) * 0.8).clamp(0.0, 1.0);
         let round_target = (norm * ((0.10 - zcr) * 8.0).clamp(0.0, 1.0) * 0.75).clamp(0.0, 1.0);
 
-        smooth_open = smooth_open * 0.35 + open_target * 0.65;
-        smooth_wide = smooth_wide * 0.45 + wide_target * 0.55;
-        smooth_round = smooth_round * 0.45 + round_target * 0.55;
+        smooth_open = smooth_open * keep_open + open_target * (1.0 - keep_open);
+        smooth_wide = smooth_wide * keep_shape + wide_target * (1.0 - keep_shape);
+        smooth_round = smooth_round * keep_shape + round_target * (1.0 - keep_shape);
 
         out.push(LipSyncVisemeFrame {
             time: time.max(0.0),
@@ -208,7 +211,7 @@ pub fn analyze_lipsync_frames(audio: &AudioTrack, fps: f32) -> Vec<LipSyncViseme
 }
 
 /// Applies audio lip-sync keyframes to matching morph targets in `stack.morph_tracks` AND/OR
-/// a `jaw` bone if present in `skeleton`. Returns total keys written.
+/// a `jaw` bone if present in `skeleton` and no morph opens the mouth. Returns total keys written.
 pub fn apply_auto_lipsync(
     audio: &AudioTrack,
     skeleton: &Skeleton,
@@ -228,13 +231,16 @@ pub fn apply_auto_lipsync(
             .iter()
             .find(|m| {
                 let low = m.to_ascii_lowercase();
-                patterns.iter().any(|p| low.contains(p))
+                // Two letters are inside too many names (`ee` in `cheekPuff`), so they must be all of it.
+                patterns.iter().any(|p| if p.len() > 2 { low.contains(p) } else { low == *p })
             })
             .cloned()
     };
     let open_name = find_morph(&["jawopen", "mouthopen", "viseme_aa", "vrc.v_aa", "fcl_mth_a", "aa"]);
     let wide_name = find_morph(&["mouthsmile", "mouthstretch", "viseme_e", "vrc.v_ih", "fcl_mth_i", "ee"]);
     let round_name = find_morph(&["mouthfunnel", "mouthpucker", "viseme_o", "vrc.v_oh", "fcl_mth_o", "oh"]);
+
+    let morph_opens = open_name.is_some();
 
     for (name_opt, extract) in [
         (open_name, (|f: &LipSyncVisemeFrame| f.jaw_open) as fn(&LipSyncVisemeFrame) -> f32),
@@ -251,10 +257,11 @@ pub fn apply_auto_lipsync(
     }
 
     // 2. Also animate a jaw bone if present and no morph target matched jawOpen
-    if let Some(jaw_bi) = skeleton.bones.iter().position(|b| {
+    let jaw = skeleton.bones.iter().position(|b| {
         let n = b.name.to_ascii_lowercase();
         n.contains("jaw") && !n.contains("end")
-    }) {
+    });
+    if let Some(jaw_bi) = jaw.filter(|_| !morph_opens) {
         let rest = skeleton.bones[jaw_bi].rest_local;
         let clip: &mut Clip = stack.active_clip_mut();
         for fr in &frames {

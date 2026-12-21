@@ -137,6 +137,9 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
     let (model, poses, first_pose, face) = if let Some(proj_path) = &cli.project {
         let mut proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
         let model = proj.load_model(&locate(proj_path, &proj.model_path)).map_err(|e| format!("모델 로드 실패: {e}"))?;
+        if let Some(w) = proj.drop_lost_props(model.skeleton.bones.len()) {
+            eprintln!("{w}");
+        }
         for sp in proj.props.iter().filter(|p| p.visible) {
             props.push(sp.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?);
         }

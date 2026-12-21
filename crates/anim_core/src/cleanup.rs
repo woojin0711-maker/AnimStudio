@@ -3,6 +3,7 @@ use glam::{Mat4, Quat, Vec3};
 use crate::clip::{
     sample_pose, sample_quat_looped, sample_vec3_looped, slerp_shortest, Clip, Interpolation, Track,
 };
+use crate::constraints::TimeEdit;
 use crate::ik::is_strict_descendant;
 use crate::layer::{weight_curve_at, AnimLayer, LayerMode, LayerStack};
 use crate::pose_tools::find_pelvis_or_root_bone;
@@ -130,7 +131,58 @@ fn smoothing_window(
     }))
 }
 
-/// `insert_clip_range` for a clip with its layers and markers.
+/// Moves every key through `map`, after adding a key at each of `borders`, where the speed changes.
+struct MoveKeys<'a, F> {
+    borders: &'a [f64],
+    map: F,
+}
+
+impl<F: Fn(f64) -> f64> TimeEdit for MoveKeys<'_, F> {
+    fn edit<T: Copy + PartialEq>(&self, keys: &mut Vec<(f64, T)>, sample: impl Fn(&[(f64, T)], f64) -> Option<T>) {
+        add_keys_at(keys, self.borders, sample, |a, b| a == b);
+        keys.iter_mut().for_each(|k| k.0 = (self.map)(k.0));
+    }
+}
+
+/// `splice_channel` without a blend. A channel that never changes only moves its keys.
+struct SpliceKeys<F> {
+    from: f64,
+    to: f64,
+    at: f64,
+    dur: f64,
+    later: F,
+}
+
+impl<F: Fn(f64) -> f64> TimeEdit for SpliceKeys<F> {
+    fn edit<T: Copy + PartialEq>(&self, keys: &mut Vec<(f64, T)>, sample: impl Fn(&[(f64, T)], f64) -> Option<T>) {
+        if keys.windows(2).all(|w| w[0].1 == w[1].1) {
+            keys.iter_mut().for_each(|k| k.0 = (self.later)(k.0));
+        } else {
+            *keys = splice_channel(keys, sample, self.from, self.to, self.at, 0.0, self.dur);
+        }
+    }
+}
+
+/// Stops every channel at `at` for `hold` seconds: what comes later moves back, and a moving value stands still between.
+pub(crate) struct HoldKeys {
+    pub at: f64,
+    pub hold: f64,
+}
+
+impl TimeEdit for HoldKeys {
+    fn edit<T: Copy + PartialEq>(&self, keys: &mut Vec<(f64, T)>, sample: impl Fn(&[(f64, T)], f64) -> Option<T>) {
+        add_keys_at(keys, &[self.at], sample, |a, b| a == b);
+        let i = keys.partition_point(|k| k.0 <= self.at + 1e-4);
+        keys[i..].iter_mut().for_each(|k| k.0 += self.hold);
+        if let (Some(last), Some(next)) = (i.checked_sub(1).map(|i| keys[i]), keys.get(i)) {
+            if last.1 != next.1 && last.0 >= self.at - 1e-4 {
+                keys.insert(i, (last.0 + self.hold, last.1));
+            }
+        }
+    }
+}
+
+/// `insert_clip_range` for a clip with its layers, constraints and markers.
 pub fn insert_stack_range(stack: &mut LayerStack, start: f64, end: f64, at: f64, blend: f64) -> f64 {
     let dur = stack.duration();
     let (s, e) = (start.min(end).clamp(0.0, dur), start.max(end).clamp(0.0, dur));
@@ -153,7 +205,12 @@ pub fn insert_stack_range(stack: &mut LayerStack, start: f64, end: f64, at: f64,
     for keys in stack.morph_tracks.values_mut() {
         *keys = splice_channel(keys, |k, t| Some(weight_curve_at(k, t)), s, e, at, 0.0, dur);
     }
-    stack.markers.iter_mut().for_each(|m| m.time = later(m.time));
+    let splice = SpliceKeys { from: s, to: e, at, dur, later };
+    stack.constraints.iter_mut().for_each(|c| c.edit_times(&splice));
+    for m in &mut stack.markers {
+        m.time = later(m.time);
+        m.end_time = m.end_time.map(later);
+    }
     stack.duration()
 }
 
@@ -344,7 +401,7 @@ fn trim_channel<T: Copy>(
     out
 }
 
-/// `trim_clip` for a clip with its layers and markers, which would otherwise stay at their old times
+/// `trim_clip` for a clip with its layers, constraints and markers, which would otherwise stay at their old times
 /// while the motion below them moved.
 pub fn trim_stack(stack: &mut LayerStack, t_start: f64, t_end: f64) {
     let dur = stack.duration();
@@ -359,8 +416,15 @@ pub fn trim_stack(stack: &mut LayerStack, t_start: f64, t_end: f64) {
         trim_weights(&mut l.weight_keys, ts, te);
     }
     stack.morph_tracks.values_mut().for_each(|keys| trim_weights(keys, ts, te));
-    stack.markers.retain(|m| m.time > ts - 1e-4 && m.time < te + 1e-4);
-    stack.markers.iter_mut().for_each(|m| m.time = (m.time - ts).max(0.0));
+    // Like a layer's range, the keys of a constraint may lie outside the clip.
+    let shift = MoveKeys { borders: &[], map: |t| t - ts };
+    stack.constraints.iter_mut().for_each(|c| c.edit_times(&shift));
+    // A range marker stays as long as part of it does.
+    stack.markers.retain(|m| m.time < te + 1e-4 && (m.time > ts - 1e-4 || m.end_time.is_some_and(|e| e > ts + 1e-4)));
+    for m in &mut stack.markers {
+        m.time = (m.time - ts).max(0.0);
+        m.end_time = m.end_time.map(|e| e.min(te) - ts).filter(|&e| e > m.time + 1e-4);
+    }
 }
 
 fn trim_weights(keys: &mut Vec<(f64, f32)>, ts: f64, te: f64) {
@@ -374,7 +438,7 @@ fn trim_weights(keys: &mut Vec<(f64, f32)>, ts: f64, te: f64) {
     keys.push(ends[1]);
 }
 
-/// Changes the speed of parts of a clip, with its layers and markers.
+/// Changes the speed of parts of a clip, with its layers, constraints and markers.
 pub fn retime_stack(stack: &mut LayerStack, segments: &[RetimeSegment]) {
     let dur = stack.duration();
     let Some((map_t, new_dur, borders)) = retime_map(dur, segments) else {
@@ -395,7 +459,12 @@ pub fn retime_stack(stack: &mut LayerStack, segments: &[RetimeSegment]) {
         add_keys_at(keys, &borders, |k, t| Some(weight_curve_at(k, t)), |a, b| a == b);
         keys.iter_mut().for_each(|k| k.0 = map_out(k.0));
     }
-    stack.markers.iter_mut().for_each(|m| m.time = map_t(m.time).min(new_dur));
+    let retime = MoveKeys { borders: &borders, map: map_out };
+    stack.constraints.iter_mut().for_each(|c| c.edit_times(&retime));
+    for m in &mut stack.markers {
+        m.time = map_t(m.time).min(new_dur);
+        m.end_time = m.end_time.map(|e| map_t(e).min(new_dur));
+    }
 }
 
 /// Where each time of a clip goes when `segments` change speed, the new duration, and the times inside the clip where
@@ -476,6 +545,8 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
         return;
     };
     let (mode, span) = (clip.interpolation, clip.loop_span());
+    // How many times longer the stretch from `a` to `b` becomes. Past an end of the clip nothing plays.
+    let longer = |a: f64, b: f64| if map_t(b) > map_t(a) { (map_t(b) - map_t(a)) / (b - a) } else { 1.0 };
     for track in &mut clip.tracks {
         add_keys_at(&mut track.translations, &borders, |k, t| sample_vec3_looped(k, t, mode, span), same_place);
         add_keys_at(&mut track.rotations, &borders, |k, t| sample_quat_looped(k, t, mode, span), same_turn);
@@ -490,6 +561,10 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
             *t = map_t(*t);
         }
         for (t, _) in &mut track.key_kinds {
+            *t = map_t(*t);
+        }
+        for (t, ts) in &mut track.key_tangents {
+            *ts = ts.stretched(longer(*t - 1e-4, *t), longer(*t, *t + 1e-4));
             *t = map_t(*t);
         }
     }
@@ -562,6 +637,7 @@ pub fn make_seamless_loop(stack: &mut LayerStack, blend_time: f64) -> usize {
             if closed.contains(&true) {
                 changed.insert(track.bone_index);
                 track.key_kinds.retain(|k| k.0 < frames[0].0 - 1e-4);
+                track.key_tangents.retain(|k| k.0 < frames[0].0 - 1e-4);
             }
         }
         fix_rotation_flips(clip);

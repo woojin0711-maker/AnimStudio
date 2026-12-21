@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use gltf::animation::util::ReadOutputs;
 use gltf::animation::Interpolation;
 use gltf::image::Format;
@@ -135,6 +135,7 @@ pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
 
     // Build mesh primitives
     let mut primitives = Vec::new();
+    let per_mesh = nameless_morph_meshes(&doc) > 1;
     for node in &nodes {
         let Some(mesh) = node.mesh() else {
             continue;
@@ -234,10 +235,12 @@ pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
                 });
             }
 
-            let indices: Vec<u32> = reader
+            let mut indices: Vec<u32> = reader
                 .read_indices()
                 .map(|ind| ind.into_u32().collect())
                 .unwrap_or_else(|| (0..vcount as u32).collect());
+            // A broken file can point past the vertices: such a triangle would stop drawing and exporting.
+            indices = indices.chunks_exact(3).filter(|tri| tri.iter().all(|&i| (i as usize) < vcount)).flatten().copied().collect();
 
             if !had_normals {
                 compute_flat_normals(&mut vertices, &indices);
@@ -245,13 +248,15 @@ pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
 
             let target_names = morph_names(&mesh);
             let mut morph_targets = Vec::new();
+            // The vertices were moved by the node, so what a morph adds to them turns and grows with it.
+            // The normals are scaled back to 1, so what is added to them has to be as well.
+            let turn = Mat3::from_mat4(unskinned_xform);
+            let normal_turn = turn * (1.0 / turn.determinant().abs().cbrt().max(1e-12));
+            let turned = |d: [f32; 3], m: Mat3| if is_skinned { d } else { (m * Vec3::from(d)).to_array() };
             for (ti, (pos_it, nrm_it, _tan_it)) in reader.read_morph_targets().enumerate() {
-                let name = target_names
-                    .get(ti)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Morph_{ti}"));
-                let position_deltas: Vec<[f32; 3]> = pos_it.map(|it| it.collect()).unwrap_or_default();
-                let normal_deltas: Vec<[f32; 3]> = nrm_it.map(|it| it.collect()).unwrap_or_default();
+                let name = morph_label(&target_names, &mesh, per_mesh, ti);
+                let position_deltas: Vec<[f32; 3]> = pos_it.map(|it| it.map(|d| turned(d, turn)).collect()).unwrap_or_default();
+                let normal_deltas: Vec<[f32; 3]> = nrm_it.map(|it| it.map(|d| turned(d, normal_turn)).collect()).unwrap_or_default();
                 if !position_deltas.is_empty() || !normal_deltas.is_empty() {
                     morph_targets.push(crate::mesh::MorphTarget {
                         name,
@@ -328,9 +333,25 @@ fn morph_names(mesh: &gltf::Mesh) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// How many meshes have morphs the file does not name.
+fn nameless_morph_meshes(doc: &gltf::Document) -> usize {
+    doc.meshes().filter(|m| morph_names(m).is_empty() && m.primitives().any(|p| p.morph_targets().len() > 0)).count()
+}
+
+/// The name of morph `i`. `per_mesh`: several meshes have morphs without names, which must not become one curve.
+fn morph_label(names: &[String], mesh: &gltf::Mesh, per_mesh: bool, i: usize) -> String {
+    match (names.get(i), mesh.name()) {
+        (Some(name), _) => name.clone(),
+        (None, _) if !per_mesh => format!("Morph_{i}"),
+        (None, Some(mesh_name)) => format!("{mesh_name}_Morph_{i}"),
+        (None, None) => format!("mesh{}_Morph_{i}", mesh.index()),
+    }
+}
+
 /// Splits a `weights` channel, which holds the weights of all morphs time after time, into keys per morph.
 fn read_gltf_morph_keys(
     mesh: &gltf::Mesh,
+    per_mesh: bool,
     times: &[f64],
     vals: &[f32],
     interp: Interpolation,
@@ -349,8 +370,7 @@ fn read_gltf_morph_keys(
             keys = keys.windows(2).flat_map(|w| [w[0], (w[1].0, w[0].1)]).chain(keys.last().copied()).collect();
         }
         if keys.iter().any(|k| k.1 > 1e-4) {
-            let name = names.get(m).cloned().unwrap_or_else(|| format!("Morph_{m}"));
-            out.entry(name).or_insert_with(|| thin_morph_keys(&keys));
+            out.entry(morph_label(&names, mesh, per_mesh, m)).or_insert_with(|| thin_morph_keys(&keys));
         }
     }
 }
@@ -361,6 +381,7 @@ fn extract_gltf_clips(
     map_node_to_bone: &dyn Fn(usize) -> Option<usize>,
 ) -> Vec<Clip> {
     let mut clips = Vec::new();
+    let per_mesh = nameless_morph_meshes(doc) > 1;
     for (ai, anim) in doc.animations().enumerate() {
         let mut tracks_map: HashMap<usize, Track> = HashMap::new();
         let mut max_time = 0.0_f64;
@@ -369,6 +390,7 @@ fn extract_gltf_clips(
         let mut all_step = true;
 
         let mut morph_tracks = BTreeMap::new();
+        let mut gaps: Vec<f64> = Vec::new();
 
         for channel in anim.channels() {
             let node = channel.target().node();
@@ -392,6 +414,9 @@ fn extract_gltf_clips(
             if let Some(&last_t) = times.last() {
                 max_time = max_time.max(last_t);
             }
+            // The last key sits on the end of the clip, which need not be a whole frame.
+            let on_frames = &times[..if times.len() > 2 { times.len() - 1 } else { times.len() }];
+            gaps.extend(on_frames.windows(2).map(|w| w[1] - w[0]));
 
             let Some(outputs) = reader.read_outputs() else {
                 continue;
@@ -399,7 +424,7 @@ fn extract_gltf_clips(
             if let ReadOutputs::MorphTargetWeights(weights) = outputs {
                 if let Some(mesh) = node.mesh() {
                     let vals: Vec<f32> = weights.into_f32().collect();
-                    read_gltf_morph_keys(&mesh, &times, &vals, interp, &mut morph_tracks);
+                    read_gltf_morph_keys(&mesh, per_mesh, &times, &vals, interp, &mut morph_tracks);
                 }
                 continue;
             }
@@ -441,7 +466,7 @@ fn extract_gltf_clips(
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("Anim_{ai}")),
                 duration: max_time,
-                fps: key_rate(&tracks),
+                fps: written_rate(&anim).unwrap_or_else(|| key_rate(&gaps)),
                 tracks,
                 interpolation: if any_channel && all_step {
                     crate::clip::Interpolation::Step
@@ -456,15 +481,21 @@ fn extract_gltf_clips(
     clips
 }
 
-/// glTF does not say how many frames a second a clip has, but its keys lie on them. 30 when they do not tell.
-fn key_rate(tracks: &[Track]) -> f32 {
-    let step = tracks
-        .iter()
-        .flat_map(|t| t.key_times().windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>())
-        .filter(|&d| d > 1e-3)
-        .fold(f64::INFINITY, f64::min);
-    let usual = [24.0, 25.0, 30.0, 48.0, 50.0, 60.0, 120.0];
-    usual.into_iter().find(|fps| (step * fps - 1.0).abs() < 0.02).unwrap_or(30.0) as f32
+/// The frames a second AnimStudio wrote next to the animation.
+fn written_rate(anim: &gltf::Animation) -> Option<f32> {
+    let extras: serde_json::Value = serde_json::from_str(anim.extras().as_ref()?.get()).ok()?;
+    extras.get("fps")?.as_f64().filter(|fps| (1.0..=240.0).contains(fps)).map(|fps| fps as f32)
+}
+
+/// glTF does not say how many frames a second a clip has, but its keys lie on them: the rate most of the
+/// `gaps` between keys fit. 30 when they do not tell.
+fn key_rate(gaps: &[f64]) -> f32 {
+    [24.0, 25.0, 30.0, 48.0, 50.0, 60.0, 120.0]
+        .into_iter()
+        .map(|fps| (gaps.iter().filter(|&d| (d * fps - 1.0).abs() < 0.02).count(), fps))
+        .filter(|&(hits, _)| hits > 0)
+        .max_by_key(|&(hits, _)| hits)
+        .map_or(30.0, |(_, fps)| fps as f32)
 }
 
 fn sample_cubic_or_linear<T: Copy, U>(

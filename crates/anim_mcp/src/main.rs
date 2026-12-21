@@ -422,7 +422,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "smooth_range",
-            "description": "지정 구간의 본 회전·위치를 회전 벡터 공간에서 스무딩합니다.",
+            "description": "지정 구간의 본 회전·위치를 회전 벡터 공간에서 스무딩합니다. radius_frames는 앞뒤로 섞을 프레임 수입니다(생략하면 1/15초. 30FPS 2, 60FPS 4).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -767,7 +767,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "score_motion",
-            "description": "활성 클립을 근접 공격 동작으로 보고 0~100점으로 채점합니다. 기준은 상용 액션 게임의 사람형 공격 905개 분포(중앙값 93점, 하위 10%가 76점)입니다. size(크기), weight(체중 이동), flow(흐름), tempo(박자), contact(접지) 묶음 점수와, 기준을 벗어난 지표마다 고칠 방법을 돌려줍니다. weapon_end는 때리는 쪽, hit_start/hit_end(초)는 판정 구간(없으면 무기가 가장 빠른 순간)입니다.",
+            "description": "활성 클립을 근접 공격 동작으로 보고 0~100점으로 채점합니다. 기준은 상용 액션 게임의 사람형 공격 905개 분포(중앙값 93점, 하위 10%가 76점)입니다. size(크기), weight(체중 이동), flow(흐름), tempo(박자), contact(접지) 묶음 점수와, 기준을 벗어난 지표마다 고칠 방법을 돌려줍니다. weapon_end는 때리는 쪽, hit_start/hit_end(초)는 판정 구간(없으면 무기가 가장 빠른 순간)입니다. 답의 프레임 번호는 클립 FPS와 상관없이 frames_at_fps(30) 기준입니다. 초로 바꾸려면 30으로 나누세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1066,7 +1066,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "apply_hitstop",
-            "description": "타격 시각(time, 기본 현재 시각)에 역경직(hold_frames)과 감쇠 미세 진동(shake_amplitude), 부피 보존 스쿼시·스트레치(squash_amount)를 넣고 뒤 키·마커를 밀어 줍니다.",
+            "description": "타격 시각(time, 기본 현재 시각)에 역경직(hold_frames, 생략하면 0.1초. 30FPS 3, 60FPS 6)과 감쇠 미세 진동(shake_amplitude), 부피 보존 스쿼시·스트레치(squash_amount)를 넣고 뒤 키·마커·고정 구간을 밀어 줍니다. 멈춘 동안에는 레이어를 합친 자세 그대로입니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1108,7 +1108,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "bake_auto_twist",
-            "description": "스켈레톤의 트위스트/롤 본(twist, roll)을 자동 감지해, 손목·어깨·고관절·발목의 비틀림을 나눠 활성 클립의 모든 키 시각에 굽습니다. 나누는 비율은 본의 이름이 아니라 팔다리에서 놓인 자리로 정합니다(손목에 가까울수록 손을 많이 따라감). bones로 트위스트 본만 골라 구울 수 있고(예: [\"lowerarm_twist_01_r\"]) 생략하면 전부입니다. 그 본에 있던 키는 덮어씁니다.",
+            "description": "스켈레톤의 트위스트/롤 본(twist, roll)을 자동 감지해, 손목·어깨·고관절·발목의 비틀림을 나눠 활성 클립의 모든 키 시각에 굽습니다. 나누는 비율은 본의 이름이 아니라 팔다리에서 놓인 자리로 정합니다(손목에 가까울수록 손을 많이 따라감). bones로 트위스트 본만 골라 구울 수 있고(예: [\"lowerarm_twist_01_r\"]) 생략하면 전부입니다. 레이어를 고른 채로 불러도 손이 돌아간 정도는 전체를 합친 자세에서 읽습니다. 그 본에 있던 키는 덮어씁니다. 내보내기 도구는 비틀림을 저절로 나누지 않으니 파일에 넣으려면 먼저 구우세요.",
             "inputSchema": { "type": "object", "properties": { "bones": { "type": "array", "items": { "type": "string" } } } }
         },
         {
@@ -1118,7 +1118,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "add_constraint",
-            "description": "활성 클립에 실시간 비파괴 컨스트레인트(ik_target, foot_roll, aim, space_switch)를 추가합니다. 평가 시 자동으로 적용되며 bake_constraints로 레이어에 구울 수 있습니다. start_time·end_time을 주면 그 구간에서만 걸리고, 앞뒤 blend_frames(기본 1)프레임 동안 서서히 켜지고 꺼집니다. 발을 디딘 구간만 고정하려면 kind:ik_target, lock_rotation:true와 함께 쓰세요. 이때 고정할 자세는 time을 따로 주지 않으면 start_time의 자세입니다. 무릎·팔꿈치 방향은 pole_world를 주면 그 점으로 고정되고, 구간을 주면서 생략하면 구간 내내 원래 동작의 방향을 따라갑니다(auto_pole:false면 첫 자세의 방향으로 고정).",
+            "description": "활성 클립에 실시간 비파괴 컨스트레인트(ik_target, foot_roll, aim, space_switch)를 추가합니다. 평가 시 자동으로 적용되며 bake_constraints로 레이어에 구울 수 있습니다. start_time·end_time을 주면 그 구간에서만 걸리고, 앞뒤 blend_frames프레임(생략하면 1/30초. 30FPS 1, 60FPS 2) 동안 서서히 켜지고 꺼집니다. 발을 디딘 구간만 고정하려면 kind:ik_target, lock_rotation:true와 함께 쓰세요. 이때 고정할 자세는 time을 따로 주지 않으면 start_time의 자세입니다. 무릎·팔꿈치 방향은 pole_world를 주면 그 점으로 고정되고, 구간을 주면서 생략하면 구간 내내 원래 동작의 방향을 따라갑니다(auto_pole:false면 첫 자세의 방향으로 고정).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1182,7 +1182,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "batch_export",
-            "description": "여러 클립(기본 전체, clips로 선택 가능)을 out_dir에 개별 파일로 일괄 내보냅니다. format: glb, fbx_unreal, fbx_unity, bvh, usda. template 기본값은 {char}_{clip}입니다.",
+            "description": "여러 클립(기본 전체, clips로 선택 가능)을 out_dir에 개별 파일로 일괄 내보냅니다. format: glb, fbx_unreal, fbx_unity, bvh, usda. template 기본값은 {char}_{clip}입니다. 파일 이름이 겹치면 뒤의 것에 _2, _3이 붙습니다. anim_only:true면 뼈대와 동작만 담고, 표정 키가 있는 GLB·FBX에는 표정이 움직이는 얼굴 메시도 남깁니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1317,7 +1317,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "analyze_dynamics",
-            "description": "활성 클립의 움직임을 수치로 잽니다(읽기 전용). strike_bone은 때리는 본(예: hand_l) 또는 prop_tip(무기 끝)이고, reference_clip은 서 있는 키를 잴 클립 이름(예: Stand, 0초 자세. 생략하면 모델의 기준 자세)입니다. _h는 선 골반 높이로 나눈 값, _hs는 초당 골반 높이입니다. standing_pelvis_h(m), strike_rel_peak_hs(골반에서 본 최고 속도), strike_world_peak_hs, strike_peak_frame, accel_1f_ratio(타격 직전 한 프레임에 빨라진 배수. 크면 툭 튐), pelvis_peak_frame, pelvis_lead_frames(+면 골반이 손보다 먼저), pelvis_advance_h(타격까지 앞으로 간 거리), pelvis_drop_pct, stance_width_hit_h(타격 때 발 사이), follow_hold_frames(끝까지 뻗은 뒤 버틴 프레임), ball_min_y_m(발끝 최저 높이), body_keys_median·body_key_density_pct(본마다 찍은 키의 가운데 값과 전체 프레임 대비 비율. 성긴지 확인), isolated_spikes_count(한 프레임만 튄 곳), subframe_spikes_count·subframe_spikes(모든 본을 0.5프레임 간격으로 보아 튀었다 돌아온 곳. 심한 순 8개, value는 position이면 cm, rotation이면 도. 0이어야 정상), one_way_snaps_count·one_way_snaps(때리는 본과 거기 달린 본을 뺀 몸의 본이 한 프레임에 다른 자리로 옮겨 가 그대로 머문 곳. 큰 순 8개, frame은 옮겨 간 첫 프레임, step_cm과 앞뒤 프레임의 prev_cm·next_cm. 0이어야 정상), wrist_roll_warnings(손이 아래팔을 축으로 기준 자세에서 돌아간 각도가 이상한 곳. kind는 excessive_roll=한 프레임에 75도 초과, large_roll_span=클립 안의 최대와 최소 차이 110도 초과, fast_roll_step=한 프레임에 28도(30fps) 넘게 돎), euler_flip_warnings(set_key_tangent로 회전 기울기를 준 구간에서 키 사이의 회전이 두 키를 잇는 가장 짧은 길에서 20도 넘게 벗어난 곳. 빙글 돎), twist_order_warnings(팔뚝 트위스트 본이 손과 반대로 돌거나(opposite_sign) 팔꿈치 쪽이 손목 쪽보다 10도 넘게 더 돈(inverted_order) 곳), 이 세 목록은 각각 최대 8개이고 모두 비어 있어야 합격, pre_hit_speed_dips(타격 직전 3프레임 안에서 속도가 앞 프레임의 75% 밑으로 떨어진 곳. 멈칫함), ball_ground_slip_cm(땅에 닿은 발볼이 한 프레임에 밀린 최대 거리), layer_keys_max·constraint_target_keys_max(레이어와 고정 목표점에 숨은 키의 최대 수). 없는 본의 값은 null입니다.",
+            "description": "활성 클립의 움직임을 수치로 잽니다(읽기 전용). strike_bone은 때리는 본(예: hand_l) 또는 prop_tip(무기 끝)이고, reference_clip은 서 있는 키를 잴 클립 이름(예: Stand, 0초 자세. 생략하면 모델의 기준 자세)입니다. _h는 선 골반 높이로 나눈 값, _hs는 초당 골반 높이입니다. standing_pelvis_h(m), strike_rel_peak_hs(골반에서 본 최고 속도), strike_world_peak_hs, strike_peak_frame, accel_1f_ratio(타격 직전 1/30초 사이에 빨라진 배수. 크면 툭 튐), pelvis_peak_frame, pelvis_lead_frames(+면 골반이 손보다 먼저. 클립 FPS와 상관없이 30FPS 프레임 수), pelvis_advance_h(타격까지 앞으로 간 거리), pelvis_drop_pct, stance_width_hit_h(타격 때 발 사이), follow_hold_frames(끝까지 뻗은 뒤 버틴 프레임. 30FPS 프레임 수), ball_min_y_m(발끝 최저 높이), body_keys_median·body_key_density_pct(본마다 찍은 키의 가운데 값과 전체 프레임 대비 비율. 성긴지 확인), isolated_spikes_count(한 프레임만 튄 곳), subframe_spikes_count·subframe_spikes(모든 본을 0.5프레임 간격으로 보아 튀었다 돌아온 곳. 심한 순 8개, value는 position이면 cm, rotation이면 도. 0이어야 정상), one_way_snaps_count·one_way_snaps(때리는 본과 거기 달린 본을 뺀 몸의 본이 한 프레임에 다른 자리로 옮겨 가 그대로 머문 곳. 큰 순 8개, frame은 옮겨 간 첫 프레임, step_cm과 앞뒤 프레임의 prev_cm·next_cm. 0이어야 정상), wrist_roll_warnings(손이 아래팔을 축으로 기준 자세에서 돌아간 각도가 이상한 곳. kind는 excessive_roll=한 프레임에 75도 초과, large_roll_span=클립 안의 최대와 최소 차이 110도 초과, fast_roll_step=한 프레임에 28도(30fps) 넘게 돎), euler_flip_warnings(set_key_tangent로 회전 기울기를 준 구간에서 키 사이의 회전이 두 키를 잇는 가장 짧은 길에서 20도 넘게 벗어난 곳. 빙글 돎), twist_order_warnings(팔뚝 트위스트 본이 손과 반대로 돌거나(opposite_sign) 팔꿈치 쪽이 손목 쪽보다 10도 넘게 더 돈(inverted_order) 곳), 이 세 목록은 각각 최대 8개이고 모두 비어 있어야 합격, pre_hit_speed_dips(타격 직전 3프레임 안에서 속도가 앞 프레임의 75% 밑으로 떨어진 곳. 멈칫함), ball_ground_slip_cm(땅에 닿은 발볼이 1/30초에 밀린 최대 거리), layer_keys_max·constraint_target_keys_max(레이어와 고정 목표점에 숨은 키의 최대 수). 없는 본의 값은 null입니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

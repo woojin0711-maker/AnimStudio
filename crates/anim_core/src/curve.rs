@@ -347,6 +347,16 @@ impl KeyTangentSet {
             && self.custom_bezier.is_none()
     }
 
+    /// The same curve shape after the stretch before the key became `before` times as long and the one after it
+    /// `after` times: a slope is a value per second.
+    pub fn stretched(mut self, before: f64, after: f64) -> Self {
+        for c in self.t.iter_mut().chain(&mut self.r).chain(&mut self.s).flatten() {
+            c.in_tangent /= before as f32;
+            c.out_tangent /= after as f32;
+        }
+        self
+    }
+
     pub fn eval_segment_ease(&self, u: f32) -> Option<f32> {
         if let Some([x1, y1, x2, y2]) = self.custom_bezier {
             return Some(eval_cubic_bezier_easing(u, x1, y1, x2, y2));

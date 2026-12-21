@@ -63,7 +63,7 @@ use crate::style_ai::{
     apply_style_transfer_layer, generate_smart_inbetweens, score_motion_genre, MotionGenre,
     StyleTransferConfig,
 };
-use crate::twist::{bake_auto_twist_to_clip, detect_twist_bindings};
+use crate::twist::{bake_auto_twist, detect_twist_bindings};
 
 pub const KEY_EPS: f64 = 1e-3;
 
@@ -113,6 +113,9 @@ pub struct AnimSession {
     /// Bones the user showed as main joints (`true`) or hid as helpers (`false`), by name; see
     /// [`crate::limbs::is_main_joint_effective`]. Saved with the project, cleared with a new model.
     pub main_joint_overrides: BTreeMap<String, bool>,
+    /// The joint limits the user set for this character. Every scene of a server has its own.
+    pub joint_limits: BTreeMap<String, crate::ik::JointLimit>,
+    pub anatomical_joint_limits: BTreeMap<String, crate::ik::AnatomicalJointLimit>,
 }
 
 /// What one undo step puts back: the active clip and the main-joint marks.
@@ -141,6 +144,8 @@ impl Default for AnimSession {
             props: Vec::new(),
             bone_edits: Vec::new(),
             main_joint_overrides: BTreeMap::new(),
+            joint_limits: BTreeMap::new(),
+            anatomical_joint_limits: BTreeMap::new(),
         }
     }
 }
@@ -240,10 +245,17 @@ impl AnimSession {
         }
     }
 
+    /// Puts this character's joint limits in place of whatever scene was worked on before.
+    fn use_own_limits(&self) {
+        crate::ik::set_joint_limit_overrides(self.joint_limits.clone());
+        crate::ik::set_anatomical_limit_overrides(self.anatomical_joint_limits.clone());
+    }
+
     pub fn load_model_path(&mut self, path: &Path) -> Result<(), String> {
         let model = load_model(path).map_err(|e| e.to_string())?;
-        crate::ik::set_joint_limit_overrides(Default::default());
-        crate::ik::clear_anatomical_limit_overrides();
+        self.joint_limits.clear();
+        self.anatomical_joint_limits.clear();
+        self.use_own_limits();
         self.main_joint_overrides.clear();
         self.stacks = model
             .clips
@@ -291,10 +303,12 @@ impl AnimSession {
         Ok(count)
     }
 
-    pub fn open_project_path(&mut self, path: &Path) -> Result<(), String> {
+    /// Returns a warning when a part of the project could not be kept.
+    pub fn open_project_path(&mut self, path: &Path) -> Result<Option<String>, String> {
         let mut proj = load_project(path).map_err(|e| e.to_string())?;
         let mpath = locate(path, &proj.model_path);
         let model = proj.load_model(&mpath)?;
+        let warning = proj.drop_lost_props(model.skeleton.bones.len());
         self.bone_edits = proj.bone_edits;
         self.stacks = proj.stacks;
         self.active_stack = proj
@@ -316,12 +330,13 @@ impl AnimSession {
         self.pose_library = proj.pose_library;
         self.colliders = proj.colliders;
         self.props = proj.props;
-        crate::ik::set_joint_limit_overrides(proj.joint_limits);
-        crate::ik::set_anatomical_limit_overrides(proj.anatomical_joint_limits);
+        self.joint_limits = proj.joint_limits;
+        self.anatomical_joint_limits = proj.anatomical_joint_limits;
+        self.use_own_limits();
         self.main_joint_overrides = proj.main_joint_overrides;
         self.model = Some(model);
         self.sync_working_pose();
-        Ok(())
+        Ok(warning)
     }
 
     pub fn to_project(&self) -> Result<AnimProject, String> {
@@ -339,8 +354,8 @@ impl AnimSession {
             props: self.props.clone(),
             source_project: None,
             bone_edits: self.bone_edits.clone(),
-            joint_limits: crate::ik::joint_limit_overrides(),
-            anatomical_joint_limits: crate::ik::anatomical_limit_overrides(),
+            joint_limits: self.joint_limits.clone(),
+            anatomical_joint_limits: self.anatomical_joint_limits.clone(),
             main_joint_overrides: self.main_joint_overrides.clone(),
         })
     }
@@ -577,7 +592,10 @@ impl AnimSession {
         let report = score_motion(&motion, hit, &reference()).ok_or_else(|| {
             "공격 동작으로 읽을 수 없습니다. 타격 앞에 0.2초, 뒤에 0.15초 이상이 필요합니다.".to_string()
         })?;
-        serde_json::to_value(report).map_err(|e| e.to_string())
+        let mut out = serde_json::to_value(report).map_err(|e| e.to_string())?;
+        // The clip is read at this rate, so every frame number above is counted in it.
+        out["frames_at_fps"] = json!(crate::quality::FPS);
+        Ok(out)
     }
 
     /// `limits`, the attached weapon and `start_time`/`end_time` as the body-limit calls take them.
@@ -623,6 +641,7 @@ impl AnimSession {
     }
 
     pub fn execute_rpc(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.use_own_limits();
         let before = self.history.revision();
         // With auto fix on, the old fix layer would cover an edit: hide it while editing, then recompute it.
         let fixing = self
@@ -834,15 +853,18 @@ impl AnimSession {
                 if matches!(ext.as_str(), "fbx" | "glb" | "gltf") {
                     return Err("프로젝트(.animproj.json)가 아니라 모델 파일입니다. load_model로 여세요.".to_string());
                 }
-                self.open_project_path(Path::new(p))?;
+                let unkept = self.open_project_path(Path::new(p))?;
                 let mut out = json!({ "opened": p, "clips": self.clip_list() });
                 let lost = self.props.iter().filter_map(|p| match &p.source {
                     PropSource::File(f) if !Path::new(f).exists() => Some(f.as_str()),
                     _ => None,
                 });
                 let lost: Vec<&str> = lost.collect();
-                if !lost.is_empty() {
-                    out["warning"] = json!(format!("소품 파일을 찾지 못해 보이지 않습니다(프로젝트에는 남습니다): {}", lost.join(", ")));
+                let unseen = (!lost.is_empty())
+                    .then(|| format!("소품 파일을 찾지 못해 보이지 않습니다(프로젝트에는 남습니다): {}", lost.join(", ")));
+                let warnings: Vec<String> = unkept.into_iter().chain(unseen).collect();
+                if !warnings.is_empty() {
+                    out["warning"] = json!(warnings.join(" "));
                 }
                 Ok(out)
             }
@@ -925,8 +947,6 @@ impl AnimSession {
                     self.play_time = t.max(0.0);
                     self.sync_working_pose();
                 }
-                self.ensure_active_stack();
-                self.record_history("MCP Set Bone Pose");
                 let mut tf = self
                     .working_pose
                     .get(bi)
@@ -969,7 +989,8 @@ impl AnimSession {
                     let skel = &model.skeleton;
                     let parent_rot = skel.bones[bi]
                         .parent
-                        .map(|p| skel.compute_world_matrices(&frame)[p].to_scale_rotation_translation().1)
+                        // A parent scaled to zero has no rotation to read; its children turn as if it had none.
+                        .map(|p| Transform::from_mat4_or_identity(skel.compute_world_matrices(&frame)[p]).rotation)
                         .unwrap_or(Quat::IDENTITY);
                     let space = params["space"].as_str().unwrap_or("local");
                     let world_delta = match space {
@@ -1001,13 +1022,7 @@ impl AnimSession {
                     }
                 } else if let Some(arr) = params["rotation_quat"].as_array() {
                     if arr.len() == 4 {
-                        tf.rotation = Quat::from_xyzw(
-                            arr[0].as_f64().unwrap_or(0.0) as f32,
-                            arr[1].as_f64().unwrap_or(0.0) as f32,
-                            arr[2].as_f64().unwrap_or(0.0) as f32,
-                            arr[3].as_f64().unwrap_or(1.0) as f32,
-                        )
-                        .normalize();
+                        tf.rotation = unit_quat(arr, "rotation_quat")?;
                     }
                 }
                 if let Some(arr) = params["scale"].as_array() {
@@ -1019,6 +1034,11 @@ impl AnimSession {
                         );
                     }
                 }
+                if !(tf.translation.is_finite() && tf.rotation.is_finite() && tf.scale.is_finite()) {
+                    return Err("자세 값이 너무 크거나 숫자로 계산되지 않아 키를 찍지 않았습니다. 값을 확인하세요.".to_string());
+                }
+                self.ensure_active_stack();
+                self.record_history("MCP Set Bone Pose");
                 let mut clamped = Vec::new();
                 if params["apply_limits"].as_bool().unwrap_or(self.ik_limits) {
                     let skel = &self.model.as_ref().unwrap().skeleton;
@@ -1102,10 +1122,11 @@ impl AnimSession {
                     return Err("이 뼈는 몸통에 바로 붙어 있어 IK로 옮길 수 없습니다. set_bone_pose로 돌리거나 더 끝쪽 뼈를 고르세요.".to_string());
                 }
                 let keep_rotation = params["keep_rotation"].as_bool().unwrap_or(false);
-                let world_rot = params["world_rotation_quat"].as_array().filter(|a| a.len() == 4).map(|a| {
-                    let d = |i: usize| a[i].as_f64().unwrap_or(0.0) as f32;
-                    Quat::from_xyzw(d(0), d(1), d(2), d(3)).normalize()
-                });
+                let world_rot = params["world_rotation_quat"]
+                    .as_array()
+                    .filter(|a| a.len() == 4)
+                    .map(|a| unit_quat(a, "world_rotation_quat"))
+                    .transpose()?;
                 self.ensure_active_stack();
                 self.record_history("MCP Solve IK");
                 let mut cfg = PartKinematicConfig::default();
@@ -1370,7 +1391,9 @@ impl AnimSession {
                 let bi = self.resolve_bone(&params["bone"])?;
                 let s = params["start_time"].as_f64().unwrap_or(0.0);
                 let e = params["end_time"].as_f64().unwrap_or(1.0);
-                let r = params["radius_frames"].as_u64().unwrap_or(2) as usize;
+                // 1/15 second.
+                let default_r = self.current_stack().map_or(2.0, |s| s.fps() / 15.0).round().max(1.0) as usize;
+                let r = params["radius_frames"].as_u64().map_or(default_r, |n| n as usize);
                 let str_v = params["strength"].as_f64().unwrap_or(0.7) as f32;
                 self.record_history("MCP Smooth Range");
                 let st = self
@@ -1761,20 +1784,22 @@ impl AnimSession {
                     || params["stitch_at_time"].is_number();
                 if stitch && self.current_stack().is_some() {
                     self.record_history("MCP Stitch Anim Preset");
-                    let cur = self.current_stack().unwrap().clone();
+                    let mut cur = self.current_stack().unwrap().clone();
+                    let (interpolation, auto_fix) = (cur.base.interpolation, cur.auto_fix.clone());
+                    let mut markers = std::mem::take(&mut cur.markers);
                     let cfg = CrossfadeConfig {
                         crossfade_sec: params["crossfade_sec"].as_f64().unwrap_or(0.20),
                         align_root_xz: params["align_root_xz"].as_bool().unwrap_or(true),
                         align_root_yaw: params["align_root_yaw"].as_bool().unwrap_or(true),
                     };
-                    let stitched = {
-                        let mut a = cur.into_clip(&skel);
-                        cut_clip_for_stitch(&mut a, params["stitch_at_time"].as_f64(), cfg.crossfade_sec);
-                        stitch_clips_crossfade(&skel, &a, &clip, &cfg)
-                    };
+                    let mut before = cur.into_clip(&skel);
+                    cut_clip_for_stitch(&mut before, params["stitch_at_time"].as_f64(), cfg.crossfade_sec);
+                    let stitched = Clip { interpolation, ..stitch_clips_crossfade(&skel, &before, &clip, &cfg) };
+                    // What came after the cut is gone, and its markers with it.
+                    markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     let dur = stitched.duration;
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack::from_base(stitched);
+                        *st = LayerStack { markers, auto_fix, ..LayerStack::from_base(stitched) };
                     }
                     self.sync_working_pose();
                     Ok(json!({ "applied": id, "stitched": true, "duration": dur, "retargeted": !same_skel }))
@@ -2805,8 +2830,10 @@ impl AnimSession {
             "apply_hitstop" => {
                 let skel = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton.clone();
                 let impact_time = params["time"].as_f64().unwrap_or(self.play_time);
+                let fps = self.current_stack().ok_or("활성 클립이 없습니다.")?.fps();
                 let cfg = HitstopConfig {
-                    hold_frames: params["hold_frames"].as_u64().unwrap_or(3) as u32,
+                    // 0.1 second.
+                    hold_frames: params["hold_frames"].as_u64().map_or((0.1 * fps).round().max(1.0) as u32, |n| n as u32),
                     shake_amplitude: params["shake_amplitude"].as_f64().unwrap_or(0.015) as f32,
                     squash_amount: params["squash_amount"].as_f64().unwrap_or(0.12) as f32,
                 };
@@ -2886,7 +2913,7 @@ impl AnimSession {
                 }
                 self.record_history("MCP Bake Auto Twist");
                 let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
-                let written = bake_auto_twist_to_clip(&skel, st.active_clip_mut(), only.as_deref(), KEY_EPS);
+                let written = bake_auto_twist(&skel, st, only.as_deref(), KEY_EPS);
                 self.sync_working_pose();
                 Ok(json!({ "written_keys": written }))
             }
@@ -2908,7 +2935,7 @@ impl AnimSession {
                             return Err(format!("end_time({end:.3})은 start_time({start:.3})보다 커야 하고, 둘 다 클립 길이({dur:.3}초) 안이어야 합니다."));
                         }
                         // Never quite 0: two weights at one time would leave the first frame off.
-                        let blend = (params["blend_frames"].as_f64().unwrap_or(1.0).max(0.0) / st.fps() as f64).max(1e-4);
+                        let blend = (params["blend_frames"].as_f64().map_or(1.0 / 30.0, |f| f.max(0.0) / st.fps() as f64)).max(1e-4);
                         // A window that reaches the clip's end is on there; fading to 0 at the same time would switch it off.
                         let mut keys = vec![(start, 1.0), (end, 1.0)];
                         if start > 1e-6 {
@@ -3426,6 +3453,16 @@ fn read_per_axis(params: &Value, key: &str) -> Result<[Option<f32>; 3], String> 
     Ok([0, 1, 2].map(|i| a[i].as_f64().map(|x| x as f32)))
 }
 
+/// `[x, y, z, w]` as a rotation. Four zeros turn nowhere, and normalizing them would key a NaN.
+fn unit_quat(a: &[Value], name: &str) -> Result<Quat, String> {
+    let d = |i: usize| a[i].as_f64().unwrap_or(0.0) as f32;
+    let q = Quat::from_xyzw(d(0), d(1), d(2), d(3));
+    if !q.is_finite() || q.length_squared() < 1e-8 || !q.length_squared().is_finite() {
+        return Err(format!("{name}의 길이가 0이거나 너무 큽니다. 돌리지 않으려면 [0, 0, 0, 1]을 쓰세요."));
+    }
+    Ok(q.normalize())
+}
+
 /// A prop as a weapon, its points in the socket bone's space.
 fn saved_prop_weapon(saved: &SavedProp) -> Result<Weapon, String> {
     // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
@@ -3605,13 +3642,13 @@ mod tests {
         let read = s.execute_rpc("get_main_joints", &json!({})).unwrap();
         assert!(read["main_bones"].as_array().unwrap().contains(&json!(cloth_name)));
         let lim = crate::ik::AnatomicalJointLimit { bend_deg: 100.0, reverse_deg: 0.0, swing_deg: 180.0, twist_deg: 180.0 };
-        crate::ik::set_anatomical_limit_override("calf_l", Some(lim));
+        s.anatomical_joint_limits.insert("calf_l".to_string(), lim);
 
         let path = std::env::temp_dir().join(format!("animstudio_main_joints_{}.animproj.json", std::process::id()));
         s.save_project_path(&path).unwrap();
         s.execute_rpc("set_main_joint", &json!({ "bone": cloth_name, "mode": "auto" })).unwrap();
         assert!(s.main_joint_overrides.get(&cloth_name).is_none());
-        crate::ik::clear_anatomical_limit_overrides();
+        s.anatomical_joint_limits.clear();
         s.open_project_path(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(s.main_joint_overrides.get(&cloth_name), Some(&true));

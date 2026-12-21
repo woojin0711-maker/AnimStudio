@@ -7,6 +7,7 @@
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::constraints::follow_pole_world;
 use crate::ik::{auto_detect_two_bone_chain, solve_two_bone_ik};
 use crate::layer::LayerStack;
 use crate::motion_ops::bone_for_role;
@@ -58,7 +59,7 @@ pub fn bake_auto_physics_to_layer(
     let foot_r = bone_for_role(skeleton, "Foot_R");
     let hand_r = bone_for_role(skeleton, "Hand_R");
 
-    let dur = stack.duration().max(0.1);
+    let dur = stack.duration();
     let fps = stack.fps().max(1.0) as f64;
     let dt = (1.0 / fps) as f32;
     let n = ((dur * fps).round() as usize).max(2) + 1;
@@ -162,11 +163,12 @@ pub fn bake_auto_physics_to_layer(
     // 3. Grounded fulcrum balance + Newtonian horizontal acceleration lean
     // Rotation vectors (axis * radians), so they can be averaged like the shifts.
     let mut spine_lean = vec![Vec3::ZERO; n];
+    // Read over 1/30 second whatever the frame rate: between nearer frames a small bump is a huge acceleration.
+    let h = ((fps / 30.0).round() as usize).max(1);
+    let span = dt * h as f32;
     for k in 0..n {
-        let prev = k.saturating_sub(1);
-        let next = (k + 1).min(n - 1);
-        let a_world = if k > 0 && k + 1 < n {
-            (coms[next] - 2.0 * coms[k] + coms[prev]) / (dt * dt)
+        let a_world = if k >= h && k + h < n {
+            (coms[k + h] - 2.0 * coms[k] + coms[k - h]) / (span * span)
         } else {
             Vec3::ZERO
         };
@@ -200,11 +202,11 @@ pub fn bake_auto_physics_to_layer(
         }
     }
 
-    // Smooth deltas across 3 frames to prevent frame-to-frame jitter
+    // Smooth deltas 1/30 second to each side to prevent frame-to-frame jitter
     for values in [&mut com_delta, &mut spine_lean] {
         let raw = values.clone();
-        for k in 1..n.saturating_sub(1) {
-            values[k] = raw[k - 1] * 0.25 + raw[k] * 0.5 + raw[k + 1] * 0.25;
+        for k in h..n.saturating_sub(h) {
+            values[k] = raw[k - h] * 0.25 + raw[k] * 0.5 + raw[k + h] * 0.25;
         }
     }
 
@@ -223,7 +225,7 @@ pub fn bake_auto_physics_to_layer(
                         if on_ground(&fp) {
                             if let Some((r, m, e)) = auto_detect_two_bone_chain(skeleton, fb) {
                                 let w2 = skeleton.compute_world_matrices(&pose);
-                                let pole = w2[m].transform_point3(Vec3::ZERO) + Vec3::Z * 0.35;
+                                let pole = follow_pole_world(skeleton, &w2, (r, m, e));
                                 pose = solve_two_bone_ik(skeleton, &pose, r, m, e, fp, pole);
                             }
                         }
@@ -420,7 +422,7 @@ pub fn adapt_pose_to_terrain(
         let ty = terrain_floor_y(blocks, fp.x, fp.z, base_floor_y);
         if fp.y < ty + 0.02 {
             let goal = Vec3::new(fp.x, ty + 0.05, fp.z);
-            let pole = world[m].transform_point3(Vec3::ZERO) + Vec3::Z * 0.35;
+            let pole = follow_pole_world(skeleton, &world, (r, m, e));
             *pose = solve_two_bone_ik(skeleton, pose, r, m, e, goal, pole);
         }
     }

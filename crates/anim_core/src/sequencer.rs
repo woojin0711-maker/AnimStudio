@@ -1,8 +1,11 @@
 //! Non-Linear Animation Sequencer (NLA), 2D Game Blend Space, and Keyframeable Scene Camera Track.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+use crate::audio::{sample_morph_track, thin_morph_keys};
 use crate::clip::{slerp_shortest, Clip};
 use crate::layer::LayerStack;
 use crate::skeleton::{Skeleton, Transform};
@@ -48,9 +51,9 @@ impl NlaTimeline {
             .fold(0.1_f64, f64::max)
     }
 
-    /// Evaluates all overlapping NLA strips with smooth ease-in/ease-out crossfades and bone masks.
-    pub fn evaluate(&self, skeleton: &Skeleton, stacks: &[LayerStack], time: f64) -> Vec<Transform> {
-        let mut pose = skeleton.rest_pose();
+    /// The strips that play at `time`: each with its clip, the time inside that clip and its weight.
+    fn playing<'a>(&'a self, stacks: &'a [LayerStack], time: f64) -> Vec<(&'a NlaStrip, &'a LayerStack, f64, f32)> {
+        let mut out = Vec::new();
         for strip in &self.strips {
             let Some(st) = stacks.get(strip.clip_index) else {
                 continue;
@@ -73,7 +76,20 @@ impl NlaTimeline {
                 continue;
             }
             let clip_dur = st.duration().max(1e-4);
-            let clip_t = (local_elapsed * strip.speed.clamp(0.1, 10.0)) % clip_dur;
+            let mut clip_t = (local_elapsed * strip.speed.clamp(0.1, 10.0)) % clip_dur;
+            // A strip that ends together with its clip ends on the last pose, not on the first one again.
+            if local_elapsed >= len - 1e-6 && clip_t < 1e-5 {
+                clip_t = clip_dur;
+            }
+            out.push((strip, st, clip_t, w));
+        }
+        out
+    }
+
+    /// Evaluates all overlapping NLA strips with smooth ease-in/ease-out crossfades and bone masks.
+    pub fn evaluate(&self, skeleton: &Skeleton, stacks: &[LayerStack], time: f64) -> Vec<Transform> {
+        let mut pose = skeleton.rest_pose();
+        for (strip, st, clip_t, w) in self.playing(stacks, time) {
             let sample = st.evaluate(skeleton, clip_t);
             for (bi, &tf) in sample.iter().enumerate() {
                 if bi >= pose.len() {
@@ -92,6 +108,19 @@ impl NlaTimeline {
         pose
     }
 
+    /// The face at `time`, mixed like the pose: a strip without a morph the others move fades it out. A strip
+    /// limited to some bones leaves the face alone.
+    fn evaluate_face<'a>(&self, stacks: &[LayerStack], names: &BTreeSet<&'a str>, time: f64) -> BTreeMap<&'a str, f32> {
+        let mut face: BTreeMap<&str, f32> = names.iter().map(|&n| (n, 0.0)).collect();
+        for (_, st, clip_t, w) in self.playing(stacks, time).into_iter().filter(|p| p.0.bone_mask.is_empty()) {
+            for (name, v) in &mut face {
+                let to = st.morph_tracks.get(*name).filter(|k| !k.is_empty()).map_or(0.0, |k| sample_morph_track(k, clip_t));
+                *v += (to - *v) * w;
+            }
+        }
+        face
+    }
+
     /// Bakes the entire NLA composition into a single new `Clip` at `fps`.
     pub fn bake_to_clip(
         &self,
@@ -104,13 +133,21 @@ impl NlaTimeline {
         let fps = fps.max(1.0);
         let mut clip = Clip::new_empty(name, dur, fps);
         let frames = ((dur * fps as f64).round() as usize).max(1);
+        let used = self.strips.iter().filter_map(|s| stacks.get(s.clip_index));
+        let names: BTreeSet<&str> = used.flat_map(|s| s.morph_tracks.keys()).map(String::as_str).collect();
+        let mut faces: BTreeMap<&str, Vec<(f64, f32)>> = BTreeMap::new();
         for f in 0..=frames {
-            let t = (f as f64 / fps as f64).min(dur);
+            let t = if f == frames { dur } else { f as f64 / fps as f64 };
+            for (name, v) in self.evaluate_face(stacks, &names, t) {
+                faces.entry(name).or_default().push((t, v));
+            }
             let pose = self.evaluate(skeleton, stacks, t);
             for (bi, &tf) in pose.iter().enumerate() {
                 clip.set_bone_key(bi, t, tf, 1e-4);
             }
         }
+        faces.retain(|_, keys| keys.iter().any(|k| k.1 > 1e-4));
+        clip.morph_tracks = faces.into_iter().map(|(name, keys)| (name.to_string(), thin_morph_keys(&keys))).collect();
         clip
     }
 }

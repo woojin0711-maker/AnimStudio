@@ -18,21 +18,18 @@ pub struct FacialAudioUiState {
     pub blink_interval: f64,
 }
 
+#[derive(Default)]
 pub struct FacialAudioResult {
-    pub edited: bool,
+    /// The clip with this frame's edit in it, copied only when there is one.
+    pub edited: Option<LayerStack>,
     pub undo_label: Option<&'static str>,
     pub status_msg: Option<String>,
     pub morphs_dirty: bool,
 }
 
-impl Default for FacialAudioResult {
-    fn default() -> Self {
-        Self {
-            edited: false,
-            undo_label: None,
-            status_msg: None,
-            morphs_dirty: false,
-        }
+impl FacialAudioResult {
+    fn edit(&mut self, stack: &LayerStack) -> &mut LayerStack {
+        self.edited.get_or_insert_with(|| stack.clone())
     }
 }
 
@@ -49,7 +46,7 @@ impl FacialAudioUiState {
         &mut self,
         ui: &mut egui::Ui,
         model: &Model,
-        stack: &mut LayerStack,
+        stack: &LayerStack,
         play_time: f64,
     ) -> FacialAudioResult {
         let mut res = FacialAudioResult::default();
@@ -146,8 +143,7 @@ impl FacialAudioUiState {
                         .on_hover_text("목소리 크기에 맞춰 캐릭터의 입이 열리고 닫히게 자동으로 키를 찍습니다. 대사에 맞춰 말하는 동작을 만들 때 씁니다.")
                         .clicked()
                     {
-                        let n = apply_auto_lipsync(audio, &model.skeleton, &morph_names, stack, KEY_EPS);
-                        res.edited = true;
+                        let n = apply_auto_lipsync(audio, &model.skeleton, &morph_names, res.edit(stack), KEY_EPS);
                         res.morphs_dirty = true;
                         res.undo_label = Some("자동 립싱크");
                         res.status_msg = Some(if n > 0 {
@@ -205,8 +201,7 @@ impl FacialAudioUiState {
                         .on_hover_text("동작 전체에 걸쳐 캐릭터가 자연스럽게 눈을 깜빡이게 합니다. 살아 있는 대기·대화 동작을 만들 때 씁니다.")
                         .clicked()
                     {
-                        let n = generate_auto_blinks(&morph_names, stack, self.blink_interval, KEY_EPS);
-                        res.edited = true;
+                        let n = generate_auto_blinks(&morph_names, res.edit(stack), self.blink_interval, KEY_EPS);
                         res.morphs_dirty = true;
                         res.undo_label = Some("자동 눈 깜빡임");
                         res.status_msg = Some(format!("자동 눈 깜빡임 키 {n}개 생성"));
@@ -217,10 +212,9 @@ impl FacialAudioUiState {
                         .clicked()
                     {
                         for name in &morph_names {
-                            let tr = stack.morph_tracks.entry(name.clone()).or_default();
+                            let tr = res.edit(stack).morph_tracks.entry(name.clone()).or_default();
                             upsert_morph_key(tr, play_time, 0.0, KEY_EPS);
                         }
-                        res.edited = true;
                         res.morphs_dirty = true;
                         res.undo_label = Some("표정 초기화");
                     }
@@ -247,10 +241,9 @@ impl FacialAudioUiState {
                                 if val > 0.0 {
                                     hit += 1;
                                 }
-                                let tr = stack.morph_tracks.entry(name.clone()).or_default();
+                                let tr = res.edit(stack).morph_tracks.entry(name.clone()).or_default();
                                 upsert_morph_key(tr, play_time, val, KEY_EPS);
                             }
-                            res.edited = true;
                             res.morphs_dirty = true;
                             res.undo_label = Some("표정 프리셋");
                             res.status_msg = Some(format!("표정 프리셋 '{lbl}' 적용 ({hit}개 부위)"));
@@ -292,9 +285,8 @@ impl FacialAudioUiState {
                                 )
                                 .changed()
                                 {
-                                    let tr = stack.morph_tracks.entry(name.clone()).or_default();
+                                    let tr = res.edit(stack).morph_tracks.entry(name.clone()).or_default();
                                     upsert_morph_key(tr, play_time, val, KEY_EPS);
-                                    res.edited = true;
                                     res.morphs_dirty = true;
                                     res.undo_label = Some("표정 편집");
                                 }

@@ -114,7 +114,7 @@ fn fetch_latest() -> Result<Option<Release>, String> {
         return Ok(None);
     }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let out = curl()
+    let out = curl(30)
         .args(["-fsSL", "-H", "Accept: application/vnd.github+json"])
         .args(["-H", "User-Agent: AnimStudio-updater", &url])
         .output()
@@ -156,7 +156,7 @@ fn fetch_latest() -> Result<Option<Release>, String> {
 fn install_asset(url: &str, target: &Path) -> Result<(), String> {
     let new = with_suffix(target, "new");
     let old = free_old_slot(target);
-    let status = curl()
+    let status = curl(600)
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(&new)
         .arg(url)
@@ -206,8 +206,10 @@ fn is_newer(tag: &str, current: &str) -> bool {
     matches!((parse(tag), parse(current)), (Some(t), Some(c)) if t > c)
 }
 
-fn curl() -> Command {
+/// Gives up after `max_secs`: a connection that hangs would keep the window waiting for good.
+fn curl(max_secs: u32) -> Command {
     let mut cmd = Command::new("curl");
+    cmd.args(["--connect-timeout", "10", "--max-time", &max_secs.to_string()]);
     cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {

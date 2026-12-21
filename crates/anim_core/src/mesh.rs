@@ -102,7 +102,9 @@ impl MeshPrimitive {
                 kept.len() as u32 - 1
             })
             .collect();
-        let indices = self.indices.iter().map(|&i| place[i as usize]).collect();
+        // A triangle that points past the vertices has nothing to draw.
+        let whole = |tri: &&[u32]| tri.iter().all(|&i| (i as usize) < place.len());
+        let indices = self.indices.chunks_exact(3).filter(whole).flatten().map(|&i| place[i as usize]).collect();
         let pick = |deltas: &[[f32; 3]]| kept.iter().filter_map(|&i| deltas.get(i).copied()).collect();
         let morph_targets = self
             .morph_targets

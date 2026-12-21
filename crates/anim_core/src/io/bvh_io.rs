@@ -32,56 +32,43 @@ pub fn export_bvh(path: &Path, skeleton: &Skeleton, stack: &LayerStack) -> Resul
     }
     let root = *roots.first().unwrap_or(&0);
 
-    let mut out = String::with_capacity(64 * 1024);
-    out.push_str("HIERARCHY\n");
-    let mut order = Vec::new();
-    write_bvh_joint(&mut out, skeleton, &children, root, 0, true, &mut order);
-
     let fps = stack.fps().max(1.0) as f64;
     let dur = stack.duration().max(1.0 / fps);
     let frames = ((dur * fps).round() as usize).max(1) + 1;
     let frame_time = 1.0 / fps;
+    let poses: Vec<Vec<Transform>> =
+        (0..frames).map(|f| stack.evaluate(skeleton, (f as f64 * frame_time).min(dur))).collect();
+    // Only a bone with position channels can be moved: the root, and every bone the clip takes off its rest place.
+    let moves: Vec<bool> = skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| i == root || poses.iter().any(|p| p[i].translation.distance(b.rest_local.translation) > 1e-5))
+        .collect();
+
+    let mut out = String::with_capacity(64 * 1024);
+    out.push_str("HIERARCHY\n");
+    let mut order = Vec::new();
+    write_bvh_joint(&mut out, skeleton, &children, root, 0, &moves, &mut order);
 
     let _ = writeln!(out, "MOTION");
     let _ = writeln!(out, "Frames: {frames}");
     let _ = writeln!(out, "Frame Time: {frame_time:.6}");
 
-    for f in 0..frames {
-        let t = (f as f64 * frame_time).min(dur);
-        let pose = stack.evaluate(skeleton, t);
-        let mut first_val = true;
+    for pose in &poses {
         for (ord_idx, &bi) in order.iter().enumerate() {
             let tf = pose.get(bi).copied().unwrap_or(Transform::IDENTITY);
             let rest = skeleton.bones[bi].rest_local;
             // BVH rotations are relative to rest orientation (offset defines rest translation)
             let rel_q = (rest.rotation.conjugate() * tf.rotation).normalize();
             let (rz, rx, ry) = rel_q.to_euler(EulerRot::ZXY);
-            if ord_idx == 0 {
-                // Root writes 6 channels: Xpos Ypos Zpos Zrot Xrot Yrot
-                let _ = write!(
-                    out,
-                    "{:.5} {:.5} {:.5} {:.4} {:.4} {:.4}",
-                    tf.translation.x,
-                    tf.translation.y,
-                    tf.translation.z,
-                    rz.to_degrees(),
-                    rx.to_degrees(),
-                    ry.to_degrees()
-                );
-                first_val = false;
-            } else {
-                if !first_val {
-                    out.push(' ');
-                }
-                let _ = write!(
-                    out,
-                    "{:.4} {:.4} {:.4}",
-                    rz.to_degrees(),
-                    rx.to_degrees(),
-                    ry.to_degrees()
-                );
-                first_val = false;
+            if ord_idx > 0 {
+                out.push(' ');
             }
+            if moves[bi] {
+                let _ = write!(out, "{:.5} {:.5} {:.5} ", tf.translation.x, tf.translation.y, tf.translation.z);
+            }
+            let _ = write!(out, "{:.4} {:.4} {:.4}", rz.to_degrees(), rx.to_degrees(), ry.to_degrees());
         }
         out.push('\n');
     }
@@ -96,7 +83,7 @@ fn write_bvh_joint(
     children: &[Vec<usize>],
     bi: usize,
     indent: usize,
-    is_root: bool,
+    moves: &[bool],
     order: &mut Vec<usize>,
 ) {
     order.push(bi);
@@ -106,12 +93,12 @@ fn write_bvh_joint(
         .chars()
         .map(|c| if c.is_whitespace() { '_' } else { c })
         .collect();
-    let kw = if is_root { "ROOT" } else { "JOINT" };
+    let kw = if indent == 0 { "ROOT" } else { "JOINT" };
     let _ = writeln!(out, "{pad}{kw} {name}");
     let _ = writeln!(out, "{pad}{{");
     let off = skel.bones[bi].rest_local.translation;
     let _ = writeln!(out, "{pad}  OFFSET {:.5} {:.5} {:.5}", off.x, off.y, off.z);
-    if is_root {
+    if moves[bi] {
         let _ = writeln!(
             out,
             "{pad}  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation"
@@ -126,7 +113,7 @@ fn write_bvh_joint(
         let _ = writeln!(out, "{pad}  }}");
     } else {
         for &c in &children[bi] {
-            write_bvh_joint(out, skel, children, c, indent + 1, false, order);
+            write_bvh_joint(out, skel, children, c, indent + 1, moves, order);
         }
     }
     let _ = writeln!(out, "{pad}}}");

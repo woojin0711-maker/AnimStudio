@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
+use std::cell::RefCell;
 
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -214,34 +214,32 @@ pub fn infer_joint_limit(bone_name: &str) -> Option<JointLimit> {
     }
 }
 
-/// Per-bone joint limits the user set by hand, keyed by bone name. They replace the
-/// name-based guess from [`infer_joint_limit`] everywhere a limit is applied (IK, ragdoll).
-static JOINT_LIMIT_OVERRIDES: RwLock<BTreeMap<String, JointLimit>> = RwLock::new(BTreeMap::new());
+thread_local! {
+    /// Per-bone joint limits the user set by hand, keyed by bone name. They replace the
+    /// name-based guess from [`infer_joint_limit`] everywhere a limit is applied (IK, ragdoll).
+    /// They belong to the character this thread works on: `AnimSession::execute_rpc` puts its own in before each
+    /// call, and work sent to another thread has to take them along.
+    static JOINT_LIMIT_OVERRIDES: RefCell<BTreeMap<String, JointLimit>> = const { RefCell::new(BTreeMap::new()) };
+    /// Per-bone body-way ranges the user set, keyed by bone name. They come before [`JOINT_LIMIT_OVERRIDES`].
+    static ANATOMICAL_LIMIT_OVERRIDES: RefCell<BTreeMap<String, AnatomicalJointLimit>> = const { RefCell::new(BTreeMap::new()) };
+}
 
 /// Replaces every user override at once (used when a project is loaded).
 pub fn set_joint_limit_overrides(overrides: BTreeMap<String, JointLimit>) {
-    if let Ok(mut map) = JOINT_LIMIT_OVERRIDES.write() {
-        *map = overrides;
-    }
+    JOINT_LIMIT_OVERRIDES.set(overrides);
 }
 
 /// A copy of the current user overrides (used when a project is saved).
 pub fn joint_limit_overrides() -> BTreeMap<String, JointLimit> {
-    JOINT_LIMIT_OVERRIDES.read().map(|m| m.clone()).unwrap_or_default()
+    JOINT_LIMIT_OVERRIDES.with_borrow(BTreeMap::clone)
 }
 
 /// Sets (`Some`) or removes (`None`) the override for one bone.
 pub fn set_joint_limit_override(bone_name: &str, limit: Option<JointLimit>) {
-    if let Ok(mut map) = JOINT_LIMIT_OVERRIDES.write() {
-        match limit {
-            Some(lim) => {
-                map.insert(bone_name.to_string(), lim);
-            }
-            None => {
-                map.remove(bone_name);
-            }
-        }
-    }
+    JOINT_LIMIT_OVERRIDES.with_borrow_mut(|map| match limit {
+        Some(lim) => map.insert(bone_name.to_string(), lim),
+        None => map.remove(bone_name),
+    });
 }
 
 /// A user's range for one joint read the body's way: degrees it bends its own way, the wrong way,
@@ -260,17 +258,12 @@ impl AnatomicalJointLimit {
     }
 }
 
-/// Per-bone body-way ranges the user set, keyed by bone name. They come before [`JOINT_LIMIT_OVERRIDES`].
-static ANATOMICAL_LIMIT_OVERRIDES: RwLock<BTreeMap<String, AnatomicalJointLimit>> = RwLock::new(BTreeMap::new());
-
 pub fn anatomical_limit_overrides() -> BTreeMap<String, AnatomicalJointLimit> {
-    ANATOMICAL_LIMIT_OVERRIDES.read().map(|m| m.clone()).unwrap_or_default()
+    ANATOMICAL_LIMIT_OVERRIDES.with_borrow(BTreeMap::clone)
 }
 
 pub fn set_anatomical_limit_overrides(overrides: BTreeMap<String, AnatomicalJointLimit>) {
-    if let Ok(mut map) = ANATOMICAL_LIMIT_OVERRIDES.write() {
-        *map = overrides;
-    }
+    ANATOMICAL_LIMIT_OVERRIDES.set(overrides);
 }
 
 pub fn clear_anatomical_limit_overrides() {
@@ -279,23 +272,16 @@ pub fn clear_anatomical_limit_overrides() {
 
 /// Sets (`Some`) or removes (`None`) the body-way range of one bone.
 pub fn set_anatomical_limit_override(bone_name: &str, limit: Option<AnatomicalJointLimit>) {
-    if let Ok(mut map) = ANATOMICAL_LIMIT_OVERRIDES.write() {
-        match limit {
-            Some(l) => map.insert(bone_name.to_string(), l),
-            None => map.remove(bone_name),
-        };
-    }
+    ANATOMICAL_LIMIT_OVERRIDES.with_borrow_mut(|map| match limit {
+        Some(l) => map.insert(bone_name.to_string(), l),
+        None => map.remove(bone_name),
+    });
 }
 
 /// The limit to apply to a bone: the user's override when there is one, otherwise the guess
 /// from its name.
 pub fn joint_limit_for(bone_name: &str) -> Option<JointLimit> {
-    if let Ok(map) = JOINT_LIMIT_OVERRIDES.read() {
-        if let Some(lim) = map.get(bone_name) {
-            return Some(*lim);
-        }
-    }
-    infer_joint_limit(bone_name)
+    JOINT_LIMIT_OVERRIDES.with_borrow(|map| map.get(bone_name).copied()).or_else(|| infer_joint_limit(bone_name))
 }
 
 pub fn clamp_local_rotation(rot: Quat, rest_rot: Quat, limit: &JointLimit) -> Quat {
@@ -644,7 +630,7 @@ pub(crate) fn folds_between(bones: &[Vec3]) -> Vec<Vec3> {
 
 /// Holds `bones` to the angles the user set by hand. True when one had to give.
 fn hold_to_user_limits(skeleton: &Skeleton, pose: &mut [Transform], bones: &[usize]) -> bool {
-    let Ok(limits) = JOINT_LIMIT_OVERRIDES.read() else { return false };
+    let limits = joint_limit_overrides();
     let mut gave = false;
     for &b in bones {
         if let Some(limit) = limits.get(&skeleton.bones[b].name) {

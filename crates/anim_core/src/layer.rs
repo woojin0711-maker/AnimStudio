@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clip::{sample_pose, slerp_shortest, Clip, Interpolation};
 use crate::auto_fix::{AutoFixConfig, AUTO_FIX_LAYER_NAME};
-use crate::constraints::{apply_constraints, RigConstraint};
+use crate::constraints::{apply_constraints, bake_constraints_to_layer, RigConstraint};
 use crate::skeleton::{Skeleton, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +184,8 @@ impl LayerStack {
                 dur = layer.clip.duration;
             }
         }
-        dur.max(0.1)
+        // One frame, the shortest clip `new_clip` makes.
+        dur.max(1.0 / self.fps() as f64)
     }
 
     pub fn fps(&self) -> f32 {
@@ -559,6 +560,8 @@ impl LayerStack {
         (pose, hidden)
     }
 
+    /// Merges the layers into the base clip. The constraints stay live and act on the baked keys as they did on
+    /// the layers: baked in as well, a foot roll would turn the foot twice.
     pub fn bake_to_base(&mut self, skeleton: &Skeleton) {
         let dur = self.duration();
         let fps = self.fps() as f64;
@@ -586,7 +589,7 @@ impl LayerStack {
             } else {
                 (f as f64) / fps
             };
-            let pose = self.evaluate(skeleton, t);
+            let pose = self.evaluate_layers_only(skeleton, t);
             for &bi in &animated_bones {
                 if let Some(&tf) = pose.get(bi) {
                     baked.set_bone_key(bi, t, tf, 1e-6);
@@ -599,8 +602,9 @@ impl LayerStack {
         self.active_layer = None;
     }
 
-    /// The whole stack as one clip, expression keys included.
+    /// The whole stack as one clip, constraints and expression keys included.
     pub fn into_clip(mut self, skeleton: &Skeleton) -> Clip {
+        bake_constraints_to_layer(skeleton, &mut self, 1e-6);
         self.bake_to_base(skeleton);
         Clip { morph_tracks: self.morph_tracks, ..self.base }
     }

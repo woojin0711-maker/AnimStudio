@@ -1271,14 +1271,17 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
     }
 
     // Forces come from accelerations, and those from positions two frames apart, so the positions
-    // are smoothed first (about 6 Hz at 30 fps, as motion-capture studies of strength do).
-    let smooth = |f: usize, k: usize| (places[f - 1][k] + places[f][k] * 2.0 + places[f + 1][k]) * 0.25;
+    // are smoothed first (about 6 Hz, as motion-capture studies of strength do). The limits were set on 30 fps
+    // clips, so a faster clip is read over the same 1/30 second.
+    let h = if dt > 0.0 { ((1.0 / dt / 30.0).round() as usize).max(1) } else { 1 };
+    let step = dt * h as f32;
+    let smooth = |f: usize, k: usize| (places[f - h][k] + places[f][k] * 2.0 + places[f + h][k]) * 0.25;
     let (mut push_peak, mut drive_peak) = (0.0_f32, 0.0_f32);
     let masses = body.points.len();
-    for f in 2..n.saturating_sub(2) {
+    for f in 2 * h..n.saturating_sub(2 * h) {
         // Force each point mass needs: its acceleration, plus holding it up.
         let force: Vec<Vec3> = (0..masses)
-            .map(|k| ((smooth(f + 1, k) - smooth(f, k) * 2.0 + smooth(f - 1, k)) / (dt * dt) + Vec3::Y * G) * body.points[k].kg)
+            .map(|k| ((smooth(f + h, k) - smooth(f, k) * 2.0 + smooth(f - h, k)) / (step * step) + Vec3::Y * G) * body.points[k].kg)
             .collect();
         for (ji, j) in body.joints.iter().enumerate() {
             let l = body.limits(ji, &reads[f], lim);

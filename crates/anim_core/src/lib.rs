@@ -88,7 +88,7 @@ pub use ik::{
     LimbChain, PartKinematicConfig,
 };
 pub use io::{
-    batch_export_clips, export_bvh, export_fbx, export_glb, export_usda, load_bvh,
+    anim_only_model, batch_export_clips, export_bvh, export_fbx, export_glb, export_usda, load_bvh,
     load_clips_for_skeleton, load_model, model_for_export, BatchExportConfig, BatchExportFormat,
     FbxPreset, LoadError,
 };
@@ -146,6 +146,6 @@ pub use style_ai::{
     GenreReport, MotionGenre, StyleTransferConfig,
 };
 pub use twist::{
-    apply_auto_twist_bones, apply_auto_twist_bones_unkeyed, apply_twist_bindings, bake_auto_twist_to_clip, detect_twist_bindings,
-    signed_twist, swing_twist_decompose, TwistBinding,
+    apply_auto_twist_bones, apply_auto_twist_bones_unkeyed, apply_twist_bindings, bake_auto_twist, bake_auto_twist_to_clip,
+    detect_twist_bindings, signed_twist, swing_twist_decompose, with_auto_twist, TwistBinding,
 };

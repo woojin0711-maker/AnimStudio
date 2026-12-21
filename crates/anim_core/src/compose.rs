@@ -644,6 +644,9 @@ pub fn compose(
     }
 
     let time = |i: usize| i as f32 / fps;
+    // Everything below that is told in frames was judged on 30 fps clips.
+    let r30 = fps / 30.0;
+    let frames30 = |f: f32| (f * r30).round() as usize;
     // Fades effects out where the clip must meet the start pose.
     let edge = |i: usize| smoothstep(time(i) / 0.25) * smoothstep((duration - time(i)) / 0.35);
 
@@ -658,11 +661,11 @@ pub fn compose(
             (aim[j] - aim[i]).abs() / 60.0 + reach[j].distance(reach[i])
         })
         .collect();
-    let pace = blur(&pace, 2.5);
+    let pace = blur(&pace, 2.5 * r30);
     let top = pace.iter().copied().fold(1e-6, f32::max);
     let lead = |i: usize, frames_ahead: f32| {
         let slow = 1.0 - (pace[i] / top).min(1.0);
-        let t = time(i) + overlap * edge(i) * frames_ahead * (1.0 + 2.2 * slow) / fps;
+        let t = time(i) + overlap * edge(i) * frames_ahead * (1.0 + 2.2 * slow) / 30.0;
         t.clamp(0.0, duration)
     };
 
@@ -768,7 +771,7 @@ pub fn compose(
         let (w, z) = (TAU * 2.4, 0.5);
         let (mut x, mut v) = (0.0_f32, 0.0_f32);
         for i in 0..frames {
-            for s in steps.iter().filter(|s| (s.plant * fps).round() as usize == i && i + 4 < frames) {
+            for s in steps.iter().filter(|s| (s.plant * fps).round() as usize == i && i + frames30(4.0) < frames) {
                 v -= 0.42 * leg_len * (s.height / 0.13).clamp(0.4, 2.0);
             }
             for _ in 0..8 {
@@ -790,7 +793,7 @@ pub fn compose(
                 break;
             }
             for c in [0, 2] {
-                hip_pos[c] = blur(&hip_pos[c], 1.0);
+                hip_pos[c] = blur(&hip_pos[c], r30);
             }
         }
     }
@@ -810,14 +813,14 @@ pub fn compose(
             upper[k].push(c[k]);
         }
     }
-    let acc: [Vec<f32>; 3] = std::array::from_fn(|c| blur(&second_difference(&hip_pos[c], fps), 1.0));
+    let acc: [Vec<f32>; 3] = std::array::from_fn(|c| blur(&second_difference(&hip_pos[c], fps), r30));
     let local = |i: usize, turn: f32| {
         let m = chest_axes(chest0 + turn).transpose() * Vec3::new(acc[0][i], acc[1][i], acc[2][i]);
         (m.x, m.y, m.z)
     };
     let side: Vec<f32> = (0..frames).map(|i| local(i, upper[0][i]).0).collect();
     let fore: Vec<f32> = (0..frames).map(|i| local(i, upper[0][i]).2).collect();
-    let hips_spin = blur(&second_difference(&hips[0], fps), 1.0);
+    let hips_spin = blur(&second_difference(&hips[0], fps), r30);
     let lean_lag = drag(&fore, fps, 1.9, 0.5, 0.55 * overlap, 12.0);
     let tilt_lag = drag(&side, fps, 1.9, 0.5, 0.5 * overlap, 10.0);
     let turn_lag = drag(&hips_spin, fps, 2.6, 0.55, 0.0012 * overlap, 12.0);
@@ -851,7 +854,7 @@ pub fn compose(
             }
         }
     }
-    let chest_spin = blur(&second_difference(&upper[0], fps), 1.0);
+    let chest_spin = blur(&second_difference(&upper[0], fps), r30);
     let lift_push = acc[1].clone();
     let nod = drag(&lift_push, fps, 2.4, 0.4, 0.5 * overlap, 14.0);
     let head_lag = drag(&chest_spin, fps, 2.8, 0.5, 0.0011 * overlap, 14.0);
@@ -894,7 +897,7 @@ pub fn compose(
         }
         if pass < 3 {
             let smooth: [Vec<f32>; 3] = std::array::from_fn(|c| {
-                blur(&body_at.iter().zip(&planned).map(|(a, b)| a[c] - b[c]).collect::<Vec<_>>(), 2.0)
+                blur(&body_at.iter().zip(&planned).map(|(a, b)| a[c] - b[c]).collect::<Vec<_>>(), 2.0 * r30)
             });
             for i in 0..frames {
                 let ends = smoothstep(time(i) / 0.15) * smoothstep((duration - time(i)) / 0.15);
@@ -970,7 +973,8 @@ pub fn compose(
                 heel
             })
             .collect();
-        let eased = blur(&(0..frames).map(|i| needed[i.saturating_sub(2)..(i + 3).min(frames)].iter().copied().fold(0.0, f32::max)).collect::<Vec<_>>(), 1.5);
+        let near = frames30(2.0);
+        let eased = blur(&(0..frames).map(|i| needed[i.saturating_sub(near)..(i + near + 1).min(frames)].iter().copied().fold(0.0, f32::max)).collect::<Vec<_>>(), 1.5 * r30);
         for i in 0..frames {
             let met = eased[i] * smoothstep(time(i) / 0.1) * smoothstep((duration - time(i)) / 0.1);
             if met > feet[s][i].heel {
@@ -981,7 +985,7 @@ pub fn compose(
 
     // How much the toes lie flat while the heel is up; eased, or they snap when the foot leaves.
     let toes_flat: [Vec<f32>; 2] = [0, 1].map(|s: usize| {
-        blur(&feet[s].iter().map(|f| if f.airborne { 0.0 } else { 1.0 }).collect::<Vec<_>>(), 1.3)
+        blur(&feet[s].iter().map(|f| if f.airborne { 0.0 } else { 1.0 }).collect::<Vec<_>>(), 1.3 * r30)
     });
 
     // ---- root: what the game moves the character by
@@ -1040,7 +1044,7 @@ pub fn compose(
         let lever = 0.5 * (lo + hi) / ((hi.powi(3) - lo.powi(3)) / (3.0 * (hi - lo).max(1e-3))).max(0.01);
         let shoulder = p0(arms[1].upper) - p0(pelvis);
         let accel = |p: &[Vec3]| -> Vec<Vec3> {
-            let [x, y, z] = [0, 1, 2].map(|c| blur(&second_difference(&p.iter().map(|p| p[c]).collect::<Vec<_>>(), fps), 1.0));
+            let [x, y, z] = [0, 1, 2].map(|c| blur(&second_difference(&p.iter().map(|p| p[c]).collect::<Vec<_>>(), fps), r30));
             (0..frames).map(|i| Vec3::new(x[i], y[i], z[i])).collect()
         };
         let planned = arm_path.clone();
@@ -1054,7 +1058,7 @@ pub fn compose(
             }
             let load = accel(&(0..frames).map(|i| grip[i] + aim[i] * 0.6 * reach).collect::<Vec<_>>());
             let pull: Vec<f32> = (0..frames).map(|i| (heft * (-load[i].dot(out[i].normalize_or_zero())).max(0.0) / 45.0).tanh()).collect();
-            let pull = blur(&pull, 1.4);
+            let pull = blur(&pull, 1.4 * r30);
             for i in 0..frames {
                 let full = (0.985 * arm_len / planned[i].length().max(0.05)).max(1.0);
                 arm_path[i] = planned[i] * (1.0 + (full - 1.0) * pull[i].clamp(0.0, 1.0) * edge(i));
@@ -1087,7 +1091,7 @@ pub fn compose(
         let n = spine.len();
         for (k, &b) in spine.iter().enumerate() {
             let share = ((k + 1) as f32 / n as f32).powf(1.15);
-            let ahead = (1.0 - share) * 1.2 * overlap * e;
+            let ahead = (1.0 - share) * 1.2 * r30 * overlap * e;
             let j = (i as f32 + ahead).min((frames - 1) as f32);
             let at = |v: &Vec<f32>| v[j as usize] + (v[(j as usize + 1).min(frames - 1)] - v[j as usize]) * j.fract();
             let a: [f32; 3] = std::array::from_fn(|c| at(&hips[c]) + (at(&upper[c]) - at(&hips[c])) * share);
@@ -1243,7 +1247,7 @@ pub fn compose(
                 let across = moved.iter().zip(&held).map(|(v, q)| v.reject_from_normalized((*q * b).normalize()));
                 (edge, across.map(|v| v.normalize_or_zero() * smoothstep((v.length() / most - 0.3) / 0.3)).collect())
             });
-            let rolled = roll_grip(&held, b, fingers, &fore, &skel.bones[a.hand].rest_local, cut.as_ref().map(|(e, c)| (*e, &c[..])));
+            let rolled = roll_grip(&held, b, fingers, &fore, &skel.bones[a.hand].rest_local, cut.as_ref().map(|(e, c)| (*e, &c[..])), r30);
             for ((p, r), f) in poses.iter_mut().zip(rolled).zip(&fore) {
                 p[a.hand].rotation = (f.0.inverse() * r).normalize();
             }
@@ -1502,7 +1506,7 @@ fn turn_about(q: Quat, axis: Vec3) -> f32 {
 /// smooth run that keeps the wrist straight and the forearm within its natural twist; the first and
 /// last frames stay as they are. `cut` is a blade's edge in the hand's space and, per frame, the way
 /// it travels, as long as that matters (0 to 1): the edge then leads the swing.
-fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], rest: &Transform, cut: Option<(Vec3, &[Vec3])>) -> Vec<Quat> {
+fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], rest: &Transform, cut: Option<(Vec3, &[Vec3])>, r30: f32) -> Vec<Quat> {
     const N: usize = 36;
     let step = 360.0 / N as f32;
     let axis = rest.translation.normalize_or(Vec3::X);
@@ -1562,7 +1566,7 @@ fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], r
         deg.push(deg[deg.len() - 1] + apart(w[0], w[1]) * step);
     }
     deg[last] += finish - goal as f32 * step - ((finish - goal as f32 * step) / 360.0).round() * 360.0;
-    blur(&deg, 2.0).iter().enumerate().map(|(i, d)| rolled(i, *d)).collect()
+    blur(&deg, 2.0 * r30).iter().enumerate().map(|(i, d)| rolled(i, *d)).collect()
 }
 
 /// Pairs of things that must not pass through each other, and how deep each pair is in a pose.

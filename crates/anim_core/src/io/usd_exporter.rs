@@ -41,8 +41,9 @@ pub fn export_usda(
     let _ = writeln!(out, "    upAxis = \"Y\"");
     let _ = writeln!(out, ")\n");
 
+    let idents = usd_joint_idents(skel);
     let joint_paths: Vec<String> = (0..skel.bones.len())
-        .map(|i| usd_joint_path(skel, i))
+        .map(|i| usd_joint_path(skel, &idents, i))
         .collect();
     let rest = skel.rest_pose();
     let bind_world = skel.compute_world_matrices(&rest);
@@ -213,11 +214,27 @@ fn usd_ident(name: &str) -> String {
     s
 }
 
-fn usd_joint_path(skel: &crate::skeleton::Skeleton, mut idx: usize) -> String {
+/// The name of every joint. Names outside ASCII all become `_`, so one its sibling already has gets the bone's number.
+fn usd_joint_idents(skel: &crate::skeleton::Skeleton) -> Vec<String> {
+    let mut used = std::collections::HashSet::new();
+    skel.bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let mut ident = usd_ident(&b.name);
+            while !used.insert((b.parent, ident.clone())) {
+                ident = format!("{ident}_{i}");
+            }
+            ident
+        })
+        .collect()
+}
+
+fn usd_joint_path(skel: &crate::skeleton::Skeleton, idents: &[String], mut idx: usize) -> String {
     let mut parts = Vec::new();
     let mut guard = 0usize;
     loop {
-        parts.push(usd_ident(&skel.bones[idx].name));
+        parts.push(idents[idx].as_str());
         match skel.bones[idx].parent {
             Some(p) if p < skel.bones.len() && guard < skel.bones.len() => {
                 idx = p;
