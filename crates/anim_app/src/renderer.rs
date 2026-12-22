@@ -731,6 +731,11 @@ impl ViewportRenderer {
         }
     }
 
+    pub fn clear_model(&mut self) {
+        self.gpu_model = None;
+        self.shown_morphs.clear();
+    }
+
     pub fn upload_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model) {
         self.gpu_model = Some(self.build_gpu_model(device, queue, model));
         self.shown_morphs.clear();

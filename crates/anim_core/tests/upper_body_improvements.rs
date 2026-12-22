@@ -759,3 +759,167 @@ fn combined_correction_cannot_create_a_fast_roll_step() {
     );
     println!("moving arm: {out}");
 }
+
+#[test]
+fn fractional_grip_replaces_dense_and_off_grid_free_arm_keys() {
+    for sparse in [false, true] {
+        let mut s = scene();
+        ready(&mut s);
+        for i in 0..=60 {
+            key(&mut s, "upperarm_l", i as f64 / 60., Quat::IDENTITY);
+        }
+        key(&mut s, "upperarm_l", 0.454, Quat::from_rotation_y(0.3));
+        let out = rpc(
+            &mut s,
+            "hold_with_both_hands",
+            json!({
+                "start_time": 0.213, "end_time": 0.813, "along_m": 0.16,
+                "align_rotation": false, "apply_limits": false, "sparse_keys": sparse
+            }),
+        );
+        let expected = Vec3::X * 0.16;
+        for i in 0..=180 {
+            let t = 0.213 + i as f64 / 300.;
+            let offset = relative_grip(&s, t).w_axis.truncate();
+            assert!(offset.distance(expected) < 0.001, "{t}: {offset} {out}");
+        }
+    }
+}
+
+#[test]
+fn composed_contact_has_a_continuous_approach_and_release() {
+    let mut s = scene();
+    ready(&mut s);
+    rpc(
+        &mut s,
+        "compose_motion",
+        json!({"plan":{
+            "duration": 1., "fps": 60., "life": 0., "heft": 0.,
+            "two_handed": {"start_time": 0.313, "end_time": 0.713, "along_m": 0.16, "align_rotation": false}
+        }}),
+    );
+    for t in [0.313, 0.713] {
+        let contact = world(&s, "hand_l", t).w_axis;
+        for delta in [-1. / 60., 1. / 60.] {
+            let near = world(&s, "hand_l", t + delta).w_axis;
+            assert!(near.distance(contact) < 0.05, "{t}: {near} -> {contact}");
+        }
+    }
+}
+
+#[test]
+fn grip_clears_near_duplicate_keys_at_clip_precision() {
+    for sparse in [false, true] {
+        let mut s = scene();
+        ready(&mut s);
+        key(&mut s, "upperarm_l", 0.5, Quat::IDENTITY);
+        key(&mut s, "upperarm_l", 0.50005, Quat::from_rotation_z(1.));
+        key(&mut s, "lowerarm_l", 0.50005, Quat::from_rotation_z(1.));
+        rpc(
+            &mut s,
+            "hold_with_both_hands",
+            json!({"along_m":0.16,"align_rotation":false,
+            "apply_limits":false,"sparse_keys":sparse}),
+        );
+        for name in ["upperarm_l", "lowerarm_l"] {
+            let track = s.stacks[0]
+                .base
+                .tracks
+                .iter()
+                .find(|tr| tr.bone_index == idx(&s, name))
+                .unwrap();
+            assert_eq!(
+                track
+                    .rotations
+                    .iter()
+                    .filter(|(t, _)| (*t - 0.5).abs() <= 1e-4)
+                    .count(),
+                1
+            );
+        }
+        assert!(
+            relative_grip(&s, 0.50005)
+                .w_axis
+                .truncate()
+                .distance(Vec3::X * 0.16)
+                < 0.001
+        );
+    }
+}
+
+#[test]
+fn gait_wraps_partial_grips_through_either_end_of_the_loop() {
+    for (a, b) in [(0., 0.4), (0.6, 1.)] {
+        let mut s = scene();
+        ready(&mut s);
+        rpc(
+            &mut s,
+            "make_gait",
+            json!({"plan":{"period":1.,"speed":0.5,"arm_swing_deg":5.,
+            "two_handed":{"start_time":a,"end_time":b,"along_m":0.16}}}),
+        );
+        for bone in ["clavicle_l", "upperarm_l", "lowerarm_l", "hand_l"] {
+            let at = |t| world(&s, bone, t);
+            assert!(at(0.).abs_diff_eq(at(1.), 1e-5), "{a} {b} {bone}");
+        }
+        let seam = world(&s, "hand_l", 0.).w_axis;
+        for t in [1. / 60., 1. - 1. / 60.] {
+            assert!(
+                world(&s, "hand_l", t).w_axis.distance(seam) < 0.06,
+                "{a} {b} {t}"
+            );
+        }
+    }
+}
+
+#[test]
+fn composition_checks_contact_and_body_on_the_baked_grip() {
+    use anim_core::{
+        anatomy::{check_body, sample_stack, BodyLimits},
+        compose::{compose, Guard, Solids, Weapon},
+    };
+    let mut s = scene();
+    ready(&mut s);
+    let sk = &s.model.as_ref().unwrap().skeleton;
+    let start = s.stacks[0].evaluate(sk, 0.);
+    let w = Weapon {
+        bone: idx(&s, "hand_r"),
+        tip: Vec3::X,
+        butt: Vec3::ZERO,
+        edge: None,
+    };
+    let mut plan = json!({"duration":1.,"life":0.,"heft":0.,"body_limits":true,
+        "two_handed":{"along_m":0.16,"start_time":0.3,"end_time":0.7}});
+    let (clip, _) = compose(sk, &start, Some(w), &Solids::default(), &plan).unwrap();
+    let at = sk.compute_world_matrices(&anim_core::clip::sample_pose(sk, &clip, 0.5));
+    let chest = idx(&s, "spine_05");
+    let center = at[chest]
+        .inverse()
+        .transform_point3(at[idx(&s, "hand_l")].w_axis.truncate());
+    let guard = Guard {
+        bone: chest,
+        local: Mat4::from_translation(center),
+        min: Vec3::splat(-0.06),
+        max: Vec3::splat(0.06),
+    };
+    let solids = Solids {
+        body: vec![guard],
+        held: vec![],
+    };
+    let (clip, report) = compose(sk, &start, Some(w), &solids, &plan).unwrap();
+    let (times, poses) = sample_stack(sk, &LayerStack::from_base(clip), None);
+    let findings = check_body(sk, &times, &poses, &BodyLimits::default(), Some(w)).unwrap();
+    assert_eq!(
+        report.body.unwrap()["out_of_range"],
+        findings.counts.get("range").copied().unwrap_or(0)
+    );
+    let hits = |warnings: &[String]| {
+        warnings
+            .iter()
+            .any(|v| v.contains("왼팔뚝") && v.contains("몸통"))
+    };
+    assert!(hits(&report.warnings), "{:?}", report.warnings);
+    plan["two_handed"] = json!(false);
+    let (_, free) = compose(sk, &start, Some(w), &solids, &plan).unwrap();
+    assert!(!hits(&free.warnings));
+}

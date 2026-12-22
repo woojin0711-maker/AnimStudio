@@ -497,8 +497,9 @@ impl<'a> Rig<'a> {
         target: Vec3,
         aim: Option<(Vec3, Vec3)>,
         fixed: Option<Quat>,
-        min_bend: f32,
+        min_bend: impl Into<Option<f32>>,
     ) -> Result<()> {
+        let min_bend = min_bend.into();
         let a = self.arm(k)?;
         let orig = self.s.compute_world_matrices(p);
         let shoulder = pos(orig[a.upper]);
@@ -540,9 +541,20 @@ impl<'a> Rig<'a> {
             let e = pos(w[a.lower]);
             let l = u.distance(e);
             let r = e.distance(pos(w[a.end]));
-            let max = (l * l + r * r + 2. * l * r * min_bend.to_radians().cos())
+            let bend = min_bend.unwrap_or(6.);
+            let mut max = (l * l + r * r + 2. * l * r * bend.to_radians().cos())
                 .max(0.)
                 .sqrt();
+            // A moving grip can cross full extension repeatedly. The inverse
+            // cosine in IK has infinite slope there. Ease the last 3% of
+            // reach without changing explicit pose/IK bend requests.
+            if min_bend.is_none() && max > 1e-5 {
+                let width = max * 0.03;
+                let over = target.distance(u) - (max - width);
+                if over > 0. {
+                    max -= width * (-over / width).exp();
+                }
+            }
             let goal = u + (target - u).clamp_length_max(max);
             solve_two_bone_ik(
                 self.s,
@@ -558,7 +570,7 @@ impl<'a> Rig<'a> {
             let first = self.s.compute_world_matrices(&solve(p));
             self.apply_clavicle_rhythm(p, k, pos(first[a.lower]) - shoulder, opt, 1.);
         }
-        if angular && min_bend == 0. {
+        if angular && min_bend == Some(0.) {
             // Explicit full extension has no bend plane. Align both segments
             // directly instead of introducing the IK solver's epsilon fold.
             for (b, child) in [(a.upper, a.lower), (a.lower, a.end)] {
@@ -707,6 +719,7 @@ impl<'a> Rig<'a> {
         weapon: Weapon,
         other: usize,
         o: &Value,
+        moving: bool,
     ) -> Result<Vec3> {
         let a = self.arm(other)?;
         let b = weapon.bone;
@@ -750,7 +763,15 @@ impl<'a> Rig<'a> {
                 return Ok(target);
             }
         }
-        self.solve_arm_pose_with_wrist_relief(p, other, o, target, None, orientation, 0.)?;
+        self.solve_arm_pose_with_wrist_relief(
+            p,
+            other,
+            o,
+            target,
+            None,
+            orientation,
+            (!moving).then_some(0.),
+        )?;
         Ok(target)
     }
     fn off(&self, w: Weapon) -> Result<usize> {
@@ -861,7 +882,7 @@ pub fn pose_upper_body(
         let w = weapon.ok_or("양손 파지에는 손에 붙인 무기가 필요합니다.")?;
         let k = rig.off(w)?;
         off = Some(k);
-        targets[k] = Some(rig.grip(&mut p, source, w, k, grip)?);
+        targets[k] = Some(rig.grip(&mut p, source, w, k, grip, false)?);
     }
     let clamped = if limits {
         limit(&Limiter::new(s), s, &mut p, current)
@@ -1375,7 +1396,7 @@ pub fn polish_upper_body(
                 grip["pole_world"] = json!(pos(w[off.lower]).to_array());
             }
             let prior = p.clone();
-            rig.grip(&mut p, &initial, prop, k, &grip)?;
+            rig.grip(&mut p, &initial, prop, k, &grip, false)?;
             if p[off.lower] != prior[off.lower] {
                 let hand = rot(s.compute_world_matrices(&p)[off.end]);
                 rig.hinge(&mut p, &w, k, off);
@@ -1487,6 +1508,9 @@ pub fn polish_upper_body(
     )
 }
 
+// Match Clip::all_key_times and Track::key_times, including sparse writes.
+const GRIP_KEY_EPS: f64 = 1e-4;
+
 pub(crate) fn hold(
     s: &Skeleton,
     st: &mut LayerStack,
@@ -1512,10 +1536,18 @@ pub(crate) fn hold(
         existing.extend(l.clip.all_key_times())
     }
     existing.retain(|&t| t >= start && t <= end);
-    if sparse {
-        ts.extend(&existing);
-        ts.sort_by(f64::total_cmp);
-        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-6)
+    // A grip starting at a fractional frame must replace the original
+    // arm keys, not interleave two unrelated poses a few ms apart.
+    let fps = st.fps() as f64;
+    ts.clear();
+    ts.extend([start, end]);
+    ts.extend(
+        ((start * fps).ceil() as usize..=(end * fps).floor() as usize).map(|i| i as f64 / fps),
+    );
+    ts.extend(&existing);
+    crate::clip::dedup_sorted_times(&mut ts, GRIP_KEY_EPS);
+    if end - start > GRIP_KEY_EPS {
+        *ts.last_mut().unwrap() = end;
     }
     let base = st.evaluate(s, start);
     let fade = n(o, "blend_time", 0.) as f64;
@@ -1530,7 +1562,7 @@ pub(crate) fn hold(
         let old = st.evaluate(s, t);
         check(&old)?;
         let mut p = old.clone();
-        let target = rig.grip(&mut p, &base, weapon, k, o)?;
+        let target = rig.grip(&mut p, &base, weapon, k, o, true)?;
         if let Some(l) = &limiter {
             clamped.extend(limit(l, s, &mut p, &old));
         }
@@ -1541,9 +1573,22 @@ pub(crate) fn hold(
             }
         }
         check(&p)?;
-        let keep =
-            !sparse || t == start || t == end || existing.iter().any(|x| (x - t).abs() < 1e-6);
+        let keep = !sparse
+            || t == start
+            || t == end
+            || existing.iter().any(|x| (x - t).abs() <= GRIP_KEY_EPS);
         frames.push((t, p, target, keep));
+    }
+    // A previous bake may already contain several keys inside the same
+    // tolerance. Upsert replaces only the first. Collapse duplicates on
+    // the edited tracks only, after evaluating the unmodified source.
+    for tr in &mut st.active_clip_mut().tracks {
+        if bones.contains(&tr.bone_index) {
+            let same = |t: f64, prev: f64| prev >= start && t <= end && t - prev <= GRIP_KEY_EPS;
+            tr.translations.dedup_by(|a, b| same(a.0, b.0));
+            tr.rotations.dedup_by(|a, b| same(a.0, b.0));
+            tr.scales.dedup_by(|a, b| same(a.0, b.0));
+        }
     }
     let mut keyed = 0;
     // Re-evaluate sparse interpolation, inserting the worst residual first.
@@ -1551,7 +1596,7 @@ pub(crate) fn hold(
         for (t, p, _, keep) in &mut frames {
             if *keep {
                 for &b in &bones {
-                    st.set_bone_pose_at(s, *t, b, p[b], 1e-6)
+                    st.set_bone_pose_at(s, *t, b, p[b], GRIP_KEY_EPS)
                 }
                 keyed += 1;
                 *keep = false;
@@ -1562,7 +1607,7 @@ pub(crate) fn hold(
         }
         let mut worst = (1., None);
         for (i, (t, p, _, _)) in frames.iter().enumerate() {
-            if existing.iter().any(|x| (x - t).abs() < 1e-6) || *t == start || *t == end {
+            if existing.iter().any(|x| (x - t).abs() <= GRIP_KEY_EPS) || *t == start || *t == end {
                 continue;
             }
             let want = s.compute_world_matrices(p)[other];
@@ -1607,9 +1652,60 @@ pub(crate) fn plan_grip(
     }
     let prop = w.ok_or("two_handed에는 손에 붙인 무기가 필요합니다.")?;
     let r = Rig::new(s)?;
-    let other = r.arm(r.off(prop)?)?.end;
+    let arm = r.arm(r.off(prop)?)?;
+    let other = arm.end;
     let mut st = LayerStack::from_base(clip.clone());
     let info = hold(s, &mut st, prop, other, o, flag(o, "apply_limits", true))?;
+    // During composition we own the free-hand path on either side of
+    // the requested contact. Ease into the exact grip, not out of it.
+    if o["blend_time"].is_null() || (clip.looping && o["blend_time"].as_f64() == Some(0.)) {
+        let duration = clip.duration;
+        let a = o["start_time"].as_f64().unwrap_or(0.).clamp(0., duration);
+        let b = o["end_time"]
+            .as_f64()
+            .unwrap_or(duration)
+            .clamp(0., duration);
+        let (lo, hi) = (a.min(b), a.max(b));
+        // A contact through one end of a loop must continue on the
+        // opposite end. Share the free arc so the two fades never overlap.
+        let wrap = clip.looping && ((lo <= GRIP_KEY_EPS) != (duration - hi <= GRIP_KEY_EPS));
+        let free_arc = (duration - hi + lo) * 0.5;
+        for (edge, sign) in [(lo, -1.), (hi, 1.)] {
+            let room = if sign < 0. { edge } else { duration - edge };
+            let at = crate::clip::sample_pose(s, &st.base, edge);
+            let edge = if wrap && room <= GRIP_KEY_EPS {
+                if sign < 0. {
+                    duration
+                } else {
+                    0.
+                }
+            } else if room <= GRIP_KEY_EPS || room >= duration {
+                continue;
+            } else {
+                edge
+            };
+            let fade = if wrap { free_arc } else { room }.min(0.18);
+            if fade <= 0. {
+                continue;
+            }
+            for t in clip.all_key_times() {
+                let x = sign * (t - edge) / fade;
+                if !(0.0..1.0).contains(&x) {
+                    continue;
+                }
+                let free = crate::clip::sample_pose(s, clip, t);
+                let weight = (1. - x * x * (3. - 2. * x)) as f32;
+                for b in [arm.upper, arm.lower, arm.end]
+                    .into_iter()
+                    .chain(arm.clavicle)
+                {
+                    let mut tf = free[b];
+                    tf.rotation = tf.rotation.slerp(at[b].rotation, weight);
+                    st.base.set_bone_key(b, t, tf, GRIP_KEY_EPS);
+                }
+            }
+        }
+    }
     *clip = st.base;
     Ok(Some(info))
 }

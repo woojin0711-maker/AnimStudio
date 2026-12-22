@@ -79,6 +79,8 @@ const AUTO_FIX_MUTED_EDITS: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
+    #[serde(default)]
+    pub scene: Option<String>,
     pub id: u64,
     pub method: String,
     #[serde(default)]
@@ -91,6 +93,205 @@ pub struct RpcResponse {
     pub ok: bool,
     pub result: Value,
     pub error: Option<String>,
+}
+
+pub const MAIN_ROOM: &str = "main";
+
+pub fn room_name(name: &str) -> Result<&str, String> {
+    if name.chars().any(char::is_control) {
+        return Err("작업실 이름에는 줄바꿈이나 제어 문자를 쓸 수 없습니다.".into());
+    }
+    match name {
+        "default" => Ok(MAIN_ROOM),
+        n if n.trim().is_empty() => Err("작업실 이름을 입력하세요.".into()),
+        n => Ok(n),
+    }
+}
+
+pub fn is_room_tool(method: &str) -> bool {
+    matches!(method, "list_rooms" | "create_room" | "merge_room_clips" | "close_room")
+}
+
+/// Read-only view shared by the GUI and the headless server.
+pub struct RoomView<'a> {
+    pub model: Option<&'a Model>,
+    pub stacks: Vec<&'a LayerStack>,
+    pub play_time: f64,
+}
+
+impl RoomView<'_> {
+    pub fn info(&self, name: &str, active: bool) -> Value {
+        json!({"name": name, "is_main": name == MAIN_ROOM, "is_active_tab": active,
+            "model_name": self.model.map(|m| &m.name), "play_time": self.play_time,
+            "clip_count": self.stacks.len(),
+            "clip_names": self.stacks.iter().map(|s| &s.base.name).collect::<Vec<_>>()})
+    }
+}
+
+/// A merge changes only the replaced slots and a suffix. Applying it inverts it for undo/redo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipMerge {
+    pub replaced: Vec<(usize, LayerStack)>,
+    tail: Vec<LayerStack>,
+    keep: usize,
+    active: Option<usize>,
+}
+
+impl ClipMerge {
+    pub fn apply(&mut self, stacks: &mut Vec<LayerStack>, active: &mut Option<usize>) {
+        for (i, other) in &mut self.replaced {
+            std::mem::swap(&mut stacks[*i], other);
+        }
+        self.tail = stacks.splice(self.keep.., std::mem::take(&mut self.tail)).collect();
+        std::mem::swap(active, &mut self.active);
+    }
+
+    fn plan(src: RoomView<'_>, dst: RoomView<'_>, p: &Value) -> Result<(Self, Vec<String>), String> {
+        // Tracks address bones by index. Never silently retarget to another skeleton.
+        let compatible = match (src.model, dst.model) {
+            (Some(a), Some(b)) => {
+                a.skeleton.bones.len() == b.skeleton.bones.len()
+                    && a.skeleton
+                        .bones
+                        .iter()
+                        .zip(&b.skeleton.bones)
+                        .all(|(a, b)| a.name == b.name && a.parent == b.parent)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !compatible {
+            return Err("두 작업실의 본 이름·순서·부모가 다릅니다. 같은 모델로 복제하거나 리타기팅하세요.".into());
+        }
+        let indices = match &p["clips"] {
+            Value::Null => (0..src.stacks.len()).collect::<Vec<_>>(),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| {
+                    let index = match v.as_str() {
+                        Some(n) => src.stacks.iter().position(|s| s.base.name == n),
+                        None => v.as_u64().map(|i| i as usize),
+                    };
+                    index
+                        .filter(|&i| i < src.stacks.len())
+                        .ok_or_else(|| format!("클립을 찾을 수 없습니다: {v}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("clips는 클립 이름이나 번호의 배열이어야 합니다.".into()),
+        };
+        if indices.is_empty() {
+            return Err("가져올 클립이 없습니다.".into());
+        }
+        let mut change = Self {
+            replaced: vec![],
+            tail: vec![],
+            keep: dst.stacks.len(),
+            active: None,
+        };
+        let mut names = Vec::new();
+        for i in indices {
+            let mut stack = src.stacks[i].clone();
+            let name = &mut stack.base.name;
+            let replace = dst
+                .stacks
+                .iter()
+                .position(|s| s.base.name == *name)
+                .filter(|&at| p["overwrite"] == true && !change.replaced.iter().any(|(j, _)| *j == at));
+            if let Some(at) = replace {
+                names.push(name.clone());
+                change.active.get_or_insert(at);
+                change.replaced.push((at, stack));
+            } else {
+                let base = name.clone();
+                let mut n = 1;
+                while dst.stacks.iter().any(|s| s.base.name == *name) || names.contains(name) {
+                    *name = if n == 1 {
+                        format!("{base}_room")
+                    } else {
+                        format!("{base}_room{n}")
+                    };
+                    n += 1;
+                }
+                names.push(name.clone());
+                change.active.get_or_insert(change.keep + change.tail.len());
+                change.tail.push(stack);
+            }
+        }
+        Ok((change, names))
+    }
+}
+
+pub fn stand_only<'a>(stacks: impl IntoIterator<Item = &'a LayerStack>, has_model: bool) -> Vec<LayerStack> {
+    if let Some(st) = stacks.into_iter().find(|s| s.base.name.eq_ignore_ascii_case("Stand")) {
+        vec![st.clone()]
+    } else if has_model {
+        vec![LayerStack::from_base(Clip::new_empty("Stand", 1.0, 60.0))]
+    } else {
+        vec![]
+    }
+}
+
+pub trait RoomStore {
+    fn active_name(&self) -> &str;
+    fn names(&self) -> Vec<&str>;
+    fn view(&self, name: &str) -> Option<RoomView<'_>>;
+    fn create(&mut self, name: &str, source: Option<&str>, clips: bool);
+    fn close(&mut self, name: &str);
+    fn merge(&mut self, target: &str, change: ClipMerge);
+
+    fn room_tool(&mut self, method: &str, p: &Value) -> Result<Value, String> {
+        let required = |key: &str| room_name(p[key].as_str().ok_or_else(|| format!("{key} 이름이 필요합니다."))?);
+        let existing = |name: &str| self.view(name).ok_or_else(|| format!("없는 작업실입니다: {name}"));
+        match method {
+            "list_rooms" => {
+                let mut names = self.names();
+                names.sort_by_key(|&n| (n != MAIN_ROOM, n));
+                Ok(
+                    json!({"rooms": names.into_iter().map(|n| self.view(n).unwrap().info(n, n == self.active_name())).collect::<Vec<_>>()}),
+                )
+            }
+            "create_room" => {
+                let name = required("name")?;
+                if self.view(name).is_some() {
+                    return Err(format!("이미 있는 작업실입니다: {name}"));
+                }
+                let source = if p["clone_from"].is_null() {
+                    None
+                } else {
+                    Some(required("clone_from")?)
+                };
+                if let Some(n) = source {
+                    existing(n)?;
+                }
+                self.create(name, source, p["copy_clips"] != false);
+                Ok(self.view(name).unwrap().info(name, false))
+            }
+            "close_room" => {
+                let name = required("name")?;
+                if name == MAIN_ROOM {
+                    return Err("메인 작업실은 닫을 수 없습니다.".into());
+                }
+                existing(name)?;
+                self.close(name);
+                Ok(json!({"closed": name}))
+            }
+            "merge_room_clips" => {
+                let from = required("from_room")?;
+                let to = if p["to_room"].is_null() {
+                    MAIN_ROOM
+                } else {
+                    required("to_room")?
+                };
+                if from == to {
+                    return Err("서로 다른 작업실을 고르세요.".into());
+                }
+                let (change, names) = ClipMerge::plan(existing(from)?, existing(to)?, p)?;
+                self.merge(to, change);
+                Ok(json!({"from_room": from, "to_room": to, "merged": names.len(), "clip_names": names}))
+            }
+            _ => Err(format!("알 수 없는 작업실 명령: {method}")),
+        }
+    }
 }
 
 pub struct AnimSession {
@@ -121,6 +322,8 @@ pub struct AnimSession {
 /// What one undo step puts back: the active clip and the main-joint marks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistorySnapshot {
+    // Only a room merge changes multiple clips in a single session step.
+    merge: Option<ClipMerge>,
     pub stack: Option<LayerStack>,
     pub main_joint_overrides: BTreeMap<String, bool>,
 }
@@ -203,7 +406,7 @@ impl AnimSession {
     }
 
     fn snapshot(&self) -> HistorySnapshot {
-        HistorySnapshot { stack: self.current_stack().cloned(), main_joint_overrides: self.main_joint_overrides.clone() }
+        HistorySnapshot { merge: None, stack: self.current_stack().cloned(), main_joint_overrides: self.main_joint_overrides.clone() }
     }
 
     fn restore(&mut self, snap: HistorySnapshot) {
@@ -367,16 +570,35 @@ impl AnimSession {
         Ok(())
     }
 
-    pub fn undo(&mut self) -> Option<String> {
-        let (label, prev) = self.history.undo(self.snapshot())?;
-        self.restore(prev);
+    pub fn merge_room(&mut self, mut change: ClipMerge) {
+        change.apply(&mut self.stacks, &mut self.active_stack);
+        self.history.record("작업실 클립 가져오기", HistorySnapshot {
+            merge: Some(change), stack: None, main_joint_overrides: BTreeMap::new(),
+        });
+        self.sync_working_pose();
+    }
+
+    fn step_history(&mut self, undo: bool) -> Option<String> {
+        let (label, mut snap) = self.history.take(undo)?;
+        let reverse = if let Some(change) = &mut snap.merge {
+            change.apply(&mut self.stacks, &mut self.active_stack);
+            self.sync_working_pose();
+            snap
+        } else {
+            let reverse = self.snapshot();
+            self.restore(snap);
+            reverse
+        };
+        self.history.put_back(undo, label.clone(), reverse);
         Some(label)
     }
 
+    pub fn undo(&mut self) -> Option<String> {
+        self.step_history(true)
+    }
+
     pub fn redo(&mut self) -> Option<String> {
-        let (label, next) = self.history.redo(self.snapshot())?;
-        self.restore(next);
-        Some(label)
+        self.step_history(false)
     }
 
     pub fn resolve_bone(&self, val: &Value) -> Result<usize, String> {

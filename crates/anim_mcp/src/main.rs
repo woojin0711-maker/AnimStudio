@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use anim_core::session::{is_room_tool, room_name, stand_only, ClipMerge, RoomStore, RoomView, MAIN_ROOM};
 use anim_core::{save_project, AnimSession, RpcRequest, RpcResponse};
 use serde_json::{json, Value};
 
@@ -198,7 +199,7 @@ const INSTRUCTIONS: &str = "AnimStudio는 게임 캐릭터 애니메이션을 �
 순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 일반은 general, 상체는 upper_body) → pose_upper_body로 자세 설정 → analyze_upper_body로 진단 → 필요 시 polish_upper_body로 보정 → 편집 → capture_viewport로 눈 확인 → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
 아끼는 법: 앞의 답이 필요 없는 호출은 batch로 묶고, get_scene_info는 두 번째부터 bones:false, 그림은 times로 한 장에, sample_bone_curve는 include와 step으로 필요한 만큼만 받으세요. 공격은 직접 수치를 찾아 헤매지 말고 compose_motion 한두 번 뒤에 refine_motion에 맡기세요.\n\
 내보내기 답의 clips로 파일에 시킨 클립만 들었는지 확인하고 끝내세요.\n\
-다른 작업자와 같은 서버를 함께 쓰면(창 없이) 모든 호출에 scene 이름을 넣어 장면을 나누세요. batch는 바깥에 한 번만 넣습니다.";
+같은 창이나 서버를 함께 쓰면 모든 호출에 scene 이름을 넣어 작업실을 나누세요. batch는 바깥에 한 번만 넣습니다.";
 
 fn tool_definitions() -> Value {
     let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
@@ -212,6 +213,26 @@ fn tool_definitions() -> Value {
         "hand_roll_deg":{"type":"number"},"wrist_relief":{"type":"boolean","default":true}
     }});
     json!([
+        {
+            "name": "list_rooms",
+            "description": "모든 작업실의 이름, 메인·활성 여부, 모델, 클립 수·이름, 재생 시각을 확인합니다.",
+            "inputSchema": {"type":"object","properties":{}}
+        },
+        {
+            "name": "create_room",
+            "description": "빈 작업실을 만듭니다. clone_from에 main이나 기존 작업실 이름을 넣으면 모델과 설정도 복제합니다. copy_clips가 false면 Stand만 남깁니다.",
+            "inputSchema": {"type":"object","required":["name"],"properties":{"name":{"type":"string"},"clone_from":{"type":"string"},"copy_clips":{"type":"boolean","default":true}}}
+        },
+        {
+            "name": "merge_room_clips",
+            "description": "다른 작업실의 클립을 이름이나 0부터 시작하는 번호로 골라 가져옵니다. 생략하면 전체입니다. 동명 클립은 접미사를 붙이며 overwrite:true면 교체합니다. 대상에서 한 번에 되돌립니다.",
+            "inputSchema": {"type":"object","required":["from_room"],"properties":{"from_room":{"type":"string"},"to_room":{"type":"string","default":"main"},"clips":{"type":"array","items":{"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]}},"overwrite":{"type":"boolean","default":false}}}
+        },
+        {
+            "name": "close_room",
+            "description": "보조 작업실을 닫고 메모리를 해제합니다. 저장하지 않은 작업은 사라집니다. 메인은 닫을 수 없습니다.",
+            "inputSchema": {"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}
+        },
         {
             "name": "get_scene_info",
             "description": "현재 열린 모델, 본 목록, 클립/레이어 상태, 재생 시간, 붙은 소품(props)을 조회합니다. 본 목록은 길고 바뀌지 않으니 처음 한 번만 받고, 그 뒤에는 bones:false로 부르세요.",
@@ -1506,7 +1527,7 @@ fn with_scene(mut tools: Value) -> Value {
     for t in tools.as_array_mut().into_iter().flatten() {
         t["inputSchema"]["properties"]["scene"] = json!({
             "type": "string",
-            "description": "여러 작업자가 이 서버를 함께 쓸 때 자기 장면의 이름. 이름마다 모델·클립이 따로 있습니다. 쓰기 시작하면 모든 호출에 같은 이름을 넣으세요. 창이 열려 있으면 무시됩니다."
+            "description": "여러 작업자가 이 서버를 함께 쓸 때 자기 장면의 이름. 이름마다 모델·클립이 따로 있습니다. 쓰기 시작하면 모든 호출에 같은 이름을 넣으세요. 창이 열려 있으면 해당 이름의 작업실(Room)에서 격리 실행됩니다."
         });
     }
     tools
@@ -1525,17 +1546,81 @@ struct Server {
     in_window: Option<bool>,
 }
 
-impl Server {
-    /// Several workers on one server each name a scene, and a call reaches only its own.
-    fn enter_scene(&mut self, name: &str, args: &mut Value) -> Result<(), String> {
-        let asked = match args.as_object_mut().and_then(|o| o.remove("scene")) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
-            Some(_) => return Err("scene은 비어 있지 않은 글자여야 합니다. 예: \"scene\":\"hound\"".to_string()),
+impl RoomStore for Server {
+    fn active_name(&self) -> &str {
+        self.scene.as_deref().unwrap_or(MAIN_ROOM)
+    }
+
+    fn names(&self) -> Vec<&str> {
+        std::iter::once(self.active_name())
+            .chain(self.parked.keys().map(String::as_str))
+            .collect()
+    }
+
+    fn view(&self, name: &str) -> Option<RoomView<'_>> {
+        let s = self.room(name)?;
+        Some(RoomView {
+            model: s.model.as_ref(),
+            stacks: s.stacks.iter().collect(),
+            play_time: s.play_time,
+        })
+    }
+
+    fn create(&mut self, name: &str, source: Option<&str>, clips: bool) {
+        let mut room = AnimSession::default();
+        if let Some(src) = source.and_then(|n| self.room(n)) {
+            room.model = src.model.clone();
+            room.model_path = src.model_path.clone();
+            room.pose_library = src.pose_library.clone();
+            room.colliders = src.colliders.clone();
+            room.props = src.props.clone();
+            room.bone_edits = src.bone_edits.clone();
+            room.main_joint_overrides = src.main_joint_overrides.clone();
+            room.joint_limits = src.joint_limits.clone();
+            room.anatomical_joint_limits = src.anatomical_joint_limits.clone();
+            room.ik_limits = src.ik_limits;
+            if clips {
+                room.stacks = src.stacks.clone();
+                room.active_stack = src.active_stack;
+                room.play_time = src.play_time;
+                room.working_pose = src.working_pose.clone();
+            } else {
+                room.stacks = stand_only(&src.stacks, src.model.is_some());
+                room.active_stack = (!room.stacks.is_empty()).then_some(0);
+                room.sync_working_pose();
+            }
+        }
+        self.parked.insert(name.to_owned(), room);
+    }
+
+    fn close(&mut self, name: &str) {
+        if self.active_name() == name {
+            self.session = self.parked.remove(MAIN_ROOM).expect("main is always present");
+            self.scene = Some(MAIN_ROOM.into());
+        } else {
+            self.parked.remove(name);
+        }
+    }
+
+    fn merge(&mut self, target: &str, change: ClipMerge) {
+        let dst = if target == self.active_name() {
+            &mut self.session
+        } else {
+            self.parked.get_mut(target).unwrap()
         };
+        dst.merge_room(change);
+    }
+}
+
+impl Server {
+    fn room(&self, name: &str) -> Option<&AnimSession> {
+        if name == self.active_name() { Some(&self.session) } else { self.parked.get(name) }
+    }
+
+    fn enter_scene(&mut self, asked: Option<&str>) -> Result<(), String> {
         let Some(to) = asked else {
             // A call without a name would land in whichever scene the last worker used.
-            return if self.scene.is_none() || name == "animation_guide" {
+            return if self.scene.is_none() {
                 Ok(())
             } else {
                 Err(format!(
@@ -1543,16 +1628,63 @@ impl Server {
                 ))
             };
         };
-        if self.scene.as_deref() != Some(&to) {
-            let from = self.scene.replace(to.clone()).unwrap_or_else(|| UNNAMED.to_string());
+        let to = room_name(to)?.to_owned();
+        if self.active_name() != to {
+            let from = self.active_name().to_owned();
             let mine = self.parked.remove(&to).unwrap_or_default();
             self.parked.insert(from, std::mem::replace(&mut self.session, mine));
         }
+        self.scene = Some(to);
         Ok(())
     }
 
+    /// A window and this process do not share state. Keep every populated room
+    /// independently, even when the last worker selected an empty scene.
+    fn preserve_headless_rooms(&mut self) -> String {
+        let active = self.active_name().to_owned();
+        let rooms = std::iter::once((active, &mut self.session))
+            .chain(self.parked.iter_mut().map(|(name, room)| (name.clone(), room)));
+        let mut notes = vec![
+            "AnimStudio 창이 열려 이 명령은 실행하지 않았습니다. 저장된 작업실은 해당 scene에서 open_project로 여세요."
+                .to_owned(),
+        ];
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for (i, (name, room)) in rooms.enumerate() {
+            if room.model.is_none() {
+                continue;
+            }
+            // Never build a filesystem path from a caller-supplied room name.
+            let path = std::env::temp_dir().join(format!(
+                "animstudio_mcp_kept_{}_{stamp}_{i}.animproj.json",
+                std::process::id()
+            ));
+            let saved = room.to_project().and_then(|mut project| {
+                project.model_path = std::path::absolute(&project.model_path)
+                    .map_err(|e| e.to_string())?
+                    .display()
+                    .to_string();
+                save_project(&path, &project).map_err(|e| e.to_string())
+            });
+            match saved {
+                Ok(()) => {
+                    notes.push(format!("[{name}] {}", path.display()));
+                    *room = AnimSession::default();
+                }
+                Err(e) => {
+                    // Keep the unsaved session available and retry before forwarding.
+                    self.in_window = Some(false);
+                    notes.push(format!("[{name}] 저장 실패, 서버 메모리에 유지했습니다: {e}"));
+                }
+            }
+        }
+        notes.join("\n")
+    }
+
     /// Runs one tool in the window if one is open, else here.
-    fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+    fn call_tool(&mut self, name: &str, args: &Value, scene: Option<&str>) -> Result<Value, String> {
         let tools = tool_definitions();
         let tool = tools.as_array().into_iter().flatten().find(|t| t["name"] == name).ok_or_else(|| format!("없는 도구입니다: {name}"))?;
         check_args(&tool["inputSchema"], args).map_err(|e| format!("{name}: {e}"))?;
@@ -1562,7 +1694,7 @@ impl Server {
                 let attack = GUIDE.split("## 기준표 다시 만들기").next().unwrap_or(GUIDE);
                 return Ok(json!(match args["topic"].as_str() { Some("upper_body") => UPPER_GUIDE, Some("general") => GENERAL_GUIDE, _ => attack }));
             }
-            "batch" => return self.batch(args),
+            "batch" => return self.batch(args, scene),
             _ => {}
         }
         let mut args = args.clone();
@@ -1576,43 +1708,38 @@ impl Server {
             args["pitch"] = json!(p.clamp(-1.55, 1.55));
         }
         self.next_rpc_id += 1;
-        let req = RpcRequest { id: self.next_rpc_id, method: name.to_string(), params: args.clone() };
+        let req = RpcRequest { scene: scene.map(str::to_owned), id: self.next_rpc_id, method: name.to_string(), params: args.clone() };
         let was = self.in_window;
-        let forwarded = try_forward_to_gui(&req, was == Some(false) && self.session.model.is_some());
+        let working_without = was == Some(false)
+            && (self.session.model.is_some() || self.parked.values().any(|s| s.model.is_some()));
+        let forwarded = try_forward_to_gui(&req, working_without);
         self.in_window = Some(!matches!(forwarded, GuiForward::NotRunning));
         match forwarded {
             GuiForward::Replied(r) if r.ok => Ok(r.result),
             GuiForward::Replied(r) => Err(r.error.unwrap_or_else(|| "GUI RPC 오류".to_string())),
             GuiForward::Failed(e) => Err(e),
             // The two sides know nothing of each other's work, so a switch is told instead of made quietly.
-            GuiForward::Appeared => {
-                let kept = std::env::temp_dir().join(format!("animstudio_mcp_kept_{}.animproj.json", std::process::id()));
-                let now = "AnimStudio 창이 열려서 이제부터 명령은 그 창에서 실행됩니다. 이 명령은 실행하지 않았습니다.";
-                Err(match self.session.save_project_path(&kept) {
-                    Ok(()) => {
-                        // Left here, it would come back as the current work once the window closes.
-                        self.session = AnimSession::default();
-                        format!("{now} 창 없이 하던 작업은 {}에 저장해 두었으니, 이어서 하려면 open_project로 여세요.", kept.display())
-                    }
-                    Err(e) => format!("{now} 창 없이 하던 작업은 저장하지 못했습니다: {e}"),
-                })
-            }
+            GuiForward::Appeared => Err(self.preserve_headless_rooms()),
             GuiForward::NotRunning if was == Some(true) => Err(
                 "AnimStudio 창이 닫혀서 이제부터 명령은 창 없이 실행됩니다. 이 명령은 실행하지 않았습니다. 창에서 하던 작업은 여기 없으니, 저장해 둔 프로젝트를 open_project로 열거나 load_model부터 다시 하세요.".to_string(),
             ),
-            GuiForward::NotRunning if name == "capture_viewport" => capture_headless(&self.session, &args),
-            GuiForward::NotRunning => self.session.execute_rpc(name, &args),
+            GuiForward::NotRunning if is_room_tool(name) => self.room_tool(name, &args),
+            GuiForward::NotRunning => {
+                self.enter_scene(scene)?;
+                if name == "capture_viewport" { capture_headless(&self.session, &args) }
+                else { self.session.execute_rpc(name, &args) }
+            }
         }
     }
 
-    fn batch(&mut self, args: &Value) -> Result<Value, String> {
+    fn batch(&mut self, args: &Value, scene: Option<&str>) -> Result<Value, String> {
         let calls = args["calls"].as_array().cloned().unwrap_or_default();
         let quiet = args["quiet"] == true;
         let mut results = Vec::new();
         for (i, c) in calls.iter().enumerate() {
             let name = c["name"].as_str().unwrap_or("");
             let given = if c["arguments"].is_null() { json!({}) } else { c["arguments"].clone() };
-            let done = if name == "batch" { Err("batch 안에 batch는 넣을 수 없습니다.".to_string()) } else { self.call_tool(name, &given) };
+            let done = if name == "batch" { Err("batch 안에 batch는 넣을 수 없습니다.".to_string()) } else { self.call_tool(name, &given, scene) };
             match done {
                 Ok(r) if !quiet || i + 1 == calls.len() => results.push(json!({ "name": name, "result": r })),
                 Ok(_) => {}
@@ -1656,16 +1783,18 @@ impl Server {
 
     /// A tool call's answer as MCP content.
     fn answer(&mut self, name: &str, mut args: Value) -> Value {
-        if let Err(e) = self.enter_scene(name, &mut args) {
-            return json!({ "content": [{ "type": "text", "text": e }], "isError": true });
-        }
+        let scene = match args.as_object_mut().and_then(|o| o.remove("scene")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
+            _ => return json!({ "content": [{ "type": "text", "text": "scene은 비어 있지 않은 글자여야 합니다." }], "isError": true }),
+        };
         // Without a path the picture itself is the answer, which saves the client opening a file.
         let inline = (name == "capture_viewport" && args.is_object() && args["path"].is_null())
             .then(|| std::env::temp_dir().join(format!("animstudio_mcp_view_{}.png", std::process::id())));
         if let Some(p) = &inline {
             args["path"] = json!(p.display().to_string());
         }
-        let mut done = self.call_tool(name, &args);
+        let mut done = self.call_tool(name, &args, scene.as_deref());
         let mut picture = None;
         if let (Some(p), true) = (&inline, done.is_ok()) {
             match std::fs::read(p) {
@@ -2389,30 +2518,171 @@ mod tests {
     }
 
     #[test]
+    fn headless_rooms_clone_merge_undo_and_close() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+        server.session.model = Some(anim_core::Model {
+            name: "test".into(),
+            skeleton: anim_core::Skeleton { bones: vec![] },
+            primitives: vec![],
+            materials: vec![],
+            clips: vec![],
+            bounds_min: Default::default(),
+            bounds_max: Default::default(),
+        });
+        let mut call = |name: &str, args: Value| -> Result<Value, String> {
+            let r = server.answer(name, args);
+            let text = r["content"][0]["text"].as_str().unwrap();
+            if r["isError"] == true {
+                Err(text.into())
+            } else {
+                Ok(serde_json::from_str(text).unwrap())
+            }
+        };
+        call("new_clip", json!({"name":"base"})).unwrap();
+        call("create_room", json!({"name":"a","clone_from":"default"})).unwrap();
+        assert!(call("create_room", json!({"name":"a"})).is_err());
+        let b = call("create_room", json!({"name":"b","clone_from":"a","copy_clips":false})).unwrap();
+        assert_eq!(b["clip_names"], json!(["Stand"]));
+        call("new_clip", json!({"scene":"a","name":"step"})).unwrap();
+        let p = json!({"from_room":"a","clips":[0,"step"]});
+        let merged = call("merge_room_clips", p.clone()).unwrap();
+        assert_eq!(merged["clip_names"], json!(["base_room", "step"]));
+        assert!(call("merge_room_clips", json!({"from_room":"a","clips":[0,99]})).is_err());
+        call("undo", json!({"scene":"main"})).unwrap();
+        assert_eq!(
+            call("list_rooms", json!({})).unwrap()["rooms"][0]["clip_names"],
+            json!(["base"])
+        );
+        call("redo", json!({"scene":"default"})).unwrap();
+        let list = call("list_rooms", json!({})).unwrap();
+        assert_eq!(list["rooms"][0]["clip_names"], json!(["base", "base_room", "step"]));
+        assert_eq!(list["rooms"][0]["is_active_tab"], true);
+        assert_eq!(
+            call("merge_room_clips", p).unwrap()["clip_names"],
+            json!(["base_room2", "step_room"])
+        );
+        call(
+            "merge_room_clips",
+            json!({"from_room":"a","to_room":"b","overwrite":true}),
+        )
+        .unwrap();
+        call("set_time", json!({"scene":"b","time":0.1})).unwrap();
+        call("close_room", json!({"name":"b"})).unwrap();
+        assert!(call("close_room", json!({"name":"default"})).is_err());
+        assert!(call("close_room", json!({"name":"main"})).is_err());
+        let list = call("list_rooms", json!({})).unwrap();
+        assert_eq!(list["rooms"].as_array().unwrap().len(), 2);
+        assert_eq!(list["rooms"][0]["is_active_tab"], true);
+    }
+
+    #[test]
+    fn appearing_gui_preserves_parked_models_when_active_room_is_empty() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut server = Server::default();
+        server.in_window = Some(false);
+        server.enter_scene(Some("empty")).unwrap();
+        for name in ["main", "worker_b"] {
+            let room = server.parked.entry(name.to_owned()).or_default();
+            room.model = Some(anim_core::Model {
+                name: name.into(),
+                skeleton: anim_core::Skeleton { bones: vec![] },
+                primitives: vec![],
+                materials: vec![],
+                clips: vec![],
+                bounds_min: Default::default(),
+                bounds_max: Default::default(),
+            });
+            room.model_path = Some(format!("{name}.glb").into());
+            room.execute_rpc("new_clip", &json!({"name":name})).unwrap();
+        }
+        assert!(server.session.model.is_none());
+        // A private listener takes the connection but must receive no command.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let prev = std::env::var("ANIMSTUDIO_RPC_PORT").unwrap_or_else(|_| "1".into());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", port.to_string());
+        let mock = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(socket).read_line(&mut line).unwrap();
+            line
+        });
+        let result = server.call_tool("list_rooms", &json!({}), None);
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", prev);
+        assert!(mock.join().unwrap().is_empty());
+        let warning = result.unwrap_err();
+        assert!(warning.contains("명령은 실행하지 않았습니다"));
+        for name in ["main", "worker_b"] {
+            let path = warning
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("[{name}] ")))
+                .unwrap();
+            let project = anim_core::load_project(Path::new(path)).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(project.stacks[0].base.name, name);
+            assert!(Path::new(&project.model_path).is_absolute());
+            assert!(server.room(name).unwrap().model.is_none());
+        }
+        assert_eq!(server.in_window, Some(true));
+    }
+
+    #[test]
+    fn failed_preservation_keeps_unsaved_room_for_retry() {
+        let mut server = Server::default();
+        let room = server.parked.entry("unsaved".to_owned()).or_default();
+        room.model = Some(anim_core::Model {
+            name: "unsaved".into(),
+            skeleton: anim_core::Skeleton { bones: vec![] },
+            primitives: vec![],
+            materials: vec![],
+            clips: vec![],
+            bounds_min: Default::default(),
+            bounds_max: Default::default(),
+        });
+        server.in_window = Some(true);
+        let warning = server.preserve_headless_rooms();
+        assert!(warning.contains("[unsaved] 저장 실패"));
+        assert!(server.parked["unsaved"].model.is_some());
+        assert_eq!(server.in_window, Some(false));
+    }
+
+    #[test]
     fn mcp_gui_tcp_forwarding_roundtrip() {
         let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: RpcRequest = serde_json::from_str(line.trim()).unwrap();
-            let resp = RpcResponse {
-                id: req.id,
-                ok: true,
-                result: json!({ "echo_method": req.method, "time": req.params["time"] }),
-                error: None,
-            };
-            writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
-            stream.flush().unwrap();
+            for expected in [Some("worker_a"), Some("worker_a"), None] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: RpcRequest = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(req.scene.as_deref(), expected);
+                assert!(req.params.get("scene").is_none());
+                let resp = RpcResponse {
+                    id: req.id,
+                    ok: true,
+                    result: json!({ "echo_method": req.method, "time": req.params["time"] }),
+                    error: None,
+                };
+                writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                stream.flush().unwrap();
+            }
         });
 
         let prev = std::env::var("ANIMSTUDIO_RPC_PORT").ok();
         std::env::set_var("ANIMSTUDIO_RPC_PORT", port.to_string());
         let mut server = Server::default();
+        let legacy: RpcRequest = serde_json::from_value(json!({"method":"get_scene_info","id":42})).unwrap();
+        assert!(legacy.scene.is_none());
+        let batched = server.answer("batch", json!({"scene":"worker_a","calls":[
+            {"name":"set_time","arguments":{"time":0.3}}, {"name":"get_scene_info"}
+        ]}));
+        assert_eq!(batched["isError"], false);
         let out = server
             .handle(&json!({
                 "jsonrpc": "2.0",
@@ -2436,16 +2706,21 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 103, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 107, "unexpected MCP tool count: {}", arr.len());
         for t in arr {
             let name = t["name"].as_str().unwrap();
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {
                 continue;
             }
-            if let Err(err) = session.execute_rpc(name, &json!({})) {
+            let result = if is_room_tool(name) {
+                Server::default().room_tool(name, &json!({}))
+            } else {
+                session.execute_rpc(name, &json!({}))
+            };
+            if let Err(err) = result {
                 assert!(
-                    !err.contains("알 수 없는 RPC 메서드"),
-                    "MCP tool `{name}` is declared in tool_definitions() but not handled in AnimSession::execute_rpc"
+                    !err.contains("알 수 없는"),
+                    "MCP tool `{name}` is declared in tool_definitions() but not handled by the headless server"
                 );
             }
         }

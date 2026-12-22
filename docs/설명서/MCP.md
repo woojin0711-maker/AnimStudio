@@ -59,14 +59,14 @@ setx ANIMSTUDIO_RPC_PORT 18800
 
 ## 창을 켜고 함께 작업하기
 
-AnimStudio 창이 켜져 있으면 AI의 명령이 **열린 창에 바로** 반영됩니다. 사람이 하는 것과 똑같이 화면이 바뀝니다.
+AnimStudio 창이 켜져 있으면 AI의 명령이 **열린 창에 바로** 반영됩니다. `scene`을 지정하면 그 작업실에서 실행하고, 생략하면 현재 탭을 사용합니다.
 
 ### 알아 둘 것
 
 - AI가 한 편집도 `Ctrl+Z`로 되돌릴 수 있습니다.
-- AI가 모델이나 프로젝트를 새로 열면 **내가 열어 둔 작업이 바뀝니다.** 맡기기 전에 저장하세요.
+- AI가 현재 탭에서 모델이나 프로젝트를 새로 열면 **내가 열어 둔 작업이 바뀝니다.** 맡기기 전에 저장하세요.
 - 창을 최소화해도 명령은 실행됩니다.
-- AI가 명령을 실행하면 재생이 멈춥니다.
+- AI가 현재 탭을 편집하면 재생이 멈춥니다. 따로 작업하려면 다른 작업실 이름을 지정하세요.
 - 창을 두 개 켜면 먼저 켠 창만 AI와 연결됩니다.
 
 ### 따라 하기: 손목 고쳐 달라고 하기
@@ -96,7 +96,7 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ### 따라 하기: 동작 하나 맡기기
 
-1. AnimStudio를 끕니다.
+1. 한 창에서 작업하거나 창 없이 같은 서버를 사용합니다.
 2. AI에게 이렇게 말합니다. "`D:\Work\Knight.fbx`에 `D:\Work\mixamo_walk.fbx`를 옮겨 줘. 발이 미끄러지지 않게 하고, 반복되게 만들어서 `D:\Work\out\Knight_Walk.fbx`(언리얼용)와 `D:\Work\out\Knight_Walk.animproj.json`으로 저장해 줘. 앞과 옆에서 찍은 그림도 보여 줘."
 3. 그림을 보고 고칠 점을 말합니다.
 4. 다 되면 AnimStudio를 켜고 `Knight_Walk.animproj.json`을 열어 직접 재생해 봅니다.
@@ -115,18 +115,19 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ### 여러 AI에게 동시에 맡기기: `scene`
 
-한 AI가 작업자 여럿을 한꺼번에 부리면, 작업자들이 같은 `anim_mcp.exe` 하나를 함께 쓰는 일이 있습니다. 그대로 두면 한 작업자가 모델을 불러올 때 다른 작업자가 하던 것이 사라집니다. 호출마다 `scene`에 자기 이름을 넣으면 이름마다 모델과 클립을 따로 둡니다.
+창이 열려 있으면 해당 이름의 작업실(Room)에서 격리 실행됩니다. 이름을 생략하면 현재 보고 있는 탭에서 실행합니다. 다른 작업실의 편집과 `capture_viewport`는 현재 탭의 재생이나 선택을 바꾸지 않습니다. [AI에게 작업실 나눠 주기](#AI에게 작업실 나눠 주기)에 예시가 있습니다.
 
-- 모든 도구가 `scene`(글자)을 받습니다. 같은 이름이면 같은 장면, 처음 보는 이름이면 빈 장면입니다.
+- `scene`은 비어 있지 않은 이름입니다. 처음 보는 이름은 빈 작업실을 만듭니다. `main`과 `default`는 모두 메인입니다.
 - `batch`는 바깥에 한 번만 넣습니다. 안쪽 호출에 넣으면 거절합니다.
-- 한 번이라도 `scene`을 쓴 서버는 `scene` 없는 호출을 거절합니다(`animation_guide`만 예외). 이름을 빼먹어 남의 장면을 건드리는 일을 막으려는 것입니다.
-- `scene` 없이 하던 작업은 `"scene":"default"`에 그대로 있습니다.
-- 창이 열려 있으면 장면은 창 하나뿐이라 `scene`은 무시됩니다.
-- 장면은 서버가 꺼지면 사라집니다. 작업자마다 `save_project`로 저장하게 하세요.
+- 창 없이 같은 서버를 쓰면 한 번이라도 `scene`을 지정한 뒤에는 편집과 조회에 이름이 필요합니다. `animation_guide`와 아래 관리 도구 네 가지는 예외입니다. 관리 도구는 `scene`과 별개로 지정한 작업실을 다룹니다.
+- `list_rooms {}`의 `rooms`에는 작업실마다 `name`, `is_main`, `is_active_tab`, `model_name`, `clip_count`, `clip_names`, `play_time`이 있습니다. 창이 없으면 마지막으로 선택한 작업실이 활성입니다.
+- `create_room {"name":"a","clone_from":"main"}`은 클립까지 복제합니다. `copy_clips:false`면 Stand 또는 빈 클립만 남깁니다. `clone_from`을 빼면 빈 작업실입니다.
+- `merge_room_clips {"from_room":"a","to_room":"main","clips":[0,"Walk"]}`는 0번과 Walk를 가져옵니다. `clips`를 빼면 전체, `to_room`을 빼면 메인입니다. 동명 클립은 새 이름으로 추가하며 `overwrite:true`일 때만 교체합니다. 대상 작업실에서 `undo` 한 번으로 취소합니다.
+- `close_room {"name":"a"}`은 보조 작업실을 닫습니다. 작업실마다 `save_project`로 별도 파일에 저장한 뒤 닫으세요.
 
 **따라 하기: 두 몬스터를 동시에**
 
-1. AnimStudio를 끕니다.
+1. 한 창에서 작업하거나 창 없이 같은 서버를 사용합니다.
 2. 첫 작업자에게 "모든 호출에 `"scene":"laborer"`를 넣어라", 둘째에게 "`"scene":"hound"`를 넣어라"고 알려 줍니다.
 3. 첫 작업자: `load_model {"path":"D:\\Work\\Laborer.fbx","scene":"laborer"}`. 둘째: `load_model {"path":"D:\\Work\\Hound.fbx","scene":"hound"}`.
 4. 어느 쪽이든 `get_scene_info {"scene":"laborer","bones":false}`를 부르면 하인 모델만 나옵니다.
@@ -134,7 +135,7 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 ### 잘 안 될 때
 
 - **`이 서버는 여러 작업자가 scene으로 장면을 나눠 쓰고 있습니다`라고 거절됩니다.** 다른 작업자가 `scene`을 쓰기 시작했습니다. 자기 호출에도 `scene` 이름을 넣으세요. 이름 없이 하던 작업은 `"scene":"default"`로 이어 갑니다.
-- **작업 중에 창을 켰더니 명령이 거절됩니다.** 창 없이 하던 작업과 창의 작업이 섞이지 않게 막은 것입니다. 하던 작업은 `%TEMP%` 폴더에 `animstudio_mcp_kept_`로 시작하는 프로젝트로 저장되니, AI에게 그 파일을 열어 이어 가라고 하세요.
+- **작업 중에 창을 켰더니 명령이 거절됩니다.** 창 없이 하던 작업과 창의 작업이 섞이지 않게 막은 것입니다. 모델이 있는 모든 작업실을 `%TEMP%` 폴더에 `animstudio_mcp_kept_`로 시작하는 별도 프로젝트로 저장합니다. 안내에 나온 작업실 이름과 파일 경로를 맞춰 `open_project`로 여세요. 저장에 실패한 방은 서버 메모리에 남으며 다음 호출 때 저장을 다시 시도합니다.
 - **FBX로 못 내보냅니다.** Blender 설치 없이 AnimStudio 자체적으로 FBX 7.4 바이너리를 내보냅니다. 그러니 설치 문제가 아니라, 저장할 폴더가 없거나 같은 이름의 파일이 다른 프로그램에 열려 있는 경우입니다. [FBX 내보내기](#FBX 내보내기)를 보세요.
 
 ## 마커로 AI와 주고받기
@@ -159,10 +160,11 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 103개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
+AI가 쓰는 명령은 107개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
+| 작업실 | 목록 확인, 복제, 클립 가져오기, 닫기 | `list_rooms`, `create_room`, `merge_room_clips`, `close_room` |
 | 파일과 내보내기 | 모델·동작·프로젝트 열기, 저장, IK 리타겟, GLB·FBX·BVH·OpenUSD·일괄 내보내기, 노티파이 | `load_model`, `load_anim`, `retarget_anim`, `export_glb`, `export_fbx`, `export_bvh`, `export_usda`, `batch_export`, `export_notifies` |
 | 클립 | 고르기, 복제, 이름 바꾸기, 지우기, 자르기, 잇기, 구간 복사 | `select_clip`, `duplicate_clip`, `rename_clip`, `delete_clip`, `trim_clip`, `stitch_clips`, `copy_range` |
 | 포즈와 커브 | 본 움직이기, 점 표시(주요 관절 지정), IK, 좌우 뒤집기, 손가락 그립, 체인 커브, 키 이징, 역경직, 체인 오프셋, 과장·완화 | `set_bone_pose`, `set_main_joint`, `get_main_joints`, `solve_ik`, `apply_finger_grip`, `apply_chain_curve`, `set_key_ease`, `apply_hitstop`, `offset_chain_keys`, `push_pull_pose` |

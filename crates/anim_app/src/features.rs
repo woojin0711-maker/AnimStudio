@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 /// Parts of the editor the user can hide in Window > 기능 고르기.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Feature {
+    Rooms,
     LayersTab,
     PoseTools,
     BodyPicker,
@@ -48,7 +49,8 @@ impl Feature {
     pub fn is_expert_only(self) -> bool {
         !matches!(
             self,
-            Feature::PoseTools
+            Feature::Rooms
+                | Feature::PoseTools
                 | Feature::LayersTab
                 | Feature::WorkRange
                 | Feature::Markers
@@ -98,6 +100,7 @@ const GROUPS: &[(&str, &[(Feature, &str)])] = &[
     (
         "뷰포트 · 타임라인",
         &[
+            (Feature::Rooms, "작업실 탭"),
             (Feature::StageTools, "뷰포트 위 줄: 펜슬·게임뷰·NLA·참고 이미지"),
             (Feature::LayersTab, "타임라인: 레이어 고르기"),
             (Feature::GraphEditor, "타임라인: 커브 편집 탭"),
@@ -116,7 +119,11 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
         for (f, label) in *items {
             let mut on = !hidden.contains(f);
             let lock = locked.filter(|(l, _)| l == f && on);
-            let r = ui.add_enabled(lock.is_none(), egui::Checkbox::new(&mut on, *label));
+            let label = if *f == Feature::Rooms { crate::lang::t("작업실 탭", "Room tabs") } else { *label };
+            let mut r = ui.add_enabled(lock.is_none(), egui::Checkbox::new(&mut on, label));
+            if *f == Feature::Rooms {
+                r = r.on_hover_text(crate::lang::t("여러 작업을 오갈 때 쓰는 맨 위 작업실 탭 줄을 보이거나 숨깁니다.", "Show or hide the room tabs at the top of the window."));
+            }
             if let Some((_, why)) = lock {
                 r.on_disabled_hover_text(why);
             } else if r.changed() {

@@ -861,20 +861,34 @@ impl Limiter {
 
 /// A pole solver fixes the elbow and hand positions but leaves upper-arm roll
 /// undetermined. Use that freedom before clamping, so a newly excessive slant
-/// doesn't make an otherwise reachable hand target miss. Preserve the original
-/// forearm roll, including any existing out-of-range capture.
+/// doesn't make an otherwise reachable hand target miss. Ease back toward the original
+/// forearm roll as the correction grows.
 pub(crate) fn align_elbow_plane(skel: &Skeleton, before: &[Mat4], pose: &mut [Transform], upper: usize, elbow: usize) {
     let limiter = Limiter::new(skel);
-    let Hold::Hinge { j, slant_deg: Some(limit), .. } = limiter.hold(skel, elbow) else { return };
-    if j.kind != Kind::Elbow || j.parent != upper || limit >= 90.0 {
+    let Hold::Hinge { j, slant_deg, twist_deg, .. } = limiter.hold(skel, elbow) else { return };
+    if j.kind != Kind::Elbow || j.parent != upper {
         return;
     }
     let old = j.read(before);
     let r = j.read(&skel.compute_world_matrices(pose));
+    let limit = slant_deg.unwrap_or(90.0);
     let prior = j.hinge_angles(old.d).1;
     let side = j.hinge_angles(r.d).1;
     let stop = side.clamp((-limit).min(prior), limit.max(prior));
-    if (stop - side).abs() < 1e-3 {
+    let excess = (stop - side).abs();
+    // Switching immediately to the authored roll at the slant limit
+    // snaps the elbow and wrist even for a fraction of a degree of excess.
+    // Clamp the slant fully, but restore roll over the next ten degrees.
+    let mix = (excess / 10.0).min(1.0);
+    let eased = old.twist + wrap(r.twist - old.twist) * (1.0 - mix * mix * (3.0 - 2.0 * mix));
+    // As in hold_bend, allow an existing overrun only on its original side.
+    let twist_deg = twist_deg.map_or(eased, |t| eased.clamp((-t).min(old.twist), t.max(old.twist)));
+    if excess < 1e-3 {
+        let delta = wrap(twist_deg - r.twist);
+        if delta.abs() > 1e-3 {
+            let axis = r.limb.normalize() * j.twist_sign();
+            apply_world_rotation_delta(skel, pose, elbow, Quat::from_axis_angle(axis, delta.to_radians()), false);
+        }
         return;
     }
     // Keep the angle between segments (and thus the reach) unchanged.
@@ -888,7 +902,7 @@ pub(crate) fn align_elbow_plane(skel: &Skeleton, before: &[Mat4], pose: &mut [Tr
     let roll = j.axis.dot(a.cross(b)).atan2(a.dot(b));
     let parent = r.parent_turn * Quat::from_axis_angle(j.axis, roll);
     let swing = Quat::from_rotation_arc(j.axis, d.normalize_or(j.axis));
-    let twist = Quat::from_axis_angle(j.axis, (old.twist * j.twist_sign()).to_radians());
+    let twist = Quat::from_axis_angle(j.axis, (twist_deg * j.twist_sign()).to_radians());
     crate::pose_tools::set_world_rotation(skel, pose, upper, parent * j.rest.0);
     crate::pose_tools::set_world_rotation(skel, pose, elbow, parent * swing * twist * j.to_neutral * j.rest.1);
 }
@@ -1866,6 +1880,48 @@ mod tests {
                     assert_eq!(better, pose(20.0));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn easing_an_elbow_never_adds_roll_beyond_its_limit_or_existing_overrun() {
+        let skel = straight_arms();
+        let [upper, elbow, hand] = ["upperarm_r", "lowerarm_r", "hand_r"].map(|n| skel.find_bone_by_name(n).unwrap());
+        let limiter = Limiter::new(&skel);
+        let Hold::Hinge { j, .. } = limiter.hold(&skel, elbow) else { panic!() };
+        for sign in [-1.0_f32, 1.] {
+            for (prior, asked, limit) in [(0., 60., 30.), (42., 60., 42.), (42., -60., -30.)] {
+                let mut pose = skel.rest_pose();
+                pose[elbow].rotation = Quat::from_rotation_y((prior * sign).to_radians());
+                let before = skel.compute_world_matrices(&pose);
+                pose[elbow].rotation = Quat::from_rotation_z(26f32.to_radians()) * Quat::from_rotation_y((asked * sign).to_radians());
+                let target = skel.compute_world_matrices(&pose)[hand].w_axis;
+                align_elbow_plane(&skel, &before, &mut pose, upper, elbow);
+                let world = skel.compute_world_matrices(&pose);
+                let r = j.read(&world);
+                assert!((j.hinge_angles(r.d).1.abs() - 25.).abs() < 0.01);
+                assert!((r.twist - limit * sign).abs() < 0.01, "{}", r.twist);
+                assert!(world[hand].w_axis.distance(target) < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_the_elbow_slant_limit_does_not_reset_roll_in_one_frame() {
+        let skel = straight_arms();
+        let rest = skel.rest_pose();
+        let before = skel.compute_world_matrices(&rest);
+        let [upper, elbow, hand] = ["upperarm_r", "lowerarm_r", "hand_r"].map(|n| skel.find_bone_by_name(n).unwrap());
+        let solve = |side: f32| {
+            let mut pose = rest.clone();
+            pose[elbow].rotation = Quat::from_rotation_z(side.to_radians()) * Quat::from_rotation_y(15f32.to_radians());
+            let target = skel.compute_world_matrices(&pose)[hand].w_axis;
+            align_elbow_plane(&skel, &before, &mut pose, upper, elbow);
+            assert!(target.distance(skel.compute_world_matrices(&pose)[hand].w_axis) < 1e-5);
+            pose[elbow].rotation
+        };
+        for sign in [-1., 1.] {
+            assert!(moved(solve(sign * 24.99), solve(sign * 25.01)) < 1.);
         }
     }
 

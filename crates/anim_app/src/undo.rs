@@ -13,7 +13,9 @@ use anim_core::{AnatomicalJointLimit, BoneEdit, JointLimit, KinematicMode, Layer
 pub type StageLayout = (anim_core::sequencer::NlaTimeline, anim_core::sequencer::BlendSpace2D);
 
 /// Applying a step returns the step that reverses it.
+#[derive(Clone)]
 pub enum UndoStep {
+    RoomMerge(anim_core::session::ClipMerge),
     /// Puts `insert` in place of `remove` clips from `at` on. A clip edit swaps one for one.
     Clips {
         at: usize,
@@ -81,6 +83,7 @@ impl Side {
 
 /// The whole character, for edits that change its skeleton.
 /// shortcut: holds every clip (the textures are shared), fine for the few bone edits of a session.
+#[derive(Clone)]
 pub struct ModelState {
     pub model: Model,
     pub model_path: Option<PathBuf>,

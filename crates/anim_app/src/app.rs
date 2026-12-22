@@ -66,6 +66,11 @@ use crate::shortcuts::{pressed_chords, Action, Shortcuts};
 use crate::stage_tools_ui::StageToolsUiState;
 use crate::undo::{ModelState, PhysicsSettings, Side, UndoStep};
 use crate::updater;
+use anim_core::session::MAIN_ROOM;
+use anim_core::RpcRequest;
+
+#[path = "rooms.rs"]
+mod rooms;
 
 const KEY_EPS: f64 = 1e-3;
 
@@ -314,7 +319,7 @@ fn stack_names(stacks: &[LayerStack]) -> Vec<(&str, Vec<&str>, Vec<&str>)> {
 /// Autosaves on disk with their times, newest first.
 fn existing_autosaves() -> Vec<(PathBuf, SystemTime)> {
     let mut v: Vec<_> = autosave_slots()
-        .into_iter()
+        .into_iter().chain(rooms::room_autosaves())
         .filter_map(|p| {
             let t = modified(&p)?;
             Some((p, t))
@@ -370,7 +375,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
     whole(a) == whole(b)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PREFS_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn ui_prefs_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_PREFS_PATH.with_borrow(Clone::clone) {
+        return path;
+    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         PathBuf::from(appdata).join("AnimStudio").join("ui_prefs.json")
     } else {
@@ -535,8 +549,12 @@ pub struct AnimApp {
     bone_hulls: Vec<Vec<Vec3>>,
     model_path: Option<PathBuf>,
     project_path: Option<PathBuf>,
-    renderer: ViewportRenderer,
-    viewport_tex_id: Option<egui::TextureId>,
+    // Only the visible editor owns the window, RPC listener and GPU resources.
+    window: Option<Box<rooms::Window>>,
+    room_name: String,
+    room_limits: rooms::Limits,
+    room_activity: bool,
+    mesh_identity: std::sync::Arc<()>,
     camera: OrbitCamera,
     camera_nav_mode: CameraNavMode,
     fly_speed: f32,
@@ -675,7 +693,6 @@ pub struct AnimApp {
     /// A right-click that cancelled a drag must not also open a menu when it is released.
     rmb_cancel: bool,
     review: ReviewState,
-    rpc: RpcBridge,
 
     right_tab: RightPanelTab,
     physics_ui: PhysicsUiState,
@@ -755,13 +772,40 @@ impl AnimApp {
         let (prefs, mode) = load_ui_prefs();
         crate::lang::set_english(prefs.english);
         cc.egui_ctx.set_zoom_factor(prefs.ui_scale);
-        let mut app = Self {
+        let mut app = Self::empty_editor(MAIN_ROOM.into(), prefs);
+        app.window = Some(Box::new(rooms::Window {
+            renderer, tex_id, rpc: RpcBridge::start(cc.egui_ctx.clone()), parked: BTreeMap::new(),
+            running: Default::default(), waiting: Default::default(),
+        }));
+        app.recovery_prompt = !existing_autosaves().is_empty();
+        app.update_check = (!cfg!(test) && app.prefs.check_updates_on_start)
+            .then(|| updater::spawn_check(cc.egui_ctx.clone()));
+        app.change_mode(mode);
+
+        if let Some(proj) = initial_project {
+            app.open_project_file(&proj, render_state);
+        } else {
+            if let Some(p) = initial_model {
+                app.open_model_file(&p, render_state);
+            }
+            if let Some(a) = initial_anim {
+                app.open_anim_file(&a);
+            }
+        }
+        app
+    }
+
+    fn empty_editor(name: String, prefs: UiPrefs) -> Self {
+        Self {
             model: None,
             bone_hulls: Vec::new(),
             model_path: None,
             project_path: None,
-            renderer,
-            viewport_tex_id: Some(tex_id),
+            window: None,
+            room_name: name,
+            room_limits: Default::default(),
+            room_activity: false,
+            mesh_identity: Default::default(),
             camera: OrbitCamera::default(),
             camera_nav_mode: prefs.camera_nav_mode,
             fly_speed: prefs.fly_speed.clamp(0.3, 20.0),
@@ -873,7 +917,6 @@ impl AnimApp {
             tl_menu: None,
             rmb_cancel: false,
             review: ReviewState::default(),
-            rpc: RpcBridge::start(cc.egui_ctx.clone()),
             right_tab: RightPanelTab::Pose,
             physics_ui: PhysicsUiState::default(),
             production_ui: ProductionUiState::default(),
@@ -887,7 +930,7 @@ impl AnimApp {
             saved_hash: None,
             checked_key: 0,
             last_autosave: Instant::now(),
-            recovery_prompt: !existing_autosaves().is_empty(),
+            recovery_prompt: false,
             work_id: None,
             project_time: None,
             overwrite_prompt: false,
@@ -902,8 +945,7 @@ impl AnimApp {
             close_prompt: false,
             close_confirmed: false,
             rig_ui: RigUiState::default(),
-            update_check: (!cfg!(test) && prefs.check_updates_on_start)
-                .then(|| updater::spawn_check(cc.egui_ctx.clone())),
+            update_check: None,
             update_available: None,
             show_update_window: false,
             update_install: None,
@@ -913,26 +955,13 @@ impl AnimApp {
             prefs,
             ui_mode: UiMode::Expert,
             simple: Default::default(),
-        };
-        app.change_mode(mode);
-
-        if let Some(proj) = initial_project {
-            app.open_project_file(&proj, render_state);
-        } else {
-            if let Some(p) = initial_model {
-                app.open_model_file(&p, render_state);
-            }
-            if let Some(a) = initial_anim {
-                app.open_anim_file(&a);
-            }
         }
-        app
     }
 
     fn open_model_file(&mut self, path: &Path, render_state: &egui_wgpu::RenderState) {
         match load_model(path) {
             Ok(model) => {
-                self.renderer
+                self.window.as_mut().unwrap().renderer
                     .upload_model(&render_state.device, &render_state.queue, &model);
                 self.stacks = model.clips.iter().cloned().map(LayerStack::from_base).collect();
                 self.active_stack = if self.stacks.is_empty() { None } else { Some(0) };
@@ -950,7 +979,7 @@ impl AnimApp {
                 self.reset_bone_indexed_state();
                 // The props hung off bones of the old skeleton.
                 self.attached_props.clear();
-                self.renderer.upload_props(&render_state.device, &render_state.queue, &[]);
+                self.window.as_mut().unwrap().renderer.upload_props(&render_state.device, &render_state.queue, &[]);
                 self.model_path = Some(path.to_path_buf());
                 self.project_path = None;
                 self.work_id = None;
@@ -967,6 +996,7 @@ impl AnimApp {
                     self.stacks.len()
                 );
                 self.bone_hulls = model.compute_bone_local_hulls();
+                self.mesh_identity = Default::default();
                 self.model = Some(model);
                 self.init_model_helpers();
                 if let Some(dur) = self.current_stack().map(|s| s.duration()) {
@@ -1028,7 +1058,7 @@ impl AnimApp {
                 match proj.load_model(&mpath) {
                     Ok(model) => {
                         let lost_props = proj.drop_lost_props(model.skeleton.bones.len());
-                        self.renderer
+                        self.window.as_mut().unwrap().renderer
                             .upload_model(&render_state.device, &render_state.queue, &model);
                         self.stacks = proj.stacks;
                         self.bone_edits = proj.bone_edits;
@@ -1055,6 +1085,7 @@ impl AnimApp {
                         self.work_id = None;
                         self.pose_library = proj.pose_library;
                         self.bone_hulls = model.compute_bone_local_hulls();
+                        self.mesh_identity = Default::default();
                         self.model = Some(model);
                         self.init_model_helpers();
                         anim_core::set_joint_limit_overrides(proj.joint_limits);
@@ -1104,7 +1135,7 @@ impl AnimApp {
 
     fn add_recent(&mut self, path: &Path) {
         // Autosaves are listed under File > Autosaves, not with the user's own files.
-        if autosave_slots().iter().any(|s| s == path) {
+        if autosave_slots().iter().any(|s| s == path) || rooms::room_autosaves().any(|s| s == path) {
             return;
         }
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1142,7 +1173,7 @@ impl AnimApp {
     fn add_prop(&mut self, prop: AttachedProp, rs: &egui_wgpu::RenderState) {
         self.status_msg = format!("소품 부착: {} (모두 {}개)", prop.name, self.attached_props.len() + 1);
         self.attached_props.push(prop);
-        self.renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
+        self.window.as_mut().unwrap().renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
     }
 
     fn build_project(&self) -> Option<AnimProject> {
@@ -1175,7 +1206,7 @@ impl AnimApp {
             self.physics_ui.colliders = cols;
         }
         let failed = self.set_props(&saved);
-        self.renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
+        self.window.as_mut().unwrap().renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
         failed
     }
 
@@ -1347,15 +1378,21 @@ impl AnimApp {
         }
     }
 
-    /// Modal and arc previews can still be cancelled. Save and hash their confirmed versions.
+    /// Read the same clip that abandoning a preview would restore, without cancelling
+    /// a drag in the editor the user is currently working in.
     fn committed_stacks(&self) -> Vec<&LayerStack> {
         let mut stacks: Vec<_> = self.stacks.iter().collect();
-        if let (Some(slot), Some((base, ..))) = (self.active_stack.and_then(|i| stacks.get_mut(i)), &self.arc_base) {
-            *slot = base;
-        }
-        if let (Some(slot), Some(action)) = (self.active_stack.and_then(|i| stacks.get_mut(i)), &self.timeline_key_action) {
-            let (TimelineKeyAction::Move { base_stack, .. } | TimelineKeyAction::Scale { base_stack, .. }) = action;
-            *slot = base_stack;
+        if let Some(slot) = self.active_stack.and_then(|i| stacks.get_mut(i)) {
+            if let Some(action) = &self.timeline_key_action {
+                let (TimelineKeyAction::Move { base_stack, .. } | TimelineKeyAction::Scale { base_stack, .. }) = action;
+                *slot = base_stack;
+            }
+            if let Some(base) = &self.gizmo_drag_snapshot {
+                *slot = base;
+            }
+            if let Some((base, ..)) = &self.arc_base {
+                *slot = base;
+            }
         }
         stacks
     }
@@ -1403,6 +1440,16 @@ impl AnimApp {
         self.model.is_some() && self.saved_hash != Some(self.content_hash())
     }
 
+    fn new_work_id() -> u64 {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        // Two background rooms can be stashed during the same system clock tick.
+        static LAST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let stamp = now.as_nanos() as u64;
+        let previous = LAST_ID.fetch_update(Relaxed, Relaxed, |prev| Some(stamp.max(prev + 1))).unwrap();
+        stamp.max(previous + 1)
+    }
+
     fn write_autosave(&mut self, avoid: Option<&Path>) -> Result<(), String> {
         let mut proj = self.build_project().ok_or("저장할 모델 경로가 없습니다.")?;
         // The autosave lives in APPDATA, so a relative model path would no longer resolve.
@@ -1410,11 +1457,19 @@ impl AnimApp {
             proj.model_path = abs.display().to_string();
         }
         proj.source_project = self.project_path.as_ref().map(|p| p.display().to_string());
-        let slot = next_autosave_slot(avoid);
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-        let id = *self.work_id.get_or_insert(now.as_millis() as u64);
+        let id = *self.work_id.get_or_insert_with(Self::new_work_id);
+        let slot = if self.room_name == MAIN_ROOM {
+            next_autosave_slot(avoid)
+        } else {
+            let path = rooms::autosave_path(id);
+            if Some(path.as_path()) == avoid { return Err("복구할 작업실 파일을 덮어쓸 수 없습니다.".into()); }
+            path
+        };
         let about = self.project_path.as_ref().or(self.model_path.as_ref());
-        let about = about.map(|p| p.display().to_string()).unwrap_or_default();
+        let mut about = about.map(|p| p.display().to_string()).unwrap_or_default();
+        if self.room_name != MAIN_ROOM {
+            about = format!("[{}] {about}", self.room_name);
+        }
         self.write_snapshot(&slot, proj, Some((id, &about))).map(drop)
     }
 
@@ -1455,7 +1510,7 @@ impl AnimApp {
         if !self.stash_unsaved_work(Some(path)) { return; }
         let source = load_project(path).ok().and_then(|p| p.source_project);
         if self.open_project_file(path, rs) {
-            self.work_id = autosave_work(path).map(|w| w.0);
+            self.work_id = autosave_work(path).map(|(id, _)| self.recovered_work_id(id));
             self.project_path = source.map(PathBuf::from);
             // A project file newer than the autosave was written by something else since.
             let saved = self.project_path.as_deref().and_then(modified);
@@ -1501,7 +1556,7 @@ impl AnimApp {
             }
         } else if discard {
             self.recovery_prompt = false;
-            remove_autosaves(autosave_slots());
+            remove_autosaves(autosave_slots().into_iter().chain(rooms::room_autosaves()));
         }
     }
 
@@ -3563,9 +3618,10 @@ impl AnimApp {
                         }
                     }
 
-                    self.renderer.upload_model(&rs.device, &rs.queue, &loaded);
+                    self.window.as_mut().unwrap().renderer.upload_model(&rs.device, &rs.queue, &loaded);
                     self.bone_hulls = loaded.compute_bone_local_hulls();
                     let name = loaded.name.clone();
+                    self.mesh_identity = Default::default();
                     self.model = Some(loaded);
                     // Saving must point at the preset's mesh, not the model that was open before.
                     self.model_path = Some(self.preset_drawer.store.mesh_glb_path(&id));
@@ -3850,7 +3906,7 @@ impl AnimApp {
             ProductionUiAction::RemoveProp(index) => {
                 let prop = self.attached_props.remove(index);
                 if let Some(rs) = render_state {
-                    self.renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
+                    self.window.as_mut().unwrap().renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
                 }
                 self.status_msg = format!("소품을 제거했습니다: {}", prop.name);
             }
@@ -5090,6 +5146,7 @@ impl AnimApp {
         self.reset_bone_indexed_state();
         (self.stage_tools.nla,self.stage_tools.blend_space) = st.layout;
         self.bone_hulls = st.model.compute_bone_local_hulls();
+        self.mesh_identity = Default::default();
         self.model = Some(st.model);
         self.model_upload = true;
         self.model_path = st.model_path;
@@ -5127,6 +5184,10 @@ impl AnimApp {
                 let active = if out.is_empty() { was_active } else { Some(at) };
                 UndoStep::Clips { at, remove: put, insert: out, active, layout: reverse_layout }
             }
+            UndoStep::RoomMerge(mut change) => {
+                self.apply_room_merge(&mut change);
+                UndoStep::RoomMerge(change)
+            }
             UndoStep::Side(side) => {
                 let now = self.side();
                 self.set_side(*side);
@@ -5146,6 +5207,7 @@ impl AnimApp {
                     }
                     self.bone_hulls = model.compute_bone_local_hulls();
                 }
+                self.mesh_identity = Default::default();
                 self.rig_ui.needs_upload = true;
                 self.rig_ui.unsaved = true;
                 self.rig_ui.rev += 1;
@@ -5733,230 +5795,220 @@ impl AnimApp {
         }
     }
 
-    fn drain_rpc_requests(&mut self, render_state: Option<&egui_wgpu::RenderState>) {
-        while let Some(pending) = self.rpc.try_recv() {
-            let req = pending.req;
-            let req_id = req.id;
-            // What an agent saves under another name is a copy: the window stays on its own project.
-            let saves_to = req.params["path"].as_str().map(PathBuf::from).filter(|_| req.method == "save_project");
-            let copy = saves_to.as_ref().zip(self.project_path.as_ref()).is_some_and(|(to, open)| !same_path(to, open));
-            let resp = if let Some(path) = saves_to {
-                let result = if !copy && self.project_changed_outside() {
-                    Err("다른 프로그램이 이 프로젝트 파일을 바꿔서 덮어쓰지 않았습니다. 다른 이름으로 저장하세요.".to_string())
-                } else {
-                    self.commit_project(&path, copy)
-                };
-                let mut value = serde_json::json!({ "saved": path });
-                if let Some(open) = self.project_path.as_ref().filter(|_| copy) {
-                    value["note"] = serde_json::json!(format!("사본으로 저장했습니다. 창에서 저장하면 계속 {}에 들어갑니다.", open.display()));
-                }
-                RpcResponse {id: req_id, ok: result.is_ok(), result: if result.is_ok() {value} else {serde_json::Value::Null}, error: result.err()}
-            } else if matches!(req.method.as_str(), "load_model" | "open_project") && !self.stash_unsaved_work(None) {
-                RpcResponse {id: req_id, ok: false, result: serde_json::Value::Null, error: Some(self.status_msg.clone())}
-            } else if req.method == "capture_viewport" {
-                self.handle_capture_viewport_rpc(req_id, &req.params, render_state)
-            } else if matches!(req.method.as_str(), "undo" | "redo") {
-                // The app's own history: it holds more than the session's, which knows only clips.
-                let undo = req.method == "undo";
+    fn editor_rpc(&mut self, req: &RpcRequest, render_state: Option<&egui_wgpu::RenderState>) -> RpcResponse {
+        let req_id = req.id;
+        // What an agent saves under another name is a copy: the window stays on its own project.
+        let saves_to = req.params["path"].as_str().map(PathBuf::from).filter(|_| req.method == "save_project");
+        let copy = saves_to.as_ref().zip(self.project_path.as_ref()).is_some_and(|(to, open)| !same_path(to, open));
+        let resp = if let Some(path) = saves_to {
+            let result = if !copy && self.project_changed_outside() {
+                Err("다른 프로그램이 이 프로젝트 파일을 바꿔서 덮어쓰지 않았습니다. 다른 이름으로 저장하세요.".to_string())
+            } else {
+                self.commit_project(&path, copy)
+            };
+            let mut value = serde_json::json!({ "saved": path });
+            if let Some(open) = self.project_path.as_ref().filter(|_| copy) {
+                value["note"] = serde_json::json!(format!("사본으로 저장했습니다. 창에서 저장하면 계속 {}에 들어갑니다.", open.display()));
+            }
+            RpcResponse {id: req_id, ok: result.is_ok(), result: if result.is_ok() {value} else {serde_json::Value::Null}, error: result.err()}
+        } else if matches!(req.method.as_str(), "load_model" | "open_project") && !self.stash_unsaved_work(None) {
+            RpcResponse {id: req_id, ok: false, result: serde_json::Value::Null, error: Some(self.status_msg.clone())}
+        } else if req.method == "capture_viewport" {
+            self.handle_capture_viewport_rpc(req_id, &req.params, render_state)
+        } else if matches!(req.method.as_str(), "undo" | "redo") {
+            // The app's own history: it holds more than the session's, which knows only clips.
+            let undo = req.method == "undo";
+            self.stop_playing();
+            match self.step_history(undo) {
+                Some(label) => RpcResponse {
+                    id: req_id,
+                    ok: true,
+                    result: if undo { serde_json::json!({ "undone": label }) } else { serde_json::json!({ "redone": label }) },
+                    error: None,
+                },
+                None => RpcResponse {
+                    id: req_id,
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: Some(if undo { "실행 취소할 내역이 없습니다." } else { "다시 실행할 내역이 없습니다." }.to_string()),
+                },
+            }
+        } else {
+            // Read-only calls leave a drag in progress and the playback alone.
+            let only_reads = matches!(
+                req.method.as_str(),
+                "get_scene_info" | "get_auto_fix" | "get_main_joints"
+                    | "get_bone_pose"
+                    | "list_presets"
+                    | "check_loop"
+                    | "sample_bone_curve"
+                    | "score_motion"
+                    | "score_genre"
+                    | "check_body_limits"
+                    | "analyze_upper_body"
+                    | "review_intent"
+                    | "read_pose_as_plan"
+                    | "list_markers"
+                    | "list_keys"
+                    | "list_constraints"
+                    | "list_morphs"
+                    | "rename_clip"
+            );
+            if !only_reads {
                 self.stop_playing();
-                match self.step_history(undo) {
-                    Some(label) => RpcResponse {
+                self.abandon_clip_edits(self.active_stack);
+            }
+            let prev_active = self.active_stack;
+            let prev_dur = self.current_stack().map(|s| s.duration());
+            let prev_layer = self.current_stack().and_then(|s| s.active_layer);
+            let mut sess = AnimSession {
+                model: self.model.take(),
+                model_path: self.model_path.take(),
+                project_path: self.project_path.take(),
+                stacks: std::mem::take(&mut self.stacks),
+                active_stack: self.active_stack,
+                working_pose: std::mem::take(&mut self.working_pose),
+                selected_bone: self.render_opts.selected_bone,
+                selected_bones: self.render_opts.selected_bones.clone(),
+                play_time: self.play_time,
+                ik_limits: self.kinematics.apply_limits,
+                // Empty, so what it holds afterwards is what this call did.
+                history: EditHistory::new(64),
+                pose_library: std::mem::take(&mut self.pose_library),
+                colliders: Some(self.physics_ui.colliders.clone()),
+                props: self.saved_props(),
+                bone_edits: std::mem::take(&mut self.bone_edits),
+                main_joint_overrides: std::mem::take(&mut self.main_joint_overrides),
+                joint_limits: anim_core::joint_limit_overrides(),
+                anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
+            };
+
+            #[cfg(test)]
+            if req.method == "__test_panic_after_session_take" {
+                panic!("simulated failure after moving model and clips");
+            }
+            let prev_count = sess.stacks.len();
+            // make_gait replacement already returns a session step, unlike
+            // these replacements. Do not record the same edit twice.
+            let method = req.method.as_str();
+            let before = matches!(method, "delete_clip" | "rename_clip" | "compose_motion" | "refine_motion")
+                .then(|| sess.stacks.clone());
+            let rpc_res = sess.execute_rpc_in_mode(&req.method, &req.params, !self.basic());
+            let new_props = sess.props.clone();
+            let reload_gpu = rpc_res.is_ok()
+                && matches!(req.method.as_str(), "load_model" | "open_project");
+            let sel_changed = sess.selected_bone != self.render_opts.selected_bone
+                || sess.selected_bones != self.render_opts.selected_bones;
+
+            self.model = sess.model.take();
+            self.model_path = sess.model_path.take();
+            self.project_path = sess.project_path.take();
+            self.stacks = sess.stacks;
+            self.active_stack = sess.active_stack;
+            self.working_pose = sess.working_pose;
+            if reload_gpu || sel_changed {
+                self.set_selected_bones(sess.selected_bones, sess.selected_bone);
+            }
+            self.play_time = sess.play_time;
+            self.kinematics.apply_limits = sess.ik_limits;
+            let steps = sess.history.into_steps();
+            self.pose_library = sess.pose_library;
+            self.bone_edits = sess.bone_edits;
+            self.main_joint_overrides = sess.main_joint_overrides;
+
+            if let (Ok(res), false) = (&rpc_res, reload_gpu) {
+                let at = res["clip_index"].as_u64().or(req.params["index"].as_u64()).map(|i| i as usize);
+                if let Some((at, clip)) = before.zip(at).and_then(|(b, at)| Some((at, b.into_iter().nth(at)?))) {
+                    let remove = usize::from(method != "delete_clip");
+                    let layout = (remove == 0).then(|| Box::new(self.stage_layout()));
+                    self.clips_moved(at, 1, remove);
+                    self.history.record(format!("MCP {method}"), UndoStep::Clips { at, remove, insert: vec![clip], active: Some(at), layout });
+                }
+                if self.stacks.len() > prev_count {
+                    let remove = self.stacks.len() - prev_count;
+                    let added = UndoStep::Clips { at: prev_count, remove, insert: Vec::new(), active: prev_active, layout: None };
+                    self.history.record(format!("MCP {method}"), added);
+                }
+                // Main-joint marks are recorded by `track_side_edits`; only the clip is taken here.
+                if method == "set_auto_fix" && !steps.is_empty() {
+                    self.simple.manual = true;
+                }
+                for (label, snap) in steps {
+                    if let Some(clip) = snap.stack {
+                        self.record_clip(label, clip);
+                    }
+                }
+            }
+            if reload_gpu {
+                self.forget_history();
+                self.mesh_identity = Default::default();
+                self.model_upload = true;
+                self.bone_hulls = self.model.as_ref().map(Model::compute_bone_local_hulls).unwrap_or_default();
+                self.frame_model();
+                self.init_model_helpers();
+                self.rig_ui.reset_for_new_model();
+                self.reset_bone_indexed_state();
+                if let Some(cols) = sess.colliders.filter(|_| method == "open_project") {
+                    self.physics_ui.colliders = cols;
+                }
+            }
+            // A parked editor owns CPU props only. Upload on the next visible frame.
+            if reload_gpu || (rpc_res.is_ok() && matches!(method, "attach_prop" | "detach_prop")) {
+                if let Some(w) = self.set_props(&new_props) {
+                    self.status_msg = w;
+                }
+                self.props_upload = true;
+            }
+            if rpc_res.is_ok()
+                && !copy
+                && matches!(req.method.as_str(), "load_model" | "open_project" | "save_project")
+            {
+                self.project_time = self.project_path.as_deref().and_then(modified);
+                self.mark_saved();
+                if reload_gpu {
+                    self.work_id = None;
+                } else {
+                    self.remove_own_autosaves();
+                }
+            }
+            if rpc_res.is_ok()
+                && (reload_gpu
+                    || self.active_stack != prev_active
+                    || self.current_stack().map(|s| s.duration()) != prev_dur)
+            {
+                self.reset_clip_view();
+            } else if self.current_stack().and_then(|s| s.active_layer) != prev_layer {
+                // The picked keys are the other layer's.
+                self.selected_keys.clear();
+            }
+            if rpc_res.is_ok()
+                && self.preset_drawer.expanded
+                && matches!(req.method.as_str(), "save_mesh_preset" | "save_anim_preset")
+            {
+                let _ = self.preset_drawer.store.refresh_index();
+            }
+
+            match rpc_res {
+                Ok(result) => {
+                    self.status_msg = format!("MCP 실행: {}", req.method);
+                    RpcResponse {
                         id: req_id,
                         ok: true,
-                        result: if undo { serde_json::json!({ "undone": label }) } else { serde_json::json!({ "redone": label }) },
+                        result,
                         error: None,
-                    },
-                    None => RpcResponse {
-                        id: req_id,
-                        ok: false,
-                        result: serde_json::Value::Null,
-                        error: Some(if undo { "실행 취소할 내역이 없습니다." } else { "다시 실행할 내역이 없습니다." }.to_string()),
-                    },
-                }
-            } else {
-                // Read-only calls leave a drag in progress and the playback alone.
-                let only_reads = matches!(
-                    req.method.as_str(),
-                    "get_scene_info" | "get_auto_fix" | "get_main_joints"
-                        | "get_bone_pose"
-                        | "list_presets"
-                        | "check_loop"
-                        | "sample_bone_curve"
-                        | "score_motion"
-                        | "score_genre"
-                        | "check_body_limits"
-                        | "analyze_upper_body"
-                        | "review_intent"
-                        | "read_pose_as_plan"
-                        | "list_markers"
-                        | "list_keys"
-                        | "list_constraints"
-                        | "list_morphs"
-                        | "rename_clip"
-                );
-                if !only_reads {
-                    self.stop_playing();
-                    self.abandon_clip_edits(self.active_stack);
-                }
-                let prev_active = self.active_stack;
-                let prev_dur = self.current_stack().map(|s| s.duration());
-                let prev_layer = self.current_stack().and_then(|s| s.active_layer);
-                let mut sess = AnimSession {
-                    model: self.model.take(),
-                    model_path: self.model_path.take(),
-                    project_path: self.project_path.take(),
-                    stacks: std::mem::take(&mut self.stacks),
-                    active_stack: self.active_stack,
-                    working_pose: std::mem::take(&mut self.working_pose),
-                    selected_bone: self.render_opts.selected_bone,
-                    selected_bones: self.render_opts.selected_bones.clone(),
-                    play_time: self.play_time,
-                    ik_limits: self.kinematics.apply_limits,
-                    // Empty, so what it holds afterwards is what this call did.
-                    history: EditHistory::new(64),
-                    pose_library: std::mem::take(&mut self.pose_library),
-                    colliders: Some(self.physics_ui.colliders.clone()),
-                    props: self.saved_props(),
-                    bone_edits: std::mem::take(&mut self.bone_edits),
-                    main_joint_overrides: std::mem::take(&mut self.main_joint_overrides),
-                    joint_limits: anim_core::joint_limit_overrides(),
-                    anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
-                };
-
-                let prev_count = sess.stacks.len();
-                // make_gait replacement already returns a session step, unlike
-                // these replacements. Do not record the same edit twice.
-                let method = req.method.as_str();
-                let before = matches!(method, "delete_clip" | "rename_clip" | "compose_motion" | "refine_motion")
-                    .then(|| sess.stacks.clone());
-                let rpc_res = sess.execute_rpc_in_mode(&req.method, &req.params, !self.basic());
-                let new_props = sess.props.clone();
-                let reload_gpu = rpc_res.is_ok()
-                    && matches!(req.method.as_str(), "load_model" | "open_project");
-                let sel_changed = sess.selected_bone != self.render_opts.selected_bone
-                    || sess.selected_bones != self.render_opts.selected_bones;
-
-                self.model = sess.model.take();
-                self.model_path = sess.model_path.take();
-                self.project_path = sess.project_path.take();
-                self.stacks = sess.stacks;
-                self.active_stack = sess.active_stack;
-                self.working_pose = sess.working_pose;
-                if reload_gpu || sel_changed {
-                    self.set_selected_bones(sess.selected_bones, sess.selected_bone);
-                }
-                self.play_time = sess.play_time;
-                self.kinematics.apply_limits = sess.ik_limits;
-                let steps = sess.history.into_steps();
-                self.pose_library = sess.pose_library;
-                self.bone_edits = sess.bone_edits;
-                self.main_joint_overrides = sess.main_joint_overrides;
-
-                if let (Ok(res), false) = (&rpc_res, reload_gpu) {
-                    let at = res["clip_index"].as_u64().or(req.params["index"].as_u64()).map(|i| i as usize);
-                    if let Some((at, clip)) = before.zip(at).and_then(|(b, at)| Some((at, b.into_iter().nth(at)?))) {
-                        let remove = usize::from(method != "delete_clip");
-                        let layout = (remove == 0).then(|| Box::new(self.stage_layout()));
-                        self.clips_moved(at, 1, remove);
-                        self.history.record(format!("MCP {method}"), UndoStep::Clips { at, remove, insert: vec![clip], active: Some(at), layout });
-                    }
-                    if self.stacks.len() > prev_count {
-                        let remove = self.stacks.len() - prev_count;
-                        let added = UndoStep::Clips { at: prev_count, remove, insert: Vec::new(), active: prev_active, layout: None };
-                        self.history.record(format!("MCP {method}"), added);
-                    }
-                    // Main-joint marks are recorded by `track_side_edits`; only the clip is taken here.
-                    if method == "set_auto_fix" && !steps.is_empty() {
-                        self.simple.manual = true;
-                    }
-                    for (label, snap) in steps {
-                        if let Some(clip) = snap.stack {
-                            self.record_clip(label, clip);
-                        }
                     }
                 }
-                if reload_gpu {
-                    self.forget_history();
-                    if let (Some(model), Some(rs)) = (&self.model, render_state) {
-                        self.renderer.upload_model(&rs.device, &rs.queue, model);
-                        self.bone_hulls = model.compute_bone_local_hulls();
-                    }
-                    self.frame_model();
-                    self.init_model_helpers();
-                    self.rig_ui.reset_for_new_model();
-                    self.reset_bone_indexed_state();
-                    if req.method == "load_model" {
-                        self.attached_props.clear();
-                        if let Some(rs) = render_state {
-                            self.renderer.upload_props(&rs.device, &rs.queue, &[]);
-                        }
-                    }
-                    if req.method == "open_project" {
-                        if let Some(rs) = render_state {
-                            if let Some(w) = self.restore_props_and_colliders(sess.colliders, sess.props, rs) {
-                                self.status_msg = w;
-                            }
-                        }
-                    }
-                }
-                if rpc_res.is_ok() && matches!(req.method.as_str(), "attach_prop" | "detach_prop") {
-                    if let Some(rs) = render_state {
-                        if let Some(w) = self.restore_props_and_colliders(None, new_props, rs) {
-                            self.status_msg = w;
-                        }
-                    }
-                }
-                if rpc_res.is_ok()
-                    && !copy
-                    && matches!(req.method.as_str(), "load_model" | "open_project" | "save_project")
-                {
-                    self.project_time = self.project_path.as_deref().and_then(modified);
-                    self.mark_saved();
-                    if reload_gpu {
-                        self.work_id = None;
-                    } else {
-                        self.remove_own_autosaves();
-                    }
-                }
-                if rpc_res.is_ok()
-                    && (reload_gpu
-                        || self.active_stack != prev_active
-                        || self.current_stack().map(|s| s.duration()) != prev_dur)
-                {
-                    self.reset_clip_view();
-                } else if self.current_stack().and_then(|s| s.active_layer) != prev_layer {
-                    // The picked keys are the other layer's.
-                    self.selected_keys.clear();
-                }
-                if rpc_res.is_ok()
-                    && self.preset_drawer.expanded
-                    && matches!(req.method.as_str(), "save_mesh_preset" | "save_anim_preset")
-                {
-                    let _ = self.preset_drawer.store.refresh_index();
-                }
-
-                match rpc_res {
-                    Ok(result) => {
-                        self.status_msg = format!("MCP 실행: {}", req.method);
-                        RpcResponse {
-                            id: req_id,
-                            ok: true,
-                            result,
-                            error: None,
-                        }
-                    }
-                    Err(e) => RpcResponse {
-                        id: req_id,
-                        ok: false,
-                        result: serde_json::Value::Null,
-                        error: Some(e),
-                    },
-                }
-            };
-            self.edit_run = None;
-            self.track_side_edits();
-            let _ = pending.reply.send(resp);
-        }
+                Err(e) => RpcResponse {
+                    id: req_id,
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: Some(e),
+                },
+            }
+        };
+        self.edit_run = None;
+        self.track_side_edits();
+        resp
     }
 
     fn handle_capture_viewport_rpc(
@@ -6118,6 +6170,7 @@ impl AnimApp {
 
 impl eframe::App for AnimApp {
     fn on_exit(&mut self) {
+        self.stash_parked_rooms();
         // Unsaved work stays in the autosave and is offered back on the next start. Kept even with
         // Auto Save off and after "don't save": this is the only copy.
         if self.has_unsaved_work() {
@@ -6132,7 +6185,7 @@ impl eframe::App for AnimApp {
 
     /// Also runs while the window is minimized, when `ui` does not: an agent's call must not wait.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.drain_rpc_requests(frame.wgpu_render_state());
+        self.drain_rpc_requests(ctx, frame.wgpu_render_state());
         // A restart after an update does not ask: it offers the autosave back by itself.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close_confirmed
@@ -6161,7 +6214,7 @@ impl eframe::App for AnimApp {
             self.edit_run = None;
             self.pose_run_base = None;
         }
-        self.tick_autosave(&ctx);
+        self.tick_room_autosaves(&ctx);
         self.poll_updater(&ctx);
         self.poll_async_export();
         if self.live_link.enabled {
@@ -6309,6 +6362,9 @@ impl eframe::App for AnimApp {
 
         // Top: mode switch, menus (things set once or used at the start and end), then the edit tools.
         egui::Panel::top("top_bar").show(ui, |ui| {
+            if self.shown(Feature::Rooms) {
+                self.room_tabs(ui);
+            }
             self.simple_header(ui);
             self.draw_menu_bar(ui, frame.wgpu_render_state());
             ui.horizontal_wrapped(|ui| {
@@ -6937,8 +6993,11 @@ impl AnimApp {
         };
         let model = self.model.as_ref().expect("checked above");
         self.bone_hulls = model.compute_bone_local_hulls();
+        self.mesh_identity = Default::default();
         if let Some(rs) = rs {
-            self.renderer.upload_model(&rs.device, &rs.queue, model);
+            self.window.as_mut().unwrap().renderer.upload_model(&rs.device, &rs.queue, model);
+        } else {
+            self.model_upload = true;
         }
         let label = if matches!(edit, BoneEdit::Add { .. }) { "본 추가" } else { "본 삭제" };
         self.history.record(label, UndoStep::Model(Box::new(before)));
@@ -6999,6 +7058,7 @@ impl AnimApp {
                     if !before.is_empty() {
                         self.history.record(label, UndoStep::Weights(before));
                         self.bone_hulls = m.compute_bone_local_hulls();
+                        self.mesh_identity = Default::default();
                         self.rig_ui.needs_upload = true;
                         self.rig_ui.unsaved = true;
                         self.rig_ui.rev += 1;
@@ -7037,8 +7097,11 @@ impl AnimApp {
         }
         let bones = model.skeleton.bones.len();
         self.bone_hulls = model.compute_bone_local_hulls();
+        self.mesh_identity = Default::default();
         if let Some(rs) = rs {
-            self.renderer.upload_model(&rs.device, &rs.queue, model);
+            self.window.as_mut().unwrap().renderer.upload_model(&rs.device, &rs.queue, model);
+        } else {
+            self.model_upload = true;
         }
         let st = &mut self.rig_ui;
         st.draft = None;
@@ -7227,6 +7290,7 @@ impl AnimApp {
             if st.last_dab.map_or(true, |l| l.distance(h) >= radius * 0.3) {
                 let (strength, subtract) = (st.brush_strength, st.brush_subtract);
                 if paint_weights(model, &posed, h, radius, strength, bone, subtract) > 0 {
+                    self.mesh_identity = Default::default();
                     st.needs_upload = true;
                     st.unsaved = true;
                     st.rev += 1;
@@ -11879,15 +11943,15 @@ impl AnimApp {
         let px_w = ((avail.x * ppp).round() as u32).max(1);
         let px_h = ((avail.y * ppp).round() as u32).max(1);
 
-        if let (Some(render_state), Some(tex_id)) = (frame.wgpu_render_state(), self.viewport_tex_id)
+        if let (Some(render_state), Some(tex_id)) = (frame.wgpu_render_state(), self.window.as_ref().map(|w| w.tex_id))
         {
-            if self.renderer.resize(&render_state.device, px_w, px_h) {
+            if self.window.as_mut().unwrap().renderer.resize(&render_state.device, px_w, px_h) {
                 render_state
                     .renderer
                     .write()
                     .update_egui_texture_from_wgpu_texture(
                         &render_state.device,
-                        self.renderer.color_view(),
+                        self.window.as_mut().unwrap().renderer.color_view(),
                         egui_wgpu::wgpu::FilterMode::Linear,
                         tex_id,
                     );
@@ -11910,15 +11974,17 @@ impl AnimApp {
             };
             if std::mem::take(&mut self.model_upload) {
                 if let Some(m) = &self.model {
-                    self.renderer.upload_model(&render_state.device, &render_state.queue, m);
+                    self.window.as_mut().unwrap().renderer.upload_model(&render_state.device, &render_state.queue, m);
+                } else {
+                    self.window.as_mut().unwrap().renderer.clear_model();
                 }
             }
             if std::mem::take(&mut self.props_upload) {
-                self.renderer.upload_props(&render_state.device, &render_state.queue, &self.attached_props);
+                self.window.as_mut().unwrap().renderer.upload_props(&render_state.device, &render_state.queue, &self.attached_props);
             }
             if self.rig_ui.needs_upload {
                 if let Some(m) = &self.model {
-                    self.renderer.update_vertices(&render_state.queue, m);
+                    self.window.as_mut().unwrap().renderer.update_vertices(&render_state.queue, m);
                 }
                 self.rig_ui.needs_upload = false;
             }
@@ -12076,10 +12142,10 @@ impl AnimApp {
 
             if let Some(model) = &self.model {
                 let stack = self.active_stack.and_then(|i| self.stacks.get(i));
-                self.renderer.show_morphs(&render_state.queue, model, stack, self.play_time);
+                self.window.as_mut().unwrap().renderer.show_morphs(&render_state.queue, model, stack, self.play_time);
             }
 
-            self.renderer.render(
+            self.window.as_mut().unwrap().renderer.render(
                 &render_state.device,
                 &render_state.queue,
                 view_proj,
@@ -13086,9 +13152,9 @@ mod tests {
     }
 
     // Creating many WGPU devices concurrently can stall the Windows graphics driver.
-    static TEST_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static TEST_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn regression_app() -> AnimApp {
+    pub(super) fn regression_app() -> AnimApp {
         let (_, _, mut app) = viewport_fixture();
         let skeleton = anim_core::Skeleton {
             bones: vec![anim_core::Bone {
@@ -13144,6 +13210,507 @@ mod tests {
         app.working_pose = model.skeleton.rest_pose();
         app.rig_ui.unsaved = true;
         app
+    }
+
+    mod room_tests {
+        use super::*;
+        use serde_json::{json, Value};
+
+        fn call_response(app: &mut AnimApp, scene: Option<&str>, method: &str, params: Value) -> RpcResponse {
+            let req = RpcRequest {
+                scene: scene.map(str::to_owned),
+                id: 7,
+                method: method.into(),
+                params,
+            };
+            let rs = (method == "capture_viewport").then(shared_test_render_state);
+            let (reply, rx) = std::sync::mpsc::channel();
+            app.window
+                .as_mut()
+                .unwrap()
+                .waiting
+                .push_back(crate::rpc::PendingRpc { req, reply });
+            app.drain_rpc_requests(&egui::Context::default(), rs.as_ref());
+            let response = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            app.collect_rooms(false);
+            response
+        }
+
+        fn call(app: &mut AnimApp, scene: Option<&str>, method: &str, params: Value) -> Value {
+            let response = call_response(app, scene, method, params);
+            assert!(response.ok, "{method}: {:?}", response.error);
+            response.result
+        }
+
+        fn clone_room(app: &mut AnimApp, name: &str) {
+            call(app, None, "create_room", json!({"name": name, "clone_from": "main"}));
+        }
+
+        #[test]
+        fn recovering_open_room_forks_autosave_and_cleanup_ownership() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = bundle_directory().unwrap();
+            TEST_PREFS_PATH.set(Some(dir.join("ui_prefs.json")));
+            let mut app = rig_fixture();
+            clone_room(&mut app, "owner");
+            clone_room(&mut app, "copy");
+            app.switch_room("owner");
+            app.write_autosave(None).unwrap();
+            let id = app.work_id.unwrap();
+            let path = rooms::autosave_path(id);
+            let original = std::fs::read(&path).unwrap();
+            let rig = std::fs::read(autosave_rig_path(&path)).unwrap();
+            app.switch_room("copy");
+            app.mark_saved();
+            app.recover_autosave(&path, &shared_test_render_state());
+            let copy_id = app.work_id.unwrap();
+            assert_ne!(copy_id, id);
+            assert_eq!(app.room("owner").unwrap().work_id, Some(id));
+            app.stacks[0].base.name = "copy_only".into();
+            app.write_autosave(None).unwrap();
+            let copy = rooms::autosave_path(copy_id);
+            assert_eq!(load_project(&copy).unwrap().stacks[0].base.name, "copy_only");
+            app.remove_own_autosaves();
+            assert!(!copy.exists() && !autosave_rig_path(&copy).exists());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::read(autosave_rig_path(&path)).unwrap(), rig);
+            app.switch_room("owner");
+            app.remove_own_autosaves();
+            assert!(!path.exists());
+            TEST_PREFS_PATH.set(None);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn worker_panic_after_session_take_rolls_back_and_next_call_keeps_history() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            clone_room(&mut app, "worker");
+            call(&mut app, Some("worker"), "new_clip", json!({"name":"work"}));
+            call(&mut app, Some("worker"), "set_time", json!({"time":0.75}));
+            let worker = app.room("worker").unwrap();
+            let before = (
+                worker.stacks.clone(),
+                worker.working_pose.clone(),
+                worker.history.revision(),
+            );
+            let resp = call_response(&mut app, Some("worker"), "__test_panic_after_session_take", json!({}));
+            assert!(!resp.ok && resp.id == 7);
+            assert!(resp.error.unwrap().contains("실행 전 상태를 복구"));
+            let restored = app.room("worker").unwrap();
+            assert_eq!(restored.model.as_ref().unwrap().name, "test");
+            assert_eq!(restored.model_path, app.model_path);
+            assert_eq!(restored.stacks, before.0);
+            assert_eq!(restored.working_pose, before.1);
+            assert_eq!(restored.history.revision(), before.2);
+            assert_eq!(restored.active_stack, Some(1));
+            assert_eq!(restored.play_time, 0.75);
+            let info = call(&mut app, Some("worker"), "get_scene_info", json!({"bones":false}));
+            assert_eq!(info["play_time"], 0.75);
+            call(&mut app, Some("worker"), "undo", json!({}));
+            assert_eq!(app.room("worker").unwrap().stacks, app.stacks);
+        }
+
+        #[test]
+        fn merging_while_dragging_copies_only_committed_keys_and_leaves_source_untouched() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = regression_app();
+            clone_room(&mut app, "source");
+            app.switch_room("source");
+            app.stacks[0].base.name = "Stand".into();
+            app.stacks[0].key_active(0, 0.25, Transform::IDENTITY, KEY_EPS);
+            let committed = app.stacks[0].clone();
+            let mut preview = committed.clone();
+            preview.key_active(
+                0,
+                0.75,
+                Transform {
+                    translation: Vec3::X,
+                    ..Transform::IDENTITY
+                },
+                KEY_EPS,
+            );
+            assert_ne!(preview, committed);
+            for kind in ["timeline", "arc", "gizmo"] {
+                app.stacks[0] = preview.clone();
+                match kind {
+                    "timeline" => {
+                        app.timeline_key_action = Some(TimelineKeyAction::Move {
+                            anchor_time: 0.25,
+                            items: vec![(0, 0.25)],
+                            duplicate: false,
+                            modal: false,
+                            base_stack: committed.clone(),
+                            changed: true,
+                        })
+                    }
+                    "arc" => app.arc_base = Some((committed.clone(), app.working_pose.clone(), 0.25)),
+                    _ => app.gizmo_drag_snapshot = Some(committed.clone()),
+                }
+                call(
+                    &mut app,
+                    None,
+                    "merge_room_clips",
+                    json!({"from_room":"source","clips":["Stand"]}),
+                );
+                assert_eq!(app.room("main").unwrap().stacks[1], committed, "{kind}");
+                assert_eq!(app.stacks[0], preview, "{kind}");
+                assert_eq!(app.committed_stacks()[0], &committed);
+                call(&mut app, Some("main"), "undo", json!({}));
+                app.abandon_clip_edits(app.active_stack);
+                assert_eq!(app.stacks[0], committed);
+            }
+        }
+
+        #[test]
+        fn independent_jobs_run_together_and_one_room_keeps_request_order() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = regression_app();
+            let ctx = egui::Context::default();
+            let mut enqueue = |name: &str, time: f64| {
+                let (reply, rx) = std::sync::mpsc::channel();
+                let req = RpcRequest {
+                    scene: Some(name.into()),
+                    id: 7,
+                    method: "set_time".into(),
+                    params: json!({"time":time}),
+                };
+                app.window
+                    .as_mut()
+                    .unwrap()
+                    .waiting
+                    .push_back(crate::rpc::PendingRpc { req, reply });
+                rx
+            };
+            let first = enqueue("worker_a", 0.2);
+            let last = enqueue("worker_a", 0.8);
+            let other = enqueue("worker_b", 0.4);
+            app.playing = true;
+            app.drain_rpc_requests(&ctx, None);
+            assert_eq!(app.window.as_ref().unwrap().running.len(), 2);
+            assert_eq!(app.window.as_ref().unwrap().waiting.len(), 1);
+            for rx in [first, other] {
+                assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().ok);
+            }
+            app.drain_rpc_requests(&ctx, None);
+            assert!(last.recv_timeout(Duration::from_secs(5)).unwrap().ok);
+            app.collect_rooms(false);
+            assert_eq!(app.room("worker_a").unwrap().play_time, 0.8);
+            assert_eq!(app.room("worker_b").unwrap().play_time, 0.4);
+            assert!(app.playing);
+        }
+
+        #[test]
+        fn cloned_model_and_rig_edits_are_independent_in_both_modes() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            app.change_mode(UiMode::Simple);
+            let ctx = egui::Context::default();
+            for name in ["worker_a", "worker_b"] {
+                clone_room(&mut app, name);
+            }
+            for (i, name) in ["main", "worker_a", "worker_b"].into_iter().enumerate() {
+                app.switch_room(name);
+                assert!(app.basic());
+                if i == 1 {
+                    app.change_mode(UiMode::Expert);
+                }
+                assert!(app.shown(Feature::Rooms));
+                let mut frame = ctx.run_ui(Default::default(), |ui| app.room_tabs(ui));
+                frame.textures_delta.clear();
+                app.apply_bone_edit(
+                    BoneEdit::Add {
+                        name: format!("bone_{name}"),
+                        parent: "tip".into(),
+                        rest_local: Transform::IDENTITY,
+                    },
+                    None,
+                );
+            }
+            for name in ["main", "worker_a", "worker_b"] {
+                app.switch_room(name);
+                assert_eq!(app.basic(), name != "worker_a");
+                assert_eq!(app.bone_edits.len(), 1);
+                let bones = &app.model.as_ref().unwrap().skeleton.bones;
+                assert_eq!(bones.len(), 3);
+                assert_eq!(bones[2].name, format!("bone_{name}"));
+                assert!(app.model_upload);
+            }
+            assert!(!autosave_slots().contains(&rooms::autosave_path(123)));
+        }
+
+        #[test]
+        fn background_clone_saves_and_reopens_props_limits_colliders_and_poses() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            app.pose_library.capture_pose(
+                "test_pose",
+                &app.model.as_ref().unwrap().skeleton,
+                &app.working_pose,
+                None,
+            );
+            app.physics_ui.colliders.push(BodyCollider {
+                bone_index: 0,
+                offset: Vec3::ZERO,
+                end_offset: Vec3::Y,
+                radius: 0.3,
+                enabled: true,
+            });
+            app.main_joint_overrides.insert("tip".into(), true);
+            let limits = BTreeMap::from([(
+                "tip".into(),
+                anim_core::JointLimit {
+                    min_deg: -Vec3::ONE,
+                    max_deg: Vec3::ONE,
+                },
+            )]);
+            anim_core::set_joint_limit_overrides(limits.clone());
+            let anatomical = BTreeMap::from([(
+                "tip".into(),
+                anim_core::AnatomicalJointLimit {
+                    bend_deg: 90.,
+                    reverse_deg: 0.,
+                    swing_deg: 10.,
+                    twist_deg: 20.,
+                },
+            )]);
+            anim_core::set_anatomical_limit_overrides(anatomical.clone());
+            call(&mut app, None, "attach_prop", json!({"bone":"tip","builtin":"sword"}));
+            call(
+                &mut app,
+                None,
+                "create_room",
+                json!({"name":"a","clone_from":"main","copy_clips":false}),
+            );
+            let dir = bundle_directory().unwrap();
+            let path = dir.join("clone.animproj.json");
+            call(&mut app, Some("a"), "save_project", json!({"path":path}));
+            let saved = load_project(&path).unwrap();
+            assert_eq!(saved.joint_limits, limits);
+            assert_eq!(saved.anatomical_joint_limits, anatomical);
+            assert_eq!(saved.stacks.len(), 1);
+            assert_eq!(saved.stacks[0].base.name, "Stand");
+            assert_eq!(saved.stacks[0].fps(), 60.);
+            assert!(app.project_path.is_none() && app.rig_ui.unsaved);
+            call(&mut app, Some("b"), "open_project", json!({"path":path}));
+            let b = app.room("b").unwrap();
+            assert_eq!(b.attached_props.len(), 1);
+            assert_eq!(app.main_joint_overrides, b.main_joint_overrides);
+            assert_eq!(app.physics_ui.colliders, b.physics_ui.colliders);
+            assert_eq!(app.pose_library, b.pose_library);
+            assert_eq!(app.stacks[0].base.name, "base");
+            anim_core::set_joint_limit_overrides(Default::default());
+            anim_core::clear_anatomical_limit_overrides();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn three_rooms_keep_different_clips_bone_keys_and_time() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            clone_room(&mut app, "worker_a");
+            clone_room(&mut app, "worker_b");
+            let rooms = ["main", "worker_a", "worker_b"];
+            for (i, name) in rooms.iter().enumerate() {
+                let t = (i + 1) as f64 * 0.25;
+                call(&mut app, Some(name), "new_clip", json!({"name": name}));
+                call(
+                    &mut app,
+                    Some(name),
+                    "set_bone_pose",
+                    json!({"bone":"tip","time":t,"translation":[t,1,0],"apply_limits":false}),
+                );
+            }
+            for (i, name) in rooms.iter().enumerate() {
+                let t = (i + 1) as f64 * 0.25;
+                let r = app.room(name).unwrap();
+                assert_eq!(r.stacks.len(), 2);
+                assert_eq!(r.stacks[1].base.name, *name);
+                assert_eq!(r.play_time, t);
+                assert_eq!(r.working_pose[1].translation.x, t as f32);
+                assert_eq!(
+                    r.stacks[1].evaluate(&r.model.as_ref().unwrap().skeleton, t)[1]
+                        .translation
+                        .x,
+                    t as f32
+                );
+            }
+            app.switch_room("worker_b");
+            assert!(!app.model_upload && app.props_upload);
+            call(&mut app, None, "set_time", json!({"time":0.125}));
+            assert_eq!(app.play_time, 0.125);
+            assert_eq!(app.room("main").unwrap().play_time, 0.25);
+            call(&mut app, None, "close_room", json!({"name":"worker_b"}));
+            assert_eq!(app.room_name, "main");
+            assert!(app.room("worker_b").is_none());
+            call(&mut app, Some("other"), "set_time", json!({"time":0.4}));
+            app.switch_room("other");
+            assert!(app.model_upload && app.model.is_none());
+            assert_eq!(app.play_time, 0.4);
+        }
+
+        #[test]
+        fn background_rpc_preserves_playback_drag_timeline_selection_and_limits() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            let limits = BTreeMap::from([(
+                "tip".into(),
+                anim_core::JointLimit {
+                    min_deg: -Vec3::ONE,
+                    max_deg: Vec3::ONE,
+                },
+            )]);
+            anim_core::set_joint_limit_overrides(limits.clone());
+            clone_room(&mut app, "worker_a");
+            app.select_single_bone(Some(1));
+            app.playing = true;
+            app.play_time = 0.375;
+            app.gizmo_drag_snapshot = Some(app.stacks[0].clone());
+            app.selected_keys = vec![(1, 0.25)];
+            app.timeline_key_action = Some(TimelineKeyAction::Move {
+                anchor_time: 0.25,
+                items: app.selected_keys.clone(),
+                duplicate: false,
+                modal: false,
+                base_stack: app.stacks[0].clone(),
+                changed: true,
+            });
+            app.edit_run = Some((egui::Id::unique("drag"), 99));
+            let before = (app.edit_run, app.history.revision(), app.content_hash(), app.camera.yaw);
+            call(&mut app, Some("worker_a"), "new_clip", json!({"name":"run"}));
+            call(&mut app, Some("empty"), "set_time", json!({"time":2.0}));
+            assert_eq!(anim_core::joint_limit_overrides(), limits);
+            assert!(app.playing && app.timeline_key_action.is_some() && app.gizmo_drag_snapshot.is_some());
+            assert_eq!(app.play_time, 0.375);
+            assert_eq!(app.active_stack, Some(0));
+            assert_eq!(app.render_opts.selected_bone, Some(1));
+            assert_eq!(app.selected_keys, vec![(1, 0.25)]);
+            assert_eq!(
+                before,
+                (app.edit_run, app.history.revision(), app.content_hash(), app.camera.yaw)
+            );
+            app.switch_room("worker_a");
+            assert_eq!(anim_core::joint_limit_overrides(), limits);
+            assert!(!app.room("main").unwrap().playing);
+            assert!(app.room("main").unwrap().timeline_key_action.is_none());
+            anim_core::set_joint_limit_overrides(Default::default());
+        }
+
+        #[test]
+        fn merge_is_one_step_even_with_replacement_and_background_target() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = regression_app();
+            let before = app.stacks.clone();
+            clone_room(&mut app, "worker_a");
+            call(
+                &mut app,
+                Some("worker_a"),
+                "set_bone_pose",
+                json!({"bone":0,"translation":[1,0,0]}),
+            );
+            call(&mut app, Some("worker_a"), "new_clip", json!({"name":"jump"}));
+            app.switch_room("worker_a");
+            app.playing = true;
+            let result = call(
+                &mut app,
+                None,
+                "merge_room_clips",
+                json!({"from_room":"worker_a","overwrite":true}),
+            );
+            assert_eq!(result["merged"], 2);
+            let after = app.room("main").unwrap().stacks.clone();
+            assert_ne!(after[0], before[0]);
+            assert_eq!(after[1].base.name, "jump");
+            call(&mut app, Some("default"), "undo", json!({}));
+            assert_eq!(app.room("main").unwrap().stacks, before);
+            call(&mut app, Some("main"), "redo", json!({}));
+            assert_eq!(app.room("main").unwrap().stacks, after);
+            assert_eq!(app.room_name, "worker_a");
+            assert!(app.playing);
+        }
+
+        #[test]
+        fn background_capture_renders_own_props_without_touching_visible_editor() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            app.frame_model();
+            app.playing = true;
+            app.play_time = 0.5;
+            let rs = shared_test_render_state();
+            let (world, skin) = app.current_pose_matrices();
+            let window = app.window.as_mut().unwrap();
+            let tex = window.tex_id;
+            window
+                .renderer
+                .upload_model(&rs.device, &rs.queue, app.model.as_ref().unwrap());
+            window.renderer.render(
+                &rs.device,
+                &rs.queue,
+                app.camera.view_proj(16. / 9.),
+                app.camera.eye(),
+                app.model.as_ref(),
+                &world,
+                &skin,
+                &app.render_opts,
+            );
+            let pixels = window.renderer.readback_rgba(&rs.device, &rs.queue);
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel != &pixels[..4]));
+            let pose = app.working_pose.clone();
+            clone_room(&mut app, "worker_a");
+            let dir = bundle_directory().unwrap();
+            let path = dir.join("room.png");
+            let capture = |app: &mut AnimApp, name: &str| {
+                call(
+                    app,
+                    Some(name),
+                    "capture_viewport",
+                    json!({"path":path, "width":128, "height":128, "bones":false}),
+                );
+                let image = image::open(&path).unwrap().to_rgba8();
+                assert_eq!(image.dimensions(), (128, 128));
+                image
+            };
+            let before = capture(&mut app, "main");
+            call(
+                &mut app,
+                Some("worker_a"),
+                "attach_prop",
+                json!({"bone":"tip","builtin":"sword"}),
+            );
+            call(
+                &mut app,
+                Some("worker_a"),
+                "attach_prop",
+                json!({"bone":"root","builtin":"shield"}),
+            );
+            let armed = capture(&mut app, "worker_a");
+            assert!(armed != before);
+            call(
+                &mut app,
+                Some("worker_a"),
+                "set_bone_pose",
+                json!({"bone":"root","translation":[0.5,0,0]}),
+            );
+            let moved = capture(&mut app, "worker_a");
+            assert!(armed != moved);
+            assert!(before == capture(&mut app, "main"));
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+            assert_eq!(app.window.as_ref().unwrap().tex_id, tex);
+            assert!(
+                pixels
+                    == app
+                        .window
+                        .as_ref()
+                        .unwrap()
+                        .renderer
+                        .readback_rgba(&rs.device, &rs.queue)
+            );
+            assert_eq!(app.room("worker_a").unwrap().attached_props.len(), 2);
+            assert!(app.playing && app.attached_props.is_empty() && !app.props_upload && !app.model_upload);
+            assert_eq!(app.working_pose, pose);
+            assert_eq!(app.play_time, 0.5);
+        }
     }
 
     #[test]

@@ -1159,18 +1159,6 @@ pub fn compose(
             if miss > worst_miss.0 {
                 worst_miss = (miss, i);
             }
-            if side == 1 {
-                if let (Some(w), Some(b)) = (weapon.filter(|w| w.bone == a.hand), blade) {
-                    let now = rotation(&world[w.bone]);
-                    let fore = (position(&world[a.hand]) - position(&world[a.lower])).normalize_or(Vec3::Y);
-                    let held = within_wrist(aim[i], fore, grip_angle);
-                    let give = held.angle_between(aim[i]).to_degrees();
-                    if give > worst_give.0 {
-                        worst_give = (give, i);
-                    }
-                    set_world_rotation(skel, &mut pose, a.hand, Quat::from_rotation_arc(now * b, held) * now);
-                }
-            }
             if side == 0 {
                 spread_roll(&mut pose, start, &a.twists);
             }
@@ -1192,7 +1180,80 @@ pub fn compose(
             }
         }
 
-        let world = skel.compute_world_matrices(&pose);
+        poses.push(pose);
+    }
+    {
+        let a = &arms[1];
+        let fingers = axis_of_hand(skel, a.hand);
+        let fore: Vec<(Quat, Vec3)> = poses
+            .iter()
+            .map(|p| {
+                let w = skel.compute_world_matrices(p);
+                (rotation(&w[a.lower]), (position(&w[a.hand]) - position(&w[a.lower])).normalize_or(Vec3::Y))
+            })
+            .collect();
+        if let (Some(_), Some(b)) = (weapon.filter(|w| w.bone == a.hand), blade) {
+            let path = wrist_path(&aim, &fore, grip_angle, fps);
+            let mut held = Vec::with_capacity(frames);
+            for (i, p) in poses.iter_mut().enumerate() {
+                let give = path[i].angle_between(aim[i]).to_degrees();
+                if give > worst_give.0 {
+                    worst_give = (give, i);
+                }
+                let now = (fore[i].0 * p[a.hand].rotation).normalize();
+                let q = (Quat::from_rotation_arc((now * b).normalize(), path[i]) * now).normalize();
+                set_world_rotation(skel, p, a.hand, q);
+                held.push(q);
+            }
+            // Per frame: the way the edge has to face to cut, and how much that matters (its speed).
+            let cut: Option<(Vec3, Vec<Vec3>)> = weapon.filter(|_| !use_butt).and_then(|w| Some((w.edge?, w.tip))).map(|(edge, tip)| {
+                let tips: Vec<Vec3> = poses.iter().map(|p| skel.compute_world_matrices(p)[a.hand].transform_point3(tip)).collect();
+                let moved: Vec<Vec3> = (0..frames).map(|i| tips[(i + 1).min(frames - 1)] - tips[i.saturating_sub(1)]).collect();
+                let most = moved.iter().map(|v| v.length()).fold(1e-6, f32::max);
+                let across = moved.iter().zip(&held).map(|(v, q)| v.reject_from_normalized((*q * b).normalize()));
+                (edge, across.map(|v| v.normalize_or_zero() * smoothstep((v.length() / most - 0.3) / 0.3)).collect())
+            });
+            let rolled = roll_grip(&held, b, fingers, &fore, &skel.bones[a.hand].rest_local, cut.as_ref().map(|(e, c)| (*e, &c[..])), r30);
+            for ((p, r), f) in poses.iter_mut().zip(rolled).zip(&fore) {
+                p[a.hand].rotation = (f.0.inverse() * r).normalize();
+            }
+        }
+        let bend = |i: usize| (fore[i].0 * poses[i][a.hand].rotation * fingers).angle_between(fore[i].1).to_degrees();
+        let first = bend(0);
+        for i in 0..frames {
+            let b = bend(i) - first;
+            if b > worst_wrist.0 {
+                worst_wrist = (b, i);
+            }
+        }
+        for p in &mut poses {
+            spread_roll(p, start, &a.twists);
+        }
+    }
+    let name = plan["name"].as_str().unwrap_or("Composed");
+    let mut clip = Clip::new_empty(name, duration as f64, fps);
+    clip.interpolation = Interpolation::Linear;
+    let key_time = |i: usize| if i + 1 == frames { duration as f64 } else { i as f64 / fps as f64 };
+    for b in 0..skel.bones.len() {
+        let still = poses.iter().all(|p| p[b] == poses[0][b]);
+        for (i, p) in poses.iter().enumerate() {
+            if still && i > 0 {
+                break;
+            }
+            clip.set_bone_key(b, key_time(i), p[b], 1e-5);
+        }
+    }
+    report.two_handed = crate::upper_body::plan_grip(skel, &mut clip, weapon, &plan["two_handed"])?;
+    // Read back the baked grip, including the approach and release, before
+    // measuring collisions, speed changes and anatomical limits.
+    if report.two_handed.is_some() {
+        for (i, pose) in poses.iter_mut().enumerate() {
+            *pose = crate::clip::sample_pose(skel, &clip, key_time(i));
+        }
+    }
+    // Floor and collision reports must see the final weapon trajectory.
+    for (i, pose) in poses.iter().enumerate() {
+        let world = skel.compute_world_matrices(pose);
         if let Some(w) = weapon {
             let low = world[w.bone].transform_point3(w.tip).y.min(world[w.bone].transform_point3(w.butt).y);
             report.lowest_weapon_point = report.lowest_weapon_point.min(low);
@@ -1227,44 +1288,6 @@ pub fn compose(
             }
         }
         world_before = Some(world);
-        poses.push(pose);
-    }
-    {
-        let a = &arms[1];
-        let fingers = axis_of_hand(skel, a.hand);
-        let fore: Vec<(Quat, Vec3)> = poses
-            .iter()
-            .map(|p| {
-                let w = skel.compute_world_matrices(p);
-                (rotation(&w[a.lower]), (position(&w[a.hand]) - position(&w[a.lower])).normalize_or(Vec3::Y))
-            })
-            .collect();
-        if let (Some(_), Some(b)) = (weapon.filter(|w| w.bone == a.hand), blade) {
-            let held: Vec<Quat> = poses.iter().zip(&fore).map(|(p, f)| f.0 * p[a.hand].rotation).collect();
-            // Per frame: the way the edge has to face to cut, and how much that matters (its speed).
-            let cut: Option<(Vec3, Vec<Vec3>)> = weapon.filter(|_| !use_butt).and_then(|w| Some((w.edge?, w.tip))).map(|(edge, tip)| {
-                let tips: Vec<Vec3> = poses.iter().map(|p| skel.compute_world_matrices(p)[a.hand].transform_point3(tip)).collect();
-                let moved: Vec<Vec3> = (0..frames).map(|i| tips[(i + 1).min(frames - 1)] - tips[i.saturating_sub(1)]).collect();
-                let most = moved.iter().map(|v| v.length()).fold(1e-6, f32::max);
-                let across = moved.iter().zip(&held).map(|(v, q)| v.reject_from_normalized((*q * b).normalize()));
-                (edge, across.map(|v| v.normalize_or_zero() * smoothstep((v.length() / most - 0.3) / 0.3)).collect())
-            });
-            let rolled = roll_grip(&held, b, fingers, &fore, &skel.bones[a.hand].rest_local, cut.as_ref().map(|(e, c)| (*e, &c[..])), r30);
-            for ((p, r), f) in poses.iter_mut().zip(rolled).zip(&fore) {
-                p[a.hand].rotation = (f.0.inverse() * r).normalize();
-            }
-        }
-        let bend = |i: usize| (fore[i].0 * poses[i][a.hand].rotation * fingers).angle_between(fore[i].1).to_degrees();
-        let first = bend(0);
-        for i in 0..frames {
-            let b = bend(i) - first;
-            if b > worst_wrist.0 {
-                worst_wrist = (b, i);
-            }
-        }
-        for p in &mut poses {
-            spread_roll(p, start, &a.twists);
-        }
     }
     if let Some(w) = weapon.filter(|w| w.edge.is_some() && !use_butt) {
         let hands: Vec<Mat4> = poses.iter().map(|p| skel.compute_world_matrices(p)[w.bone]).collect();
@@ -1392,7 +1415,7 @@ pub fn compose(
 
     if let Some(lim) = &body {
         // What the engine could not settle by itself goes back to the plan.
-        let times: Vec<f64> = (0..frames).map(|i| f64::from(time(i))).collect();
+        let times: Vec<f64> = (0..frames).map(key_time).collect();
         let found = check_body(skel, &times, &poses, lim, weapon)?;
         let ranges: Vec<_> = found.findings.iter().filter(|f| f.kind == "range").collect();
         for f in &ranges {
@@ -1417,20 +1440,6 @@ pub fn compose(
         }));
     }
 
-    let name = plan["name"].as_str().unwrap_or("Composed");
-    let mut clip = Clip::new_empty(name, duration as f64, fps);
-    clip.interpolation = Interpolation::Linear;
-    for b in 0..skel.bones.len() {
-        let still = poses.iter().all(|p| p[b] == poses[0][b]);
-        for (i, p) in poses.iter().enumerate() {
-            if still && i > 0 {
-                break;
-            }
-            let t = if i + 1 == frames { duration as f64 } else { i as f64 / fps as f64 };
-            clip.set_bone_key(b, t, p[b], 1e-5);
-        }
-    }
-    report.two_handed = crate::upper_body::plan_grip(skel, &mut clip, weapon, &plan["two_handed"])?;
     if let Some(warning) = report.two_handed.as_ref().and_then(|r| r["warning"].as_str()) {
         report.warnings.push(warning.to_owned());
     }
@@ -1476,17 +1485,62 @@ fn trail(intent: &[Vec3], grip_accel: &[Vec3], fps: f32, inertia: f32, arm: &[Ve
     out
 }
 
-/// Where the weapon can point when the wrist only gives so much: `aim`, pulled back toward the
-/// angle the fist holds it at against the forearm. Free for 20 degrees, never past `WRIST`.
-fn within_wrist(aim: Vec3, fore: Vec3, grip: f32) -> Vec3 {
-    let (free, most) = (0.35, WRIST);
-    let off = aim.angle_between(fore) - grip;
-    if off.abs() <= free {
-        return aim;
+/// Near parallel aim, normalizing fore x aim can switch between opposite
+/// sides of the wrist cone in one frame. Transport the preceding tangent
+/// with the forearm, unwrap the angle around it and ease only the constrained
+/// portion. Smoothing the 3D direction directly would cut through the cone.
+fn wrist_path(aim: &[Vec3], fore: &[(Quat, Vec3)], grip: f32, fps: f32) -> Vec<Vec3> {
+    let mut tangent = fore[0].1.any_orthonormal_vector();
+    let mut angle = 0.0;
+    let mut azimuth = Vec::new();
+    let mut radius = Vec::new();
+    let mut weight = Vec::new();
+    let mut directions = Vec::new();
+    for (i, &want) in aim.iter().enumerate() {
+        let axis = fore[i].1;
+        if i > 0 {
+            tangent = Quat::from_rotation_arc(fore[i - 1].1, axis) * tangent;
+        }
+        // A tiny projection of a near-parallel vector is mostly roundoff.
+        // Keep the transported tangent there, including at the opposite pole.
+        tangent = tangent.reject_from_normalized(axis).normalize_or(axis.any_orthonormal_vector());
+        let projected = axis.cross(want);
+        let next = if projected.length_squared() < 1e-8 {
+            tangent
+        } else {
+            projected.cross(axis).normalize_or(tangent)
+        };
+        angle += axis.dot(tangent.cross(next)).atan2(tangent.dot(next));
+        tangent = next;
+        azimuth.push(angle);
+        directions.push(next);
+        // Only the angular distance is needed here. Do not reconstruct a
+        // rotation axis from a vanishing cross product at either pole.
+        let offset = axis.angle_between(want) - grip;
+        let free = 0.35;
+        let u = (offset.abs() - free) / (WRIST - free);
+        let held = if u <= 0.0 { offset } else { offset.signum() * (free + (WRIST - free) * u.tanh()) };
+        radius.push(grip + held);
+        weight.push(smoothstep(u));
     }
-    let held = off.signum() * (free + (most - free) * ((off.abs() - free) / (most - free)).tanh());
-    let axis = fore.cross(aim).normalize_or(fore.any_orthonormal_vector());
-    Quat::from_axis_angle(axis, grip + held) * fore
+    let smoothed = blur(&azimuth, fps * 0.065);
+    let near_axis: Vec<_> = aim.iter().zip(fore).map(|(v, f)| smoothstep((0.45 - f.1.cross(*v).length()) / 0.35)).collect();
+    let singular = blur(&near_axis, fps * 0.065);
+    let bend = blur(&azimuth, fps * 0.030);
+    let influenced = blur(&weight, fps * 0.055);
+    let reach = blur(&radius, fps * 0.030);
+    (0..aim.len()).map(|i| {
+        let axis = fore[i].1;
+        let mix = if i == 0 || i + 1 == aim.len() { 0.0 } else { (influenced[i] * 1.8).clamp(0.0, 1.0) };
+        let pole = (singular[i] * 2.0).clamp(0.0, 1.0);
+        let turn = (bend[i] + (smoothed[i] - bend[i]) * pole - azimuth[i]) * mix;
+        let side = Quat::from_axis_angle(axis, turn) * directions[i];
+        let side = side.reject_from_normalized(axis).normalize_or(directions[i]);
+        // Mirrored blur at the clip ends can overshoot the original bounds.
+        let angle = (radius[i] + mix * (reach[i] - radius[i])).clamp((grip - WRIST).max(0.0), (grip + WRIST).min(std::f32::consts::PI));
+        let (s, c) = angle.sin_cos();
+        (axis * c + side * s).normalize_or(aim[i])
+    }).collect()
 }
 
 /// Apply only the roll added by this motion, on top of the authored
@@ -1692,7 +1746,40 @@ fn axis_of_hand(skel: &Skeleton, hand: usize) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
-    use super::look_round;
+    use super::{look_round, wrist_path, Quat, Vec3, WRIST};
+
+    #[test]
+    fn almost_parallel_oblique_aim_stays_on_the_wrist_cone() {
+        let axis = Vec3::new(0.7, -0.4, 0.3).normalize();
+        let grip = 61_f32.to_radians();
+        for sign in [-1., 1.] {
+            let aim: Vec<_> = (0..41).map(|i| {
+                let noise = if i % 2 == 0 { 1e-6 } else { -1e-6 };
+                (axis * sign + Vec3::Y * noise).normalize()
+            }).collect();
+            let path = wrist_path(&aim, &vec![(Quat::IDENTITY, axis); aim.len()], grip, 60.);
+            for dir in &path {
+                assert!((dir.angle_between(axis) - grip).abs() <= WRIST + 1e-5, "{dir}");
+                assert!(dir.distance(path[0]) < 1e-4, "{dir}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_aim_crosses_the_wrist_cone_without_a_one_frame_reversal() {
+        let grip = 61_f32.to_radians();
+        let aim: Vec<_> = (-25..=25)
+            .map(|i| Vec3::new(i as f32 * 0.01, 0., 1.).normalize())
+            .collect();
+        let fore = vec![(Quat::IDENTITY, Vec3::Z); aim.len()];
+        let path = wrist_path(&aim, &fore, grip, 60.);
+        for pair in path.windows(2) {
+            let step = pair[0].angle_between(pair[1]).to_degrees();
+            assert!(step < 11., "shaft jumped {step} degrees");
+            assert!((pair[0].angle_between(Vec3::Z) - grip).abs() <= WRIST + 1e-4);
+        }
+        assert!(path.first().unwrap().x < -0.5 && path.last().unwrap().x > 0.5);
+    }
 
     #[test]
     fn the_head_turns_to_an_enemy_behind_over_the_shoulder_the_chest_gives() {
