@@ -128,6 +128,8 @@ impl Solids {
 
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ComposeReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub two_handed: Option<Value>,
     /// Things that came out differently from the plan or will look wrong, with the time.
     pub warnings: Vec<String>,
     /// Largest angle between hand and forearm, compared with the start pose.
@@ -174,7 +176,7 @@ struct Pivot {
 const FIELDS: &[&str] = &[
     "name", "duration", "fps", "start_time", "weapon_end", "pelvis", "weight", "hips", "chest", "look", "hand",
     "weapon", "offhand", "elbow", "steps", "pivots", "root_motion", "overlap", "life", "heft", "end",
-    "aim", "body_limits", "target", "strike",
+    "aim", "body_limits", "target", "strike", "two_handed",
 ];
 
 fn num(v: &Value, what: &str) -> Result<f32, String> {
@@ -375,11 +377,10 @@ struct Leg {
 }
 
 struct Arm {
-    clavicle: Option<usize>,
     upper: usize,
     lower: usize,
     hand: usize,
-    twists: Vec<(usize, f32)>,
+    twists: Vec<crate::twist::TwistBinding>,
 }
 
 struct FootFrame {
@@ -451,15 +452,12 @@ pub fn compose(
     };
     let arm = |s: &str| -> Result<Arm, String> {
         let (lower, hand) = (need(&format!("LowerArm_{s}"))?, need(&format!("Hand_{s}"))?);
-        let len = position(&w0[hand]).distance(position(&w0[lower])).max(1e-4);
-        let twists = (0..skel.bones.len())
-            .filter(|&b| skel.bones[b].parent == Some(lower) && skel.bones[b].name.to_lowercase().contains("twist"))
-            .map(|b| (b, (position(&w0[b]).distance(position(&w0[lower])) / len).clamp(0.0, 1.0)))
-            .collect();
-        Ok(Arm { clavicle: bone_for_role(skel, &format!("Clavicle_{s}")), upper: need(&format!("UpperArm_{s}"))?, lower, hand, twists })
+        let twists = crate::twist::detect_twist_bindings(skel).into_iter().filter(|b| b.driver_bone == hand).collect();
+        Ok(Arm { upper: need(&format!("UpperArm_{s}"))?, lower, hand, twists })
     };
     let legs = [leg("L")?, leg("R")?];
     let arms = [arm("L")?, arm("R")?];
+    let upper_rig = crate::upper_body::Rig::new(skel).ok();
     let p0 = |b: usize| position(&w0[b]);
     let leg_len = p0(legs[0].thigh).distance(p0(legs[0].calf)) + p0(legs[0].calf).distance(p0(legs[0].foot));
     let floor0 = p0(legs[0].ball).y.min(p0(legs[1].ball).y);
@@ -1131,13 +1129,10 @@ pub fn compose(
             }
             hand += e * 0.006 * leg_len * alive * Vec3::new(life(i, fps, 8 + side), life(i, fps, 10 + side), life(i, fps, 12 + side));
             let dir = body * (axes0 * hand);
-            // The shoulder blade follows a fifth of the way.
-            if let Some(c) = a.clavicle {
-                let was = body * (axes0 * Vec3::from_array(hand0[side]));
-                let arc = Quat::from_rotation_arc(was.normalize_or(Vec3::Y), dir.normalize_or(Vec3::Y));
-                let follow = Quat::IDENTITY.slerp(arc, 0.18);
-                let now = rotation(&skel.compute_world_matrices(&pose)[c]);
-                set_world_rotation(skel, &mut pose, c, follow * now);
+            let follow = e * (hand.distance(Vec3::from_array(hand0[side])) / 0.12).min(1.0);
+            if let Some(rig) = &upper_rig {
+                // Keep the authored starting pose at the endpoints.
+                rig.apply_clavicle_rhythm(&mut pose, 1 - side, dir, &Value::Null, follow);
             }
             let shoulder = position(&skel.compute_world_matrices(&pose)[a.upper]);
             let target = shoulder + dir;
@@ -1151,7 +1146,14 @@ pub fn compose(
                 bend += Vec3::from_array(curve(&k_elbow, time(i)));
             }
             bend += e * Vec3::new(0.0, 0.0, -0.4 * elbow_swing[i]);
-            pose = solve_two_bone_ik(skel, &pose, a.upper, a.lower, a.hand, target, shoulder + body * (axes0 * bend) * 2.0);
+            let mut pole = shoulder + body * (axes0 * bend) * 2.0;
+            if let Some(rig) = &upper_rig {
+                let w = skel.compute_world_matrices(&pose);
+                let natural = rig.compute_natural_elbow_pole(&w, 1 - side, target, 0.0, 0.0);
+                let cross = if side == 1 { -hand.x } else { hand.x };
+                pole = pole.lerp(natural, follow * (0.1 + cross.max(0.0)).min(0.65));
+            }
+            pose = solve_two_bone_ik(skel, &pose, a.upper, a.lower, a.hand, target, pole);
             let world = skel.compute_world_matrices(&pose);
             let miss = position(&world[a.hand]).distance(target);
             if miss > worst_miss.0 {
@@ -1170,7 +1172,7 @@ pub fn compose(
                 }
             }
             if side == 0 {
-                spread_roll(a, &mut pose, start);
+                spread_roll(&mut pose, start, &a.twists);
             }
         }
 
@@ -1261,7 +1263,7 @@ pub fn compose(
             }
         }
         for p in &mut poses {
-            spread_roll(a, p, start);
+            spread_roll(p, start, &a.twists);
         }
     }
     if let Some(w) = weapon.filter(|w| w.edge.is_some() && !use_butt) {
@@ -1428,6 +1430,10 @@ pub fn compose(
             clip.set_bone_key(b, t, p[b], 1e-5);
         }
     }
+    report.two_handed = crate::upper_body::plan_grip(skel, &mut clip, weapon, &plan["two_handed"])?;
+    if let Some(warning) = report.two_handed.as_ref().and_then(|r| r["warning"].as_str()) {
+        report.warnings.push(warning.to_owned());
+    }
     Ok((clip, report))
 }
 
@@ -1483,15 +1489,15 @@ fn within_wrist(aim: Vec3, fore: Vec3, grip: f32) -> Vec3 {
     Quat::from_axis_angle(axis, grip + held) * fore
 }
 
-/// Roll of the hand runs up the forearm, so the wrist skin does not wring.
-fn spread_roll(arm: &Arm, pose: &mut [Transform], start: &[Transform]) {
-    let d = pose[arm.hand].rotation * start[arm.hand].rotation.inverse();
-    let axis = pose[arm.hand].translation.normalize_or(Vec3::X);
-    let roll = Quat::from_vec4((axis * Vec3::new(d.x, d.y, d.z).dot(axis)).extend(d.w));
-    if roll.length_squared() > 1e-6 {
-        let roll = roll.normalize();
-        for &(b, share) in &arm.twists {
-            pose[b].rotation = (Quat::IDENTITY.slerp(roll, share) * start[b].rotation).normalize();
+/// Apply only the roll added by this motion, on top of the authored
+/// starting twist. Binding axes and signed weights come from twist.rs.
+fn spread_roll(pose: &mut [Transform], start: &[Transform], bindings: &[crate::twist::TwistBinding]) {
+    for b in bindings {
+        let delta = start[b.driver_bone].rotation.inverse() * pose[b.driver_bone].rotation;
+        let turn = crate::twist::signed_twist(delta, b.driver_local_axis);
+        if turn.abs() > 1e-5 {
+            let roll = Quat::from_axis_angle(b.twist_local_axis, turn * b.weight);
+            pose[b.twist_bone].rotation = (start[b.twist_bone].rotation * roll).normalize();
         }
     }
 }

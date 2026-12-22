@@ -36,6 +36,7 @@ pub mod session;
 pub mod skeleton;
 pub mod style_ai;
 pub mod twist;
+pub mod upper_body;
 
 pub use anatomy::{
     bake_body_limits_to_layer, check_body, clamp_pose_to_joint_limits, joint_limit_info, sample_stack, BodyLimits,

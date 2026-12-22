@@ -30,6 +30,12 @@ enum GuiForward {
 }
 
 fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
+    // Port 1 is the headless test sentinel. Another test process may
+    // already be listening there. The forwarding test uses its own port.
+    #[cfg(test)]
+    if rpc_port() == 1 {
+        return GuiForward::NotRunning;
+    }
     let Ok(addr) = format!("127.0.0.1:{}", rpc_port()).parse::<SocketAddr>() else {
         return GuiForward::NotRunning;
     };
@@ -184,16 +190,27 @@ fn capture_headless(session: &AnimSession, params: &Value) -> Result<Value, Stri
 /// How to make an attack from its intent, for any client to read before it plans one.
 const GUIDE: &str = include_str!("../../../docs/공격동작_제작_가이드.md");
 /// The same for a motion that is not an attack: walking, idling, a gesture, or fixing a clip.
+const UPPER_GUIDE: &str = include_str!("../../../docs/상체동작_제작_가이드.md");
 const GENERAL_GUIDE: &str = include_str!("../../../docs/일반동작_제작_가이드.md");
 
 /// What a client that knows nothing of the program needs before its first call.
 const INSTRUCTIONS: &str = "AnimStudio는 게임 캐릭터 애니메이션을 만들고 고치는 프로그램입니다. 좌표는 m, Y가 위, 시간은 초입니다.\n\
-순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 나머지는 general) → 편집 → capture_viewport로 눈 확인 → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
+순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 일반은 general, 상체는 upper_body) → pose_upper_body로 자세 설정 → analyze_upper_body로 진단 → 필요 시 polish_upper_body로 보정 → 편집 → capture_viewport로 눈 확인 → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
 아끼는 법: 앞의 답이 필요 없는 호출은 batch로 묶고, get_scene_info는 두 번째부터 bones:false, 그림은 times로 한 장에, sample_bone_curve는 include와 step으로 필요한 만큼만 받으세요. 공격은 직접 수치를 찾아 헤매지 말고 compose_motion 한두 번 뒤에 refine_motion에 맡기세요.\n\
 내보내기 답의 clips로 파일에 시킨 클립만 들었는지 확인하고 끝내세요.\n\
 다른 작업자와 같은 서버를 함께 쓰면(창 없이) 모든 호출에 scene 이름을 넣어 장면을 나누세요. batch는 바깥에 한 번만 넣습니다.";
 
 fn tool_definitions() -> Value {
+    let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let arm = json!({"type":"object","properties":{
+        "target_world":xyz, "shoulder_offset":xyz,
+        "angles":{"type":"object","properties":{"forward_deg":{"type":"number"},"outward_deg":{"type":"number"},"elbow_bend_deg":{"type":"number"}}},
+        "elbow_flare":{"type":"number","minimum":-1,"maximum":1},"elbow_roll_deg":{"type":"number"},"pole_world":xyz,
+        "auto_clavicle":{"type":"boolean","default":true},"clavicle_shrug_deg":{"type":"number"},"clavicle_forward_deg":{"type":"number"},
+        "aim_prop_dir":xyz,"aim_space":{"type":"string","enum":["character","world"]},
+        "palm_dir":{"oneOf":[{"type":"string","enum":["in","out","down","up","forward","back"]},xyz]},
+        "hand_roll_deg":{"type":"number"},"wrist_relief":{"type":"boolean","default":true}
+    }});
     json!([
         {
             "name": "get_scene_info",
@@ -284,14 +301,46 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "pose_upper_body",
+            "description": "한 시각에 척추와 고개, 양팔, 양손 파지를 맞춰 한 번에 키를 찍습니다. 팔 위치는 target_world, shoulder_offset(오른쪽·위·앞 m), angles 중 하나를 줍니다. 결과의 miss_m, clamped, warnings를 확인하세요. animation_guide의 upper_body 참고.",
+            "inputSchema": {"type":"object","properties":{
+                "time":{"type":"number"},"from":{"type":"string","enum":["current","start","rest"]},
+                "apply_limits":{"type":"boolean"},"auto_twist":{"type":"boolean","default":false},
+                "spine":{"type":"object","properties":{"turn_deg":{"type":"number"},"lean_deg":{"type":"number"},"tilt_deg":{"type":"number"},"c_curve_deg":{"type":"number"}}},
+                "head":{"type":"object","properties":{"look_at_world":xyz,"look_dir":xyz,"turn_deg":{"type":"number"},"pitch_deg":{"type":"number"},"tilt_deg":{"type":"number"},"stabilize":{"type":"number","minimum":0,"maximum":1}}},
+                "right_arm":arm,"left_arm":arm,
+                "two_hand_grip":{"type":"object","properties":{"enabled":{"type":"boolean"},"along_m":{"type":"number"},"offset":xyz,"align_rotation":{"type":"boolean","default":true},"elbow_flare":{"type":"number"}}}
+            }}
+        },
+        {
+            "name":"analyze_upper_body",
+            "description":"상체 각도와 양손 간격을 읽고 쇄골 고정·역꺾임, 팔꿈치 잠김, 손목 꼬임, 몸통 관통, 파지 이탈을 진단합니다. time은 단일 자세, 생략하면 구간 전체와 최대 거상 시각을 봅니다. issues는 종류와 부위별 최악 프레임, affected_frames와 time_range를 보여 줍니다. 읽기 전용입니다.",
+            "inputSchema":{"type":"object","properties":{"time":{"type":"number"},"start_time":{"type":"number"},"end_time":{"type":"number"},"two_handed":{"type":"boolean"}}}
+        },
+        {
+            "name":"polish_upper_body",
+            "description":"상체를 다듬어 UpperBody Polish 덮어쓰기 레이어를 만들거나 같은 이름의 레이어를 교체합니다. 손과 무기 방향을 유지하도록 풀고 before_score, after_score, max_hand_shift_m, clamped와 안전하게 고치지 못해 원본을 유지한 skipped_arms를 돌려줍니다. 변경이 없으면 기존 레이어를 보존합니다.",
+            "inputSchema":{"type":"object","properties":{
+                "clavicle_rhythm":{"type":"boolean","default":true},"clavicle_strength":{"type":"number","default":1},
+                "wrist_relief":{"type":"boolean","default":true},"max_wrist_roll_deg":{"type":"number","default":55},
+                "soften_elbow_lock":{"type":"boolean","default":true},"min_elbow_bend_deg":{"type":"number","default":6},
+                "spine_distribution":{"type":"boolean","default":false},"keep_two_hand_grip":{"type":"boolean","default":false},
+                "auto_twist":{"type":"boolean","default":true},"apply_limits":{"type":"boolean"},"layer_name":{"type":"string"},
+                "start_time":{"type":"number"},"end_time":{"type":"number"},"blend_sec":{"type":"number","default":0.08}
+            }}
+        },
+        {
             "name": "solve_ik",
-            "description": "2-Bone 또는 FABRIK IK로 끝점 본을 목표 월드 좌표로 맞추고 키를 찍습니다. aim_prop_dir를 주면 그 본에 붙은 무기의 끝(자루→끝)이 그 월드 방향을 향하게 손목을 돌리고, keep_rotation은 손·발의 월드 방향을 풀기 전 그대로 두며, world_rotation_quat은 그 월드 방향을 직접 정합니다. 결과의 miss_distance(못 닿은 거리)와 end_bend_deg(손목·발목 꺾임)를 확인하세요.",
+            "description": "팔에 auto_clavicle과 wrist_relief를 켜면 쇄골이 따라가고 손목 롤이 분산됩니다. elbow_flare(-1~1)로 팔꿈치를 벌립니다. 2-Bone 또는 FABRIK IK로 끝점 본을 목표 월드 좌표로 맞추고 키를 찍습니다. aim_prop_dir를 주면 그 본에 붙은 무기의 끝(자루→끝)이 그 월드 방향을 향하게 손목을 돌리고, keep_rotation은 손·발의 월드 방향을 풀기 전 그대로 두며, world_rotation_quat은 그 월드 방향을 직접 정합니다. 결과의 miss_distance(못 닿은 거리)와 end_bend_deg(손목·발목 꺾임)를 확인하세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "end_bone": {},
                     "target_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "pole_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "auto_clavicle":{"type":"boolean","default":false},
+                    "wrist_relief":{"type":"boolean","default":false},
+                    "elbow_flare":{"type":"number","minimum":-1,"maximum":1},
                     "aim_prop_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "keep_rotation": { "type": "boolean" },
                     "world_rotation_quat": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
@@ -737,7 +786,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "compose_motion",
-            "description": "계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. base_clip(기본 활성 클립)의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] weight와 발이 정한 자리에 더하는 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 골반이 확 튀어 옮겨 가는 구간은 완만하게 펴지고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, too_sudden(확 튀는 구간 수, 0이 정상), sideways_drive_g로 돌아옵니다. 근력과 가속은 사람 기준이 아니라 넉넉한 기준(strength 8, friction 4)으로 봅니다), target(적이 서 있는 자리 {distance(시작 위치에서 m), angle(오른쪽 +도, 뒤는 180), height:[최저,최고], radius}. 주면 look에 [시간, \"target\"] 키를 쓸 수 있어 고개가 그쪽을 보고(그 시각에 가슴이 향한 쪽에서 가까운 어깨 너머로 돌아봄. 목이 도는 만큼만 돌므로 뒤쪽이면 chest·hips도 돌려야 보이고, 처음에 고개와 가슴이 보는 방향은 report.start_pose의 head_facing·chest_facing), 결과의 intent로 review_intent의 의도 되읽기가 함께 오고, report.strike로 무기의 때리는 끝이 빠르게 지나며 적에게 가장 가까웠던 시각 time, 빗나간 거리 gap(0이면 닿음), 그때 속도 end_speed와 높이 height가 돌아옵니다), strike(맞히려는 시각(초) 또는 {time, window}. 그 시각 ±window(기본 0.1초) 안에 닿지 않으면 경고하고, refine_motion이 hits 없이도 이것을 판정으로 씁니다). 처음이면 animation_guide를 먼저 읽고, 만든 뒤에는 review_intent로 의도가 보이는지 확인하세요. 결과의 report.warnings와 quality.metrics(90점 미만만)의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
+            "description": "plan.two_handed를 true 또는 {along_m,offset,slide,start_time,end_time,elbow_flare}로 주면 양손 파지를 마지막에 맞춥니다. 계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. base_clip(기본 활성 클립)의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] weight와 발이 정한 자리에 더하는 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 골반이 확 튀어 옮겨 가는 구간은 완만하게 펴지고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, too_sudden(확 튀는 구간 수, 0이 정상), sideways_drive_g로 돌아옵니다. 근력과 가속은 사람 기준이 아니라 넉넉한 기준(strength 8, friction 4)으로 봅니다), target(적이 서 있는 자리 {distance(시작 위치에서 m), angle(오른쪽 +도, 뒤는 180), height:[최저,최고], radius}. 주면 look에 [시간, \"target\"] 키를 쓸 수 있어 고개가 그쪽을 보고(그 시각에 가슴이 향한 쪽에서 가까운 어깨 너머로 돌아봄. 목이 도는 만큼만 돌므로 뒤쪽이면 chest·hips도 돌려야 보이고, 처음에 고개와 가슴이 보는 방향은 report.start_pose의 head_facing·chest_facing), 결과의 intent로 review_intent의 의도 되읽기가 함께 오고, report.strike로 무기의 때리는 끝이 빠르게 지나며 적에게 가장 가까웠던 시각 time, 빗나간 거리 gap(0이면 닿음), 그때 속도 end_speed와 높이 height가 돌아옵니다), strike(맞히려는 시각(초) 또는 {time, window}. 그 시각 ±window(기본 0.1초) 안에 닿지 않으면 경고하고, refine_motion이 hits 없이도 이것을 판정으로 씁니다). 처음이면 animation_guide를 먼저 읽고, 만든 뒤에는 review_intent로 의도가 보이는지 확인하세요. 결과의 report.warnings와 quality.metrics(90점 미만만)의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -779,8 +828,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "animation_guide",
-            "description": "동작을 만들기 전에 먼저 읽는 안내서입니다. topic이 general이면 공격이 아닌 동작(걷기, 대기, 인사, 손짓, 클립 고치기), attack(기본)이면 공격 동작입니다. 공격 안내서는 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 처음 동작을 만들 때, 그리고 review_intent가 약하다고 한 항목을 고칠 때 읽으세요.",
-            "inputSchema": { "type": "object", "properties": { "topic": { "type": "string", "enum": ["attack", "general"] } } }
+            "description": "동작을 만들기 전에 먼저 읽는 안내서입니다. topic이 upper_body이면 상체와 양손 무기, general이면 공격이 아닌 동작(걷기, 대기, 인사, 손짓, 클립 고치기), attack(기본)이면 공격 동작입니다. 공격 안내서는 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 처음 동작을 만들 때, 그리고 review_intent가 약하다고 한 항목을 고칠 때 읽으세요.",
+            "inputSchema": { "type": "object", "properties": { "topic": { "type": "string", "enum": ["attack", "general", "upper_body"] } } }
         },
         {
             "name": "review_intent",
@@ -937,7 +986,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "make_gait",
-            "description": "걷기·달리기처럼 반복되는 걸음 한 주기를 새 클립으로 만듭니다. 사람(두 다리), 네발 동물, 다리가 더 많은 몸 모두 됩니다. 서 있는 자세(base_clip의 start_time, 기본은 지금 클립 0초)의 몸가짐, 팔과 무기 드는 모양을 그대로 두고 그 위에 걸음을 얹습니다. 몸은 제자리에 있고 디딘 발이 speed로 뒤로 가므로 발이 미끄러지지 않고, 끝 프레임이 첫 프레임과 같아 이음매가 없습니다. plan: name, speed(m/s, 게임에서 움직일 속도), period(한 주기 초: 사람 걷기 0.9~1.2, 달리기 0.6~0.75, 개 걷기 0.6~0.8), direction_deg(0 앞, 180 뒤, 90 오른쪽, -90 왼쪽), duty(발이 땅에 있는 비율: 걷기 0.6~0.65, 달리기 0.3~0.4. 0.5보다 작으면 두 발이 다 뜨는 구간이 생깁니다), step_height(발 드는 높이 m), bob(골반 오르내림 m), sway(디딘 발 쪽으로 쏠림 m), hip_yaw_deg(골반이 내딛는 발 쪽으로 도는 각), hip_roll_deg(든 발 쪽 골반이 처지는 각), chest_yaw_deg(가슴이 골반과 반대로 도는 각), lean_deg(앞으로 숙임), arm_swing_deg와 elbow_swing_deg(팔 흔들기, 숫자 하나 또는 [왼쪽, 오른쪽]: 무기 든 팔은 작게, 두 손 무기는 [0,0]), foot_roll_deg([뒤꿈치 닿을 때 발끝 드는 각, 뗄 때 뒤꿈치 드는 각], 기본 [15,35]), max_stretch(다리가 가장 펴질 때 길이 비율, 기본은 서 있을 때보다 조금 더. 무릎을 더 펴고 걸으려면 0.97~0.985, 웅크려 걸으려면 0.85), cross_m(옆걸음에서 따라오는 발이 앞으로 교차하는 거리 m), 네발은 pattern(walk, trot, pace, canter, gallop, bound)과 head_bob_deg, tail_swing_deg, paw_flick_deg, 발마다 박자를 직접 정하려면 phases({발 본 이름: 0~1}). 답의 report에 한 걸음 길이(step_m), 골반을 낮춘 거리(hips_lowered_m), 다리별 박자와 가장 펴진 비율, warnings가 있습니다. 경고가 걸음이 길다고 하면 period를 줄이세요(같은 속도에서 걸음이 짧아집니다). 만든 뒤 옆과 앞에서 capture_viewport로 꼭 보세요. 옷자락·꼬리의 흔들림은 bake_spring_physics로 더합니다.",
+            "description": "plan.two_handed를 true 또는 {along_m,offset}으로 주면 보조 손이 무기를 따라갑니다. 걷기·달리기처럼 반복되는 걸음 한 주기를 새 클립으로 만듭니다. 사람(두 다리), 네발 동물, 다리가 더 많은 몸 모두 됩니다. 서 있는 자세(base_clip의 start_time, 기본은 지금 클립 0초)의 몸가짐, 팔과 무기 드는 모양을 그대로 두고 그 위에 걸음을 얹습니다. 몸은 제자리에 있고 디딘 발이 speed로 뒤로 가므로 발이 미끄러지지 않고, 끝 프레임이 첫 프레임과 같아 이음매가 없습니다. plan: name, speed(m/s, 게임에서 움직일 속도), period(한 주기 초: 사람 걷기 0.9~1.2, 달리기 0.6~0.75, 개 걷기 0.6~0.8), direction_deg(0 앞, 180 뒤, 90 오른쪽, -90 왼쪽), duty(발이 땅에 있는 비율: 걷기 0.6~0.65, 달리기 0.3~0.4. 0.5보다 작으면 두 발이 다 뜨는 구간이 생깁니다), step_height(발 드는 높이 m), bob(골반 오르내림 m), sway(디딘 발 쪽으로 쏠림 m), hip_yaw_deg(골반이 내딛는 발 쪽으로 도는 각), hip_roll_deg(든 발 쪽 골반이 처지는 각), chest_yaw_deg(가슴이 골반과 반대로 도는 각), lean_deg(앞으로 숙임), arm_swing_deg와 elbow_swing_deg(팔 흔들기, 숫자 하나 또는 [왼쪽, 오른쪽]: 무기 든 팔은 작게, 두 손 무기는 [0,0]), foot_roll_deg([뒤꿈치 닿을 때 발끝 드는 각, 뗄 때 뒤꿈치 드는 각], 기본 [15,35]), max_stretch(다리가 가장 펴질 때 길이 비율, 기본은 서 있을 때보다 조금 더. 무릎을 더 펴고 걸으려면 0.97~0.985, 웅크려 걸으려면 0.85), cross_m(옆걸음에서 따라오는 발이 앞으로 교차하는 거리 m), 네발은 pattern(walk, trot, pace, canter, gallop, bound)과 head_bob_deg, tail_swing_deg, paw_flick_deg, 발마다 박자를 직접 정하려면 phases({발 본 이름: 0~1}). 답의 report에 한 걸음 길이(step_m), 골반을 낮춘 거리(hips_lowered_m), 다리별 박자와 가장 펴진 비율, warnings가 있습니다. 경고가 걸음이 길다고 하면 period를 줄이세요(같은 속도에서 걸음이 짧아집니다). 만든 뒤 옆과 앞에서 capture_viewport로 꼭 보세요. 옷자락·꼬리의 흔들림은 bake_spring_physics로 더합니다.",
             "inputSchema": {
                 "type": "object",
                 "required": ["plan"],
@@ -949,10 +998,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "hold_with_both_hands",
-            "description": "무기를 쥐지 않은 손을 무기 자루에 붙여, 클립 내내(또는 start_time~end_time) 두 손으로 쥔 것처럼 따라가게 합니다. 도끼, 긴 창, 대검, 장대, 총처럼 두 손으로 드는 무기에 씁니다. along_m은 무기를 쥔 손에서 자루를 따라 얼마나 떨어진 곳을 잡는지입니다(+는 무기 끝 쪽, -는 자루 끝 쪽, 기본 0.25). 손바닥이 자루에서 뜨거나 파묻히면 offset(무기를 쥔 손 본 기준 [x,y,z] m)으로 조금 옮깁니다. 동작(걷기, 공격)을 다 만든 뒤 마지막에 부르고, 답의 max_miss_m(손이 못 닿은 거리)이 0.02를 넘으면 along_m을 줄이거나 그 구간만 start_time·end_time으로 좁히세요. 찌르기처럼 자루가 앞손 안에서 미끄러지는 동작은 slide:true로 부르세요: 손이 지금 있는 자리에서 가장 가까운 자루 위 점으로 가므로 along_m은 쓰이지 않습니다. 한 손을 떼는 구간이 있으면 그 구간을 빼고 blend_time을 0.1쯤 줍니다. 손가락은 curl_fingers나 apply_finger_grip으로 따로 쥡니다.",
+            "description": "거리와 offset을 생략하면 시작 시각의 3차원 파지 위치를 유지합니다. 두 손이 45cm 넘게 떨어져 있으면 25cm를 사용합니다. auto_clavicle과 align_rotation은 기본 켜짐입니다. 시작 시각의 두 손 상대 회전을 유지합니다. sparse_keys는 기존 키와 오차가 큰 시각만 기록합니다. 무기를 쥐지 않은 손을 무기 자루에 붙여, 클립 내내(또는 start_time~end_time) 두 손으로 쥔 것처럼 따라가게 합니다. 도끼, 긴 창, 대검, 장대, 총처럼 두 손으로 드는 무기에 씁니다. along_m은 무기를 쥔 손에서 자루를 따라 얼마나 떨어진 곳을 잡는지입니다(+는 무기 끝 쪽, -는 자루 끝 쪽). 손바닥이 자루에서 뜨거나 파묻히면 offset(무기를 쥔 손 본 기준 [x,y,z] m)으로 조금 옮깁니다. 동작(걷기, 공격)을 다 만든 뒤 마지막에 부르고, 답의 max_miss_m(손이 못 닿은 거리)이 0.02를 넘으면 along_m을 줄이거나 그 구간만 start_time·end_time으로 좁히세요. 찌르기처럼 자루가 앞손 안에서 미끄러지는 동작은 slide:true로 부르세요: 손이 지금 있는 자리에서 가장 가까운 자루 위 점으로 가므로 along_m은 쓰이지 않습니다. 한 손을 떼는 구간이 있으면 그 구간을 빼고 blend_time을 0.1쯤 줍니다. 손가락은 curl_fingers나 apply_finger_grip으로 따로 쥡니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "auto_clavicle":{"type":"boolean","default":true},
+                    "align_rotation":{"type":"boolean","default":true},
+                    "sparse_keys":{"type":"boolean","default":false},
+                    "elbow_flare":{"type":"number","minimum":-1,"maximum":1},
                     "along_m": { "type": "number" },
                     "slide": { "type": "boolean" },
                     "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1507,7 +1560,7 @@ impl Server {
             "animation_guide" => {
                 // What follows this heading is for people who work on the program.
                 let attack = GUIDE.split("## 기준표 다시 만들기").next().unwrap_or(GUIDE);
-                return Ok(json!(if args["topic"] == "general" { GENERAL_GUIDE } else { attack }));
+                return Ok(json!(match args["topic"].as_str() { Some("upper_body") => UPPER_GUIDE, Some("general") => GENERAL_GUIDE, _ => attack }));
             }
             "batch" => return self.batch(args),
             _ => {}
@@ -1767,6 +1820,7 @@ mod tests {
             assert!(!ok && text.contains(says), "{name}: {text}");
         }
         assert!(call("animation_guide", json!({ "topic": "general" })).1.contains("retarget_anim"));
+        assert!(call("animation_guide", json!({"topic":"upper_body"})).1.contains("pose_upper_body"));
         for topic in ["attack", "general"] {
             let guide = call("animation_guide", json!({ "topic": topic })).1;
             for word in ["fit_speed_bezier", "set_key_tangent", "bone_offsets", "blend_frames", "analyze_dynamics", "subframe_spikes", "one_way_snaps", "select_layer", "wrist_roll_warnings", "euler_flip_warnings", "twist_order_warnings"] {
@@ -1918,6 +1972,16 @@ mod tests {
             assert_eq!(resp["result"]["isError"], false, "{name} failed: {text}");
             serde_json::from_str(text).unwrap_or_else(|_| json!(text))
         };
+
+        // Exercise upper-body tools through the JSON-RPC schema, including
+        // a partial rig with one arm and no clavicle.
+        let pose = call_ok("pose_upper_body", json!({"time":0.25,"spine":{"turn_deg":12},"head":{"stabilize":1}}));
+        assert!(!pose["changed_bones"].as_array().unwrap().is_empty());
+        assert!(call_ok("analyze_upper_body", json!({"time":0.25}))["upper_body_score"].is_number());
+        call_ok("undo", json!({}));
+        let polish = call_ok("polish_upper_body", json!({"start_time":0,"end_time":0.25}));
+        assert!(polish["after_score"].is_number());
+        if polish["layer_index"].is_number() { call_ok("undo", json!({})); }
 
         // Verify scene info includes morph_targets
         let info = call_ok("get_scene_info", json!({ "bones": false }));
@@ -2372,7 +2436,7 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 100, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 103, "unexpected MCP tool count: {}", arr.len());
         for t in arr {
             let name = t["name"].as_str().unwrap();
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {

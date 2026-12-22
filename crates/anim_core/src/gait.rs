@@ -16,6 +16,8 @@ use crate::skeleton::{Skeleton, Transform};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GaitReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub two_handed: Option<Value>,
     pub frames: usize,
     pub period: f64,
     pub speed: f32,
@@ -103,7 +105,13 @@ fn pattern_phase(pattern: &str, front: bool, left: bool) -> Option<f32> {
 /// the way it holds its arms and its weapon are kept, and the gait is laid over them. The body stays in place
 /// and the feet go back under it at `speed`, so a foot on the ground never slides.
 pub fn make_gait(skeleton: &Skeleton, base: &[Transform], plan: &Value, fps: f32) -> Result<(Clip, GaitReport), String> {
+    make_gait_with_weapon(skeleton, base, plan, fps, None)
+}
+
+pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], plan: &Value, fps: f32,
+    weapon: Option<crate::compose::Weapon>) -> Result<(Clip, GaitReport), String> {
     let body = read_body(skeleton);
+    let chains = crate::ik::detect_humanoid_chains(skeleton);
     let hub = body.hub.ok_or("골반(몸의 중심 본)을 찾지 못했습니다.")?;
     let base_world = skeleton.compute_world_matrices(base);
     let forward = character_forward(skeleton, base);
@@ -386,9 +394,13 @@ pub fn make_gait(skeleton: &Skeleton, base: &[Transform], plan: &Value, fps: f32
             let side = if k == 0 { 1.0 } else { -1.0 };
             // The arm goes forward with the opposite leg.
             let ahead = -side * stride_sign(tau - 0.04);
+            let chain = if k == 0 { &chains.left_arm } else { &chains.right_arm };
+            if let Some(c) = chain.as_ref().and_then(|a| a.clavicle) {
+                turned(&mut pose, c, body_turn(0.0, -side * arm_swing[k] * ahead * 0.15, 0.0));
+            }
             turned(&mut pose, arm.joints[0], body_turn(-arm_swing[k] * ahead, 0.0, 0.0));
             if let Some(&elbow) = arm.joints.get(1) {
-                turned(&mut pose, elbow, body_turn(-elbow_swing[k] * (0.5 + 0.5 * ahead), 0.0, 0.0));
+                turned(&mut pose, elbow, body_turn(-elbow_swing[k] * (0.5 + 0.5 * ahead).clamp(0.0,1.0).powf(1.4), 0.0, 0.0));
             }
         }
         pose
@@ -514,6 +526,7 @@ pub fn make_gait(skeleton: &Skeleton, base: &[Transform], plan: &Value, fps: f32
         }
     }
     let report = GaitReport {
+        two_handed: crate::upper_body::plan_grip(skeleton, &mut clip, weapon, &plan["two_handed"])?,
         frames,
         period,
         speed,

@@ -69,7 +69,7 @@ pub const KEY_EPS: f64 = 1e-3;
 
 /// Tools that read the shown pose to key the clip. The `자동 보정` layer is hidden while they run.
 const AUTO_FIX_MUTED_EDITS: &[&str] = &[
-    "set_bone_pose", "solve_ik", "delete_keys", "smooth_range", "apply_finger_grip", "apply_chain_curve",
+    "pose_upper_body", "polish_upper_body", "hold_with_both_hands", "set_bone_pose", "solve_ik", "delete_keys", "smooth_range", "apply_finger_grip", "apply_chain_curve",
     "mirror_pose", "snap_to_floor", "align_bone", "pin_bone_range", "curl_fingers", "push_pull_pose",
     "offset_chain_keys", "set_key_ease", "set_key_tangent", "fit_speed_bezier", "set_key_kind", "set_interpolation", "reduce_keys", "fix_flips",
     "auto_foot_lock", "apply_body_limits", "apply_anim_preset", "copy_range", "retime_segments", "trim_clip",
@@ -499,12 +499,19 @@ impl AnimSession {
     }
 
     /// Makes a composed clip the active one. The same name again replaces the last attempt.
-    fn place_composed(&mut self, base: usize, clip: Clip) -> (usize, f64) {
+    fn place_composed(&mut self, base: usize, clip: Clip, gait: bool) -> (usize, f64) {
         let duration = clip.duration;
         let same = (0..self.stacks.len()).find(|&i| i != base && self.stacks[i].base.name == clip.name);
         let new = LayerStack::from_base(clip);
+        self.history.clear();
         let idx = match same {
             Some(i) => {
+                if gait {
+                    // Snapshot the clip being replaced, even when the selected
+                    // base is another clip. The GUI consumes this same step.
+                    self.active_stack = Some(i);
+                    self.record_history("MCP make_gait");
+                }
                 self.stacks[i] = new;
                 i
             }
@@ -515,7 +522,6 @@ impl AnimSession {
         };
         self.active_stack = Some(idx);
         self.play_time = 0.0;
-        self.history.clear();
         self.sync_working_pose();
         (idx, duration)
     }
@@ -1075,7 +1081,39 @@ impl AnimSession {
                 }
                 Ok(self.note_longer_clip(length, out))
             }
+            "analyze_upper_body" | "polish_upper_body" | "pose_upper_body" => {
+                let skel = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
+                let weapon = self.weapon()?;
+                let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
+                let limits = params["apply_limits"].as_bool().unwrap_or(self.ik_limits);
+                if method == "analyze_upper_body" {
+                    return crate::upper_body::analyze_upper_body(skel, st, weapon, params);
+                }
+                if method == "polish_upper_body" {
+                    let mut next = st.clone();
+                    let report = crate::upper_body::polish_upper_body(skel, &mut next, weapon, params, limits)?;
+                    self.record_history("MCP Polish Upper Body");
+                    *self.current_stack_mut().unwrap() = next;
+                    self.sync_working_pose();
+                    return Ok(report);
+                }
+                let time = params["time"].as_f64().unwrap_or(self.play_time).max(0.0);
+                let current = if params["time"].is_number() { st.evaluate(skel, time) } else { self.working_pose.clone() };
+                let source = match params["from"].as_str().unwrap_or("current") {
+                    "rest" => skel.rest_pose(),
+                    "start" => st.evaluate(skel, 0.0),
+                    "current" => current.clone(),
+                    _ => return Err("from은 current, start, rest 중 하나입니다.".into()),
+                };
+                let (next, report) = crate::upper_body::pose_upper_body(skel, &current, &source, weapon, params, limits)?;
+                self.record_history("MCP Pose Upper Body");
+                self.play_time = time;
+                self.working_pose = current;
+                self.apply_pose_diff_and_key(&next, true);
+                Ok(report)
+            }
             "solve_ik" => {
+                crate::upper_body::validate(params)?;
                 let bi = self.resolve_bone(&params["end_bone"])?;
                 let length = self.current_stack().map(|s| s.duration());
                 if let Some(t) = params["time"].as_f64() {
@@ -1141,7 +1179,7 @@ impl AnimSession {
                     .map(|a| unit_quat(a, "world_rotation_quat"))
                     .transpose()?;
                 self.ensure_active_stack();
-                self.record_history("MCP Solve IK");
+
                 let mut cfg = PartKinematicConfig::default();
                 cfg.set_all(KinematicMode::Ik);
                 cfg.apply_limits = limits;
@@ -1172,7 +1210,24 @@ impl AnimSession {
                 } else {
                     solve_limb_ik(&skel, &self.working_pose, &joints, target, pole, None, limits)
                 };
-                if let Some((dir, local_axis)) = aim_dir {
+                let rig = crate::upper_body::Rig::new(&skel).ok();
+                let upper = rig.as_ref().and_then(|r| r.side(bi).map(|k| (r,k)));
+                let enhanced = params["auto_clavicle"] == true || params["elbow_flare"].is_number() || params["wrist_relief"] == true;
+                let mut clamped = Vec::new();
+                if let Some((r,k)) = upper.filter(|_| enhanced) {
+                    let mut opt = params.clone();
+                    opt["auto_clavicle"] = json!(params["auto_clavicle"] == true);
+                    opt["wrist_relief"] = json!(params["wrist_relief"] == true);
+                    if !full_body_pull { solved.clone_from(&self.working_pose); }
+                    r.solve_arm_pose_with_wrist_relief(&mut solved, k, &opt, target, aim_dir,
+                        world_rot.or(keep_rotation.then_some(rot_before)), 6.0)?;
+                    if limits {
+                        let changed: Vec<_> = solved.iter().zip(&self.working_pose).enumerate()
+                            .filter_map(|(i,(a,b))| (a != b).then_some(i)).collect();
+                        clamped.extend(crate::anatomy::clamp_pose_to_joint_limits(&skel, &self.working_pose, &mut solved, &changed)
+                            .into_iter().map(|hit| hit.bone_name));
+                    }
+                } else if let Some((dir, local_axis)) = aim_dir {
                     // The smallest turn that points the prop the right way keeps the grip's roll.
                     let now = skel.compute_world_matrices(&solved)[bi].to_scale_rotation_translation().1;
                     let swing = Quat::from_rotation_arc(now * local_axis, dir);
@@ -1180,6 +1235,28 @@ impl AnimSession {
                 } else if let Some(rot) = world_rot.or(keep_rotation.then_some(rot_before)) {
                     set_world_rotation(&skel, &mut solved, bi, rot);
                 }
+                if limits && !(enhanced && upper.is_some()) {
+                    // Legacy solvers apply limits internally. Compare with
+                    // the identical request without limits for diagnostics.
+                    let mut free_cfg = cfg.clone();
+                    free_cfg.apply_limits = false;
+                    let free = if part == BodyPartGroup::Torso {
+                        let w = skel.compute_world_matrices(&self.working_pose);
+                        solve_viewport_translate_drag(&skel, &self.working_pose, &w, &[bi], bi,
+                            target - w[bi].w_axis.truncate(), &free_cfg, None)
+                    } else if full_body_pull {
+                        solve_full_body_limb_pull(&skel, &self.working_pose, bi, target, pole, &free_cfg)
+                    } else {
+                        solve_limb_ik(&skel, &self.working_pose, &joints, target, pole, None, false)
+                    };
+                    for (i,(before,after)) in free.iter().zip(&solved).enumerate() {
+                        if i != bi && before.rotation.angle_between(after.rotation) > 0.001 {
+                            clamped.push(skel.bones[i].name.clone());
+                        }
+                    }
+                }
+                let metrics = upper.map_or(Value::Null, |(r,k)| r.metrics(&solved,k));
+                self.record_history("MCP Solve IK");
                 self.apply_pose_diff_and_key(&solved, true);
                 let world = skel.compute_world_matrices(&self.working_pose);
                 let end_pos = world[bi].transform_point3(Vec3::ZERO);
@@ -1194,6 +1271,10 @@ impl AnimSession {
                     "miss_distance": (end_pos - target).length(),
                     // How far the wrist/ankle is turned from its rest pose: large values look broken.
                     "end_bend_deg": bend,
+                    "clamped": clamped,
+                    "elbow_bend_deg": metrics["elbow_bend_deg"],
+                    "wrist_roll_deg": metrics["wrist_roll_deg"],
+                    "clavicle_applied_deg": if params["auto_clavicle"] == true { metrics["clavicle_deg"].clone() } else { json!(0) },
                 });
                 Ok(self.note_longer_clip(length, out))
             }
@@ -2073,8 +2154,8 @@ impl AnimSession {
                 let stack = self.stacks.get(base).ok_or_else(|| format!("클립 인덱스 범위 초과: {base}"))?;
                 let plan = &params["plan"];
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
-                let (clip, report) = crate::gait::make_gait(&model.skeleton, &start, plan, stack.fps())?;
-                let (idx, duration) = self.place_composed(base, clip);
+                let (clip, report) = crate::gait::make_gait_with_weapon(&model.skeleton, &start, plan, stack.fps(), if plan["two_handed"].is_object() || plan["two_handed"] == true { self.weapon()? } else { None })?;
+                let (idx, duration) = self.place_composed(base, clip, true);
                 Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report }))
             }
             "hold_with_both_hands" => {
@@ -2090,29 +2171,14 @@ impl AnimSession {
                 } else {
                     self.resolve_bone(&params["hand"])?
                 };
-                // The other wrist sits where the holding wrist is, moved along the shaft.
-                let along = params["along_m"].as_f64().unwrap_or(0.25) as f32;
-                let mut offset = (tip - butt).normalize_or(Vec3::Y) * along;
-                if let Some(a) = params["offset"].as_array().filter(|a| a.len() == 3) {
-                    offset += Vec3::new(a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32);
-                }
-                let length = self.current_stack().map_or(1.0, |s| s.duration());
-                let start = params["start_time"].as_f64().unwrap_or(0.0);
-                let end = params["end_time"].as_f64().unwrap_or(length);
-                let blend = params["blend_time"].as_f64().unwrap_or(0.0);
                 let limits = params["apply_limits"].as_bool().unwrap_or(self.ik_limits);
+                let mut stack = self.current_stack().ok_or("활성 클립이 없습니다.")?.clone();
+                let weapon = Weapon { bone, tip, butt, edge: None };
+                let report = crate::motion_ops::bake_aligned_grip(&skel, &mut stack, weapon, other, params, limits)?;
                 self.record_history("MCP Hold With Both Hands");
-                let st = self.current_stack_mut().ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                let pin = if params["slide"] == true {
-                    // The hand stays on the shaft where it already is, a little inside both ends.
-                    let shaft = (tip - butt).normalize_or(Vec3::Y);
-                    let (a, b) = (butt.dot(shaft) + 0.05, tip.dot(shaft) - 0.05);
-                    crate::motion_ops::bake_hand_sliding_on_shaft(&skel, st, bone, other, shaft, (a.min(b), a.max(b)), offset - shaft * along, (start, end), blend, limits)?
-                } else {
-                    crate::motion_ops::bake_two_hand_grip_lock(&skel, st, bone, other, Some(offset), start, end, blend, limits)?
-                };
+                *self.current_stack_mut().unwrap() = stack;
                 self.sync_working_pose();
-                Ok(json!({ "hand": skel.bones[other].name, "keyed_frames": pin.frames, "max_miss_m": pin.miss, "warning": pin.warning() }))
+                Ok(report)
             }
             "new_clip" => {
                 let model = self.model.as_ref().ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
@@ -2321,7 +2387,7 @@ impl AnimSession {
                 let plan = &params["plan"];
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
                 let (clip, report) = compose(&model.skeleton, &start, weapon, &solids, plan)?;
-                let (idx, duration) = self.place_composed(base, clip);
+                let (idx, duration) = self.place_composed(base, clip, false);
                 let quality = self.score_active(&json!({ "weapon_end": plan["weapon_end"] })).ok().map(to_work_on);
                 let intent = self.read_back(plan);
                 Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report, "quality": quality, "intent": intent }))
@@ -2361,7 +2427,7 @@ impl AnimSession {
                     params["keep"].as_f64().unwrap_or(1.0).clamp(0.0, 10.0),
                     params["seed"].as_u64().unwrap_or(1),
                 )?;
-                let (idx, duration) = self.place_composed(base, r.clip);
+                let (idx, duration) = self.place_composed(base, r.clip, false);
                 let round = |x: f64| (x * 10.0).round() / 10.0;
                 let quality = serde_json::to_value(r.quality).ok().filter(|q| !q.is_null()).map(to_work_on);
                 let intent = self.read_back(&r.plan);

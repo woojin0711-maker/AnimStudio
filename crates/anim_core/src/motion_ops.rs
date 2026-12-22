@@ -1475,6 +1475,54 @@ pub fn find_hand_pair(skeleton: &Skeleton) -> Option<(usize, usize)> {
     }
 }
 
+/// Use the shared upper-body solver for named humanoid arms. Preserve the
+/// generic IK route for an explicitly selected claw or unnamed end bone.
+pub(crate) fn bake_aligned_grip(
+    skel: &Skeleton, stack: &mut LayerStack, weapon: crate::compose::Weapon, other: usize,
+    options: &serde_json::Value, limits: bool,
+) -> Result<serde_json::Value, String> {
+    crate::upper_body::validate(options)?;
+    if crate::upper_body::Rig::new(skel).ok().and_then(|r| r.side(other)).is_some() {
+        return crate::upper_body::hold(skel, stack, weapon, other, options, limits);
+    }
+    let shaft = (weapon.tip - weapon.butt).normalize_or(Vec3::Y);
+    let offset = serde_json::from_value::<[f32;3]>(options["offset"].clone()).map(Vec3::from_array).unwrap_or_default();
+    let along = options["along_m"].as_f64().unwrap_or(0.25) as f32;
+    let start = options["start_time"].as_f64().unwrap_or(0.0);
+    let end = options["end_time"].as_f64().unwrap_or(stack.duration());
+    let blend = options["blend_time"].as_f64().unwrap_or(0.0);
+    if other >= skel.bones.len() || weapon.bone >= skel.bones.len() || other == weapon.bone {
+        return Err("두 손 본을 확인하세요.".to_owned());
+    }
+    let source = skel.compute_world_matrices(&stack.evaluate(skel, start.min(end).max(0.0)));
+    let keep = options["along_m"].is_null() && options["offset"].is_null()
+        && source[weapon.bone].w_axis.distance(source[other].w_axis) <= 0.45;
+    let bake = |st: &mut LayerStack, enabled| {
+        if options["slide"] == true {
+            let (a,b) = (weapon.butt.dot(shaft)+0.05, weapon.tip.dot(shaft)-0.05);
+            bake_hand_sliding_on_shaft(skel, st, weapon.bone, other, shaft, (a.min(b),a.max(b)), offset, (start,end), blend, enabled)
+        } else {
+            let grip = (!keep).then_some(offset+shaft*along);
+            bake_two_hand_grip_lock(skel, st, weapon.bone, other, grip, start, end, blend, enabled)
+        }
+    };
+    let mut free = limits.then(|| stack.clone());
+    let pin = bake(stack, limits)?;
+    let mut clamped = Vec::new();
+    if let Some(ref mut free) = free {
+        bake(free, false)?;
+        for b in ik_joints(skel, other).unwrap_or_default() {
+            if stack.active_clip().bone_key_times(b).into_iter().any(|t| {
+                t >= start.min(end) && t <= start.max(end) &&
+                stack.evaluate(skel,t)[b].rotation.angle_between(free.evaluate(skel,t)[b].rotation) > 0.001
+            }) {
+                clamped.push(skel.bones[b].name.clone());
+            }
+        }
+    }
+    Ok(serde_json::json!({"hand": skel.bones[other].name, "keyed_frames":pin.frames,"max_miss_m":pin.miss,"warning":pin.warning(),"clamped":clamped}))
+}
+
 /// Locks `secondary_hand` to a fixed local offset relative to `primary_hand` across `[start_time, end_time]`
 /// by solving 2-bone IK on the secondary arm with smooth edge blending over `blend_time`.
 #[allow(clippy::too_many_arguments)]

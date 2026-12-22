@@ -5785,6 +5785,7 @@ impl AnimApp {
                         | "score_motion"
                         | "score_genre"
                         | "check_body_limits"
+                        | "analyze_upper_body"
                         | "review_intent"
                         | "read_pose_as_plan"
                         | "list_markers"
@@ -5823,7 +5824,8 @@ impl AnimApp {
                 };
 
                 let prev_count = sess.stacks.len();
-                // These replace or remove a clip without an entry in the session's history.
+                // make_gait replacement already returns a session step, unlike
+                // these replacements. Do not record the same edit twice.
                 let method = req.method.as_str();
                 let before = matches!(method, "delete_clip" | "rename_clip" | "compose_motion" | "refine_motion")
                     .then(|| sess.stacks.clone());
@@ -9874,10 +9876,16 @@ impl AnimApp {
                 .response
                 .on_hover_text("재생 빠르기를 고릅니다. 0.25x·0.5x는 느리게 보며 빠른 동작을 살필 때 씁니다. 파일의 동작 길이는 바뀌지 않습니다.");
             if let Some(st) = self.current_stack() {
-                let fps = f64::from(st.fps().max(1.0));
-                let (f, total_f) = ((self.play_time * fps).round() as i64, (st.duration() * fps).round() as i64);
-                ui.label(format!("{f} / {total_f}F ({:.2}s)", self.play_time))
-                    .on_hover_text("지금 프레임 / 전체 프레임 수 (지금 시각, 초)");
+                let (label, worst) = format_timeline_counter(self.play_time, st.duration(), st.fps());
+                let font = egui::TextStyle::Monospace.resolve(ui.style());
+                let slot_w = ui.painter().layout_no_wrap(worst, font, egui::Color32::WHITE).size().x.ceil() + 4.0;
+                ui.add_sized(
+                    [slot_w, ui.spacing().interact_size.y],
+                    egui::Label::new(egui::RichText::new(label).monospace())
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(false),
+                )
+                .on_hover_text("지금 프레임 / 전체 프레임 수 (지금 시각, 초)");
             }
 
             // ---- the one range every range tool uses
@@ -14811,6 +14819,41 @@ mod simple_mode_tests {
         assert_eq!(avail.as_ref().map(|r| r.version.as_str()), Some("9.9.9"));
         assert!(show);
     }
+
+    #[test]
+    fn timeline_counter_keeps_fixed_character_width_across_playback() {
+        let (a, wa) = format_timeline_counter(0.0, 2.0, 60.0);
+        let (b, wb) = format_timeline_counter(1.75, 2.0, 60.0);
+        let (c, wc) = format_timeline_counter(2.0, 2.0, 60.0);
+        assert_eq!(wa, wb);
+        assert_eq!(wb, wc);
+        assert_eq!(a.len(), wa.len());
+        assert_eq!(b.len(), wb.len());
+        assert_eq!(c.len(), wc.len());
+        assert_eq!(b, "105 / 120F ( 1.75s)");
+
+        let (long_start, w_long_start) = format_timeline_counter(0.0, 20.0, 60.0);
+        let (long_end, w_long_end) = format_timeline_counter(20.0, 20.0, 60.0);
+        assert_eq!(w_long_start, w_long_end);
+        assert_eq!(long_start.len(), w_long_start.len());
+        assert_eq!(long_end.len(), w_long_end.len());
+    }
+}
+
+/// Formats the timeline frame/time readout with fixed digit widths and a worst-case template
+/// so monospace layout width stays constant throughout playback.
+fn format_timeline_counter(play_time: f64, duration: f64, fps: f32) -> (String, String) {
+    let fps = f64::from(fps.max(1.0));
+    let t = play_time.max(0.0);
+    let dur = duration.max(0.0);
+    let f = (t * fps).round() as i64;
+    let total_f = (dur * fps).round() as i64;
+    let frame_w = total_f.to_string().len().max(f.to_string().len()).max(3);
+    let sec_int_w = (dur.max(t).floor() as i64).to_string().len().max(2);
+    let sec_w = sec_int_w + 3; // integer digits + ".00"
+    let text = format!("{f:>frame_w$} / {total_f:>frame_w$}F ({t:>sec_w$.2}s)");
+    let worst = format!("{} / {}F ({}.88s)", "8".repeat(frame_w), "8".repeat(frame_w), "8".repeat(sec_int_w));
+    (text, worst)
 }
 
 fn apply_update_check(

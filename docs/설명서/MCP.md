@@ -159,7 +159,7 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
+AI가 쓰는 명령은 103개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
@@ -173,6 +173,7 @@ AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고
 | 다듬기와 물리 | 발 붙이기, 바닥 맞추기, 루프, 자동 트위스트, 스프링 물리, 전신 AutoPhysics | `auto_foot_lock`, `make_seamless_loop`, `extract_root_motion`, `bake_auto_twist`, `bake_spring_physics`, `bake_auto_physics` |
 | AI 제작과 검사 | 공격 합성·다듬기, 장르별 채점, 스타일 전이, 스마트 인비트윈, 신체 한계 검사 | `compose_motion`, `refine_motion`, `score_motion`, `score_genre`, `apply_style_transfer`, `smart_inbetween`, `check_body_limits` |
 | 걸음과 자세 순서 | 걷기·달리기 반복 클립 만들기(사람·네발), 한 자세로 새 클립 만들기, 바닥 아래로 못 내려가게 막기 | `make_gait`, `new_clip`, `keep_above_floor` |
+| 상체 | 한 자세 잡기, 상체 진단, 보정 레이어 만들기 | `pose_upper_body`, `analyze_upper_body`, `polish_upper_body` |
 | 두 손 무기 | 무기를 쥐지 않은 손이 자루를 따라 잡게 하기 | `hold_with_both_hands` |
 | 그 밖에 | 소품 붙이기, 프리셋, 점·구간 마커, 화면 찍기(멈춘 그림, 움직이는 GIF), 되돌리기, 일괄 호출 | `attach_prop`, `apply_anim_preset`, `add_marker`, `list_markers`, `capture_viewport`, `undo`, `batch` |
 
@@ -555,3 +556,11 @@ AI가 쓰는 명령은 100개입니다. 이름을 외울 필요는 없고 하고
 5. 되돌리려면 `"mode": "auto"`로 다시 부릅니다.
 
 `capture_viewport`의 그림에는 이 값과 상관없이 모든 본이 그려집니다. AI가 손가락과 비틀림 본을 그림으로 확인할 수 있게 하기 위해서입니다.
+
+## 상체 명령 세 가지
+
+animation_guide에 {"topic":"upper_body"}를 주면 제작 순서를 읽습니다. [상체 동작](#상체 동작)에서 프레임별 예시를 확인할 수 있습니다.
+
+- pose_upper_body로 한 자세를 잡습니다. {"time":0.5,"spine":{"turn_deg":20},"head":{"stabilize":1}}은 가슴을 오른쪽으로 돌리며 시선을 유지합니다.
+- analyze_upper_body로 자세를 읽습니다. {"time":0.5,"two_handed":true}에서 issues와 two_hand_drift를 확인합니다.
+- polish_upper_body로 구간을 다듬습니다. {"start_time":0.1,"end_time":0.9,"wrist_relief":true}를 주고 before_score와 after_score를 비교합니다.

@@ -382,7 +382,12 @@ pub fn solve_two_bone_ik(
     let p1_goal = p0 + (dir_t * cos_a + perp * sin_a) * l1;
     let p2_goal = p0 + dir_t * d;
 
-    aim_chain(skeleton, &mut pose, &[root_b, mid_b, end_b], &[p0, p1_goal, p2_goal], false);
+    let chain = [root_b, mid_b, end_b];
+    aim_chain(skeleton, &mut pose, &chain, &[p0, p1_goal, p2_goal], false);
+    let body = read_body(skeleton);
+    if !body.four_legged && body.limb_ending_at(end_b).is_some_and(|l| !l.stands && l.joints == chain) {
+        crate::anatomy::align_elbow_plane(skeleton, &world0, &mut pose, root_b, mid_b);
+    }
     pose
 }
 
@@ -493,8 +498,8 @@ fn aim_chain(skeleton: &Skeleton, pose: &mut [Transform], chain: &[usize], pts: 
 /// Puts the last of `joints` at `target_world`. Every joint between turns about its own hinge, all by the same
 /// share, so a dog's leg stays a zigzag and an elbow keeps its side. Then the whole limb swings over to the target,
 /// and with a `pole_world` it rolls until its bend points there. The limb starts out as the world pose `bend_of`
-/// holds it, or as it is. With limits on, a knee bent backwards comes round to its own side and the angles the user
-/// set hold.
+/// holds it, or as it is. With limits on, a knee bent backwards comes round to its own side.
+/// The same anatomical and user limits as in FK apply before and after re-aiming.
 pub fn solve_limb_ik(
     skeleton: &Skeleton,
     local_pose: &[Transform],
@@ -601,12 +606,12 @@ pub fn solve_limb_ik(
     for (i, &b) in moving.iter().enumerate() {
         set_world_rotation(skeleton, &mut pose, b, aim * at[i] * turns[i]);
     }
-    if apply_limits && hold_to_user_limits(skeleton, &mut pose, moving) {
+    if apply_limits && !crate::anatomy::clamp_pose_to_joint_limits(skeleton, local_pose, &mut pose, moving).is_empty() {
         // One had to give: at least point what is left at the target.
         let now = skeleton.compute_world_matrices(&pose);
         let end = (world_pos(&now, joints[joints.len() - 1]) - origin).normalize_or(line);
         apply_world_rotation_delta(skeleton, &mut pose, joints[0], Quat::from_rotation_arc(end, line), false);
-        hold_to_user_limits(skeleton, &mut pose, moving);
+        crate::anatomy::clamp_pose_to_joint_limits(skeleton, local_pose, &mut pose, moving);
     }
     pose
 }
@@ -626,20 +631,6 @@ pub(crate) fn folds_between(bones: &[Vec3]) -> Vec<Vec3> {
         })
         .collect();
     dirs.windows(2).map(|w| Quat::from_rotation_arc(w[0], w[1]).to_scaled_axis()).collect()
-}
-
-/// Holds `bones` to the angles the user set by hand. True when one had to give.
-fn hold_to_user_limits(skeleton: &Skeleton, pose: &mut [Transform], bones: &[usize]) -> bool {
-    let limits = joint_limit_overrides();
-    let mut gave = false;
-    for &b in bones {
-        if let Some(limit) = limits.get(&skeleton.bones[b].name) {
-            let held = clamp_local_rotation(pose[b].rotation, skeleton.bones[b].rest_local.rotation, limit);
-            gave |= held.angle_between(pose[b].rotation) > 1e-3;
-            pose[b].rotation = held;
-        }
-    }
-    gave
 }
 
 /// True when every joint of `pts` lies on the line through `pts[0]` along `dir`.

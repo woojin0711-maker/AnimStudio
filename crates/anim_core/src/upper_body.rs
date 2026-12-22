@@ -1,0 +1,1615 @@
+//! Character-space upper-body authoring. Bind once per clip, solve on snapshots,
+//! and only then write keys. All distances in the public API are metres.
+use crate::{
+    anatomy::Limiter,
+    compose::Weapon,
+    ik::{detect_humanoid_chains, solve_two_bone_ik, LimbChain},
+    layer::LayerStack,
+    pose_tools::{character_forward, set_world_rotation},
+    skeleton::{Skeleton, Transform},
+    twist::{self, signed_twist, TwistBinding},
+};
+use glam::{Mat4, Quat, Vec3};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Pose = Vec<Transform>;
+type Result<T> = std::result::Result<T, String>;
+const SIDES: [&str; 2] = ["right_arm", "left_arm"];
+fn n(v: &Value, key: &str, d: f32) -> f32 {
+    v[key].as_f64().map_or(d, |x| x as f32)
+}
+fn flag(v: &Value, key: &str, d: bool) -> bool {
+    v[key].as_bool().unwrap_or(d)
+}
+pub(crate) fn validate(v: &Value) -> Result<()> {
+    match v {
+        Value::Number(x) if x.as_f64().is_none_or(|x| x.abs() > 1e8) => {
+            Err("유한한 범위의 수치를 입력하세요.".into())
+        }
+        Value::Object(o) => o.values().try_for_each(validate),
+        Value::Array(a) => a.iter().try_for_each(validate),
+        _ => Ok(()),
+    }
+}
+fn vec3(v: &Value) -> Result<Vec3> {
+    serde_json::from_value::<[f32; 3]>(v.clone())
+        .map(Vec3::from_array)
+        .map_err(|_| "숫자 세 개 [x,y,z]가 필요합니다.".into())
+}
+fn pos(m: Mat4) -> Vec3 {
+    m.w_axis.truncate()
+}
+fn rot(m: Mat4) -> Quat {
+    m.to_scale_rotation_translation().1.normalize()
+}
+fn deg(a: Vec3, b: Vec3) -> f32 {
+    a.normalize_or_zero()
+        .dot(b.normalize_or_zero())
+        .clamp(-1., 1.)
+        .acos()
+        .to_degrees()
+}
+fn axis(a: Vec3, d: f32) -> Quat {
+    Quat::from_axis_angle(a.normalize_or(Vec3::Y), d.to_radians())
+}
+fn wrap(x: f32) -> f32 {
+    (x + 180.).rem_euclid(360.) - 180.
+}
+fn check(p: &[Transform]) -> Result<()> {
+    if p.iter().any(|t| {
+        !t.rotation.is_finite()
+            || !t.rotation.is_normalized()
+            || !t.translation.is_finite()
+            || !t.scale.is_finite()
+            || t.scale.abs().min_element() < 1e-9
+    }) {
+        Err("유효하지 않은 본 변환입니다.".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    right: Vec3,
+    up: Vec3,
+    front: Vec3,
+}
+impl Frame {
+    fn vector(self, v: Vec3) -> Vec3 {
+        self.right * v.x + self.up * v.y + self.front * v.z
+    }
+    fn turn(self, v: Vec3) -> Quat {
+        axis(-self.up, v.x) * axis(-self.right, v.y) * axis(self.front, v.z)
+    }
+}
+// Same neutral axes, palm rest offset and side convention as Body::bind.
+// Keep these measurements available on partial rigs without legs as well.
+struct Calibration {
+    upper: Vec3,
+    fore: Vec3,
+    elbow_neutral: Quat,
+    wrist_neutral: Quat,
+    shoulder_neutral: Quat,
+    side: f32,
+    palm: f32,
+    across: Vec3,
+}
+#[derive(Clone, Copy)]
+struct Reading {
+    total: f32,
+    wrist: f32,
+    lateral: f32,
+    internal: f32,
+    clearance: f32,
+}
+impl Calibration {
+    fn bind(s: &Skeleton, w: &[Mat4], a: &LimbChain, k: usize, front: Vec3) -> Self {
+        let sign = if k == 0 { -1. } else { 1. };
+        let role = |name: &str| {
+            crate::motion_ops::bone_for_role(
+                s,
+                &format!("{}_{}", name, if k == 0 { "R" } else { "L" }),
+            )
+        };
+        let dir = |b: usize, c: usize| (pos(w[c]) - pos(w[b])).normalize_or(Vec3::NEG_Y);
+        let upper = dir(a.upper, a.lower);
+        let fore = dir(a.lower, a.end);
+        let fingers = role("Middle1").map_or(fore, |i| dir(a.end, i));
+        let flat = |v: Vec3| (v - fore * fore.dot(v)).normalize_or_zero();
+        let palm = role("Thumb1")
+            .map(|i| flat(fingers.cross(dir(a.end, i)) * sign))
+            .filter(|&v| v != Vec3::ZERO)
+            .unwrap_or(flat(Vec3::NEG_Y));
+        let down = flat(Vec3::NEG_Y);
+        let palm = fore
+            .dot(down.cross(palm))
+            .atan2(down.dot(palm))
+            .to_degrees()
+            * sign;
+        let across = upper
+            .cross((front - upper * front.dot(upper)).normalize_or(upper.any_orthonormal_vector()));
+        Self {
+            upper,
+            fore,
+            palm,
+            side: sign,
+            across,
+            shoulder_neutral: Quat::from_rotation_arc(Vec3::NEG_Y, upper),
+            elbow_neutral: Quat::from_rotation_arc(upper, fore),
+            wrist_neutral: Quat::from_rotation_arc(fore, fingers),
+        }
+    }
+}
+
+pub(crate) struct Rig<'a> {
+    s: &'a Skeleton,
+    rest: Vec<Mat4>,
+    arms: [Option<LimbChain>; 2],
+    spine: Vec<usize>,
+    head: Vec<usize>,
+    hub: usize,
+    front: Vec3,
+    twists: Vec<TwistBinding>,
+    calibration: [Option<Calibration>; 2],
+}
+impl<'a> Rig<'a> {
+    pub(crate) fn new(s: &'a Skeleton) -> Result<Self> {
+        let h = detect_humanoid_chains(s);
+        let hub = h.pelvis.ok_or("골격이 비어 있습니다.")?;
+        if h.right_arm.is_none() && h.left_arm.is_none() {
+            return Err("사람형 팔과 손 관절을 찾지 못했습니다.".into());
+        }
+        let p = s.rest_pose();
+        check(&p)?;
+        let arms = [h.right_arm, h.left_arm];
+        let twists = twist::detect_twist_bindings(s)
+            .into_iter()
+            .filter(|b| {
+                arms.iter()
+                    .flatten()
+                    .any(|a| [a.upper, a.lower, a.end].contains(&b.driver_bone))
+            })
+            .collect();
+        let rest = s.compute_world_matrices(&p);
+        let front = character_forward(s, &p);
+        let calibration = std::array::from_fn(|k| {
+            arms[k]
+                .as_ref()
+                .map(|a| Calibration::bind(s, &rest, a, k, front))
+        });
+        Ok(Self {
+            s,
+            rest,
+            front,
+            calibration,
+            hub,
+            arms,
+            spine: h.spine_chain,
+            head: h.neck_head_chain,
+            twists,
+        })
+    }
+    fn chest(&self) -> usize {
+        self.spine.last().copied().unwrap_or(self.hub)
+    }
+    fn delta(&self, w: &[Mat4], b: usize) -> Quat {
+        rot(w[b]) * rot(self.rest[b]).inverse()
+    }
+    fn frame(&self, w: &[Mat4], b: usize) -> Frame {
+        let q = self.delta(w, b);
+        Frame {
+            right: q * (self.front.cross(Vec3::Y)),
+            up: q * Vec3::Y,
+            front: q * self.front,
+        }
+    }
+    fn arm(&self, k: usize) -> Result<&LimbChain> {
+        self.arms
+            .get(k)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| "팔 관절을 찾지 못했습니다.".into())
+    }
+    pub(crate) fn side(&self, b: usize) -> Option<usize> {
+        self.arms
+            .iter()
+            .position(|a| a.as_ref().is_some_and(|a| a.end == b))
+    }
+    fn out(&self, w: &[Mat4], k: usize) -> Vec3 {
+        self.frame(w, self.chest()).right * if k == 0 { 1. } else { -1. }
+    }
+    fn torso(&self, w: &[Mat4], point: Vec3) -> f32 {
+        let top = pos(w[self.chest()]);
+        let line = pos(w[self.hub]) - top;
+        let nearest =
+            top + line * ((point - top).dot(line) / line.length_squared().max(1e-7)).clamp(0., 1.);
+        let width = self
+            .arms
+            .iter()
+            .flatten()
+            .map(|a| pos(w[a.upper]).distance(top))
+            .fold(0., f32::max);
+        nearest.distance(point) - width * 0.52
+    }
+    fn reading(&self, w: &[Mat4], a: &LimbChain) -> Reading {
+        let k = usize::from(self.arms[1].as_ref().is_some_and(|l| l.end == a.end));
+        let c = self.calibration[k].as_ref().expect("bound arm");
+        let upper = self.delta(w, a.upper);
+        let lower = self.delta(w, a.lower);
+        let hand = self.delta(w, a.end);
+        let elbow = (upper.inverse() * lower * c.elbow_neutral).normalize();
+        let wrist = (lower.inverse() * hand * c.wrist_neutral).normalize();
+        let shoulder =
+            (self.delta(w, self.chest()).inverse() * upper * c.shoulder_neutral).normalize();
+        let twist = |q: Quat, v: Vec3| wrap(2. * q.xyz().dot(v).atan2(q.w).to_degrees()) * c.side;
+        // Do not wrap the sum: an anatomical overload can exceed 180 degrees.
+        let total = twist(elbow, c.upper) + twist(wrist, c.fore) + c.palm;
+        let lateral = (elbow * c.upper)
+            .dot(c.across)
+            .clamp(-1., 1.)
+            .asin()
+            .to_degrees()
+            .abs();
+        let internal = twist(shoulder, Vec3::NEG_Y);
+        // dynamics::warn_forearm_roll uses the hand relative to the forearm alone.
+        let rel = rot(self.rest[a.end]).inverse()
+            * rot(self.rest[a.lower])
+            * rot(w[a.lower]).inverse()
+            * rot(w[a.end]);
+        let axis = self.rest[a.end]
+            .inverse()
+            .transform_vector3(pos(self.rest[a.end]) - pos(self.rest[a.lower]))
+            .normalize_or(Vec3::Y);
+        let wrist = signed_twist(rel, axis).to_degrees();
+        let e = pos(w[a.lower]);
+        let clearance = self
+            .torso(w, e)
+            .min(self.torso(w, (e + pos(w[a.end])) * 0.5));
+        Reading {
+            total,
+            wrist,
+            lateral,
+            internal,
+            clearance,
+        }
+    }
+    fn bend(w: &[Mat4], a: &LimbChain) -> f32 {
+        deg(
+            pos(w[a.lower]) - pos(w[a.upper]),
+            pos(w[a.end]) - pos(w[a.lower]),
+        )
+    }
+    fn clav(&self, w: &[Mat4], k: usize, a: &LimbChain) -> (f32, f32) {
+        let Some(c) = a.clavicle else { return (0., 0.) };
+        let f = self.frame(w, self.chest());
+        let d = self.delta(w, c) * self.out(&self.rest, k);
+        (
+            90. - deg(f.up, d),
+            d.dot(f.front).atan2(d.dot(self.out(w, k))).to_degrees(),
+        )
+    }
+    pub(crate) fn apply_clavicle_rhythm(
+        &self,
+        p: &mut [Transform],
+        k: usize,
+        dir: Vec3,
+        opt: &Value,
+        strength: f32,
+    ) {
+        let Ok(a) = self.arm(k) else { return };
+        let Some(c) = a.clavicle else { return };
+        if !dir.is_finite() || !strength.is_finite() {
+            return;
+        }
+        let w = self.s.compute_world_matrices(p);
+        let f = self.frame(&w, self.chest());
+        let out = self.out(&w, k);
+        let d = dir.normalize_or(-f.up);
+        let lift = n(
+            opt,
+            "clavicle_shrug_deg",
+            ((deg(-f.up, d) - 30.) * 0.30).max(0.),
+        )
+        .clamp(-8., 32.);
+        let pro = n(
+            opt,
+            "clavicle_forward_deg",
+            d.dot(f.front) * 15. + (-d.dot(out)).max(0.) * 12.,
+        )
+        .clamp(-15., 18.);
+        let q = axis(out.cross(f.front), pro)
+            * axis(out.cross(f.up), lift)
+            * self.delta(&w, self.chest())
+            * rot(self.rest[c]);
+        set_world_rotation(self.s, p, c, rot(w[c]).slerp(q, strength.clamp(0., 1.)));
+    }
+    pub(crate) fn compute_natural_elbow_pole(
+        &self,
+        w: &[Mat4],
+        k: usize,
+        target: Vec3,
+        flare: f32,
+        roll: f32,
+    ) -> Vec3 {
+        let Ok(a) = self.arm(k) else {
+            return Vec3::ZERO;
+        };
+        let u = pos(w[a.upper]);
+        let f = self.frame(w, self.chest());
+        let out = self.out(w, k);
+        let axis_dir = (target - u).normalize_or(f.front);
+        let x = flare.clamp(-1., 1.);
+        let hint = out * (0.65 + 0.6 * x) - f.up * (1. - x) - f.front * 0.45;
+        let side = (hint - axis_dir * hint.dot(axis_dir))
+            .normalize_or(axis_dir.cross(f.up).normalize_or(out));
+        let pole = axis(axis_dir, roll) * side;
+        let crossing = (-axis_dir.dot(out)).max(0.);
+        u + (pole + out * (crossing * 0.85 + (0.12 - pole.dot(out)).max(0.))).normalize_or(out)
+    }
+    pub(crate) fn metrics(&self, p: &[Transform], k: usize) -> Value {
+        let Ok(a) = self.arm(k) else {
+            return Value::Null;
+        };
+        let w = self.s.compute_world_matrices(p);
+        let r = self.reading(&w, a);
+        let bend = Self::bend(&w, a);
+        let flex = deg(
+            pos(w[a.end]) - pos(w[a.lower]),
+            self.delta(&w, a.end) * (pos(self.rest[a.end]) - pos(self.rest[a.lower])),
+        );
+        let (lift, pro) = self.clav(&w, k, a);
+        let upper = pos(w[a.lower]) - pos(w[a.upper]);
+        let f = self.frame(&w, self.chest());
+        let line = (pos(w[a.end]) - pos(w[a.upper])).normalize_or(f.front);
+        let elbow_dir = (upper - line * upper.dot(line)).normalize_or_zero();
+        json!({"elbow_bend_deg":bend,"wrist_roll_deg":r.wrist,"forearm_roll_deg":r.total,"elbow_lateral_deg":r.lateral,"wrist_bend_deg":flex,"shoulder_twist_deg":r.internal,"clavicle_deg":lift,"clavicle_elevation_deg":lift,"clavicle_forward_deg":pro,"shoulder_elevation_deg":deg(-f.up,upper),"shoulder_abduction_deg":90.-deg(self.out(&w,k),upper),"elbow_direction":elbow_dir.to_array(),"torso_clearance_cm":self.torso(&w,(pos(w[a.lower])+pos(w[a.end]))*0.5)*100.})
+    }
+
+    // Reconstruct the elbow as a hinge after a shoulder displacement.
+    // Transport the old forearm by its shortest swing, so no longitudinal
+    // turn is added. Rotate the upper arm to place that plane at the IK pole.
+    fn hinge(&self, p: &mut [Transform], old: &[Mat4], k: usize, a: &LimbChain) {
+        let c = self.calibration[k].as_ref().unwrap();
+        let w = self.s.compute_world_matrices(p);
+        let u = (pos(w[a.lower]) - pos(w[a.upper])).normalize_or(c.upper);
+        let v = (pos(w[a.end]) - pos(w[a.lower])).normalize_or(u);
+        let old_upper = self.delta(old, a.upper);
+        let local = old_upper.inverse() * self.delta(old, a.lower);
+        let was = local * c.fore;
+        let front = c.across.cross(c.upper);
+        let plane = was.reject_from_normalized(c.upper);
+        let bend_dir = if plane.length_squared() > 0.001 && plane.dot(front) > 0. {
+            plane.normalize()
+        } else {
+            front
+        };
+        let goal = c.upper * u.dot(v) + bend_dir * u.cross(v).length();
+        let swung =
+            Quat::from_rotation_arc(was.normalize_or(c.fore), goal.normalize_or(c.upper)) * local;
+        let mut upper =
+            Quat::from_rotation_arc((old_upper * c.upper).normalize_or(u), u) * old_upper;
+        let normal = v.reject_from_normalized(u);
+        if normal.length_squared() > 1e-8 {
+            let now = upper * bend_dir;
+            upper =
+                Quat::from_axis_angle(u, u.dot(now.cross(normal)).atan2(now.dot(normal))) * upper;
+        }
+        set_world_rotation(
+            self.s,
+            p,
+            a.upper,
+            (upper * rot(self.rest[a.upper])).normalize(),
+        );
+        set_world_rotation(
+            self.s,
+            p,
+            a.lower,
+            (upper * swung * rot(self.rest[a.lower])).normalize(),
+        );
+    }
+
+    // Rotate the whole arm around the shoulder-wrist line. The elbow's
+    // local transform stays untouched. Only explicit aim frees shaft roll.
+    fn relieve(
+        &self,
+        p: &mut [Transform],
+        a: &LimbChain,
+        max: f32,
+        allow_pole: bool,
+        shaft: Option<Vec3>,
+        previous: Option<(f32, Reading)>,
+        step: f32,
+    ) -> f32 {
+        let w = self.s.compute_world_matrices(p);
+        let base = self.reading(&w, a);
+        if base.total.abs() <= max {
+            return 0.;
+        }
+        let (u, e, h) = (pos(w[a.upper]), pos(w[a.lower]), pos(w[a.end]));
+        let line = (h - u).normalize_or(Vec3::Y);
+        let mut best = None;
+        let mut cost = f32::INFINITY;
+        let mut trial = w.clone();
+        let goal = rot(w[a.end]);
+        let range = if allow_pole { 60 } else { 0 };
+        let free = if shaft.is_some() { 18 } else { 0 };
+        for i in -range..=range {
+            let angle = i as f32 * 2.;
+            let q = axis(line, angle);
+            let elbow = u + q * (e - u);
+            trial[a.upper] = Mat4::from_rotation_translation(q * rot(w[a.upper]), u);
+            trial[a.lower] = Mat4::from_rotation_translation(q * rot(w[a.lower]), elbow);
+            for j in -free..=free {
+                let spin = j as f32 * 5.;
+                let hand = axis(shaft.unwrap_or(Vec3::Y), spin) * goal;
+                trial[a.end] = Mat4::from_rotation_translation(hand, h);
+                let r = self.reading(&trial, a);
+                if r.total.abs() + 2. > base.total.abs()
+                    || r.wrist.abs() > base.wrist.abs() + 0.01
+                    || r.internal > base.internal.max(0.) + 0.01
+                    || r.internal
+                        < base
+                            .internal
+                            .min(if shaft.is_some() { -110. } else { -90. })
+                            - 0.01
+                    || r.lateral > base.lateral + 0.01
+                    || r.clearance < base.clearance.min(0.) - 0.0001
+                {
+                    continue;
+                }
+                let continuity = if let Some((last, prev)) = previous {
+                    if wrap(r.wrist - prev.wrist).abs() > step
+                        || wrap(r.total - prev.total).abs() > step
+                    {
+                        continue;
+                    }
+                    (angle - last).abs() * 0.8
+                } else {
+                    0.
+                };
+                let score = 3. * (r.total.abs() - max).max(0.)
+                    + 2. * (r.wrist.abs() - max).max(0.)
+                    + angle.abs() * 0.08
+                    + spin.abs() * 0.15
+                    + continuity;
+                if score < cost {
+                    cost = score;
+                    best = Some((q, hand, angle))
+                }
+            }
+        }
+        if let Some((q, hand, angle)) = best {
+            set_world_rotation(self.s, p, a.upper, q * rot(w[a.upper]));
+            set_world_rotation(self.s, p, a.end, hand);
+            angle
+        } else {
+            0.
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_arm_pose_with_wrist_relief(
+        &self,
+        p: &mut Pose,
+        k: usize,
+        opt: &Value,
+        target: Vec3,
+        aim: Option<(Vec3, Vec3)>,
+        fixed: Option<Quat>,
+        min_bend: f32,
+    ) -> Result<()> {
+        let a = self.arm(k)?;
+        let orig = self.s.compute_world_matrices(p);
+        let shoulder = pos(orig[a.upper]);
+        let mut pole = if opt["pole_world"].is_null() {
+            None
+        } else {
+            Some(vec3(&opt["pole_world"])?)
+        };
+        // Angular input specifies two segment directions, not a fixed world
+        // point. Translate that entire construction with the moving shoulder.
+        let angular = opt["angles"].is_object();
+        let clavicle = flag(opt, "auto_clavicle", true)
+            || opt["clavicle_shrug_deg"].is_number()
+            || opt["clavicle_forward_deg"].is_number();
+        let mut target = target;
+        if angular {
+            let (upper, _) = self.angle_dirs(&orig, k, &opt["angles"]);
+            if clavicle {
+                self.apply_clavicle_rhythm(p, k, upper, opt, 1.);
+            }
+            let moved = pos(self.s.compute_world_matrices(p)[a.upper]);
+            target += moved - shoulder;
+            if pole.is_none() && opt["elbow_flare"].is_null() && opt["elbow_roll_deg"].is_null() {
+                pole = Some(moved + upper);
+            }
+        }
+        let natural = |w: &[Mat4]| {
+            self.compute_natural_elbow_pole(
+                w,
+                k,
+                target,
+                n(opt, "elbow_flare", 0.),
+                n(opt, "elbow_roll_deg", 0.),
+            )
+        };
+        let solve = |base: &[Transform]| {
+            let w = self.s.compute_world_matrices(base);
+            let u = pos(w[a.upper]);
+            let e = pos(w[a.lower]);
+            let l = u.distance(e);
+            let r = e.distance(pos(w[a.end]));
+            let max = (l * l + r * r + 2. * l * r * min_bend.to_radians().cos())
+                .max(0.)
+                .sqrt();
+            let goal = u + (target - u).clamp_length_max(max);
+            solve_two_bone_ik(
+                self.s,
+                base,
+                a.upper,
+                a.lower,
+                a.end,
+                goal,
+                pole.unwrap_or_else(|| natural(&w)),
+            )
+        };
+        if clavicle && !angular {
+            let first = self.s.compute_world_matrices(&solve(p));
+            self.apply_clavicle_rhythm(p, k, pos(first[a.lower]) - shoulder, opt, 1.);
+        }
+        if angular && min_bend == 0. {
+            // Explicit full extension has no bend plane. Align both segments
+            // directly instead of introducing the IK solver's epsilon fold.
+            for (b, child) in [(a.upper, a.lower), (a.lower, a.end)] {
+                let w = self.s.compute_world_matrices(p);
+                let from = (pos(w[child]) - pos(w[b])).normalize_or(Vec3::Y);
+                let to = (target - pos(w[b])).normalize_or(from);
+                set_world_rotation(self.s, p, b, Quat::from_rotation_arc(from, to) * rot(w[b]));
+            }
+        } else {
+            *p = solve(p);
+        }
+        let w = self.s.compute_world_matrices(p);
+        let mut hand = fixed.unwrap_or(rot(w[a.end]));
+        if let Some((dir, local)) = aim {
+            hand = Quat::from_rotation_arc((hand * local).normalize_or(Vec3::Y), dir) * hand;
+        } else if !opt["palm_dir"].is_null() {
+            let f = self.frame(&w, self.chest());
+            let out = self.out(&w, k);
+            let d = match opt["palm_dir"].as_str() {
+                Some("in") => -out,
+                Some("out") => out,
+                Some("down") => -f.up,
+                Some("up") => f.up,
+                Some("forward") => f.front,
+                Some("back") => -f.front,
+                _ => vec3(&opt["palm_dir"])?
+                    .try_normalize()
+                    .ok_or("손바닥 방향이 0입니다.")?,
+            };
+            let fore = (pos(self.rest[a.end]) - pos(self.rest[a.lower])).normalize_or(-Vec3::Y);
+            let inward = -self.out(&self.rest, k);
+            let normal = (inward - fore * fore.dot(inward)).normalize_or(Vec3::NEG_Y);
+            hand = Quat::from_rotation_arc(
+                (hand * rot(self.rest[a.end]).inverse() * normal).normalize(),
+                d,
+            ) * hand;
+        }
+        let along = aim.map_or(pos(w[a.end]) - pos(w[a.lower]), |v| v.0);
+        hand = axis(along, n(opt, "hand_roll_deg", 0.)) * hand;
+        set_world_rotation(self.s, p, a.end, hand.normalize());
+        if flag(opt, "wrist_relief", true) {
+            let shaft = aim
+                .filter(|_| fixed.is_none() && opt["hand_roll_deg"].is_null())
+                .map(|x| x.0);
+            self.relieve(p, a, 50., opt["pole_world"].is_null(), shaft, None, 180.);
+        }
+        check(p)
+    }
+    fn distribute(&self, p: &mut [Transform], angles: Vec3, curve: f32) {
+        let w = self.s.compute_world_matrices(p);
+        let base = self.delta(&w, self.hub);
+        let f = self.frame(&w, self.hub);
+        let len = self.spine.len() as f32;
+        for (i, &b) in self.spine.iter().enumerate() {
+            let t = (i + 1) as f32 / len;
+            let cumulative = Vec3::new(
+                angles.x * t * (0.35 + 0.65 * t),
+                angles.y * t * (0.72 + 0.28 * t) + 4. * curve * t * (1. - t),
+                angles.z * t * (0.5 + 0.5 * t),
+            );
+            set_world_rotation(self.s, p, b, f.turn(cumulative) * base * rot(self.rest[b]));
+        }
+    }
+    fn aim_head(&self, p: &mut [Transform], before: &[Transform], o: &Value) -> Result<()> {
+        let &head = self.head.last().ok_or("목이나 머리가 없습니다.")?;
+        let w = self.s.compute_world_matrices(p);
+        let old = self.s.compute_world_matrices(before);
+        let now = rot(w[head]);
+        let f = self.frame(&w, self.hub);
+        let mut goal = now.slerp(rot(old[head]), n(o, "stabilize", 0.).clamp(0., 1.));
+        if o["look_dir"].is_array() || o["look_at_world"].is_array() {
+            let dir = if o["look_dir"].is_array() {
+                vec3(&o["look_dir"])?
+            } else {
+                vec3(&o["look_at_world"])? - pos(w[head])
+            };
+            goal = Quat::from_rotation_arc(
+                (goal * rot(self.rest[head]).inverse() * self.front).normalize(),
+                dir.try_normalize().ok_or("시선 방향이 0입니다.")?,
+            ) * goal;
+        }
+        goal = f.turn(Vec3::new(
+            n(o, "turn_deg", 0.),
+            -n(o, "pitch_deg", 0.),
+            n(o, "tilt_deg", 0.),
+        )) * goal;
+        let change = goal * now.inverse();
+        let amount = (85. / change.angle_between(Quat::IDENTITY).to_degrees().max(0.01)).min(1.);
+        for (i, &b) in self.head.iter().enumerate() {
+            let share = if b == head {
+                1.
+            } else {
+                0.35 * (i + 1) as f32 / (self.head.len() - 1) as f32
+            };
+            set_world_rotation(
+                self.s,
+                p,
+                b,
+                Quat::IDENTITY.slerp(change, amount * share) * rot(w[b]),
+            );
+        }
+        Ok(())
+    }
+    fn target(&self, p: &[Transform], k: usize, o: &Value) -> Result<Vec3> {
+        let a = self.arm(k)?;
+        let w = self.s.compute_world_matrices(p);
+        let f = self.frame(&w, self.chest());
+        let u = pos(w[a.upper]);
+        let e = pos(w[a.lower]);
+        let h = pos(w[a.end]);
+        if ["angles", "target_world", "shoulder_offset"]
+            .iter()
+            .filter(|&&key| !o[key].is_null())
+            .count()
+            > 1
+        {
+            return Err("팔 위치 지정은 하나만 쓰세요.".into());
+        }
+        if !o["target_world"].is_null() {
+            return vec3(&o["target_world"]);
+        }
+        if !o["shoulder_offset"].is_null() {
+            return Ok(u + f.vector(vec3(&o["shoulder_offset"])?));
+        }
+        let x = &o["angles"];
+        if x.is_null() {
+            return Ok(h);
+        }
+        let (upper, lower) = self.angle_dirs(&w, k, x);
+        Ok(u + upper * e.distance(u) + lower * h.distance(e))
+    }
+    fn angle_dirs(&self, w: &[Mat4], k: usize, x: &Value) -> (Vec3, Vec3) {
+        let f = self.frame(w, self.chest());
+        let swing = axis((-f.up).cross(self.out(w, k)), n(x, "outward_deg", 0.));
+        let dir = |v| swing * axis(f.right, v) * (-f.up);
+        let forward = n(x, "forward_deg", 0.);
+        (
+            dir(forward),
+            dir(forward + n(x, "elbow_bend_deg", 20.).clamp(0., 155.)),
+        )
+    }
+    fn grip(
+        &self,
+        p: &mut Pose,
+        start: &[Transform],
+        weapon: Weapon,
+        other: usize,
+        o: &Value,
+    ) -> Result<Vec3> {
+        let a = self.arm(other)?;
+        let b = weapon.bone;
+        if b >= p.len() || a.end == b {
+            return Err("주 손과 보조 손을 확인하세요.".into());
+        }
+        let w = self.s.compute_world_matrices(p);
+        let old = self.s.compute_world_matrices(start);
+        let shaft = (weapon.tip - weapon.butt).normalize_or(Vec3::Y);
+        let offset = if o["offset"].is_null() {
+            Vec3::ZERO
+        } else {
+            vec3(&o["offset"])?
+        };
+        let from = w[b].transform_point3(offset);
+        let line = w[b].transform_vector3(shaft).normalize_or(Vec3::Y);
+        let mut along = n(o, "along_m", 0.25);
+        if o["slide"] == true {
+            let (lo, hi) = (weapon.butt.dot(shaft) + 0.05, weapon.tip.dot(shaft) - 0.05);
+            along = (pos(w[a.end]) - from)
+                .dot(line)
+                .clamp(lo.min(hi), lo.max(hi));
+            if along.abs() < 0.12 {
+                along = along.signum() * 0.12
+            }
+        }
+        let target = if o["along_m"].is_null()
+            && o["offset"].is_null()
+            && o["slide"] != true
+            && pos(old[b]).distance(pos(old[a.end])) <= 0.45
+        {
+            let local_grip = old[b].inverse().transform_point3(pos(old[a.end]));
+            w[b].transform_point3(local_grip)
+        } else {
+            from + line * along
+        };
+        let orientation = flag(o, "align_rotation", true)
+            .then(|| rot(w[b]) * rot(old[b]).inverse() * rot(old[a.end]));
+        if let Some(goal) = orientation {
+            if target.distance(pos(w[a.end])) < 1e-5 && goal.angle_between(rot(w[a.end])) < 1e-3 {
+                return Ok(target);
+            }
+        }
+        self.solve_arm_pose_with_wrist_relief(p, other, o, target, None, orientation, 0.)?;
+        Ok(target)
+    }
+    fn off(&self, w: Weapon) -> Result<usize> {
+        let k = 1 - self.side(w.bone).ok_or("무기를 손에 붙이세요.")?;
+        self.arm(k)?;
+        Ok(k)
+    }
+}
+
+fn changed(a: &[Transform], b: &[Transform]) -> Vec<usize> {
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .filter_map(|(i, (x, y))| (x != y).then_some(i))
+        .collect()
+}
+fn names(s: &Skeleton, indices: &[usize]) -> Vec<String> {
+    indices.iter().map(|&i| s.bones[i].name.clone()).collect()
+}
+fn limit(l: &Limiter, s: &Skeleton, p: &mut Pose, old: &[Transform]) -> Vec<String> {
+    let indices = changed(old, p);
+    l.clamp(s, old, p, &indices)
+        .into_iter()
+        .map(|h| h.bone_name)
+        .collect()
+}
+pub fn pose_upper_body(
+    s: &Skeleton,
+    current: &[Transform],
+    source: &[Transform],
+    weapon: Option<Weapon>,
+    o: &Value,
+    limits: bool,
+) -> Result<(Pose, Value)> {
+    validate(o)?;
+    check(source)?;
+    let rig = Rig::new(s)?;
+    if current.len() != s.bones.len() || current.len() != source.len() {
+        return Err("본 개수가 다릅니다.".into());
+    }
+    let mut p = current.to_vec();
+    // Reset only upper-body joints. Never import a root or leg key from the source.
+    for b in rig.spine.iter().chain(&rig.head).copied().chain(
+        rig.arms
+            .iter()
+            .flatten()
+            .flat_map(|a| [a.upper, a.lower, a.end].into_iter().chain(a.clavicle)),
+    ) {
+        p[b] = source[b]
+    }
+    let x = &o["spine"];
+    if x.is_object() {
+        rig.distribute(
+            &mut p,
+            Vec3::new(
+                n(x, "turn_deg", 0.),
+                n(x, "lean_deg", 0.),
+                n(x, "tilt_deg", 0.),
+            ),
+            n(x, "c_curve_deg", 0.),
+        )
+    }
+    if o["head"].is_object() {
+        rig.aim_head(&mut p, source, &o["head"])?
+    }
+    let mut targets = [None; 2];
+    for (k, key) in SIDES.iter().enumerate() {
+        let arm = &o[*key];
+        if arm.is_null() {
+            continue;
+        }
+        let a = rig.arm(k)?;
+        let target = rig.target(&p, k, arm)?;
+        let aim = if !arm["aim_prop_dir"].is_null() {
+            let prop = weapon
+                .filter(|w| w.bone == a.end)
+                .ok_or("조준할 손에 무기를 붙이세요.")?;
+            let mut d = vec3(&arm["aim_prop_dir"])?;
+            if arm["aim_space"] == "character" {
+                d = rig.frame(&s.compute_world_matrices(&p), rig.hub).vector(d)
+            }
+            Some((
+                d.try_normalize().ok_or("무기 방향이 0입니다.")?,
+                (prop.tip - prop.butt).normalize_or(Vec3::Y),
+            ))
+        } else {
+            None
+        };
+        let straight = arm["angles"]["elbow_bend_deg"].as_f64() == Some(0.);
+        rig.solve_arm_pose_with_wrist_relief(
+            &mut p,
+            k,
+            arm,
+            target,
+            aim,
+            None,
+            if straight { 0. } else { 6. },
+        )?;
+        targets[k] = Some(if arm["angles"].is_object() {
+            rig.target(&p, k, arm)?
+        } else {
+            target
+        });
+    }
+    let grip = &o["two_hand_grip"];
+    let mut off = None;
+    if grip == true || grip.is_object() && flag(grip, "enabled", true) {
+        let w = weapon.ok_or("양손 파지에는 손에 붙인 무기가 필요합니다.")?;
+        let k = rig.off(w)?;
+        off = Some(k);
+        targets[k] = Some(rig.grip(&mut p, source, w, k, grip)?);
+    }
+    let clamped = if limits {
+        limit(&Limiter::new(s), s, &mut p, current)
+    } else {
+        vec![]
+    };
+    if o["auto_twist"] == true {
+        twist::apply_twist_bindings(s, &mut p, &rig.twists);
+    }
+    check(&p)?;
+    let mut result = json!({"changed_bones":names(s,&changed(current,&p)),"clamped":clamped,"two_hand_miss_m":null});
+    let w = s.compute_world_matrices(&p);
+    let mut warnings = vec![];
+    for (k, key) in SIDES.iter().enumerate() {
+        let Ok(a) = rig.arm(k) else { continue };
+        let mut m = rig.metrics(&p, k);
+        let miss = targets[k].map(|v| pos(w[a.end]).distance(v));
+        m["miss_m"] = json!(miss);
+        if off == Some(k) {
+            result["two_hand_miss_m"] = json!(miss)
+        }
+        if n(&m, "torso_clearance_cm", 0.) < 0. {
+            warnings.push(format!(
+                "{key} 아래팔이 몸통에 가깝습니다. elbow_flare를 높이세요."
+            ))
+        }
+        if miss.is_some_and(|d| d > 0.01) {
+            warnings.push(format!(
+                "{key} 목표까지 1cm 넘게 남습니다. 목표를 어깨 쪽으로 당기세요."
+            ))
+        }
+        result[*key] = m;
+    }
+    result["warnings"] = json!(warnings);
+    Ok((p, result))
+}
+
+fn times(st: &LayerStack, o: &Value, single: bool) -> Result<Vec<f64>> {
+    validate(o)?;
+    let dur = st.duration();
+    let fps = st.fps() as f64;
+    if !dur.is_finite() || dur < 0. || !fps.is_finite() || fps <= 0. {
+        return Err("클립 길이와 FPS를 확인하세요.".into());
+    }
+    if single {
+        if let Some(t) = o["time"].as_f64() {
+            return Ok(vec![t.clamp(0., dur)]);
+        }
+    }
+    let a = o["start_time"].as_f64().unwrap_or(0.).clamp(0., dur);
+    let b = o["end_time"].as_f64().unwrap_or(dur).clamp(0., dur);
+    let count = ((b - a) * fps - 1e-6).ceil();
+    if b < a || count > 500000. {
+        return Err("분석 구간을 확인하세요.".into());
+    }
+    let mut ts: Vec<_> = (0..count as usize).map(|i| a + i as f64 / fps).collect();
+    ts.push(b);
+    Ok(ts)
+}
+impl Rig<'_> {
+    fn spine_angles(&self, w: &[Mat4], parent: usize, b: usize) -> Vec3 {
+        let basis = Quat::from_mat3(&glam::Mat3::from_cols(
+            Vec3::Y.cross(self.front),
+            Vec3::Y,
+            self.front,
+        ));
+        let d = basis.inverse() * self.delta(w, parent).inverse() * self.delta(w, b) * basis;
+        let (y, x, z) = d.to_euler(glam::EulerRot::YXZ);
+        Vec3::new(-y, x, z) * 180. / std::f32::consts::PI
+    }
+    fn grip_distance(
+        &self,
+        w: &[Mat4],
+        weapon: Option<Weapon>,
+    ) -> (Option<f32>, Option<f32>, Vec3) {
+        let [Some(r), Some(l)] = &self.arms else {
+            return (None, None, Vec3::ZERO);
+        };
+        let span = pos(w[r.end]).distance(pos(w[l.end]));
+        let prop = weapon.filter(|a| self.side(a.bone).is_some());
+        let b = prop.map_or(r.end, |a| a.bone);
+        let other = if b == r.end { l.end } else { r.end };
+        let offset = rot(w[b]).inverse() * (pos(w[other]) - pos(w[b]));
+        let dist = prop.map(|a| {
+            let line = w[b].transform_vector3(a.tip - a.butt).normalize_or(Vec3::Y);
+            let from = w[b].transform_point3(a.butt);
+            let length = w[b].transform_vector3(a.tip - a.butt).length();
+            let along = (pos(w[other]) - from).dot(line).clamp(0., length);
+            pos(w[other]).distance(from + line * along)
+        });
+        (Some(span), dist, offset)
+    }
+}
+
+pub fn analyze_upper_body(
+    s: &Skeleton,
+    st: &LayerStack,
+    weapon: Option<Weapon>,
+    o: &Value,
+) -> Result<Value> {
+    let rig = Rig::new(s)?;
+    let ts = times(st, o, true)?;
+    let zero = st.evaluate(s, 0.);
+    check(&zero)?;
+    let w0 = s.compute_world_matrices(&zero);
+    let (span0, gap0, offset0) = rig.grip_distance(&w0, weapon);
+    let both = flag(
+        o,
+        "two_handed",
+        span0.is_some_and(|x| x <= 0.35) || gap0.is_some_and(|x| x <= 0.08),
+    );
+    let baseline = [rig.metrics(&zero, 0), rig.metrics(&zero, 1)];
+    // Preserve a small authored gap (the wrist origin is not the palm).
+    let ref_time = o["start_time"]
+        .as_f64()
+        .unwrap_or(0.)
+        .clamp(0., st.duration());
+    let (ref_span, ref_gap, offset0) = if ref_time == 0. {
+        (span0, gap0, offset0)
+    } else {
+        rig.grip_distance(&s.compute_world_matrices(&st.evaluate(s, ref_time)), weapon)
+    };
+    let allowance = if ref_span.is_some_and(|d| d <= 0.45) {
+        ref_gap.unwrap_or(0.).min(0.08)
+    } else {
+        0.
+    };
+    let mut groups = BTreeMap::<(String, String), (f32, Value)>::new();
+    let mut summary = Value::Null;
+    let mut highest = -1.;
+    let mut prev = None::<([Value; 2], f64)>;
+    let mut min_arm = [180f32; 2];
+    let mut max_arm = [0f32; 2];
+    let mut spine_peak = 0f32;
+    for &t in &ts {
+        let p = st.evaluate(s, t);
+        check(&p)?;
+        let w = s.compute_world_matrices(&p);
+        let frame = (t * st.fps() as f64).round() as usize;
+        let mut issue = |severity: &str,
+                         kind: &str,
+                         part: &str,
+                         value: f32,
+                         limit: f32,
+                         detail: &str,
+                         fix: &str| {
+            let score = match kind {
+                "elbow_hyper_lock" | "spine_uniform_robot" => limit - value,
+                "clavicle_frozen" => {
+                    n(
+                        &rig.metrics(&p, usize::from(part == "left_arm")),
+                        "shoulder_elevation_deg",
+                        0.,
+                    ) - value
+                }
+                "arm_torso_clip" => value,
+                _ => value / limit.max(0.001),
+            };
+            let (worst, item) = groups
+                .entry((kind.to_owned(), part.to_owned()))
+                .or_insert_with(|| {
+                    (
+                        f32::NEG_INFINITY,
+                        json!({"affected_frames":0,"time_range":[t,t]}),
+                    )
+                });
+            let count = item["affected_frames"].as_u64().unwrap_or(0) + 1;
+            let first = item["time_range"][0].clone();
+            if score > *worst {
+                *worst = score;
+                *item = json!({"severity":severity,"kind":kind,"frame":frame,"time":t,"part":part,"value":value,"limit":limit,"detail":detail,"fix":fix});
+            }
+            item["affected_frames"] = json!(count);
+            item["time_range"] = json!([first, t]);
+        };
+        let mut local = vec![];
+        let mut values = vec![];
+        let mut parent = rig.hub;
+        for &b in &rig.spine {
+            let v = rig.spine_angles(&w, parent, b);
+            local.push(json!({"bone":s.bones[b].name,"turn_deg":v.x,"lean_deg":v.y,"tilt_deg":v.z,"rotation_deg":v.length()}));
+            values.push(v);
+            parent = b;
+        }
+        let total = rig.spine_angles(&w, rig.hub, rig.chest());
+        spine_peak = spine_peak.max(total.length());
+        let count = values.len().max(1) as f32;
+        let mean = values.iter().copied().sum::<Vec3>() / count;
+        let sigma = (values.iter().map(|v| v.distance_squared(mean)).sum::<f32>() / count).sqrt();
+        if values.len() >= 3 && total.length() >= 15. && sigma < 0.25 {
+            issue(
+                "P2",
+                "spine_uniform_robot",
+                "spine",
+                sigma,
+                0.25,
+                "척추가 같은 각도로 돕니다.",
+                "polish_upper_body에서 spine_distribution을 켜세요.",
+            )
+        }
+        let arms = [rig.metrics(&p, 0), rig.metrics(&p, 1)];
+        let mut peak = 0f32;
+        for (k, &part) in SIDES.iter().enumerate() {
+            let Ok(a) = rig.arm(k) else { continue };
+            let m = &arms[k];
+            let lift = n(m, "shoulder_elevation_deg", 0.);
+            peak = peak.max(lift);
+            min_arm[k] = min_arm[k].min(lift);
+            max_arm[k] = max_arm[k].max(lift);
+            let bend = n(m, "elbow_bend_deg", 0.);
+            let roll = n(m, "forearm_roll_deg", 0.);
+            let twist = n(m, "shoulder_twist_deg", 0.);
+            if let Some(c) = a.clavicle {
+                let amount = p[c]
+                    .rotation
+                    .angle_between(s.bones[c].rest_local.rotation)
+                    .to_degrees();
+                if lift >= 75. && amount < 5. {
+                    issue(
+                        "P1",
+                        "clavicle_frozen",
+                        part,
+                        amount,
+                        5.,
+                        "팔은 높지만 쇄골이 멈췄습니다.",
+                        "auto_clavicle을 켜거나 clavicle_rhythm으로 다듬으세요.",
+                    )
+                }
+                let down = -n(m, "clavicle_deg", 0.);
+                if down > 15. {
+                    issue(
+                        "P1",
+                        "clavicle_inverted",
+                        part,
+                        down,
+                        15.,
+                        "쇄골이 아래로 꺾입니다.",
+                        "clavicle_shrug_deg를 0 이상으로 올리세요.",
+                    )
+                }
+            }
+            let jump = prev.as_ref().map_or(0., |(old, time)| {
+                wrap(roll - n(&old[k], "forearm_roll_deg", 0.))
+                    .abs()
+                    .max(wrap(n(m, "wrist_roll_deg", 0.) - n(&old[k], "wrist_roll_deg", 0.)).abs())
+                    / ((t - time) as f32 * 30.).max(0.001)
+            });
+            if roll.abs() > 75. || jump > 28. {
+                let (v, l) = if roll.abs() > 75. {
+                    (roll.abs(), 75.)
+                } else {
+                    (jump, 28.)
+                };
+                issue(
+                    "P1",
+                    "wrist_twist_overload",
+                    part,
+                    v,
+                    l,
+                    "손목 롤이 크거나 급변합니다.",
+                    "wrist_relief를 켜고 elbow_roll_deg를 10도씩 조정하세요.",
+                )
+            }
+            if twist > 110. {
+                issue(
+                    "P1",
+                    "shoulder_internal_twist",
+                    part,
+                    twist,
+                    110.,
+                    "어깨 축 회전이 과합니다.",
+                    "elbow_roll_deg를 0에 가깝게 줄이세요.",
+                )
+            }
+            if bend < 2.
+                && (lift > 60.
+                    || (max_arm[k] - min_arm[k]) > 3.
+                    || prev
+                        .as_ref()
+                        .is_some_and(|(old, _)| n(&old[k], "elbow_bend_deg", 0.) >= 2.))
+            {
+                issue(
+                    "P2",
+                    "elbow_hyper_lock",
+                    part,
+                    bend,
+                    2.,
+                    "팔꿈치가 완전히 펴집니다.",
+                    "min_elbow_bend_deg를 6으로 다듬으세요.",
+                )
+            }
+            let clear = n(m, "torso_clearance_cm", 0.);
+            let depth = n(&baseline[k], "torso_clearance_cm", 0.).min(0.) - clear;
+            if depth > 2.5 {
+                issue(
+                    if depth > 5. { "P0" } else { "P1" },
+                    "arm_torso_clip",
+                    part,
+                    depth,
+                    if depth > 5. { 5. } else { 2.5 },
+                    "아래팔 중점이 몸통 안으로 더 들어갑니다.",
+                    "elbow_flare를 0.3 높이고 손을 앞으로 옮기세요.",
+                )
+            }
+        }
+        if t == *ts.last().unwrap()
+            && spine_peak < 3.
+            && (0..2).any(|k| max_arm[k] - min_arm[k] > 50.)
+        {
+            issue(
+                "P2",
+                "spine_uniform_robot",
+                "spine",
+                spine_peak,
+                3.,
+                "팔 동작에 비해 척추가 고정되어 있습니다.",
+                "팔이 가장 높을 때 spine.turn_deg를 10도로 시작하세요.",
+            )
+        }
+        let (span, gap, offset) = rig.grip_distance(&w, weapon);
+        let drift = (gap.unwrap_or(0.) - allowance).max(offset.distance(offset0)) * 100.;
+        if both && span.is_some() && drift > 2.5 {
+            issue(
+                "P0",
+                "two_hand_drift",
+                "two_hand_grip",
+                drift,
+                2.5,
+                "보조 손이 자루나 처음 잡은 자리에서 벗어납니다.",
+                "hold_with_both_hands로 along_m과 offset을 다시 맞추세요.",
+            )
+        }
+        if peak > highest {
+            highest = peak;
+            let gaze = rig
+                .head
+                .last()
+                .map(|&b| deg(rig.frame(&w, b).front, rig.frame(&w0, b).front));
+            summary = json!({"time":t,"frame":frame,"spine":{"bones":local,"turn_deg":total.x,"lean_deg":total.y,"tilt_deg":total.z},"right_arm":arms[0],"left_arm":arms[1],"head_gaze_deviation_deg":gaze,"hand_span_cm":span.map(|x|x*100.),"offhand_shaft_cm":gap.map(|x|x*100.)});
+        }
+        prev = Some((arms, t));
+    }
+    let mut issues: Vec<Value> = groups.into_values().map(|(_, v)| v).collect();
+    let cost: i32 = issues
+        .iter()
+        .map(|x| match x["severity"].as_str() {
+            Some("P0") => 24,
+            Some("P1") => 14,
+            _ => 7,
+        })
+        .sum();
+    issues.sort_by_key(|x| x["severity"].as_str().unwrap_or("").to_owned());
+    let mut fixes = Vec::new();
+    for x in &issues {
+        if fixes.len() < 3 && !fixes.contains(&x["fix"]) {
+            fixes.push(x["fix"].clone())
+        }
+    }
+    let msg = issues.first().map_or_else(
+        || "검사한 범위에서 상체 이상을 찾지 못했습니다.".to_string(),
+        |x| {
+            format!(
+                "상체 이상 {}건입니다. {}",
+                issues.len(),
+                x["detail"].as_str().unwrap_or_default()
+            )
+        },
+    );
+    Ok(
+        json!({"pose_summary":summary,"two_handed":both,"issues":issues,"upper_body_score":(100-cost).max(0),"summary":msg,"top_fixes":fixes}),
+    )
+}
+
+pub fn polish_upper_body(
+    s: &Skeleton,
+    st: &mut LayerStack,
+    weapon: Option<Weapon>,
+    o: &Value,
+    limits: bool,
+) -> Result<Value> {
+    let rig = Rig::new(s)?;
+    let name = o["layer_name"].as_str().unwrap_or("UpperBody Polish");
+    let ts = times(st, o, false)?;
+    let lo = ts[0];
+    let hi = *ts.last().unwrap();
+    let blend = n(o, "blend_sec", 0.08).max(0.) as f64;
+    let before = analyze_upper_body(s, st, weapon, o)?["upper_body_score"].clone();
+    let mut work = st.clone();
+    if let Some(idx) = work.layers.iter().position(|l| l.name == name) {
+        if work.layers[idx].is_auto_fix || work.layers[idx].mode != crate::LayerMode::Override {
+            return Err("다른 종류의 레이어와 이름이 겹칩니다.".into());
+        }
+        work.remove_layer(idx);
+    }
+    let initial = work.evaluate(s, lo);
+    let limiter = limits.then(|| Limiter::new(s));
+    let mut frames = Vec::new();
+    let mut clamped = BTreeSet::new();
+    let mut previous = [None; 2];
+    let step = 28. * 30. / work.fps().max(1.);
+    let mut skipped = BTreeSet::new();
+    let mut last_source = [None::<Reading>; 2];
+    for &t in &ts {
+        let old = work.evaluate(s, t);
+        check(&old)?;
+        let mut p = old.clone();
+        let w = s.compute_world_matrices(&old);
+        let mut strength = 1.;
+        if blend > 0. {
+            let left = if lo > 0. { (t - lo) / blend } else { 1. };
+            let right = if hi < work.duration() {
+                (hi - t) / blend
+            } else {
+                1.
+            };
+            strength = left.min(right).clamp(0., 1.) as f32;
+        }
+        if flag(o, "spine_distribution", false) && rig.spine.len() > 1 {
+            let angles = rig.spine_angles(&w, rig.hub, rig.chest());
+            rig.distribute(&mut p, angles, 0.);
+            for &b in &rig.spine {
+                p[b].rotation = old[b].rotation.slerp(p[b].rotation, strength)
+            }
+            // Apply equal world-space increments. The last bone receives
+            // the accumulated correction, not the entire residual locally.
+            let bent = s.compute_world_matrices(&p);
+            let delta = (rot(w[rig.chest()]) * rot(bent[rig.chest()]).inverse()).normalize();
+            for (i, &b) in rig.spine.iter().enumerate() {
+                let amount = (i + 1) as f32 / rig.spine.len() as f32;
+                set_world_rotation(
+                    s,
+                    &mut p,
+                    b,
+                    Quat::IDENTITY.slerp(delta, amount) * rot(bent[b]),
+                );
+            }
+        }
+        for k in 0..2 {
+            let Ok(a) = rig.arm(k) else { continue };
+            let (u, e, h) = (pos(w[a.upper]), pos(w[a.lower]), pos(w[a.end]));
+            let bend = Rig::bend(&w, a);
+            let minimum = if flag(o, "soften_elbow_lock", true) {
+                n(o, "min_elbow_bend_deg", 6.).clamp(0., 90.) * strength
+            } else {
+                0.
+            };
+            if flag(o, "clavicle_rhythm", true) {
+                rig.apply_clavicle_rhythm(
+                    &mut p,
+                    k,
+                    e - u,
+                    o,
+                    n(o, "clavicle_strength", 1.).clamp(0., 1.) * strength,
+                )
+            }
+            let mut now = s.compute_world_matrices(&p);
+            // If shoulder travel would put the original grip out of reach, back off
+            // the clavicle first. Keep the largest reachable part of the correction.
+            let reach = u.distance(e) + h.distance(e);
+            if let Some(c) = a.clavicle {
+                if pos(now[a.upper]).distance(h) > reach + 0.0001 {
+                    let wanted = p[c].rotation;
+                    let (mut low, mut high) = (0., 1.);
+                    for _ in 0..12 {
+                        let mid = (low + high) * 0.5;
+                        p[c].rotation = old[c].rotation.slerp(wanted, mid);
+                        if pos(s.compute_world_matrices(&p)[a.upper]).distance(h) > reach {
+                            high = mid
+                        } else {
+                            low = mid
+                        }
+                    }
+                    p[c].rotation = old[c].rotation.slerp(wanted, low);
+                    now = s.compute_world_matrices(&p);
+                }
+            }
+            let shoulder = pos(now[a.upper]);
+            if shoulder.distance(u) > 1e-6 || bend < minimum {
+                let l = u.distance(e);
+                let r = h.distance(e);
+                let max = (l * l + r * r + 2. * l * r * minimum.to_radians().cos())
+                    .max(0.)
+                    .sqrt();
+                let target = shoulder + (h - shoulder).clamp_length_max(max);
+                let pole = if bend < 2. {
+                    // A nearly straight raised arm folds to the outside;
+                    // when hanging it folds behind, not through the ribs.
+                    let f = rig.frame(&w, rig.chest());
+                    let out = rig.out(&w, k);
+                    let raised = ((deg(-f.up, h - u) - 80.) / 40.).clamp(0., 1.);
+                    shoulder + (-f.front).lerp(out - 0.25 * f.front, raised)
+                } else {
+                    e
+                };
+                p = solve_two_bone_ik(s, &p, a.upper, a.lower, a.end, target, pole);
+                rig.hinge(&mut p, &w, k, a);
+                set_world_rotation(s, &mut p, a.end, rot(w[a.end]));
+            }
+        }
+        if o["keep_two_hand_grip"] == true {
+            let prop = weapon.ok_or("파지를 유지하려면 무기를 붙이세요.")?;
+            let k = rig.off(prop)?;
+            let mut grip = o.clone();
+            // Preserve the section's authored grip, including the palm offset.
+            grip["wrist_relief"] = json!(false);
+            // Clavicles were already solved above. Keep the existing elbow
+            // plane while bringing the supporting hand back to the shaft.
+            grip["auto_clavicle"] = json!(false);
+            let off = rig.arm(k)?;
+            if Rig::bend(&w, off) > 2. {
+                grip["pole_world"] = json!(pos(w[off.lower]).to_array());
+            }
+            let prior = p.clone();
+            rig.grip(&mut p, &initial, prop, k, &grip)?;
+            if p[off.lower] != prior[off.lower] {
+                let hand = rot(s.compute_world_matrices(&p)[off.end]);
+                rig.hinge(&mut p, &w, k, off);
+                set_world_rotation(s, &mut p, off.end, hand);
+            }
+            for (a, b) in p.iter_mut().zip(prior) {
+                a.rotation = b.rotation.slerp(a.rotation, strength)
+            }
+        }
+        let mut turns = [0.; 2];
+        if flag(o, "wrist_relief", true) && strength > 0. {
+            for (k, arm) in rig.arms.iter().enumerate() {
+                let Some(a) = arm else { continue };
+                let roll = rig.reading(&s.compute_world_matrices(&p), a).total.abs();
+                let max = n(o, "max_wrist_roll_deg", 55.).clamp(0., 180.);
+                turns[k] = rig.relieve(
+                    &mut p,
+                    a,
+                    roll + (max.min(roll) - roll) * strength,
+                    true,
+                    None,
+                    previous[k],
+                    step,
+                );
+            }
+        }
+        if let Some(l) = &limiter {
+            clamped.extend(limit(l, s, &mut p, &old));
+        }
+        if flag(o, "auto_twist", true) {
+            twist::apply_twist_bindings(s, &mut p, &rig.twists);
+        }
+        if strength <= 0. {
+            p.clone_from(&old)
+        }
+        check(&p)?;
+        let after = s.compute_world_matrices(&p);
+        for (k, arm) in rig.arms.iter().enumerate() {
+            let Some(a) = arm else { continue };
+            let source = rig.reading(&w, a);
+            let solved = rig.reading(&after, a);
+            let support =
+                o["keep_two_hand_grip"] == true && weapon.is_some_and(|prop| prop.bone != a.end);
+            // Limits or a change of feasible poles can undo a good candidate.
+            // Never introduce a new dynamics warning or break a fixed grip.
+            let mut unsafe_edit = solved.lateral > source.lateral.max(10.) + 0.1
+                || solved.total.abs() > source.total.abs().max(75.) + 0.1
+                || solved.wrist.abs() > source.wrist.abs().max(75.) + 0.1
+                || solved.internal > source.internal.max(110.) + 0.1
+                || (!support
+                    && (pos(after[a.end]).distance(pos(w[a.end])) > 0.001
+                        || rot(after[a.end]).angle_between(rot(w[a.end])) > 0.002));
+            if let (Some((_, last)), Some(raw)) = (previous[k], last_source[k]) {
+                let jump = |x: f32, y: f32| wrap(x - y).abs();
+                unsafe_edit |= jump(solved.wrist, last.wrist)
+                    > step.max(jump(source.wrist, raw.wrist)) + 0.001
+                    || jump(solved.total, last.total)
+                        > step.max(jump(source.total, raw.total)) + 0.001;
+            }
+            if unsafe_edit {
+                skipped.insert(k);
+            }
+            previous[k] = Some((turns[k], solved));
+            last_source[k] = Some(source);
+        }
+        frames.push((t, old, p));
+    }
+    // A discontinuity cannot safely be fixed by replacing a single frame.
+    // Keep that arm's authored keys throughout the interval, including twists.
+    let mut max_miss = 0f32;
+    for (_, old, p) in &mut frames {
+        for &k in &skipped {
+            let a = rig.arm(k)?;
+            let bones = [a.upper, a.lower, a.end];
+            for b in bones.into_iter().chain(a.clavicle).chain(
+                rig.twists
+                    .iter()
+                    .filter(|b| bones.contains(&b.driver_bone))
+                    .map(|b| b.twist_bone),
+            ) {
+                p[b] = old[b]
+            }
+        }
+        let before_world = s.compute_world_matrices(old);
+        let after_world = s.compute_world_matrices(p);
+        for a in rig.arms.iter().flatten() {
+            max_miss = max_miss.max(pos(before_world[a.end]).distance(pos(after_world[a.end])));
+        }
+    }
+    let skipped: Vec<_> = skipped.into_iter().map(|k| SIDES[k]).collect();
+    let keys = work.add_changed_bones_layer(name, &frames, 1e-6);
+    if keys == 0 {
+        return Ok(
+            json!({"before_score":before,"after_score":before,"changed_bones":[],"keyed_frames":0,"layer_index":st.layers.iter().position(|l|l.name==name),"layer_name":name,"max_hand_shift_m":0,"clamped":clamped,"skipped_arms":skipped}),
+        );
+    }
+    let idx = work.active_layer;
+    let mut bones = vec![];
+    if let Some(i) = idx {
+        let layer = &mut work.layers[i];
+        layer.active_range = Some((lo, hi));
+        layer.clip.interpolation = crate::clip::Interpolation::Linear;
+        bones = names(s, &layer.bone_mask);
+    }
+    let after = analyze_upper_body(s, &work, weapon, o)?["upper_body_score"].clone();
+    *st = work;
+    Ok(
+        json!({"before_score":before,"after_score":after,"changed_bones":bones,"keyed_frames":if keys>0{ts.len()}else{0},"layer_index":idx,"layer_name":name,"max_hand_shift_m":max_miss,"clamped":clamped,"skipped_arms":skipped}),
+    )
+}
+
+pub(crate) fn hold(
+    s: &Skeleton,
+    st: &mut LayerStack,
+    weapon: Weapon,
+    other: usize,
+    o: &Value,
+    limits: bool,
+) -> Result<Value> {
+    let rig = Rig::new(s)?;
+    let k = rig.side(other).ok_or("보조 손 본을 확인하세요.")?;
+    let a = rig.arm(k)?;
+    let mut range = o.clone();
+    if let (Some(a), Some(b)) = (o["start_time"].as_f64(), o["end_time"].as_f64()) {
+        range["start_time"] = json!(a.min(b));
+        range["end_time"] = json!(a.max(b));
+    }
+    let mut ts = times(st, &range, false)?;
+    let start = ts[0];
+    let end = *ts.last().unwrap();
+    let sparse = flag(o, "sparse_keys", false);
+    let mut existing = st.base.all_key_times();
+    for l in &st.layers {
+        existing.extend(l.clip.all_key_times())
+    }
+    existing.retain(|&t| t >= start && t <= end);
+    if sparse {
+        ts.extend(&existing);
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-6)
+    }
+    let base = st.evaluate(s, start);
+    let fade = n(o, "blend_time", 0.) as f64;
+    let limiter = limits.then(|| Limiter::new(s));
+    let mut frames = vec![];
+    let mut clamped = BTreeSet::new();
+    let mut bones = vec![a.upper, a.lower, a.end];
+    if let Some(c) = a.clavicle.filter(|_| flag(o, "auto_clavicle", true)) {
+        bones.push(c)
+    }
+    for t in ts {
+        let old = st.evaluate(s, t);
+        check(&old)?;
+        let mut p = old.clone();
+        let target = rig.grip(&mut p, &base, weapon, k, o)?;
+        if let Some(l) = &limiter {
+            clamped.extend(limit(l, s, &mut p, &old));
+        }
+        if fade > 0. {
+            let factor = ((t - start).min(end - t) / fade).clamp(0., 1.) as f32;
+            for &b in &bones {
+                p[b].rotation = old[b].rotation.slerp(p[b].rotation, factor)
+            }
+        }
+        check(&p)?;
+        let keep =
+            !sparse || t == start || t == end || existing.iter().any(|x| (x - t).abs() < 1e-6);
+        frames.push((t, p, target, keep));
+    }
+    let mut keyed = 0;
+    // Re-evaluate sparse interpolation, inserting the worst residual first.
+    loop {
+        for (t, p, _, keep) in &mut frames {
+            if *keep {
+                for &b in &bones {
+                    st.set_bone_pose_at(s, *t, b, p[b], 1e-6)
+                }
+                keyed += 1;
+                *keep = false;
+            }
+        }
+        if !sparse || keyed >= frames.len() {
+            break;
+        }
+        let mut worst = (1., None);
+        for (i, (t, p, _, _)) in frames.iter().enumerate() {
+            if existing.iter().any(|x| (x - t).abs() < 1e-6) || *t == start || *t == end {
+                continue;
+            }
+            let want = s.compute_world_matrices(p)[other];
+            let got = s.compute_world_matrices(&st.evaluate(s, *t))[other];
+            let err = (pos(want).distance(pos(got)) / 0.003)
+                .max(rot(want).angle_between(rot(got)).to_degrees() / 2.);
+            if err > worst.0 {
+                worst = (err, Some(i))
+            }
+        }
+        let Some(i) = worst.1 else { break };
+        frames[i].3 = true;
+        existing.push(frames[i].0);
+    }
+    let miss = frames
+        .iter()
+        .map(|(t, _, goal, _)| {
+            pos(s.compute_world_matrices(&st.evaluate(s, *t))[other]).distance(*goal)
+        })
+        .fold(0., f32::max);
+    let warning = (miss > 0.01).then(|| {
+        format!(
+            "보조 손이 최대 {:.1}cm 벗어납니다. along_m 또는 주 손 위치를 바꾸세요.",
+            miss * 100.
+        )
+    });
+    Ok(
+        json!({"hand":s.bones[other].name,"keyed_frames":keyed,"max_miss_m":miss,"warning":warning,"clamped":clamped}),
+    )
+}
+pub(crate) fn plan_grip(
+    s: &Skeleton,
+    clip: &mut crate::Clip,
+    w: Option<Weapon>,
+    o: &Value,
+) -> Result<Option<Value>> {
+    if o.is_null() || o == false {
+        return Ok(None);
+    }
+    if !o.is_object() && o != true {
+        return Err("two_handed는 true 또는 설정 객체입니다.".into());
+    }
+    let prop = w.ok_or("two_handed에는 손에 붙인 무기가 필요합니다.")?;
+    let r = Rig::new(s)?;
+    let other = r.arm(r.off(prop)?)?.end;
+    let mut st = LayerStack::from_base(clip.clone());
+    let info = hold(s, &mut st, prop, other, o, flag(o, "apply_limits", true))?;
+    *clip = st.base;
+    Ok(Some(info))
+}
