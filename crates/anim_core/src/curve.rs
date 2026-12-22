@@ -342,6 +342,9 @@ impl SmoothSpan {
 /// preserving 100% identical playback on existing clips.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct KeyTangentSet {
+    /// Local interpolation for the segment starting here, before easing and channel overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpolation: Option<crate::clip::Interpolation>,
     #[serde(default, skip_serializing_if = "no_spans")]
     pub smooth: [Option<SmoothSpan>; 3],
     #[serde(default, skip_serializing_if = "is_all_none")]
@@ -368,7 +371,7 @@ fn is_all_none(arr: &[Option<ChannelTangent>; 3]) -> bool {
 
 impl KeyTangentSet {
     pub fn is_empty(&self) -> bool {
-        no_spans(&self.smooth) && is_all_none(&self.t)
+        self.interpolation.is_none() && no_spans(&self.smooth) && is_all_none(&self.t)
             && is_all_none(&self.r)
             && is_all_none(&self.s)
             && self.ease.is_none()

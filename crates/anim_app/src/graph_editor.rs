@@ -96,7 +96,13 @@ enum DragTarget {
     Scrub,
 }
 
+use anim_core::layer::CurveEdit;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope { Keys, Bone, SelectedBones, Layer, AllLayers }
+
 pub struct GraphEditorState {
+    scope: Scope,
     pub visible_channels: BTreeSet<GraphChannel>,
     pub active_channel: GraphChannel,
     pub selected: BTreeSet<(GraphChannel, usize)>,
@@ -124,6 +130,7 @@ impl Default for GraphEditorState {
         visible.insert(GraphChannel::Ry);
         visible.insert(GraphChannel::Rz);
         Self {
+            scope: Scope::Keys,
             visible_channels: visible,
             active_channel: GraphChannel::Rz,
             selected: BTreeSet::new(),
@@ -175,12 +182,36 @@ impl GraphEditorState {
         self.last_target = None;
     }
 
+    fn apply_edit(&self, stack: &mut LayerStack, bone: usize, bones: &[usize], time: f64, edit: CurveEdit) -> bool {
+        match self.scope {
+            Scope::Keys => {
+                if let CurveEdit::Tangent(mode) = edit {
+                    return apply_tangent_mode_to_selected(stack.active_clip_mut(), bone, &self.selected, mode);
+                }
+                let clip = stack.active_clip();
+                let Some(tr) = clip.tracks.iter().find(|tr| tr.bone_index == bone) else { return false };
+                let mut times: Vec<_> = self.selected.iter().filter_map(|&(ch, i)| {
+                    extract_channel_keys(Some(tr), ch, clip.interpolation).get(i).map(|k| k.time)
+                }).collect();
+                if times.is_empty() && matches!(edit, CurveEdit::Ease(_)) {
+                    times.extend(tr.key_times().into_iter().rev().find(|kt| *kt <= time + KEY_EPS));
+                }
+                stack.edit_curves(edit, false, Some(&[bone]), Some(&times))
+            }
+            Scope::Bone => stack.edit_curves(edit, false, Some(&[bone]), None),
+            Scope::SelectedBones => stack.edit_curves(edit, false, Some(bones), None),
+            Scope::Layer => stack.edit_curves(edit, false, None, None),
+            Scope::AllLayers => stack.edit_curves(edit, true, None, None),
+        }
+    }
+
     pub fn draw(
         &mut self,
         ui: &mut egui::Ui,
         stack: &mut LayerStack,
         stack_index: usize,
         bone_index: usize,
+        selected_bones: &[usize],
         play_time: f64,
         snap_frames: bool,
     ) -> GraphEditorResult {
@@ -255,6 +286,19 @@ impl GraphEditorState {
             }
         });
 
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("적용 범위", "Apply to")).on_hover_text(t("아래 보간, 키 앞뒤 모양, 빠르기 변화에 적용합니다.", "Scope for interpolation, tangents and easing below."));
+            for (scope, label, tip) in [
+                (Scope::Keys, t("선택 키", "Selected keys"), t("그래프에서 고른 키만 바꿉니다. 보간과 빠르기는 이 키에서 시작하는 구간에 적용합니다.", "Change graph selections. Interpolation and easing affect outgoing segments.")),
+                (Scope::Bone, t("현재 본", "Current bone"), t("현재 본의 모든 키를 바꿉니다.", "Edit every key on the current bone.")),
+                (Scope::SelectedBones, t("선택 본 전체", "Selected bones"), t("선택한 모든 본의 키를 현재 레이어에서 바꿉니다.", "Edit all selected bones on the active layer.")),
+                (Scope::Layer, t("현재 레이어", "Active layer"), t("편집 중인 레이어의 모든 본에 적용합니다.", "Apply to every bone in the active layer.")),
+                (Scope::AllLayers, t("모든 일반 레이어", "All regular layers"), t("바탕과 모든 일반 레이어의 전체 키를 바꿉니다. 자동 보정은 제외합니다.", "Edit every key on base and regular layers, excluding auto fix.")),
+            ] {
+                ui.selectable_value(&mut self.scope, scope, label).on_hover_text(tip);
+            }
+        });
+        let mut request = None;
         // Top toolbar row 2: Clip interpolation + Per-key Tangent modes + One-click Easing presets
         ui.horizontal_wrapped(|ui| {
             let clip = stack.active_clip_mut();
@@ -265,16 +309,18 @@ impl GraphEditorState {
                     Interpolation::Linear => (t("직선", "Linear"), "키와 키 사이를 같은 빠르기로 곧게 잇습니다. 기계처럼 일정하게 움직일 때 씁니다."),
                     Interpolation::Step => (t("계단", "Step"), "다음 키가 올 때까지 자세를 그대로 멈춰 둡니다. 큰 자세만 먼저 잡아 볼 때 씁니다."),
                 };
-                if ui.selectable_label(clip.interpolation == mode, lbl).on_hover_text(tip).clicked() && clip.interpolation != mode {
-                    res.record_undo_label = Some("보간 변경");
-                    clip.interpolation = mode;
-                    res.edited = true;
+                let show_default = matches!(self.scope, Scope::Layer) && clip.interpolation == mode;
+                if ui.add_enabled(self.scope != Scope::Keys || !self.selected.is_empty(), egui::Button::new(lbl).selected(show_default))
+                    .on_hover_text(t(tip, "Set how keys in the chosen scope connect. Custom tangents and easing take priority."))
+                    .on_disabled_hover_text(t("그래프에서 키를 선택하거나 범위를 바꾸세요.", "Select graph keys or change the scope.")).clicked() {
+                    request = Some((CurveEdit::Interpolation(mode), t("보간 변경", "Set interpolation")));
                 }
             }
             let mut looping = clip.looping;
             if ui
                 .checkbox(&mut looping, t("반복", "Loop"))
-                .on_hover_text("동작의 끝과 처음을 부드럽게 이어 되풀이해도 멈칫하지 않게 합니다. 걷기·대기처럼 계속 반복할 동작에 켭니다.")
+                .on_hover_text(crate::lang::loop_tip())
+                .on_disabled_hover_text(crate::lang::loop_tip())
                 .changed()
             {
                 res.record_undo_label = Some("반복 클립");
@@ -293,17 +339,11 @@ impl GraphEditorState {
                     TangentMode::Linear => "이 키 앞뒤를 같은 빠르기로 곧게 잇습니다. 기계적인 움직임에 씁니다.",
                     TangentMode::Step => "다음 키가 올 때까지 값을 그대로 두었다가 한 번에 바꿉니다. 큰 자세만 잡아 볼 때 씁니다.",
                 };
-                if ui
-                    .add_enabled(!self.selected.is_empty(), egui::Button::new(t(tm.label(), tm.label_en())).small())
-                    .on_hover_text(tm_tip)
-                    .on_disabled_hover_text(format!("{tm_tip}\n먼저 그래프에서 키를 클릭하거나 박스로 선택하세요."))
-                    .clicked()
-                {
-                    if apply_tangent_mode_to_selected(stack.active_clip_mut(), bone_index, &self.selected, tm) {
-                        res.record_undo_label = Some("키 탄젠트 변경");
-                        res.edited = true;
-                        res.status_msg = Some(format!("키 앞뒤 모양 → {}", t(tm.label(), tm.label_en())));
-                    }
+                let ready = if self.scope == Scope::Keys { !self.selected.is_empty() } else { !tm.has_own_slopes() };
+                if ui.add_enabled(ready, egui::Button::new(t(tm.label(), tm.label_en())).small())
+                    .on_hover_text(t(tm_tip, "Change how the curve enters and leaves keys in this scope."))
+                    .on_disabled_hover_text(t("손잡이를 직접 조절하려면 선택 키 범위에서 키를 고르세요.", "Select graph keys and use Selected keys for manual handles.")).clicked() {
+                    request = Some((CurveEdit::Tangent(tm), t("키 앞뒤 모양 변경", "Set tangent mode")));
                 }
             }
 
@@ -326,23 +366,19 @@ impl GraphEditorState {
                             EasePreset::Bounce => "바닥에 닿은 공처럼 통통 튀다가 잦아듭니다. 떨어진 물건이나 착지에 씁니다.",
                             EasePreset::MovingHold => "자세에 빠르게 닿은 뒤 아주 조금씩 움직이며 버팁니다. 멈춘 자세가 굳어 보이지 않게 할 때 씁니다.",
                         };
-                        if ui.selectable_label(false, lbl).on_hover_text(ptip).clicked() {
-                            if apply_ease_preset_to_selected(
-                                stack.active_clip_mut(),
-                                bone_index,
-                                &self.selected,
-                                play_time,
-                                preset,
-                            ) {
-                                res.record_undo_label = Some("이징 프리셋");
-                                res.edited = true;
-                                res.status_msg = Some(format!("이징 적용: {lbl}"));
-                            }
+                        if ui.selectable_label(false, lbl).on_hover_text(t(ptip, "Change the speed along segments in this scope.")).clicked() {
+                            request = Some((CurveEdit::Ease(preset), t("빠르기 변화 적용", "Apply easing")));
                         }
                     }
                 });
-            ease_cb.response.on_hover_text("고른 키 사이(안 골랐으면 지금 시각 근처 키)의 빠르기 변화를 한 번에 바꿉니다. 치고 나가기, 묵직하게, 튕기기 등 12가지가 있습니다.");
+            ease_cb.response.on_hover_text(t("선택 범위의 키 사이 빠르기를 바꿉니다. 선택 키가 없으면 현재 시각 또는 직전 키를 씁니다.", "Apply easing to this scope. With no graph selection, use the key at or before the playhead."));
         });
+        if let Some((edit, label)) = request {
+            if self.apply_edit(stack, bone_index, selected_bones, play_time, edit) {
+                res.record_undo_label = Some(label);
+                res.edited = true;
+            }
+        }
 
         // Collect curves for all visible channels
         let base_ghost_times: Vec<f64> = if self.show_base_ghosts && stack.active_layer.is_some() {
@@ -1111,7 +1147,9 @@ fn apply_tangent_mode_to_selected(
             })
             .unwrap_or_default();
         ct.mode = mode;
-        if mode == TangentMode::Flat {
+        if mode == TangentMode::Auto {
+            ct = ChannelTangent::default();
+        } else if mode == TangentMode::Flat {
             ct.in_tangent = 0.0;
             ct.out_tangent = 0.0;
         } else if mode == TangentMode::Aligned {
@@ -1119,44 +1157,11 @@ fn apply_tangent_mode_to_selected(
             ct.in_tangent = a;
             ct.out_tangent = a;
         }
+        let old = tr.key_tangent_at(k.time, KEY_EPS);
         tr.set_channel_tangent(k.time, grp, axis, Some(ct), KEY_EPS);
-        changed = true;
+        changed |= old != tr.key_tangent_at(k.time, KEY_EPS);
     }
     changed
-}
-
-fn apply_ease_preset_to_selected(
-    clip: &mut anim_core::Clip,
-    bone_index: usize,
-    selected: &BTreeSet<(GraphChannel, usize)>,
-    play_time: f64,
-    preset: EasePreset,
-) -> bool {
-    let interp = clip.interpolation;
-    let Some(tr) = clip.tracks.iter_mut().find(|t| t.bone_index == bone_index) else {
-        return false;
-    };
-    let mut times: Vec<f64> = Vec::new();
-    for &(ch, idx) in selected {
-        let ks = extract_channel_keys(Some(tr), ch, interp);
-        if let Some(k) = ks.get(idx) {
-            times.push(k.time);
-        }
-    }
-    if times.is_empty() {
-        // Fallback: apply to the key at or immediately before play_time
-        if let Some(&kt) = tr.key_times().iter().rev().find(|&&t| t <= play_time + KEY_EPS) {
-            times.push(kt);
-        }
-    }
-    if times.is_empty() {
-        return false;
-    }
-    let ease = if preset == EasePreset::AutoSmooth { None } else { Some(preset) };
-    for t in times {
-        tr.set_key_ease(t, ease, KEY_EPS);
-    }
-    true
 }
 
 #[cfg(test)]
@@ -1168,6 +1173,51 @@ mod v137_tests {
             clip.set_bone_key_channels(0, x, Some(glam::Vec3::X * x as f32), None, None, KEY_EPS);
         }
         clip
+    }
+
+    #[test]
+    fn graph_scopes_change_only_selected_keys_bones_or_regular_layers() {
+        let mut clip = base();
+        for i in [1, 2] {
+            let mut tr = clip.tracks[0].clone();
+            tr.bone_index = i;
+            clip.tracks.push(tr);
+        }
+        let mut stack = LayerStack::from_base(clip.clone());
+        for name in ["edit", "auto"] {
+            let i = stack.add_layer(name, anim_core::LayerMode::Override);
+            stack.layers[i].clip = clip.clone();
+        }
+        stack.layers[1].is_auto_fix = true;
+        stack.active_layer = Some(0);
+        let mut state = GraphEditorState::default();
+        state.selected.insert((GraphChannel::Tx, 0));
+        let step = CurveEdit::Interpolation(Interpolation::Step);
+        assert!(state.apply_edit(&mut stack, 0, &[0, 1], 0., step));
+        let roundtrip: LayerStack = serde_json::from_str(&serde_json::to_string(&stack).unwrap()).unwrap();
+        let sample = |i: usize| sample_track_vec3(&roundtrip.active_clip().tracks[i], true, 1.5, Interpolation::Linear, None).unwrap().x;
+        assert_eq!((sample(0), sample(1)), (1., 1.5));
+        assert!(roundtrip.active_clip().tracks[0].key_tangent_at(2., KEY_EPS).is_none());
+        state.scope = Scope::SelectedBones;
+        assert!(state.apply_edit(&mut stack, 0, &[0, 1], 0., CurveEdit::Tangent(TangentMode::Flat)));
+        assert!(state.apply_edit(&mut stack, 0, &[0, 1], 0., CurveEdit::Ease(EasePreset::EaseIn)));
+        for tr in &stack.active_clip().tracks[..2] {
+            for time in [1., 2.] {
+                let ts = tr.key_tangent_at(time, KEY_EPS).unwrap();
+                assert_eq!(ts.t[0].unwrap().mode, TangentMode::Flat);
+                assert_eq!(ts.ease, Some(EasePreset::EaseIn));
+            }
+        }
+        assert_eq!(stack.active_clip().tracks[2], clip.tracks[2]);
+        assert_eq!(stack.base, clip);
+        state.scope = Scope::AllLayers;
+        for edit in [step, CurveEdit::Tangent(TangentMode::Linear), CurveEdit::Ease(EasePreset::Bounce)] {
+            assert!(state.apply_edit(&mut stack, 0, &[0], 0., edit));
+        }
+        assert_eq!(stack.base.interpolation, Interpolation::Step);
+        assert_eq!(stack.base, stack.layers[0].clip);
+        assert_eq!(stack.layers[1].clip, clip);
+        assert_eq!(stack.active_layer, Some(0));
     }
 
     #[test]
@@ -1203,7 +1253,7 @@ mod v137_tests {
         for i in 0..2 {
             stack.active_layer = Some(i);
             ctx.run_ui(Default::default(), |ui| {
-                state.draw(ui, &mut stack, 0, 0, 0., true);
+                state.draw(ui, &mut stack, 0, 0, &[0], 0., true);
             })
             .textures_delta
             .clear();

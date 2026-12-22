@@ -27,7 +27,30 @@ pub struct ConstraintsUiState {
     drag: Option<(usize, HandleRole, Vec3)>,
 }
 
+use anim_core::layer::Isolation;
+
+pub fn isolation_controls(ui: &mut egui::Ui, can_restore: bool) -> Option<Isolation> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button(t("전체 끄기", "Bypass all"))
+            .on_hover_text(t("모두 끄고 차이를 확인합니다. 처음 켜져 있던 항목은 기억합니다.", "Disable all items and remember the original switches.")).clicked() {
+            action = Some(Isolation::Bypass);
+        }
+        if ui.add_enabled(can_restore, egui::Button::new(t("원래 상태 복원", "Restore")).small())
+            .on_hover_text(t("처음 단독 보기나 전체 끄기를 누르기 전으로 되돌립니다.", "Restore the switches from before the first solo or bypass."))
+            .on_disabled_hover_text(t("먼저 단독 보기나 전체 끄기를 사용하세요.", "Use solo or bypass first.")).clicked() {
+            action = Some(Isolation::Restore);
+        }
+    });
+    action
+}
+
+pub fn solo_button(ui: &mut egui::Ui) -> bool {
+    ui.small_button(t("S", "S")).on_hover_text(t("단독 보기(솔로)로 이 항목만 켭니다. 비교 후 원래 상태 복원을 누르세요.", "Solo this item. Click Restore after comparing.")).clicked()
+}
+
 pub struct ConstraintsUiResult {
+    pub isolated: bool,
     pub edited: bool,
     pub undo_label: Option<&'static str>,
     pub status_msg: Option<String>,
@@ -36,6 +59,7 @@ pub struct ConstraintsUiResult {
 impl Default for ConstraintsUiResult {
     fn default() -> Self {
         Self {
+            isolated: false,
             edited: false,
             undo_label: None,
             status_msg: None,
@@ -144,11 +168,14 @@ impl ConstraintsUiState {
                     }
                 });
 
+                let mut isolation = if stack.constraints.is_empty() { None } else {
+                    isolation_controls(ui, stack.constraints.iter().any(|c| c.enabled_before_isolation.is_some()))
+                };
                 let mut remove_idx = None;
                 for ci in 0..stack.constraints.len() {
                     ui.group(|ui| {
                         let c = &mut stack.constraints[ci];
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .checkbox(&mut c.enabled, "")
                                 .on_hover_text("이 규칙을 켜거나 끕니다.")
@@ -157,7 +184,8 @@ impl ConstraintsUiState {
                                 res.edited = true;
                                 res.undo_label = Some("규칙 켜기·끄기");
                             }
-                            ui.strong(&c.name);
+                            if solo_button(ui) { isolation = Some(Isolation::Solo(ci)); }
+                            ui.strong(crate::lang::name_tail(&c.name, 18)).on_hover_text(&c.name);
                             if ui
                                 .small_button("×")
                                 .on_hover_text("이 규칙을 지웁니다.")
@@ -347,6 +375,11 @@ impl ConstraintsUiState {
                     });
                 }
 
+                if isolation.is_some_and(|op| stack.isolate(true, op)) {
+                    res.edited = true;
+                    res.isolated = true;
+                    res.undo_label = Some(t("제약 단독 보기·우회·복원", "Change constraint visibility"));
+                }
                 if let Some(ri) = remove_idx {
                     stack.constraints.remove(ri);
                     res.edited = true;

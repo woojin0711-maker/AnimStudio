@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anim_core::session::{is_room_tool, room_name, stand_only, ClipMerge, RoomStore, RoomView, MAIN_ROOM};
+use anim_core::session::{is_room_tool, room_name, stand_only_with_tracks, ClipMerge, RoomStore, RoomView, MAIN_ROOM};
 use anim_core::{save_project, AnimSession, RpcRequest, RpcResponse};
 use serde_json::{json, Value};
 
@@ -544,6 +544,25 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "edit_curves",
+            "description": "보간(smooth, linear, step), 키 기울기(auto, flat, linear, step), 이징(set_key_ease의 preset)을 한 번에 바꿉니다. bones와 times(초)를 생략하면 모든 본과 키, all_layers=true면 바탕과 모든 일반 레이어에 적용합니다. 자동 보정은 제외합니다.",
+            "inputSchema": { "type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["interpolation", "tangent", "ease"]},
+                "mode": {"type": "string"}, "all_layers": {"type": "boolean"},
+                "bones": {"type": "array", "items": {"type": ["string", "integer"]}},
+                "times": {"type": "array", "items": {"type": "number"}}
+            }, "required": ["kind", "mode"] }
+        },
+        {
+            "name": "isolate_items",
+            "description": "레이어 또는 제약을 하나만 켜거나 전체를 끄고, 처음 상태로 복원합니다. solo에는 0부터 시작하는 index가 필요합니다. 바탕은 유지합니다.",
+            "inputSchema": { "type": "object", "properties": {
+                "group": {"type": "string", "enum": ["layers", "constraints"]},
+                "action": {"type": "string", "enum": ["solo", "bypass", "restore"]},
+                "index": {"type": "integer", "minimum": 0}
+            }, "required": ["group", "action"] }
+        },
+        {
             "name": "set_interpolation",
             "description": "활성 클립(활성 레이어가 있으면 그 레이어)의 키 사이 보간을 정합니다. 재생과 glTF/FBX 내보내기에 반영되고 프로젝트에 저장됩니다. smooth: 처음·끝·방향이 바뀌는 키에서 감속하는 부드러운 곡선(넘침 없음), linear: 일정 속도 직선, step: 다음 키까지 값 유지(블로킹). looping: true면 반복 클립(걷기·달리기 등)으로 보고 smooth 곡선이 끝에서 처음으로 이어질 때 멈추지 않고 같은 속도로 넘어갑니다(make_seamless_loop이 자동으로 켬). 둘 중 하나만 줘도 됩니다. 현재 값은 get_scene_info의 clips[].interpolation, clips[].looping에 있습니다.",
             "inputSchema": {
@@ -918,6 +937,42 @@ fn tool_definitions() -> Value {
                     "end_time": { "type": "number" }
                 }
             }
+        },
+        {
+            "name": "get_prop_bones",
+            "description": "소품의 로컬 변환과 본 목록, 부모 번호, 기본·현재 자세를 조회합니다. time 생략 시 현재 시각입니다.",
+            "inputSchema": {"type": "object", "properties": {
+                "index": {"type": "integer", "minimum": 0},
+                "time": {"type": "number", "minimum": 0}
+            }, "required": ["index"]}
+        },
+        {
+            "name": "set_prop_transform",
+            "description": "붙인 본 기준 소품 변환을 바꿉니다. time(초)을 주면 활성 클립에 키를 찍고 생략하면 기본값을 고칩니다. 위치는 m, 회전은 XYZ도, 크기는 배율입니다. reset은 원래 자세로 돌립니다. clear_keys만 주면 이 대상의 활성 클립 키를 삭제합니다.",
+            "inputSchema": {"type": "object", "properties": {
+                "index": {"type": "integer", "minimum": 0},
+                "time": {"type": "number", "minimum": 0},
+                "reset": {"type": "boolean"},
+                "clear_keys": {"type": "boolean"},
+                "translation": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "rotation_deg": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "scale": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+            }, "required": ["index"]}
+        },
+        {
+            "name": "set_prop_bone_pose",
+            "description": "소품 내부 본의 부모 기준 자세를 바꿉니다. bone은 이름 또는 번호입니다. apply_limits를 생략하면 현재 관절 제한 설정을 따르고 clamped로 제한 여부를 돌려줍니다. time(초)을 주면 활성 클립에 키를 찍고 생략하면 기본값을 고칩니다. 위치는 m, 회전은 XYZ도, 크기는 배율입니다. reset은 원래 자세로 돌립니다. clear_keys만 주면 이 대상의 활성 클립 키를 삭제합니다.",
+            "inputSchema": {"type": "object", "properties": {
+                "index": {"type": "integer", "minimum": 0},
+                "time": {"type": "number", "minimum": 0},
+                "bone": {},
+                "apply_limits": {"type": "boolean"},
+                "reset": {"type": "boolean"},
+                "clear_keys": {"type": "boolean"},
+                "translation": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "rotation_deg": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "scale": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+            }, "required": ["index", "bone"]}
         },
         {
             "name": "attach_prop",
@@ -1585,7 +1640,10 @@ impl RoomStore for Server {
                 room.play_time = src.play_time;
                 room.working_pose = src.working_pose.clone();
             } else {
-                room.stacks = stand_only(&src.stacks, src.model.is_some());
+                room.stacks = stand_only_with_tracks(
+                    &src.stacks, src.model.is_some(),
+                    room.props.iter_mut().map(|p| &mut p.tracks),
+                );
                 room.active_stack = (!room.stacks.is_empty()).then_some(0);
                 room.sync_working_pose();
             }
@@ -2518,6 +2576,73 @@ mod tests {
     }
 
     #[test]
+    fn headless_curve_and_isolation_tools_undo_as_one_step() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+        let mut clip = anim_core::Clip::new_empty("tail", 1., 60.);
+        clip.set_bone_key(0, 0., anim_core::Transform::IDENTITY, 0.001);
+        let mut stack = anim_core::LayerStack::from_base(clip.clone());
+        let i = stack.add_layer("tail", anim_core::LayerMode::Override);
+        stack.layers[i].clip = clip;
+        server.session.active_stack = Some(0);
+        server.session.stacks.push(stack.clone());
+        for (kind, mode) in [("interpolation", "step"), ("tangent", "flat"), ("ease", "ease_in")] {
+            let result = server.call_tool("edit_curves", &json!({"all_layers":true, "kind":kind, "mode":mode}), None).unwrap();
+            assert_eq!(result["updated"], true);
+            let edited = &server.session.stacks[0];
+            assert_ne!(edited.base, stack.base);
+            assert_eq!(edited.base, edited.layers[i].clip);
+            server.call_tool("undo", &json!({}), None).unwrap();
+            assert_eq!(server.session.stacks[0], stack);
+        }
+        for action in ["bypass", "solo", "restore"] {
+            server.call_tool("isolate_items", &json!({"group":"layers", "action":action, "index":0}), None).unwrap();
+            assert_eq!(server.session.stacks[0].layers[0].enabled, action != "bypass");
+        }
+        assert_eq!(server.session.stacks[0], stack);
+    }
+
+    #[test]
+    fn headless_room_without_clips_keeps_only_remapped_stand_prop_keys() {
+        let mut server = Server::default();
+        let mut prop = anim_core::create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, 0);
+        server.session.model = Some(prop.model.clone());
+        for (i, name) in ["Walk", "stand", "Jump"].into_iter().enumerate() {
+            server.session.stacks.push(anim_core::LayerStack::from_base(anim_core::Clip::new_empty(name, 1., 60.)));
+            prop.set_local(None, anim_core::Transform::IDENTITY, Some((i, i as f64 * 0.25)));
+        }
+        server.session.props.push(anim_core::SavedProp::from(&prop));
+        server.room_tool("create_room", &json!({"name":"copy","clone_from":"main","copy_clips":false})).unwrap();
+        let tracks = &server.room("copy").unwrap().props[0].tracks;
+        assert_eq!(tracks.len(), 1);
+        assert_eq!((tracks[0].clip, tracks[0].keys[0].0), (0, 0.25));
+        assert_eq!(server.session.props[0].tracks.len(), 3);
+    }
+
+    #[test]
+    fn headless_room_overwrite_drops_stale_prop_keys_until_undo() {
+        let mut server = Server::default();
+        let mut prop = anim_core::create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, 0);
+        server.session.model = Some(prop.model.clone());
+        server.session.stacks.push(anim_core::LayerStack::from_base(anim_core::Clip::new_empty("Walk", 1., 60.)));
+        server.session.active_stack = Some(0);
+        server.room_tool("create_room", &json!({"name":"source","clone_from":"main"})).unwrap();
+        server.session.stacks[0].base.duration = 2.;
+        prop.set_local(Some(0), anim_core::Transform::IDENTITY, Some((0, 1.5)));
+        server.session.props.push(anim_core::SavedProp::from(&prop));
+        server.room_tool("merge_room_clips", &json!({"from_room":"source","overwrite":true})).unwrap();
+        assert_eq!(server.session.stacks[0].duration(), 1.);
+        assert!(server.session.props[0].tracks.is_empty());
+        server.session.undo().unwrap();
+        assert_eq!(server.session.stacks[0].duration(), 2.);
+        assert_eq!(server.session.props[0].tracks, prop.tracks);
+        assert!(server.session.undo().is_none());
+        server.session.redo().unwrap();
+        assert!(server.session.props[0].tracks.is_empty());
+    }
+
+    #[test]
     fn headless_rooms_clone_merge_undo_and_close() {
         let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
@@ -2702,11 +2827,53 @@ mod tests {
     }
 
     #[test]
+    fn prop_rig_tools_round_trip_through_json_rpc() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+        let mut model = anim_core::create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, 0).model;
+        let mut child = model.skeleton.bones[0].clone();
+        child.name = "lid".into();
+        child.parent = Some(0);
+        model.skeleton.bones.push(child);
+        model.primitives[0].vertices[0].joints[0] = 1;
+        let path = std::env::temp_dir().join(format!("prop_rpc_{}.glb", std::process::id()));
+        anim_core::export_glb(&path, &model, &[]).unwrap();
+        server.session.model = Some(model);
+        server.session.stacks.push(anim_core::LayerStack::from_base(anim_core::Clip::new_empty("test", 2., 60.)));
+        server.session.active_stack = Some(0);
+        let mut call = |name: &str, args: Value| -> Value {
+            let resp = server.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":args}})).unwrap();
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{name}: {text}");
+            serde_json::from_str(text).unwrap()
+        };
+        call("attach_prop", json!({"bone":0,"path":path}));
+        call("set_prop_transform", json!({"index":0,"translation":[1,2,3],"scale":[1,2,1]}));
+        call("set_prop_bone_pose", json!({"index":0,"bone":"lid","rotation_deg":[0,0,90],"translation":[0,1,0]}));
+        let pose = call("get_prop_bones", json!({"index":0}));
+        assert_eq!(pose["local_offset"]["translation"][1].as_f64(), Some(2.));
+        let lid = pose["bones"].as_array().unwrap().iter().position(|b| b["name"]=="lid").unwrap();
+        assert_eq!(pose["bones"][lid]["local"]["translation"][1].as_f64(), Some(1.));
+        call("set_prop_bone_pose", json!({"index":0,"bone":lid,"time":0,"scale":[2,2,2]}));
+        call("undo", json!({}));
+        assert_eq!(call("get_prop_bones", json!({"index":0})), pose);
+        call("redo", json!({}));
+        assert_eq!(call("get_prop_bones", json!({"index":0,"time":0}))["bones"][lid]["local"]["scale"][0].as_f64(), Some(2.));
+        assert_eq!(call("set_prop_bone_pose", json!({"index":0,"bone":lid,"clear_keys":true}))["cleared"], true);
+        assert_eq!(call("get_prop_bones", json!({"index":0})), pose);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn every_declared_mcp_tool_is_wired() {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 107, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 112, "unexpected MCP tool count: {}", arr.len());
+        let names: std::collections::BTreeSet<_> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), arr.len(), "duplicate MCP tool name");
         for t in arr {
             let name = t["name"].as_str().unwrap();
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {

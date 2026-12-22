@@ -27,7 +27,7 @@ mod updater;
 use std::path::PathBuf;
 
 use anim_core::{
-    character_forward, compute_prop_world_matrices, load_clips_for_skeleton,
+    character_forward, load_clips_for_skeleton,
     load_model, load_project, locate, sample_pose, view_yaw, LayerStack, OrbitCamera, PresetStore, Transform, TOP_PITCH,
 };
 use eframe::egui;
@@ -134,6 +134,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         None => Default::default(),
     };
     let mut extra = RenderOptions { silhouette: cli.silhouette, ..Default::default() };
+    let mut prop_clip = None;
     let (model, poses, first_pose, face) = if let Some(proj_path) = &cli.project {
         let mut proj = load_project(proj_path).map_err(|e| format!("프로젝트 로드 실패: {e}"))?;
         let model = proj.load_model(&locate(proj_path, &proj.model_path)).map_err(|e| format!("모델 로드 실패: {e}"))?;
@@ -143,6 +144,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         for sp in proj.props.iter().filter(|p| p.visible) {
             props.push(sp.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?);
         }
+        prop_clip = proj.active_stack.filter(|&i| i < proj.stacks.len()).or_else(|| (!proj.stacks.is_empty()).then_some(0));
         let stack = proj
             .active_stack
             .and_then(|i| proj.stacks.get(i))
@@ -155,7 +157,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
                     .unwrap_or_else(|| model.skeleton.rest_pose())
             })
             .collect();
-        crate::renderer::apply_capture_overlay(&mut extra, &overlay, &model.skeleton, stack);
+        crate::renderer::apply_capture_overlay(&mut extra, &overlay, &model.skeleton, stack, &props, prop_clip);
         let first = stack.map_or_else(|| model.skeleton.rest_pose(), |st| st.evaluate(&model.skeleton, 0.0));
         (model, poses, first, stack.cloned())
     } else {
@@ -264,8 +266,9 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             show_grid: true,
             silhouette: cli.silhouette,
             selected_bone: None,
-            prop_world_matrices: compute_prop_world_matrices(world_mats, &props),
+            prop_skins: crate::renderer::prop_skins(world_mats, &props, prop_clip, t),
             ghost_poses: extra.ghost_poses.clone(),
+            ghost_props: extra.ghost_props.clone(),
             overlay_lines: extra.overlay_lines.clone(),
             ..Default::default()
         };

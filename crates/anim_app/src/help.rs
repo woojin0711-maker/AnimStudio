@@ -71,14 +71,15 @@ fn pages() -> &'static [Page] {
         add_pages(&mut out, &[TUTORIAL], HelpTopic::Tutorial);
         add_pages(&mut out, &[EXAMPLES], HelpTopic::Example);
         add_pages(&mut out, &MANUAL, HelpTopic::Manual);
-        // Drawn live from the current key settings, so it has no text of its own.
+        // Keep the live key list and its usage example together.
+        let navigation = include_str!("../../../docs/설명서/단축키.md").split_once('\n').unwrap().1;
         out.push(Page {
             topic: HelpTopic::Shortcuts,
             category: "단축키",
             title: "단축키",
-            body: "",
+            body: navigation,
             overview: true,
-            body_lower: String::new(),
+            body_lower: navigation.to_lowercase(),
         });
         out
     })
@@ -251,6 +252,7 @@ impl HelpUi {
         ui.separator();
         let mut link = None;
         if p.topic == HelpTopic::Shortcuts {
+            markdown(ui, p.body, &mut link);
             shortcut_list(ui, shortcuts);
         } else {
             markdown(ui, p.body, &mut link);
@@ -283,7 +285,7 @@ fn shortcut_list(ui: &mut egui::Ui, shortcuts: &Shortcuts) {
         ui.strong(*group);
         egui::Grid::new(("help_shortcuts", *group)).num_columns(2).min_col_width(170.0).striped(true).show(ui, |ui| {
             for (action, label, _) in *items {
-                ui.label(*label);
+                ui.label(action.localized_name(label)).on_hover_text(t("설정에서 단축키를 바꿀 수 있습니다.", "Reassign this shortcut in Settings."));
                 ui.monospace(shortcuts.text(*action));
                 ui.end_row();
             }

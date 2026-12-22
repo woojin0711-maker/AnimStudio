@@ -1047,6 +1047,7 @@ pub fn sample_track_vec3(
     let t1 = keys[i1].0;
     let ts0 = track.key_tangent_at(t0, 1e-3);
     let ts1 = track.key_tangent_at(t1, 1e-3);
+    let mode = ts0.and_then(|s| s.interpolation).unwrap_or(mode);
     let has_axis_override = |a: usize| {
         let pick = |ts: Option<KeyTangentSet>| {
             ts.and_then(|s| if is_translation { s.t[a] } else { s.s[a] })
@@ -1111,6 +1112,7 @@ pub fn sample_track_quat(
     let t1 = keys[i1].0;
     let ts0 = track.key_tangent_at(t0, 1e-3);
     let ts1 = track.key_tangent_at(t1, 1e-3);
+    let mode = ts0.and_then(|s| s.interpolation).unwrap_or(mode);
     let has_rot_override = ts0.is_some_and(|s| s.r.iter().any(Option::is_some))
         || ts1.is_some_and(|s| s.r.iter().any(Option::is_some));
     if has_rot_override {

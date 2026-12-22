@@ -19,6 +19,8 @@ pub struct AnimLayer {
     pub name: String,
     pub mode: LayerMode,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_before_isolation: Option<bool>,
     pub weight: f32,
     pub clip: Clip,
     #[serde(default)]
@@ -105,7 +107,108 @@ pub struct LayerStack {
     pub auto_fix: AutoFixConfig,
 }
 
+#[derive(Clone, Copy)]
+pub enum CurveEdit {
+    Interpolation(Interpolation),
+    Tangent(crate::curve::TangentMode),
+    Ease(crate::curve::EasePreset),
+}
+
+#[derive(Clone, Copy)]
+pub enum Isolation {
+    Solo(usize),
+    Bypass,
+    Restore,
+}
+
 impl LayerStack {
+    /// No filters means the whole active clip, or base + every regular layer.
+    pub fn edit_curves(&mut self, edit: CurveEdit, all_layers: bool, bones: Option<&[usize]>, times: Option<&[f64]>) -> bool {
+        use crate::curve::{ChannelTangent, EasePreset, TangentMode};
+        use crate::session::KEY_EPS;
+        let mut changed = false;
+        let mut apply = |clip: &mut Clip| {
+            if let CurveEdit::Interpolation(mode) = edit {
+                if bones.is_none() && times.is_none() {
+                    changed |= clip.interpolation != mode;
+                    clip.interpolation = mode;
+                    for tr in &mut clip.tracks {
+                        for (_, ts) in &mut tr.key_tangents {
+                            changed |= ts.interpolation.take().is_some();
+                        }
+                        tr.key_tangents.retain(|(_, ts)| !ts.is_empty());
+                    }
+                    return;
+                }
+            }
+            for tr in &mut clip.tracks {
+                if bones.is_some_and(|b| !b.contains(&tr.bone_index)) { continue; }
+                for time in tr.key_times() {
+                    if times.is_some_and(|ts| !ts.iter().any(|t| (t - time).abs() <= KEY_EPS)) { continue; }
+                    let old = tr.key_tangent_at(time, KEY_EPS).unwrap_or_default();
+                    let mut ts = old;
+                    match edit {
+                        CurveEdit::Interpolation(mode) => ts.interpolation = (mode != clip.interpolation).then_some(mode),
+                        CurveEdit::Ease(preset) => {
+                            ts.custom_bezier = None;
+                            ts.ease = (preset != EasePreset::AutoSmooth).then_some(preset);
+                        }
+                        CurveEdit::Tangent(mode) => {
+                            let value = (mode != TangentMode::Auto).then(|| ChannelTangent::with_mode(mode));
+                            let at = |t: f64| (t - time).abs() <= KEY_EPS;
+                            if tr.translations.iter().any(|k| at(k.0)) { ts.t = [value; 3]; }
+                            if tr.rotations.iter().any(|k| at(k.0)) { ts.r = [value; 3]; }
+                            if tr.scales.iter().any(|k| at(k.0)) { ts.s = [value; 3]; }
+                        }
+                    }
+                    if old != ts {
+                        tr.set_key_tangent(time, ts, KEY_EPS);
+                        changed = true;
+                    }
+                }
+            }
+        };
+        if all_layers {
+            apply(&mut self.base);
+            for layer in &mut self.layers {
+                if !layer.is_auto_fix { apply(&mut layer.clip); }
+            }
+        } else if !self.active_layer.is_some_and(|i| self.is_layer_auto_fix(i)) {
+            apply(self.active_clip_mut());
+        }
+        changed
+    }
+
+    /// Save each item's original switch once, so reorder and deletion cannot shift the backup.
+    pub fn isolate(&mut self, constraints: bool, action: Isolation) -> bool {
+        let count = if constraints { self.constraints.len() } else { self.layers.len() };
+        if matches!(action, Isolation::Solo(i) if i >= count) { return false; }
+        let mut changed = false;
+        let mut apply = |i: usize, enabled: &mut bool, saved: &mut Option<bool>| {
+            let old = (*enabled, *saved);
+            match action {
+                Isolation::Restore => {
+                    if let Some(was) = saved.take() { *enabled = was; }
+                }
+                _ => {
+                    saved.get_or_insert(*enabled);
+                    *enabled = matches!(action, Isolation::Solo(target) if target == i);
+                }
+            }
+            changed |= old != (*enabled, *saved);
+        };
+        if constraints {
+            for (i, c) in self.constraints.iter_mut().enumerate() {
+                apply(i, &mut c.enabled, &mut c.enabled_before_isolation);
+            }
+        } else {
+            for (i, l) in self.layers.iter_mut().enumerate() {
+                apply(i, &mut l.enabled, &mut l.enabled_before_isolation);
+            }
+        }
+        changed
+    }
+
     pub fn from_base(mut base: Clip) -> Self {
         let morph_tracks = std::mem::take(&mut base.morph_tracks);
         Self {
@@ -198,6 +301,7 @@ impl LayerStack {
             name: name.into(),
             mode,
             enabled: true,
+            enabled_before_isolation: None,
             weight: 1.0,
             clip: Clip::new_empty("layer", self.base.duration, self.base.fps),
             bone_mask: Vec::new(),

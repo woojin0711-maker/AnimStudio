@@ -80,6 +80,8 @@ fn default_max_aim_deg() -> f32 {
 pub struct RigConstraint {
     pub name: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_before_isolation: Option<bool>,
     /// Master weight `[0, 1]`.
     pub weight: f32,
     /// Optional animated weight curve `(time, 0..1)` for smooth IK↔FK transitions.
@@ -150,6 +152,7 @@ impl RigConstraint {
         Self {
             name: name.into(),
             enabled: true,
+            enabled_before_isolation: None,
             weight: 1.0,
             weight_keys: Vec::new(),
             kind: ConstraintKind::IkTarget {
@@ -171,6 +174,7 @@ impl RigConstraint {
         Self {
             name: name.into(),
             enabled: true,
+            enabled_before_isolation: None,
             weight: 1.0,
             weight_keys: Vec::new(),
             kind: ConstraintKind::FootRoll {
@@ -193,6 +197,7 @@ impl RigConstraint {
         Self {
             name: name.into(),
             enabled: true,
+            enabled_before_isolation: None,
             weight: 1.0,
             weight_keys: Vec::new(),
             kind: ConstraintKind::AimLookAt {
@@ -217,6 +222,7 @@ impl RigConstraint {
         Self {
             name: name.into(),
             enabled: true,
+            enabled_before_isolation: None,
             weight: 1.0,
             weight_keys: Vec::new(),
             kind: ConstraintKind::SpaceSwitch {

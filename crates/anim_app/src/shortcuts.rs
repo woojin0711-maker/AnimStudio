@@ -35,6 +35,10 @@ pub enum Action {
     DeleteKeys,
     DeleteKeysAll,
     PlayPause,
+    PrevKey,
+    NextKey,
+    PrevMarker,
+    NextMarker,
     PrevFrame,
     NextFrame,
     GoStart,
@@ -120,6 +124,10 @@ pub const GROUPS: &[(&str, &[(Action, &str, &[&str])])] = &[
         "재생 · 클립",
         &[
             (PlayPause, "재생/정지", &["Space"]),
+            (PrevKey, "이전 키", &["Shift+Left"]),
+            (NextKey, "다음 키", &["Shift+Right"]),
+            (PrevMarker, "이전 마커", &["Ctrl+Shift+Left"]),
+            (NextMarker, "다음 마커", &["Ctrl+Shift+Right"]),
             (PrevFrame, "이전 프레임", &["Left", "Comma"]),
             (NextFrame, "다음 프레임", &["Right", "Period"]),
             (GoStart, "처음으로", &["Home"]),
@@ -155,6 +163,19 @@ pub const GROUPS: &[(&str, &[(Action, &str, &[&str])])] = &[
         ],
     ),
 ];
+
+impl Action {
+    pub fn localized_name(self, label: &'static str) -> &'static str {
+        use crate::lang::t;
+        match self {
+            Action::PrevKey => t("이전 키", "Previous key"),
+            Action::NextKey => t("다음 키", "Next key"),
+            Action::PrevMarker => t("이전 마커", "Previous marker"),
+            Action::NextMarker => t("다음 마커", "Next marker"),
+            _ => label,
+        }
+    }
+}
 
 fn entries() -> impl Iterator<Item = (bool, Action, &'static str, &'static [&'static str])> {
     GROUPS
@@ -239,6 +260,12 @@ pub fn pressed_chords(i: &egui::InputState) -> Vec<Chord> {
             _ => None,
         })
         .collect()
+}
+
+/// While a text field has focus, leave navigation and selection keys with the field.
+pub fn command_chord(ctx: &egui::Context, flying: bool) -> Option<Chord> {
+    if ctx.egui_wants_keyboard_input() { return None; }
+    ctx.input(pressed_chords).into_iter().find(|c| !(flying && c.is_plain_letter()))
 }
 
 /// Only the actions the user changed; the rest follow the defaults.
@@ -326,23 +353,25 @@ impl Shortcuts {
                 .striped(true)
                 .show(ui, |ui| {
                     for (action, label, _) in *items {
-                        ui.label(*label);
+                        use crate::lang::t;
+                        let name = action.localized_name(label);
+                        ui.label(name).on_hover_text(t("오른쪽 키를 눌러 단축키를 바꿉니다.", "Click a binding to change it."));
                         ui.horizontal(|ui| {
                             let chords = self.chords(*action);
                             let mut remove = None;
                             for (i, c) in chords.iter().enumerate() {
                                 let waiting = *capture == Some((*action, i));
-                                let text = if waiting { "키를 누르세요…".to_string() } else { c.text() };
-                                if ui.add(egui::Button::new(text).selected(waiting)).clicked() {
+                                let text = if waiting { t("키를 누르세요…", "Press a key…").to_string() } else { c.text() };
+                                if ui.add(egui::Button::new(text).selected(waiting)).on_hover_text(t("누른 뒤 새 단축키를 입력하세요.", "Click and press a new shortcut.")).clicked() {
                                     *capture = Some((*action, i));
                                 }
-                                if ui.small_button("×").on_hover_text("이 키 삭제").clicked() {
+                                if ui.small_button("×").on_hover_text(t("이 키 삭제", "Remove this binding.")).clicked() {
                                     remove = Some(i);
                                 }
                             }
                             let adding = *capture == Some((*action, chords.len()));
-                            let text = if adding { "키를 누르세요… (Esc 취소)" } else { "+" };
-                            if ui.add(egui::Button::new(text).selected(adding)).clicked() {
+                            let text = if adding { t("키를 누르세요… (Esc 취소)", "Press a key… (Esc cancels)") } else { "+" };
+                            if ui.add(egui::Button::new(text).selected(adding)).on_hover_text(t("단축키를 하나 더 지정합니다.", "Add another shortcut.")).clicked() {
                                 *capture = Some((*action, chords.len()));
                             }
                             if let Some(i) = remove {
@@ -352,7 +381,7 @@ impl Shortcuts {
                                 *capture = None;
                                 changed = true;
                             }
-                            if self.custom.contains_key(action) && ui.small_button("기본값").clicked() {
+                            if self.custom.contains_key(action) && ui.small_button(t("기본값", "Reset")).on_hover_text(t("이 동작의 기본 단축키를 복원합니다.", "Restore default keys for this action.")).clicked() {
                                 changed |= self.reset(*action);
                                 *capture = None;
                             }
@@ -402,6 +431,40 @@ mod tests {
         for key in Key::ALL {
             let c = Chord { ctrl: true, alt: false, shift: true, key: *key };
             assert_eq!(Chord::parse(&c.stored()), Some(c), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn text_input_keeps_navigation_chords() {
+        for ctrl in [false, true] {
+            for key in [Key::ArrowLeft, Key::ArrowRight] {
+                let ctx = egui::Context::default();
+                let event = egui::Event::Key {
+                    key, physical_key: None, pressed: true, repeat: false,
+                    modifiers: egui::Modifiers { shift: true, ctrl, ..Default::default() },
+                };
+                let input = egui::RawInput { events: vec![event], ..Default::default() };
+                ctx.run_ui(input, |ui| {
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
+                    assert_eq!(command_chord(&ctx, false), None);
+                    assert_eq!(ctx.input(pressed_chords).len(), 1);
+                }).textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_bindings_are_global_and_reassignable() {
+        let mut keys = Shortcuts::default();
+        for (name, action) in [
+            ("Shift+Left", Action::PrevKey), ("Shift+Right", Action::NextKey),
+            ("Ctrl+Shift+Left", Action::PrevMarker), ("Ctrl+Shift+Right", Action::NextMarker),
+        ] {
+            assert_eq!(keys.find(Chord::parse(name).unwrap(), false), Some(action));
+            let replacement = Chord::parse("Alt+F10").unwrap();
+            keys.bind(action, 0, replacement);
+            assert_eq!(keys.find(replacement, false), Some(action));
+            assert_eq!(keys.find(Chord::parse(name).unwrap(), false), None);
         }
     }
 

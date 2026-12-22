@@ -26,6 +26,28 @@ pub struct SavedProp {
     pub local_offset: Transform,
     pub grip_local_pos: Vec3,
     pub visible: bool,
+    #[serde(default)]
+    pub bone_poses: Vec<(String, Transform)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<crate::motion_ops::PropTrack>,
+}
+
+impl From<&crate::motion_ops::AttachedProp> for SavedProp {
+    fn from(prop: &crate::motion_ops::AttachedProp) -> Self {
+        let mut bone_poses = prop.unresolved_poses.clone();
+        bone_poses.extend(prop.model.skeleton.bones.iter().zip(&prop.bone_poses)
+            .filter(|(bone, value)| bone.rest_local != **value)
+            .map(|(bone, value)| (bone.name.clone(), *value)));
+        Self {
+            source: prop.source.clone(),
+            socket_bone: prop.socket_bone,
+            local_offset: prop.local_offset,
+            grip_local_pos: prop.grip_local_pos,
+            visible: prop.visible,
+            bone_poses,
+            tracks: prop.tracks.clone(),
+        }
+    }
 }
 
 impl SavedProp {
@@ -43,11 +65,25 @@ impl SavedProp {
                 attach_model_as_prop(store.load_mesh_preset(id)?, self.source.clone(), self.socket_bone)
             }
         };
+        self.apply_to(&mut prop);
+        Ok(prop)
+    }
+
+    pub fn apply_to(&self, prop: &mut crate::motion_ops::AttachedProp) {
+        prop.bone_poses = prop.model.skeleton.rest_pose();
+        prop.unresolved_poses.clear();
         prop.socket_bone = self.socket_bone;
         prop.local_offset = self.local_offset;
         prop.grip_local_pos = self.grip_local_pos;
         prop.visible = self.visible;
-        Ok(prop)
+        prop.tracks = self.tracks.clone();
+        for (name, value) in &self.bone_poses {
+            if let Some(i) = prop.model.skeleton.find_bone_by_name(name) {
+                prop.bone_poses[i] = *value;
+            } else {
+                prop.unresolved_poses.push((name.clone(), *value));
+            }
+        }
     }
 
     /// The prop without its mesh, for when that cannot be found: the next save must not lose the prop.
@@ -62,6 +98,9 @@ impl SavedProp {
             socket_bone: self.socket_bone,
             local_offset: self.local_offset,
             grip_local_pos: self.grip_local_pos,
+            bone_poses: vec![Transform::IDENTITY],
+            tracks: self.tracks.clone(),
+            unresolved_poses: self.bone_poses.clone(),
             model: crate::mesh::Model {
                 name: String::new(),
                 skeleton: crate::motion_ops::rigid_prop_skeleton(),
@@ -370,6 +409,8 @@ mod tests {
         assert_eq!(lost, Path::new(r"Q:\old\models\other.glb"));
 
         let saved = SavedProp {
+            bone_poses: Vec::new(),
+            tracks: Vec::new(),
             source: PropSource::File("gone.glb".into()),
             socket_bone: 4,
             local_offset: Transform::IDENTITY,
@@ -408,6 +449,8 @@ mod tests {
             }]),
             props: vec![
                 SavedProp {
+                    bone_poses: Vec::new(),
+                    tracks: Vec::new(),
                     source: PropSource::File("sword.glb".to_string()),
                     socket_bone: 5,
                     local_offset: Transform::IDENTITY,
@@ -415,6 +458,10 @@ mod tests {
                     visible: false,
                 },
                 SavedProp {
+                    bone_poses: vec![("prop_root".into(), Transform { translation: Vec3::X, ..Transform::IDENTITY })],
+                    tracks: vec![crate::motion_ops::PropTrack {
+                        clip: 0, bone: None, keys: vec![(0.25, Transform::IDENTITY)],
+                    }],
                     source: PropSource::Builtin(BuiltinPropKind::Shield),
                     socket_bone: 3,
                     local_offset: Transform::IDENTITY,
@@ -435,6 +482,19 @@ mod tests {
         assert_eq!(cols.len(), 1);
         assert_eq!(cols[0].bone_index, 2);
         assert_eq!(loaded.props.len(), 2);
+        assert_eq!(loaded.props[1], proj.props[1]);
+        let store = crate::presets::PresetStore::new(crate::presets::PresetStore::default_root_dir());
+        let prop = loaded.props[1].rebuild(&store).unwrap();
+        assert_eq!(prop.bone_poses[0].translation, Vec3::X);
+        assert_eq!(SavedProp::from(&prop), proj.props[1]);
+        let mut legacy = serde_json::to_value(&proj).unwrap();
+        let old_prop = legacy["props"][1].as_object_mut().unwrap();
+        old_prop.remove("bone_poses");
+        old_prop.remove("tracks");
+        let legacy: AnimProject = serde_json::from_value(legacy).unwrap();
+        let prop = legacy.props[1].rebuild(&store).unwrap();
+        assert_eq!(prop.bone_poses, prop.model.skeleton.rest_pose());
+        assert!(prop.tracks.is_empty());
         assert_eq!(loaded.props[0].source, PropSource::File("sword.glb".to_string()));
         assert_eq!(loaded.props[0].socket_bone, 5);
         assert!(!loaded.props[0].visible);

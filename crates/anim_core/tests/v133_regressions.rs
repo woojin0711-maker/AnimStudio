@@ -208,6 +208,8 @@ fn p0_2_a_triangle_past_the_last_vertex_is_left_out() {
 fn p0_3_a_prop_on_a_bone_the_model_lacks_is_dropped() {
     let skel = humanoid();
     let lost = SavedProp {
+        bone_poses: Vec::new(),
+        tracks: Vec::new(),
         source: PropSource::Builtin(BuiltinPropKind::Sword),
         socket_bone: 999,
         local_offset: Transform::IDENTITY,

@@ -979,7 +979,81 @@ pub struct AttachedProp {
     pub local_offset: Transform,
     pub grip_local_pos: Vec3,
     pub model: Model,
+    pub bone_poses: Vec<Transform>,
+    pub tracks: Vec<PropTrack>,
+    // Keep edits even if the source mesh is temporarily missing or a bone was renamed.
+    pub unresolved_poses: Vec<(String, Transform)>,
     pub visible: bool,
+}
+
+/// One local transform channel. None means the socket offset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PropTrack {
+    pub clip: usize,
+    pub bone: Option<String>,
+    pub keys: Vec<(f64, Transform)>,
+}
+
+impl PropTrack {
+    pub(crate) fn sample_keys(keys: &[(f64, Transform)], time: f64) -> Option<Transform> {
+        let i = keys.partition_point(|(t, _)| *t <= time);
+        match (i.checked_sub(1).and_then(|j| keys.get(j)), keys.get(i)) {
+            (Some(&(a, from)), Some(&(b, to))) => {
+                let u = ((time - a) / (b - a)) as f32;
+                Some(Transform::new(from.translation.lerp(to.translation, u),
+                    slerp_shortest(from.rotation, to.rotation, u), from.scale.lerp(to.scale, u)))
+            }
+            (Some(k), _) | (_, Some(k)) => Some(k.1),
+            _ => None,
+        }
+    }
+}
+
+impl AttachedProp {
+    pub fn evaluated(&self, clip: Option<usize>, time: f64) -> (Transform, Vec<Transform>) {
+        let mut offset = self.local_offset;
+        let mut pose = self.bone_poses.clone();
+        for track in self.tracks.iter().filter(|t| Some(t.clip) == clip) {
+            let Some(value) = PropTrack::sample_keys(&track.keys, time) else { continue };
+            if let Some(name) = &track.bone {
+                if let Some(i) = self.model.skeleton.find_bone_by_name(name) {
+                    pose[i] = value;
+                }
+            } else {
+                offset = value;
+            }
+        }
+        (offset, pose)
+    }
+
+    pub fn set_local(&mut self, bone: Option<usize>, value: Transform, key: Option<(usize, f64)>) {
+        let Some((clip, time)) = key else {
+            match bone {
+                Some(i) => self.bone_poses[i] = value,
+                None => self.local_offset = value,
+            }
+            return;
+        };
+        let name = bone.map(|i| self.model.skeleton.bones[i].name.as_str());
+        let idx = self.tracks.iter().position(|t| t.clip == clip && t.bone.as_deref() == name)
+            .unwrap_or_else(|| {
+                self.tracks.push(PropTrack { clip, bone: name.map(str::to_owned), keys: Vec::new() });
+                self.tracks.len() - 1
+            });
+        let keys = &mut self.tracks[idx].keys;
+        let i = keys.partition_point(|(t, _)| *t < time - 1e-6);
+        if i < keys.len() && (keys[i].0 - time).abs() <= 1e-6 {
+            keys[i] = (time, value);
+        } else {
+            keys.insert(i, (time, value));
+        }
+    }
+
+    pub fn world_skin(&self, sockets: &[Mat4], clip: Option<usize>, time: f64) -> Vec<Mat4> {
+        let (offset, pose) = self.evaluated(clip, time);
+        let world = sockets.get(self.socket_bone).copied().unwrap_or(Mat4::IDENTITY) * offset.to_mat4();
+        self.model.skeleton.compute_skin_matrices(&pose).into_iter().map(|skin| world * skin).collect()
+    }
 }
 
 struct RigidMeshBuilder {
@@ -1233,21 +1307,25 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
         socket_bone,
         local_offset: Transform::IDENTITY,
         grip_local_pos,
+        bone_poses: model.skeleton.rest_pose(),
+        tracks: Vec::new(),
+        unresolved_poses: Vec::new(),
         model,
         visible: true,
     }
 }
 
-/// Converts any loaded `Model` into a rigid socket prop by re-weighting all vertices to joint 0
-/// with a single identity bone.
+/// Keep the skin and bind matrices of articulated props. Normalize rigid ones as before.
 pub fn attach_model_as_prop(mut model: Model, source: PropSource, socket_bone: usize) -> AttachedProp {
-    for prim in &mut model.primitives {
-        for v in &mut prim.vertices {
-            v.joints = [0, 0, 0, 0];
-            v.weights = [1.0, 0.0, 0.0, 0.0];
+    if model.skeleton.bones.len() <= 1 {
+        for prim in &mut model.primitives {
+            for v in &mut prim.vertices {
+                v.joints = [0; 4];
+                v.weights = [1.0, 0.0, 0.0, 0.0];
+            }
         }
+        model.skeleton = rigid_prop_skeleton();
     }
-    model.skeleton = rigid_prop_skeleton();
     model.clips.clear();
     let (bmin, bmax) = model.compute_bounds();
     model.bounds_min = bmin;
@@ -1265,6 +1343,9 @@ pub fn attach_model_as_prop(mut model: Model, source: PropSource, socket_bone: u
         socket_bone,
         local_offset: Transform::IDENTITY,
         grip_local_pos: Vec3::new(0.0, -0.15, 0.0),
+        bone_poses: model.skeleton.rest_pose(),
+        tracks: Vec::new(),
+        unresolved_poses: Vec::new(),
         model,
         visible: true,
     }
@@ -2711,4 +2792,38 @@ mod tests {
         let (a, b) = (rise(&src, &clip) * 1.2, rise(&dst, &out));
         assert!((a - b).abs() < 1e-3, "source rises {a}, target {b}");
     }
+}
+
+#[test]
+fn articulated_prop_keys_drive_weighted_vertices_in_socket_space() {
+    let mut model = create_builtin_weapon_prop(BuiltinPropKind::Sword, 0).model;
+    model.skeleton.bones.push(Bone {
+        name: "hinge".into(), parent: Some(0),
+        rest_local: Transform { translation: Vec3::Y, ..Transform::IDENTITY },
+        inverse_bind: Mat4::from_translation(-Vec3::Y),
+    });
+    let v = &mut model.primitives[0].vertices[0];
+    v.position = [1., 1., 0.];
+    v.joints[0] = 1;
+    let mut prop = attach_model_as_prop(model, PropSource::File("hinge.glb".into()), 0);
+    let sockets = [Mat4::from_translation(Vec3::Z)];
+    let vertex = |p: &AttachedProp, clip, time| {
+        let v = &p.model.primitives[0].vertices[0];
+        let skin = p.world_skin(&sockets, clip, time);
+        skin[v.joints[0] as usize].transform_point3(Vec3::from_array(v.position)) * v.weights[0]
+    };
+    let rest = prop.bone_poses[1];
+    prop.set_local(Some(1), rest, Some((0, 0.)));
+    prop.set_local(None, Transform::IDENTITY, Some((0, 0.)));
+    let turned = Transform::new(Vec3::Y * 2., Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::splat(2.));
+    prop.set_local(Some(1), turned, Some((0, 1.)));
+    prop.set_local(None, Transform { translation: Vec3::X, ..Transform::IDENTITY }, Some((0, 1.)));
+    assert_eq!(vertex(&prop, Some(0), 0.), Vec3::ONE);
+    assert_eq!(vertex(&prop, Some(1), 1.), Vec3::ONE);
+    assert!(vertex(&prop, Some(0), 1.).abs_diff_eq(Vec3::new(1.,4.,1.), 1e-5));
+    let (offset, pose) = prop.evaluated(Some(0), 0.5);
+    assert_eq!(offset.translation, Vec3::X * 0.5);
+    assert_eq!(pose[1].translation, Vec3::Y * 1.5);
+    assert!(pose[1].rotation.abs_diff_eq(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4), 1e-5));
+    assert_eq!(pose[1].scale, Vec3::splat(1.5));
 }

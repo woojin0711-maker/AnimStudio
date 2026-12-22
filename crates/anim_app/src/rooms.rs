@@ -2,10 +2,24 @@
 //! RPCs run directly on the named editor, never by switching tabs.
 use super::*;
 use crate::rpc::PendingRpc;
-use anim_core::session::{is_room_tool, room_name, stand_only, ClipMerge, RoomStore, RoomView};
+use anim_core::session::{is_room_tool, room_name, stand_only_with_tracks, ClipMerge, RoomStore, RoomView};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
+
+#[derive(Default)]
+pub(super) struct ViewOverrides {
+    speed: bool,
+    ghosts: bool,
+    grid: bool,
+}
+
+pub(super) struct MergeDialog {
+    from: String,
+    to: String,
+    clips: Vec<(String, bool)>,
+    overwrite: bool,
+}
 
 pub(super) struct Window {
     pub renderer: ViewportRenderer,
@@ -415,6 +429,7 @@ impl AnimApp {
         }
         keep!(
             window,
+            merge_dialog,
             prefs,
             window_title,
             recovery_prompt,
@@ -433,6 +448,12 @@ impl AnimApp {
             show_shortcut_editor,
             shortcut_capture
         );
+        next.inherit_view();
+        if next.prefs.sync_room_view {
+            next.camera = self.camera.clone();
+            next.play_time = self.play_time.clamp(0.0, next.current_stack().map_or(0.0, |s| s.duration()));
+            next.sync_working_pose();
+        }
         std::mem::swap(self, &mut next);
         self.window
             .as_mut()
@@ -443,7 +464,9 @@ impl AnimApp {
 
     pub(super) fn apply_room_merge(&mut self, change: &mut ClipMerge) {
         let old_len = self.stacks.len();
-        change.apply(&mut self.stacks, &mut self.active_stack);
+        change.apply_with_props(&mut self.stacks, &mut self.active_stack,
+            self.attached_props.iter_mut().map(|p| &mut p.tracks));
+        self.sync_prop_tracks_to_side();
         for (i, _) in &change.replaced {
             self.simple.clips.remove(i);
         }
@@ -520,6 +543,11 @@ impl RoomStore for AnimApp {
             }
             r.pose_library = src.pose_library.clone();
             r.attached_props = src.attached_props.clone();
+            for (i, prop) in r.attached_props.iter_mut().enumerate() {
+                if let Some(saved) = src.committed_prop(i) {
+                    saved.apply_to(prop);
+                }
+            }
             r.init_model_helpers();
             r.physics_ui.colliders = src.physics_ui.colliders.clone();
             r.camera = src.camera.clone();
@@ -528,7 +556,10 @@ impl RoomStore for AnimApp {
                 r.active_stack = src.active_stack;
                 r.play_time = src.play_time;
             } else {
-                r.stacks = stand_only(src.committed_stacks(), src.model.is_some());
+                r.stacks = stand_only_with_tracks(
+                    src.committed_stacks(), src.model.is_some(),
+                    r.attached_props.iter_mut().map(|p| &mut p.tracks),
+                );
                 r.active_stack = (!r.stacks.is_empty()).then_some(0);
             }
         }
@@ -560,15 +591,114 @@ impl RoomStore for AnimApp {
 }
 
 impl AnimApp {
+    fn inherit_view(&mut self) {
+        // A parked room keeps its own gizmo, while axis and snap preferences belong to the window.
+        self.gizmo.spaces = self.prefs.gizmo_spaces;
+        self.gizmo.settings = self.prefs.gizmo_for_room(&self.room_name);
+        if !self.room_overrides.speed { self.playback_speed = self.prefs.play_speed; }
+        if !self.room_overrides.grid { self.render_opts.show_grid = self.prefs.show_grid; }
+        if !self.room_overrides.ghosts {
+            self.show_ghosts = self.prefs.show_ghosts;
+            self.ghost_settings = self.prefs.ghost_settings.clone();
+        }
+    }
+
+    pub(super) fn save_view_defaults(&mut self) {
+        if !self.room_overrides.speed { self.prefs.play_speed = self.playback_speed; }
+        if !self.room_overrides.grid { self.prefs.show_grid = self.render_opts.show_grid; }
+        if !self.room_overrides.ghosts {
+            self.prefs.show_ghosts = self.show_ghosts;
+            self.prefs.ghost_settings = self.ghost_settings.clone();
+        }
+        self.persist_ui_prefs();
+    }
+
+    fn view_scope_ui(&mut self, ui: &mut egui::Ui) {
+        if ui.checkbox(&mut self.prefs.sync_room_view, t("시점·시간 동기화", "Sync view & time"))
+            .on_hover_text(t("탭을 옮길 때 이전 카메라와 재생 시각을 가져와 두 동작을 비교합니다.", "Copy the camera and time on tab switches to compare poses.")).changed() {
+            self.persist_ui_prefs();
+        }
+        let local = self.room_overrides.speed || self.room_overrides.ghosts || self.room_overrides.grid;
+        sticky_menu(ui, if local { t("이 작업실 설정 ● ▼", "Room overrides ● ▼") } else { t("이 작업실 설정 ▼", "Room overrides ▼") }, |ui| {
+            ui.label(t("체크한 항목만 이 작업실에서 따로 변경", "Checked settings change only in this room"))
+                .on_hover_text(t("체크하지 않으면 다른 작업실에도 쓸 기본값이 바뀝니다.", "Unchecked controls edit the shared defaults."));
+            let o = &mut self.room_overrides;
+            for (flag, label) in [
+                (&mut o.speed, t("재생 배속", "Playback speed")),
+                (&mut o.ghosts, t("잔상 표시와 설정", "Ghosts and settings")),
+                (&mut o.grid, t("바닥 격자", "Grid")),
+            ] {
+                ui.checkbox(flag, label).on_hover_text(t("체크한 뒤 기존 조작부에서 바꾸세요. 해제하면 전역 기본값으로 돌아갑니다.", "Check before editing the usual controls. Uncheck to restore the global default."));
+            }
+            if (o.speed || o.ghosts || o.grid) && ui.button(t("전역 기본값으로 되돌리기", "Reset to global defaults"))
+                .on_hover_text(t("이 작업실의 배속, 잔상, 격자를 모두 전역 설정과 다시 맞춥니다.", "Use global speed, ghosts and grid again in this room.")).clicked() {
+                *o = Default::default();
+            }
+            self.inherit_view();
+        }).on_hover_text(t("배속, 잔상, 격자를 이 작업실에서만 다르게 쓰려면 여세요.", "Choose which preview settings belong to this room only."));
+    }
+
+    fn merge_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.merge_dialog.take() else { return };
+        let mut open = true;
+        let mut apply = false;
+        egui::Window::new(t("작업실 클립 가져오기", "Import room clips")).open(&mut open)
+            .collapsible(false).show(ctx, |ui| {
+                let d = &mut dialog;
+                ui.label(format!("{} {}", t("보내는 작업실", "From"), crate::lang::name_tail(&d.from, 24)))
+                    .on_hover_text(format!("{} {}", t("이 작업실에서 선택한 클립을 복사합니다.", "Copy clips from this room."), d.from));
+                let valid = self.room(&d.from).is_some_and(|src| src.committed_stacks().iter().map(|s| &s.base.name).eq(d.clips.iter().map(|(n, _)| n)));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("받는 작업실", "Destination")).on_hover_text(t("이 작업실에서 한 번에 되돌릴 수 있습니다.", "Undo once in the destination to revert the import."));
+                    crate::lang::sticky_combo("merge_target", crate::lang::name_tail(&d.to, 20), 150.0).show_ui(ui, |ui| {
+                        for name in self.names().into_iter().filter(|n| *n != d.from) {
+                            ui.selectable_value(&mut d.to, name.to_owned(), crate::lang::name_tail(name, 24)).on_hover_text(format!("{} {name}", t("이곳으로 복사합니다.", "Copy into")));
+                        }
+                    }).response.on_hover_text(t("명령 실행 중인 작업실은 끝나면 나타납니다.", "Busy rooms appear after their command finishes."));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (value, label) in [(true, t("전체 선택", "Select all")), (false, t("전체 해제", "Clear all"))] {
+                        if ui.button(label).on_hover_text(t("아래 모든 클립의 체크 표시를 한 번에 바꿉니다.", "Change all clip checkboxes at once.")).clicked() {
+                            for (_, checked) in &mut d.clips { *checked = value; }
+                        }
+                    }
+                });
+                egui::ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
+                    for (i, (name, checked)) in d.clips.iter_mut().enumerate() {
+                        ui.checkbox(checked, format!("{i} · {}", crate::lang::name_tail(name, 32)))
+                            .on_hover_text(format!("{} {name}", t("체크하면 이 클립을 복사합니다.", "Check to copy this clip.")));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut d.overwrite, false, t("사본 추가", "Add copy")).on_hover_text(t("이름이 같으면 새 이름으로 둘 다 남깁니다.", "Rename conflicts and keep both clips."));
+                    ui.radio_value(&mut d.overwrite, true, t("덮어쓰기", "Overwrite")).on_hover_text(t("받는 작업실의 같은 이름 클립을 교체합니다.", "Replace matching clips in the destination."));
+                });
+                let ready = valid && self.room(&d.to).is_some() && d.clips.iter().any(|(_, v)| *v);
+                apply = ui.add_enabled(ready, egui::Button::new(t("가져오기", "Import")))
+                    .on_hover_text(t("체크한 클립을 한 번에 복사합니다. 원본은 남습니다.", "Copy checked clips together and keep the originals."))
+                    .on_disabled_hover_text(if valid { t("클립과 사용 가능한 대상 작업실을 고르세요.", "Select clips and an available destination.") } else { t("원본이 바뀌었거나 사용 중입니다. 명령이 끝나면 다시 여세요.", "Source changed or busy. Reopen when ready.") }).clicked();
+            });
+        if apply {
+            match self.room_tool("merge_room_clips", &dialog.params()) {
+                Ok(v) => {
+                    self.status_msg = format!("{} {} → {}", t("가져온 클립 수", "Imported clips"), v["merged"], dialog.to);
+                    return;
+                }
+                Err(e) => self.status_msg = e,
+            }
+        }
+        if open { self.merge_dialog = Some(dialog); }
+    }
+
     pub(super) fn room_tabs(&mut self, ui: &mut egui::Ui) {
-        let mut names = self.names();
-        let running = &self.window.as_ref().unwrap().running;
-        names.extend(running.keys().map(String::as_str));
-        let main_busy = running.contains_key(MAIN_ROOM);
-        names.sort_by_key(|&n| (n != MAIN_ROOM, n));
         let mut switch = None;
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
+            let mut names = self.names();
+            let running = &self.window.as_ref().unwrap().running;
+            names.extend(running.keys().map(String::as_str));
+            let main_busy = running.contains_key(MAIN_ROOM);
+            names.sort_by_key(|&n| (n != MAIN_ROOM, n));
             for name in names {
                 if let Some(job) = running.get(name) {
                     let label = if name == MAIN_ROOM { t("메인", "Main").into() } else { crate::lang::name_tail(name, 16) };
@@ -588,13 +718,13 @@ impl AnimApp {
                         action = Some(("create_room", name.to_owned()));
                         ui.close();
                     }
+                    if ui.add_enabled(!room.stacks.is_empty() && self.names().len() > 1, egui::Button::new(t("클립 골라 가져오기…", "Import selected clips…")))
+                        .on_hover_text(t("보낼 클립과 받을 작업실을 고르고 같은 이름을 처리할 방법을 정합니다.", "Choose clips, destination and how to handle duplicate names."))
+                        .on_disabled_hover_text(t("클립과 다른 작업실이 필요합니다. 실행 중인 명령이 끝날 때까지 기다리세요.", "Requires clips and another available room. Wait for pending commands.")).clicked() {
+                        action = Some(("merge_room_clips", name.to_owned()));
+                        ui.close();
+                    }
                     if name != MAIN_ROOM {
-                        if ui.add_enabled(!main_busy && !room.stacks.is_empty(), egui::Button::new(t("메인으로 클립 가져오기", "Import clips into Main")))
-                            .on_hover_text(t("이 작업실의 클립을 모두 메인에 복사합니다. 이름이 같으면 뒤에 글자를 붙여 둘 다 남깁니다.", "Copy all clips to Main, keeping both versions of matching names."))
-                            .on_disabled_hover_text(if main_busy { t("메인 작업실에서 명령이 끝나면 가져올 수 있습니다.", "Wait for Main to finish its command.") } else { t("가져올 클립이 없습니다. 먼저 클립을 만드세요.", "Create a clip in this room first.") }).clicked() {
-                            action = Some(("merge_room_clips", name.to_owned()));
-                            ui.close();
-                        }
                         if ui.add_enabled(!active || !main_busy, egui::Button::new(t("작업실 닫기", "Close room")))
                             .on_disabled_hover_text(t("메인 작업실의 명령이 끝나면 이 탭을 닫고 메인으로 돌아갈 수 있습니다.", "Wait for Main to finish before returning there."))
                             .on_hover_text(t("작업이 끝난 탭을 닫습니다. 되돌릴 수 없으니 먼저 저장하거나 메인으로 가져오세요.", "Close this tab permanently. Save or import the clips first.")).clicked() {
@@ -607,7 +737,9 @@ impl AnimApp {
             if ui.button("+").on_hover_text(t("다른 모델로 처음부터 작업할 빈 작업실을 엽니다. 같은 모델로 시작하려면 탭을 마우스 오른쪽 단추로 눌러 복제하세요.", "Open an empty room. Right-click a tab to duplicate it instead.")).clicked() {
                 action = Some(("create_room", String::new()));
             }
+            self.view_scope_ui(ui);
         });
+        self.merge_ui(ui.ctx());
         if let Some(name) = switch {
             self.switch_room(&name);
         }
@@ -620,22 +752,29 @@ impl AnimApp {
                         .unwrap();
                     json!({"name": next, "clone_from": (!name.is_empty()).then_some(name)})
                 }
-                "merge_room_clips" => json!({"from_room": name}),
+                "merge_room_clips" => {
+                    let to = self.names().into_iter().filter(|&n| n != name).min_by_key(|&n| n != MAIN_ROOM).unwrap();
+                    self.merge_dialog = Some(MergeDialog {
+                        clips: self.room(&name).unwrap().committed_stacks().iter().map(|s| (s.base.name.clone(), true)).collect(),
+                        to: to.to_owned(), from: name, overwrite: false,
+                    });
+                    return;
+                }
                 _ => json!({"name": name}),
             };
             match self.room_tool(method, &params) {
                 Err(e) => self.status_msg = e,
                 Ok(v) if method == "create_room" => self.switch_room(v["name"].as_str().unwrap()),
-                Ok(v) if method == "merge_room_clips" => {
-                    self.status_msg = format!(
-                        "{} {}",
-                        t("메인으로 가져온 클립 수", "Clips imported into Main"),
-                        v["merged"]
-                    );
-                }
                 _ => {}
             }
         }
+    }
+}
+
+impl MergeDialog {
+    fn params(&self) -> Value {
+        let clips: Vec<_> = self.clips.iter().enumerate().filter_map(|(i, (_, checked))| checked.then_some(i)).collect();
+        json!({"from_room": self.from, "to_room": self.to, "clips": clips, "overwrite": self.overwrite})
     }
 }
 
@@ -643,6 +782,149 @@ impl AnimApp {
 mod tests {
     use super::super::tests::{regression_app, TEST_DEVICE};
     use super::*;
+
+    #[test]
+    fn overwrite_removes_only_replaced_prop_keys_in_one_undo_step() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        app.create("source", Some(MAIN_ROOM), true);
+        app.stacks.push(LayerStack::from_base(Clip::new_empty("other", 1., 60.)));
+        let mut p = create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, 0);
+        p.set_local(None, Transform::IDENTITY, Some((0, 0.)));
+        p.set_local(Some(0), Transform::IDENTITY, Some((1, 0.)));
+        let before = p.tracks.clone();
+        app.attached_props.push(p);
+        app.side_seen = Some(app.side());
+        app.room_tool("merge_room_clips", &json!({"from_room":"source","overwrite":true})).unwrap();
+        assert_eq!(app.attached_props[0].tracks, before[1..]);
+        app.step_history(true).unwrap();
+        assert_eq!(app.attached_props[0].tracks, before);
+        assert!(!app.history.can_undo());
+        app.step_history(false).unwrap();
+        assert_eq!(app.attached_props[0].tracks, before[1..]);
+    }
+
+    #[test]
+    fn merge_selected_into_other_room_overwrites_and_undoes_once() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        app.create("dst", Some(MAIN_ROOM), true);
+        app.stacks[0].base.duration = 3.0;
+        for name in ["skip", "take"] {
+            app.stacks.push(LayerStack::from_base(Clip::new_empty(name, 1., 60.)));
+        }
+        let mut d = MergeDialog {
+            from: MAIN_ROOM.into(), to: "dst".into(), overwrite: true,
+            clips: vec![("base".into(), true), ("skip".into(), false), ("take".into(), true)],
+        };
+        assert_eq!(app.room_tool("merge_room_clips", &d.params()).unwrap()["merged"], 2);
+        app.switch_room("dst");
+        assert_eq!(app.stacks.len(), 2);
+        assert_eq!(app.stacks[0].duration(), 3.0);
+        assert_eq!(app.stacks[1].base.name, "take");
+        app.step_history(true).unwrap();
+        assert_eq!(app.stacks.len(), 1);
+        assert_eq!(app.stacks[0].duration(), 2.);
+        app.step_history(false).unwrap();
+        assert_eq!(app.stacks.len(), 2);
+        d.overwrite = false;
+        assert_eq!(app.room_tool("merge_room_clips", &d.params()).unwrap()["clip_names"], json!(["base_room", "take_room"]));
+    }
+
+    #[test]
+    fn sync_is_opt_in_and_clamps_to_destination() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        app.prefs.sync_room_view = false;
+        app.camera.yaw = 0.2;
+        app.create("other", Some(MAIN_ROOM), true);
+        app.camera.yaw = 1.2;
+        app.play_time = 1.5;
+        app.switch_room("other");
+        assert_eq!((app.camera.yaw, app.play_time), (0.2, 0.));
+        app.stacks[0].base.duration = 0.5;
+        app.switch_room(MAIN_ROOM);
+        assert_eq!((app.camera.yaw, app.play_time), (1.2, 1.5));
+        app.prefs.sync_room_view = true;
+        app.switch_room("other");
+        assert_eq!((app.camera.yaw, app.play_time), (1.2, 0.5));
+        app.play_time = 0.25;
+        app.switch_room(MAIN_ROOM);
+        assert_eq!(app.play_time, 0.25);
+    }
+
+    #[test]
+    fn room_without_clips_remaps_only_stand_prop_keys() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        let mut prop = create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, 0);
+        prop.local_offset.translation = Vec3::Z;
+        prop.set_local(None, Transform::IDENTITY, Some((0, 0.)));
+        app.attached_props.push(prop);
+        app.create("fresh", Some(MAIN_ROOM), false);
+        let fresh = app.room("fresh").unwrap();
+        assert_eq!(fresh.stacks[0].base.name, "Stand");
+        assert!(fresh.attached_props[0].tracks.is_empty());
+        assert_eq!(fresh.attached_props[0].local_offset.translation, Vec3::Z);
+
+        app.stacks.push(LayerStack::from_base(Clip::new_empty("Stand", 1., 60.)));
+        let key = Transform::new(Vec3::X, Quat::IDENTITY, Vec3::splat(2.));
+        app.attached_props[0].set_local(Some(0), key, Some((1, 0.25)));
+        app.create("stand", Some(MAIN_ROOM), false);
+        let cloned = &app.room("stand").unwrap().attached_props[0];
+        assert_eq!(cloned.tracks.len(), 1);
+        assert_eq!(cloned.tracks[0].clip, 0);
+        assert_eq!(cloned.evaluated(Some(0), 0.25).1[0], key);
+        app.create("all", Some(MAIN_ROOM), true);
+        assert_eq!(app.attached_props[0].tracks.len(), 2);
+        assert_eq!(app.attached_props[0].tracks[1].clip, 1);
+        assert_eq!(app.room("all").unwrap().attached_props[0].tracks, app.attached_props[0].tracks);
+    }
+
+    #[test]
+    fn view_overrides_are_room_local_and_reset_to_latest_persisted_defaults() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bundle_directory().unwrap();
+        TEST_PREFS_PATH.set(Some(dir.join("ui_prefs.json")));
+        let mut app = regression_app();
+        let old: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(!old.sync_room_view && old.show_grid && !old.show_ghosts);
+        assert_eq!(old.play_speed, 1.);
+        app.create("other", Some(MAIN_ROOM), true);
+        app.set_gizmo_space(Some(GizmoMode::Scale), GizmoSpace::World);
+        let mut settings = GizmoSettings { gizmo_scale_mul: 1.5, ..Default::default() };
+        settings.scale.enabled = true;
+        app.save_gizmo_settings(settings, Some(0.75));
+        app.room_overrides = ViewOverrides { speed: true, ghosts: true, grid: false };
+        app.playback_speed = 0.25;
+        app.show_ghosts = true;
+        app.ghost_settings.before_count = 7;
+        app.render_opts.show_grid = false;
+        app.save_view_defaults();
+        app.switch_room("other");
+        assert_eq!(app.gizmo.space_for(GizmoMode::Scale), GizmoSpace::World);
+        assert_eq!(app.gizmo.settings, settings);
+        assert!(!app.render_opts.show_grid && !app.show_ghosts);
+        assert_eq!(app.playback_speed, 1.);
+        app.playback_speed = 2.;
+        app.ghost_settings.before_count = 1;
+        app.render_opts.show_grid = true;
+        app.prefs.sync_room_view = true;
+        app.save_view_defaults();
+        app.switch_room(MAIN_ROOM);
+        assert_eq!(app.gizmo.settings, GizmoSettings { gizmo_scale_mul: 0.75, ..settings });
+        assert!(app.render_opts.show_grid && app.show_ghosts);
+        assert_eq!((app.playback_speed, app.ghost_settings.before_count), (0.25, 7));
+        app.room_overrides = Default::default();
+        app.inherit_view();
+        assert_eq!((app.playback_speed, app.ghost_settings.before_count), (2., 1));
+        assert!(!app.show_ghosts);
+        let prefs = load_ui_prefs().0;
+        assert!(prefs.sync_room_view && prefs.show_grid && !prefs.show_ghosts);
+        assert_eq!(prefs.play_speed, 2.);
+        TEST_PREFS_PATH.set(None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn disconnected_worker_keeps_editor_and_reserves_its_autosave() {

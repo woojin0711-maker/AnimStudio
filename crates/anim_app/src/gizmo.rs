@@ -11,10 +11,131 @@ pub enum GizmoMode {
     Scale,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GizmoSpace {
+    #[default]
     Local,
     World,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GizmoSpaces {
+    rotate: GizmoSpace,
+    translate: GizmoSpace,
+    scale: GizmoSpace,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SnapPreset {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SnapSetting {
+    pub enabled: bool,
+    pub preset: SnapPreset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GizmoSettings {
+    pub gizmo_scale_mul: f32,
+    pub fine_mul: f32,
+    pub rotate: SnapSetting,
+    pub translate: SnapSetting,
+    pub scale: SnapSetting,
+}
+
+impl Default for GizmoSettings {
+    fn default() -> Self {
+        Self {
+            gizmo_scale_mul: 1.0,
+            fine_mul: 0.2,
+            rotate: SnapSetting::default(),
+            translate: SnapSetting::default(),
+            scale: SnapSetting::default(),
+        }
+    }
+}
+
+impl GizmoMode {
+    // Display units: degrees, centimetres and change in scale factor.
+    pub fn snap_values(self) -> [f32; 3] {
+        match self {
+            Self::Rotate => [5.0, 15.0, 45.0],
+            Self::Translate => [1.0, 5.0, 10.0],
+            Self::Scale => [0.05, 0.1, 0.25],
+        }
+    }
+}
+
+impl GizmoSettings {
+    pub fn set_all_snaps(&mut self, enabled: bool) {
+        self.rotate.enabled = enabled;
+        self.translate.enabled = enabled;
+        self.scale.enabled = enabled;
+    }
+
+    fn snap_step(self, mode: GizmoMode, keys: egui::Modifiers) -> Option<f32> {
+        let snap = match mode {
+            GizmoMode::Rotate => self.rotate,
+            GizmoMode::Translate => self.translate,
+            GizmoMode::Scale => self.scale,
+        };
+        if keys.shift || snap.enabled == keys.ctrl {
+            return None;
+        }
+        let step = mode.snap_values()[snap.preset as usize];
+        Some(match mode {
+            GizmoMode::Rotate => step.to_radians(),
+            GizmoMode::Translate => step / 100.0,
+            GizmoMode::Scale => step,
+        })
+    }
+}
+
+// All handles supply a scalar in radians, metres, or change in scale factor.
+// Keep unsnapped travel between frames, but start a new grid at the displayed
+// value when switching precision or snap. A modifier alone never moves a bone.
+#[derive(Debug, Clone, Default)]
+struct DragMotion {
+    last_sample: f32,
+    origin: f32,
+    travel: f32,
+    applied: f32,
+    step: Option<f32>,
+}
+
+impl DragMotion {
+    fn advance(&mut self, sample: f32, circular: bool, speed: f32, step: Option<f32>, bounds: (f32, f32)) -> f32 {
+        if !sample.is_finite() {
+            return self.applied;
+        }
+        let mut delta = sample - self.last_sample;
+        self.last_sample = sample;
+        if circular && delta.abs() > std::f32::consts::PI {
+            delta -= delta.signum() * std::f32::consts::TAU;
+        }
+        if self.step != step {
+            self.origin = self.applied;
+            self.travel = 0.0;
+            self.step = step;
+        }
+        self.travel += delta * speed;
+        let offset = step.map_or(self.travel, |s| (self.travel / s).round() * s);
+        let value = self.origin + offset;
+        self.applied = value.clamp(bounds.0, bounds.1);
+        if self.applied != value {
+            self.origin = self.applied;
+            self.travel = 0.0;
+        }
+        self.applied
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,12 +174,13 @@ pub struct ActiveDrag {
     pub pivot_world: Vec3,
     pub parent_world: Mat4,
     pub start_local: Transform,
+    // Frozen at drag start so changes in the preview cannot change the projection.
+    scale_weights: Option<Vec3>,
     pub start_mouse: egui::Pos2,
     pub start_angle: f32,
     /// `None` while the axis pointed at the camera when the drag began; set on the first usable frame.
     pub start_ray_param: Option<f32>,
-    /// Last good move, kept for frames where the axis lines up with the view ray.
-    pub last_delta_world: Vec3,
+    motion: DragMotion,
     /// Ring seen edge-on: drag along this screen direction (unit, radius in px) instead of around the pivot.
     pub edge_on: Option<(Vec2, f32)>,
     pub dirty: bool,
@@ -77,6 +199,8 @@ pub enum GizmoDragDelta {
     },
     Scale {
         axis: GizmoAxis,
+        /// None scales only the named local component.
+        world_axis: Option<Vec3>,
         factor: f32,
     },
 }
@@ -96,7 +220,8 @@ pub enum GizmoOutcome {
 
 pub struct GizmoState {
     pub mode: GizmoMode,
-    pub space: GizmoSpace,
+    pub spaces: GizmoSpaces,
+    pub settings: GizmoSettings,
     pub active_drag: Option<ActiveDrag>,
     /// A joint limit stopped the turn on the last frame of this drag: the rings show red.
     pub limit_hit: bool,
@@ -106,7 +231,8 @@ impl Default for GizmoState {
     fn default() -> Self {
         Self {
             mode: GizmoMode::Rotate,
-            space: GizmoSpace::Local,
+            spaces: GizmoSpaces::default(),
+            settings: GizmoSettings::default(),
             active_drag: None,
             limit_hit: false,
         }
@@ -116,6 +242,26 @@ impl Default for GizmoState {
 const DRAG_THRESHOLD_PX: f32 = 4.0;
 
 impl GizmoState {
+    pub fn space_for(&self, mode: GizmoMode) -> GizmoSpace {
+        match mode {
+            GizmoMode::Rotate => self.spaces.rotate,
+            GizmoMode::Translate => self.spaces.translate,
+            GizmoMode::Scale => self.spaces.scale,
+        }
+    }
+
+    pub fn active_space(&self) -> GizmoSpace {
+        self.space_for(self.mode)
+    }
+
+    pub fn set_space_for(&mut self, mode: GizmoMode, space: GizmoSpace) {
+        match mode {
+            GizmoMode::Rotate => self.spaces.rotate = space,
+            GizmoMode::Translate => self.spaces.translate = space,
+            GizmoMode::Scale => self.spaces.scale = space,
+        }
+    }
+
     // Check before sampling the drag pose: stopping playback can snap to a different frame.
     pub fn starts_drag(&self, ctx: &egui::Context, selected: Option<usize>) -> bool {
         self.active_drag.as_ref().is_some_and(|d| {
@@ -291,21 +437,22 @@ pub fn draw_and_interact_gizmo(
     let rsize = Vec2::new(viewport_rect.width(), viewport_rect.height());
     let cam_forward = (cam_target - cam_eye).normalize_or(Vec3::NEG_Z);
 
-    // Scale edits the bone's own x/y/z, so its handles always follow the bone axes.
-    let axes: [(GizmoAxis, Vec3); 3] = match (state.space, state.mode) {
-        (GizmoSpace::World, GizmoMode::Rotate | GizmoMode::Translate) => [
+    let space = state.active_space();
+    let axes: [(GizmoAxis, Vec3); 3] = match space {
+        GizmoSpace::World => [
             (GizmoAxis::X, Vec3::X),
             (GizmoAxis::Y, Vec3::Y),
             (GizmoAxis::Z, Vec3::Z),
         ],
-        _ => [
+        GizmoSpace::Local => [
             (GizmoAxis::X, bone_world.x_axis.truncate().normalize_or(Vec3::X)),
             (GizmoAxis::Y, bone_world.y_axis.truncate().normalize_or(Vec3::Y)),
             (GizmoAxis::Z, bone_world.z_axis.truncate().normalize_or(Vec3::Z)),
         ],
     };
 
-    let gizmo_scale = ((cam_eye - pivot_world).length() * 0.14).clamp(0.06, 0.8);
+    let gizmo_scale = ((cam_eye - pivot_world).length() * 0.14).clamp(0.06, 0.8)
+        * state.settings.gizmo_scale_mul.clamp(0.5, 2.0);
     let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
     let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
     let primary_down = ctx.input(|i| i.pointer.primary_down());
@@ -338,10 +485,12 @@ pub fn draw_and_interact_gizmo(
             pivot_world,
             parent_world,
             start_local: cur_local,
+            scale_weights: (state.mode == GizmoMode::Scale && space == GizmoSpace::World)
+                .then(|| world_scale_weights(skeleton, local_pose, bone_idx, axis_world)),
             start_mouse: mpos,
             start_angle,
             start_ray_param,
-            last_delta_world: Vec3::ZERO,
+            motion: DragMotion::default(),
             edge_on,
             dirty,
         }
@@ -413,26 +562,25 @@ pub fn draw_and_interact_gizmo(
             // Keep the press point, but measure the entire gesture against the current pose.
             *drag = anchor(drag.axis, drag.start_mouse, true);
         }
+        let keys = ctx.input(|i| i.modifiers);
+        let speed = if keys.shift { state.settings.fine_mul.clamp(0.05, 0.95) } else { 1.0 };
+        let step = state.settings.snap_step(state.mode, keys);
         let mut new_local = drag.start_local;
         let delta = match state.mode {
             GizmoMode::Rotate => {
-                let mut signed_angle = 0.0_f32;
+                let mut sample = drag.motion.last_sample;
                 if let Some((dir, radius_px)) = drag.edge_on {
                     // Rotating by +a moves the ring's near side along -dir on screen.
                     let moved = Vec2::new(mpos.x - drag.start_mouse.x, mpos.y - drag.start_mouse.y);
-                    signed_angle = -moved.dot(dir) / radius_px.max(1.0);
+                    sample = -moved.dot(dir) / radius_px.max(1.0);
                 } else if let Some((piv_s, _)) = project_point(drag.pivot_world, view_proj, rmin, rsize) {
                     let cur_ang = (mpos.y - piv_s.y).atan2(mpos.x - piv_s.x);
-                    let mut d_ang = cur_ang - drag.start_angle;
-                    while d_ang > std::f32::consts::PI {
-                        d_ang -= std::f32::consts::TAU;
-                    }
-                    while d_ang < -std::f32::consts::PI {
-                        d_ang += std::f32::consts::TAU;
-                    }
                     let view = view_to(cam_eye, drag.pivot_world, cam_forward);
-                    signed_angle = d_ang * turn_sign(drag.axis_world, view);
+                    sample = (cur_ang - drag.start_angle) * turn_sign(drag.axis_world, view);
                 }
+                let signed_angle = drag.motion.advance(
+                    sample, drag.edge_on.is_none(), speed, step, (f32::MIN, f32::MAX),
+                );
                 if signed_angle != 0.0 {
                     let world_delta = Quat::from_axis_angle(drag.axis_world, signed_angle);
                     let parent_rot = mat4_rotation_quat(drag.parent_world);
@@ -444,36 +592,33 @@ pub fn draw_and_interact_gizmo(
                     axis: drag.axis,
                     axis_world: drag.axis_world,
                     signed_angle,
-                    space: state.space,
+                    space,
                 }
             }
             GizmoMode::Translate => {
                 // Frames where the axis lines up with the view ray keep the last move instead of
                 // snapping back to the start.
-                let mut delta_world = drag.last_delta_world;
+                let mut sample = drag.motion.last_sample;
                 let cursor_v = Vec2::new(mpos.x, mpos.y);
                 if let Some((ro, rd)) = screen_ray(cursor_v, rmin, rsize, view_proj) {
-                    if let Some(t) =
-                        closest_param_on_axis(drag.pivot_world, drag.axis_world, ro, rd)
-                    {
+                    if let Some(t) = closest_param_on_axis(drag.pivot_world, drag.axis_world, ro, rd) {
                         let start = *drag.start_ray_param.get_or_insert(t);
-                        // Near the edge-on limit the hit runs off fast; cap it to a sane reach.
-                        let reach = (cam_eye - drag.pivot_world).length().max(1.0) * 4.0;
-                        let delta_w = drag.axis_world * (t - start).clamp(-reach, reach);
-                        if drag.parent_world.inverse().transform_vector3(delta_w).is_finite() {
-                            delta_world = delta_w;
-                            drag.last_delta_world = delta_w;
-                        }
+                        sample = t - start;
                     }
                 }
+                let reach = (cam_eye - drag.pivot_world).length().max(1.0) * 4.0;
+                let distance = drag.motion.advance(sample, false, speed, step, (-reach, reach));
+                let mut delta_world = drag.axis_world * distance;
                 let delta_local = drag.parent_world.inverse().transform_vector3(delta_world);
                 if delta_local.is_finite() {
                     new_local.translation = drag.start_local.translation + delta_local;
+                } else {
+                    delta_world = Vec3::ZERO;
                 }
                 GizmoDragDelta::Translate { delta_world }
             }
             GizmoMode::Scale => {
-                let mut factor = 1.0_f32;
+                let mut sample = drag.motion.last_sample;
                 if let (Some((p0, _)), Some((p1, _))) = (
                     project_point(drag.pivot_world, view_proj, rmin, rsize),
                     project_point(drag.pivot_world + drag.axis_world * gizmo_scale, view_proj, rmin, rsize),
@@ -482,17 +627,13 @@ pub fn draw_and_interact_gizmo(
                     let delta_px =
                         Vec2::new(mpos.x - drag.start_mouse.x, mpos.y - drag.start_mouse.y)
                             .dot(axis_s);
-                    factor = (1.0 + delta_px * 0.008).clamp(0.05, 10.0);
-                    let mut sc = drag.start_local.scale;
-                    match drag.axis {
-                        GizmoAxis::X => sc.x = (sc.x * factor).clamp(0.05, 10.0),
-                        GizmoAxis::Y => sc.y = (sc.y * factor).clamp(0.05, 10.0),
-                        GizmoAxis::Z => sc.z = (sc.z * factor).clamp(0.05, 10.0),
-                    }
-                    new_local.scale = sc;
+                    sample = delta_px * 0.008;
                 }
+                let factor = 1.0 + drag.motion.advance(sample, false, speed, step, (-0.95, 9.0));
+                new_local.scale = scaled_components(drag.start_local.scale, drag.axis, drag.scale_weights, factor);
                 GizmoDragDelta::Scale {
                     axis: drag.axis,
+                    world_axis: drag.scale_weights.map(|_| drag.axis_world),
                     factor,
                 }
             }
@@ -716,11 +857,56 @@ fn closest_param_on_axis(
     Some(t)
 }
 
-fn mat4_rotation_quat(m: Mat4) -> Quat {
+pub(super) fn mat4_rotation_quat(m: Mat4) -> Quat {
     let c0 = m.x_axis.truncate().normalize_or(Vec3::X);
     let c1 = m.y_axis.truncate().normalize_or(Vec3::Y);
     let c2 = m.z_axis.truncate().normalize_or(Vec3::Z);
     Quat::from_mat3(&Mat3::from_cols(c0, c1, c2)).normalize()
+}
+
+// Compose rotations only: non-uniform parent scales can shear the world matrix.
+pub(super) fn world_rotation(skeleton: &Skeleton, pose: &[Transform], mut bi: usize) -> Quat {
+    let mut rotation = Quat::IDENTITY;
+    while let Some(bone) = skeleton.bones.get(bi) {
+        rotation = pose.get(bi).unwrap_or(&bone.rest_local).rotation * rotation;
+        let Some(parent) = bone.parent.filter(|&p| p < bi) else { break };
+        bi = parent;
+    }
+    rotation
+}
+
+// Inverse rotation gives the three dot products with the bone's world axes.
+pub(super) fn world_scale_weights(skeleton: &Skeleton, pose: &[Transform], bi: usize, axis_world: Vec3) -> Vec3 {
+    let rotation = world_rotation(skeleton, pose, bi);
+    let norm = rotation.length();
+    if !norm.is_finite() || norm <= f32::EPSILON {
+        return Vec3::ZERO;
+    }
+    let projection = (rotation / norm).conjugate() * axis_world.normalize_or_zero();
+    let weights = projection * projection;
+    let sum = weights.element_sum();
+    if sum.is_finite() && sum > f32::EPSILON { weights / sum } else { Vec3::ZERO }
+}
+
+pub(super) fn scaled_components(mut start: Vec3, axis: GizmoAxis, weights: Option<Vec3>, factor: f32) -> Vec3 {
+    if !factor.is_finite() || factor <= 0.0 || factor == 1.0 {
+        return start;
+    }
+    let weights = weights.unwrap_or_else(|| {
+        let mut local = Vec3::ZERO;
+        local[axis.index()] = 1.0;
+        local
+    });
+    for i in 0..3 {
+        if weights[i] <= f32::EPSILON || start[i] == 0.0 {
+            continue;
+        }
+        let scaled = start[i] * factor.powf(weights[i]);
+        if scaled != start[i] {
+            start[i] = scaled.abs().clamp(0.05, 10.0).copysign(start[i]);
+        }
+    }
+    start
 }
 
 pub fn apply_gizmo_delta_to_pose(
@@ -798,17 +984,12 @@ pub fn apply_gizmo_delta_to_pose(
                 }
             }
         }
-        GizmoDragDelta::Scale { axis, factor } => {
+        GizmoDragDelta::Scale { axis, world_axis, factor } => {
             let top = filter_top_selected_bones(skeleton, target_bones);
             for bi in top {
                 if let (Some(slot), Some(&base_tf)) = (out.get_mut(bi), start_pose.get(bi)) {
-                    let mut sc = base_tf.scale;
-                    match axis {
-                        GizmoAxis::X => sc.x = (sc.x * factor).clamp(0.05, 10.0),
-                        GizmoAxis::Y => sc.y = (sc.y * factor).clamp(0.05, 10.0),
-                        GizmoAxis::Z => sc.z = (sc.z * factor).clamp(0.05, 10.0),
-                    }
-                    slot.scale = sc;
+                    let weights = world_axis.map(|a| world_scale_weights(skeleton, start_pose, bi, a));
+                    slot.scale = scaled_components(base_tf.scale, axis, weights, factor);
                 }
             }
         }
@@ -847,31 +1028,44 @@ mod tests {
     }
 
     fn gesture(mode: GizmoMode, distance: f32, advance_pose: bool) -> Vec<GizmoOutcome> {
+        drag_x(mode, GizmoSpace::World, Quat::IDENTITY, egui::Vec2::X, distance, advance_pose)
+    }
+
+    fn drag_x(mode: GizmoMode, space: GizmoSpace, rotation: Quat, direction: egui::Vec2,
+              distance: f32, advance_pose: bool) -> Vec<GizmoOutcome> {
+        let mut state = GizmoState { mode, ..Default::default() };
+        state.set_space_for(mode, space);
+        // Radius = 0.14 * 2 world units, or 112 pixels. Hit the face-on ring at 45 degrees.
+        let p = egui::pos2(400.0, 400.0) + if mode == GizmoMode::Rotate {
+            egui::vec2(79.2, 79.2)
+        } else {
+            direction * 50.0
+        };
+        drag_frames(state, rotation, p, &[(p + direction * distance, Default::default())], advance_pose)
+    }
+
+    fn drag_frames(mut state: GizmoState, rotation: Quat, p: egui::Pos2,
+                   moves: &[(egui::Pos2, egui::Modifiers)], advance_pose: bool) -> Vec<GizmoOutcome> {
         let ctx = egui::Context::default();
-        let mut state = GizmoState { mode, space: GizmoSpace::World, ..Default::default() };
         let skeleton = three_bone_chain();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 800.0));
         let mut pose = skeleton.rest_pose();
         pose[0] = Transform::new(Vec3::Z * 0.5, Quat::IDENTITY, Vec3::ONE);
         pose[1].translation = Vec3::ZERO;
-        // Radius = 0.14 * 2 world units, or 112 pixels. Hit the face-on ring at 45 degrees.
-        let p = rect.center() + if mode == GizmoMode::Rotate {
-            egui::vec2(79.2, 79.2)
-        } else {
-            egui::vec2(50.0, 0.0)
-        };
-        let q = p + egui::vec2(distance, 0.0);
+        pose[1].rotation = rotation;
         let mut outcomes = Vec::new();
-        for (pos, button) in [(p, Some(true)), (q, None), (q, Some(false))] {
+        let press = std::iter::once((p, moves[0].1, Some(true)));
+        let release = std::iter::once((moves.last().unwrap().0, moves.last().unwrap().1, Some(false)));
+        for (pos, modifiers, button) in press.chain(moves.iter().map(|&(pos, mods)| (pos, mods, None))).chain(release) {
             if advance_pose && button.is_none() {
                 pose[0].translation.y = 0.2;
                 pose[1].translation.x = 0.1;
             }
             let world = skeleton.compute_world_matrices(&pose);
-            let mut events = vec![egui::Event::PointerMoved(pos)];
+            let mut events = vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(pos)];
             if let Some(pressed) = button {
                 events.push(egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers,
                 });
             }
             let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
@@ -891,6 +1085,137 @@ mod tests {
             }
         }
         outcomes
+    }
+
+    // Exercise real hit testing and successive pointer events, in units of the middle preset.
+    fn check_drag_steps(mode: GizmoMode, snap: bool, frames: &[(f32, egui::Modifiers, f32)]) {
+        let mut state = GizmoState { mode, ..Default::default() };
+        state.settings.set_all_snaps(snap);
+        let position = |steps: f32| {
+            let center = egui::pos2(400.0, 400.0);
+            match mode {
+                GizmoMode::Rotate => {
+                    let angle = (45.0 - 15.0 * steps).to_radians();
+                    center + egui::vec2(angle.cos(), angle.sin()) * 112.0
+                }
+                GizmoMode::Translate => center + egui::vec2(50.0 + 20.0 * steps, 0.0),
+                GizmoMode::Scale => center + egui::vec2(50.0 + 12.5 * steps, 0.0),
+            }
+        };
+        let moves: Vec<_> = frames.iter().map(|&(s, keys, _)| (position(s), keys)).collect();
+        let results = drag_frames(state, Quat::IDENTITY, position(0.0), &moves, false);
+        let mut last = None;
+        for (i, &(s, _, expected)) in frames.iter().enumerate() {
+            let GizmoOutcome::Dragging { delta, .. } = results[i + 1] else { panic!("{results:?}") };
+            let actual = match delta {
+                GizmoDragDelta::Rotate { signed_angle, .. } => signed_angle.to_degrees() / 15.0,
+                GizmoDragDelta::Translate { delta_world } => delta_world.x / 0.05,
+                GizmoDragDelta::Scale { factor, .. } => (factor - 1.0) / 0.1,
+            };
+            assert!((actual - expected).abs() < 1e-5, "{mode:?} frame {i}: {actual} vs {expected}");
+            if i > 0 && frames[i - 1].0 == s {
+                assert_eq!(last, Some(actual), "modifier jump in {mode:?}");
+            }
+            last = Some(actual);
+        }
+    }
+
+    #[test]
+    fn shift_scales_only_subsequent_motion_in_every_tool() {
+        use egui::Modifiers as M;
+        for mode in [GizmoMode::Rotate, GizmoMode::Translate, GizmoMode::Scale] {
+            check_drag_steps(mode, false, &[(1.0, M::SHIFT, 0.2)]);
+            check_drag_steps(mode, false, &[
+                (1.0, M::NONE, 1.0), (1.0, M::SHIFT, 1.0), (2.0, M::SHIFT, 1.2),
+                (2.0, M::NONE, 1.2), (3.0, M::NONE, 2.2),
+            ]);
+        }
+    }
+
+    #[test]
+    fn snap_inverts_with_ctrl_and_shift_always_bypasses_it() {
+        use egui::Modifiers as M;
+        for mode in [GizmoMode::Rotate, GizmoMode::Translate, GizmoMode::Scale] {
+            check_drag_steps(mode, true, &[
+                (0.7, M::NONE, 1.0), (0.7, M::SHIFT, 1.0), (1.7, M::SHIFT, 1.2),
+                (1.7, M::NONE, 1.2), (2.4, M::NONE, 2.2), (2.4, M::CTRL, 2.2),
+                (2.6, M::CTRL, 2.4), (2.6, M::NONE, 2.4), (3.3, M::NONE, 3.4),
+            ]);
+            check_drag_steps(mode, false, &[
+                (-0.7, M::CTRL, -1.0), (-0.7, M::CTRL | M::SHIFT, -1.0),
+                (-1.7, M::CTRL | M::SHIFT, -1.2), (-1.7, M::NONE, -1.2),
+            ]);
+        }
+    }
+
+    #[test]
+    fn handle_size_also_changes_the_hit_area() {
+        for (size, hit) in [(0.5, false), (1.0, false), (2.0, true)] {
+            let mut state = GizmoState { mode: GizmoMode::Translate, ..Default::default() };
+            state.settings.gizmo_scale_mul = size;
+            let events = drag_frames(state, Quat::IDENTITY, egui::pos2(560.0, 400.0),
+                                     &[(egui::pos2(580.0, 400.0), Default::default())], false);
+            assert_eq!(matches!(events[0], GizmoOutcome::DragStarted), hit);
+        }
+    }
+
+    #[test]
+    fn gizmo_spaces_survive_tool_switches() {
+        use GizmoMode::*;
+        use GizmoSpace::*;
+        let mut state = GizmoState::default();
+        state.set_space_for(Rotate, Local);
+        state.set_space_for(Translate, World);
+        state.set_space_for(Scale, World);
+        for mode in [Scale, Rotate, Translate, Rotate, Scale] {
+            state.mode = mode;
+            assert_eq!(state.active_space(), if mode == Rotate { Local } else { World });
+        }
+        state.set_space_for(Scale, Local);
+        assert_eq!(state.space_for(Translate), World);
+    }
+
+    #[test]
+    fn rotated_bone_scale_drag_uses_world_or_local_x_handle() {
+        let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        for (space, direction, expected) in [
+            (GizmoSpace::World, egui::Vec2::X, Vec3::new(1.0, 2.0, 1.0)),
+            (GizmoSpace::Local, -egui::Vec2::Y, Vec3::new(2.0, 1.0, 1.0)),
+        ] {
+            let events = drag_x(GizmoMode::Scale, space, rotation, direction, 125.0, false);
+            let GizmoOutcome::Dragging { new_local, delta: GizmoDragDelta::Scale { axis: GizmoAxis::X, .. }, .. }
+                = events[1] else { panic!("{events:?}") };
+            assert!(new_local.scale.abs_diff_eq(expected, 1e-6), "{events:?}");
+        }
+    }
+
+    #[test]
+    fn world_scale_distributes_over_rotated_axes_and_reverses() {
+        let skel = three_bone_chain();
+        let mut pose = skel.rest_pose();
+        pose[0].rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        pose[0].scale = Vec3::new(2.0, 1.0, 3.0);
+        let weights = world_scale_weights(&skel, &pose, 1, Vec3::X);
+        assert!(weights.abs_diff_eq(Vec3::new(0.5, 0.5, 0.0), 1e-6));
+        let apply = |s, f| scaled_components(s, GizmoAxis::X, Some(weights), f);
+        let scaled = apply(Vec3::ONE, 4.0);
+        assert!(scaled.abs_diff_eq(Vec3::new(2.0, 2.0, 1.0), 1e-6));
+        assert!(apply(scaled, 0.25).abs_diff_eq(Vec3::ONE, 1e-6));
+        assert_eq!(apply(Vec3::new(9.0, 9.0, 0.01), 4.0), Vec3::new(10.0, 10.0, 0.01));
+        for axis in [Vec3::ZERO, Vec3::NAN] {
+            assert_eq!(world_scale_weights(&skel, &pose, 1, axis), Vec3::ZERO);
+        }
+        assert_eq!(apply(Vec3::ONE, f32::NAN), Vec3::ONE);
+    }
+
+    #[test]
+    fn scaling_preserves_mirrored_sign_and_untouched_components() {
+        let start = Vec3::new(-8.0, 0.001, -12.0);
+        let w = Some(Vec3::new(1.0, 1e-12, 0.0));
+        assert_eq!(scaled_components(start, GizmoAxis::X, w, 1.0), start);
+        assert_eq!(scaled_components(start, GizmoAxis::X, w, 2.0), Vec3::new(-10.0, 0.001, -12.0));
+        assert_eq!(scaled_components(start, GizmoAxis::X, None, 0.5), Vec3::new(-4.0, 0.001, -12.0));
+        assert_eq!(scaled_components(-Vec3::X * 0.06, GizmoAxis::X, w, 0.5).x, -0.05);
     }
 
     #[test]

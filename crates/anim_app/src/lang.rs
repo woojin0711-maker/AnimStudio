@@ -22,6 +22,20 @@ pub fn t(ko: &'static str, en: &'static str) -> &'static str {
     }
 }
 
+pub fn playback_speed_tip() -> &'static str {
+    t(
+        "재생 빠르기를 고릅니다. 0.25x·0.5x는 느리게 보며 빠른 동작을 살필 때 씁니다. 파일의 동작 길이는 바뀌지 않습니다.",
+        "Choose playback speed. Use 0.25x or 0.5x to inspect fast moves in slow motion. The clip duration stays the same.",
+    )
+}
+
+pub fn loop_tip() -> &'static str {
+    t(
+        "동작의 끝과 처음을 부드럽게 이어 되풀이해도 멈칫하지 않게 합니다. 걷기·대기처럼 계속 반복할 동작에 켭니다.",
+        "Blend the end into the start for a smooth loop. Use this for repeating motions such as walking or idling.",
+    )
+}
+
 /// The end of a long name, which is where clip names differ. Show the whole name on hover.
 pub fn name_tail(name: &str, max: usize) -> String {
     let n = name.chars().count();
@@ -257,8 +271,12 @@ mod tests {
     fn picks_the_language_and_counts_frames() {
         set_english(false);
         assert_eq!(t("본", "Bone"), "본");
+        assert!(playback_speed_tip().contains("재생 빠르기"));
+        assert!(loop_tip().contains("걷기"));
         set_english(true);
         assert_eq!(t("본", "Bone"), "Bone");
+        assert!(playback_speed_tip().contains("playback speed"));
+        assert!(loop_tip().contains("smooth loop"));
         set_english(false);
         assert_eq!(frames(0.5, 30.0), "15F (0.50s)");
         assert_eq!(name_tail("Atk_Back", 8), "Atk_Back");

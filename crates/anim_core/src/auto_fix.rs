@@ -251,6 +251,7 @@ pub fn refresh_auto_fix(
             name: AUTO_FIX_LAYER_NAME.to_string(),
             mode: LayerMode::Override,
             enabled: true,
+            enabled_before_isolation: None,
             weight: 1.0,
             clip,
             bone_mask: changed,

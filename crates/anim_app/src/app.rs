@@ -10,16 +10,16 @@ use anim_core::{
     bake_auto_physics_to_layer, bake_ballistic_impact_to_layer, bake_detected_foot_plants, bake_floor_collision_to_stack,
     bake_partial_ragdoll_to_layer, bake_self_collision_to_layer, bake_spring_chains_to_layer,
     bake_two_hand_grip_lock, bake_weapon_inertia_to_layer, batch_export_clips, char_scale, check_loop_continuity,
-    classify_bone_part, collect_subtree_bones, compute_com_and_support, compute_prop_world_matrices,
+    classify_bone_part, collect_subtree_bones, compute_com_and_support,
     create_builtin_weapon_prop, detect_foot_plants, drop_body_to_floor,
     enforce_floor_collision, evaluate_morph_weights, export_bvh, export_engine_notifies_json, export_fbx, export_glb, export_usda,
     extract_root_motion, filter_leaf_selected_bones, find_hand_pair, find_mirror_bone,
     find_pelvis_or_root_bone, fix_rotation_flips, generate_smart_inbetweens, load_and_retarget_clips, load_animpack,
     autosave_work, body_travel, load_clips_for_skeleton, load_model, load_project, locate, make_in_place, make_seamless_loop, offset_chain_keys, travel_clip,
     mirror_edit, mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
-    project_point, push_pull_pose, read_body, reduce_keys, resolve_self_collision_pose, retarget_clip, retime_stack,
+    project_point, push_pull_pose, read_body, reduce_keys, resolve_self_collision_pose, retarget_clip,
     sample_bone_motion_arc, save_animpack, save_project, save_project_compressed, score_motion_genre, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
-    trim_stack, tween_pose, AnimProject, AnimSession, AttachedProp, AutoFootLockConfig, AutoPhysicsConfig, BatchExportConfig, BatchExportFormat, BodyCollider, BodyPartGroup,
+    tween_pose, AnimProject, AnimSession, AttachedProp, AutoFootLockConfig, AutoPhysicsConfig, BatchExportConfig, BatchExportFormat, BodyCollider, BodyPartGroup,
     CameraNavMode, Clip, EditHistory, FbxPreset, GenreReport, HitstopConfig, KinematicMode, LayerMode, LayerStack, LiveLinkStreamer,
     Model, MotionGenre, OrbitCamera, PartKinematicConfig, PhysicsToolMode, PoseLibrary, PropSource,
     RetargetConfig, RetimeSegment, RpcResponse, SavedProp, StyleTransferConfig, TerrainBlock, TerrainKind, Transform,
@@ -27,6 +27,7 @@ use anim_core::{
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
+use anim_core::cleanup::ClipTimeEdit;
 use anim_core::rig::{
     apply_rig, arachnid_template, fit_humanoid_template, interior_point, mirror_model_weights_lr,
     paint_weights, quadruped_template, ray_hits, skinned_positions, smooth_model_weights,
@@ -45,9 +46,13 @@ use crate::constraints_ui::ConstraintsUiState;
 use crate::facial_audio_ui::FacialAudioUiState;
 use crate::simple_mode_ui as simple;
 use crate::features::{UiMode, resolve_initial_mode, is_feature_shown, feature_checkboxes, Feature};
+use crate::renderer::prop_skins;
+#[path = "prop_gizmo.rs"]
+mod prop_gizmo;
 use crate::gizmo::{
     apply_gizmo_delta_to_pose, draw_and_interact_gizmo, draw_control_points,
-    draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSpace, GizmoState,
+    draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSettings, GizmoSpace,
+    GizmoSpaces, GizmoState, SnapPreset,
 };
 use crate::graph_editor::GraphEditorState;
 use crate::help::{HelpTopic, HelpUi};
@@ -139,6 +144,11 @@ struct UiPrefs {
     mode: Option<UiMode>,
     camera_nav_mode: CameraNavMode,
     fly_speed: f32,
+    #[serde(default)]
+    sync_room_view: bool,
+    play_speed: f32,
+    show_ghosts: bool,
+    show_grid: bool,
     ghost_settings: GhostSettings,
     /// Projects and models opened or saved, newest first.
     recent_files: Vec<PathBuf>,
@@ -150,6 +160,9 @@ struct UiPrefs {
     show_right_panel: bool,
     show_timeline: bool,
     show_edit_tools: bool,
+    gizmo_spaces: GizmoSpaces,
+    gizmo_settings: GizmoSettings,
+    room_gizmo_sizes: BTreeMap<String, f32>,
     show_display_toggles: bool,
     show_camera_tools: bool,
     hidden_features: Vec<Feature>,
@@ -164,12 +177,28 @@ struct UiPrefs {
     show_aux_bones: bool,
 }
 
+impl UiPrefs {
+    fn gizmo_for_room(&self, room: &str) -> GizmoSettings {
+        let mut settings = self.gizmo_settings;
+        if let Some(&size) = self.room_gizmo_sizes.get(room) {
+            settings.gizmo_scale_mul = size;
+        }
+        settings.gizmo_scale_mul = settings.gizmo_scale_mul.clamp(0.5, 2.0);
+        settings.fine_mul = settings.fine_mul.clamp(0.05, 0.95);
+        settings
+    }
+}
+
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             mode: None,
             camera_nav_mode: CameraNavMode::BlenderCursorZoom,
             fly_speed: 2.5,
+            sync_room_view: false,
+            play_speed: 1.0,
+            show_ghosts: false,
+            show_grid: true,
             ghost_settings: GhostSettings::default(),
             recent_files: Vec::new(),
             autosave_enabled: true,
@@ -180,6 +209,9 @@ impl Default for UiPrefs {
             show_right_panel: true,
             show_timeline: true,
             show_edit_tools: true,
+            gizmo_spaces: GizmoSpaces::default(),
+            gizmo_settings: GizmoSettings::default(),
+            room_gizmo_sizes: BTreeMap::new(),
             show_display_toggles: true,
             show_camera_tools: true,
             hidden_features: Vec::new(),
@@ -553,6 +585,8 @@ pub struct AnimApp {
     window: Option<Box<rooms::Window>>,
     room_name: String,
     room_limits: rooms::Limits,
+    room_overrides: rooms::ViewOverrides,
+    merge_dialog: Option<rooms::MergeDialog>,
     room_activity: bool,
     mesh_identity: std::sync::Arc<()>,
     camera: OrbitCamera,
@@ -576,6 +610,8 @@ pub struct AnimApp {
 
     playing: bool,
     looping: bool,
+    reverse: bool,
+    ping_pong: bool,
     playback_speed: f32,
     use_work_range: bool,
     work_start: f64,
@@ -698,6 +734,8 @@ pub struct AnimApp {
     physics_ui: PhysicsUiState,
     production_ui: ProductionUiState,
     attached_props: Vec<AttachedProp>,
+    prop_target: Option<(usize, Option<usize>)>,
+    prop_drag: Option<prop_gizmo::PropDrag>,
     preset_drawer: PresetDrawerState,
     last_viewport_rect: Option<egui::Rect>,
     last_timeline_rect: Option<egui::Rect>,
@@ -796,6 +834,7 @@ impl AnimApp {
     }
 
     fn empty_editor(name: String, prefs: UiPrefs) -> Self {
+        let settings = prefs.gizmo_for_room(&name);
         Self {
             model: None,
             bone_hulls: Vec::new(),
@@ -804,13 +843,15 @@ impl AnimApp {
             window: None,
             room_name: name,
             room_limits: Default::default(),
+            room_overrides: Default::default(),
+            merge_dialog: None,
             room_activity: false,
             mesh_identity: Default::default(),
             camera: OrbitCamera::default(),
             camera_nav_mode: prefs.camera_nav_mode,
             fly_speed: prefs.fly_speed.clamp(0.3, 20.0),
             zoom_drag_anchor: None,
-            render_opts: RenderOptions::default(),
+            render_opts: RenderOptions { show_grid: prefs.show_grid, ..Default::default() },
             stacks: Vec::new(),
             active_stack: None,
             working_pose: Vec::new(),
@@ -819,10 +860,12 @@ impl AnimApp {
             edit_run: None,
             model_upload: false,
             props_upload: false,
-            gizmo: GizmoState::default(),
+            gizmo: GizmoState { spaces: prefs.gizmo_spaces, settings, ..Default::default() },
             playing: false,
             looping: true,
-            playback_speed: 1.0,
+            reverse: false,
+            ping_pong: false,
+            playback_speed: prefs.play_speed,
             use_work_range: false,
             work_start: 0.0,
             work_end: 1.0,
@@ -834,7 +877,7 @@ impl AnimApp {
             auto_twist: true,
             floor_limb_slide: true,
             show_com: true,
-            show_ghosts: false,
+            show_ghosts: prefs.show_ghosts,
             show_ghost_settings: false,
             help_ui: HelpUi::default(),
             show_shortcut_editor: false,
@@ -921,6 +964,8 @@ impl AnimApp {
             physics_ui: PhysicsUiState::default(),
             production_ui: ProductionUiState::default(),
             attached_props: Vec::new(),
+            prop_target: None,
+            prop_drag: None,
             preset_drawer: PresetDrawerState::new(),
             last_viewport_rect: None,
             last_timeline_rect: None,
@@ -1124,11 +1169,10 @@ impl AnimApp {
     }
 
     fn persist_ui_prefs(&self) {
-        // These three are edited on the app itself; everything else lives in `self.prefs`.
+        // Camera controls are edited on the app itself; everything else lives in `self.prefs`.
         save_ui_prefs(&UiPrefs {
             camera_nav_mode: self.camera_nav_mode,
             fly_speed: self.fly_speed,
-            ghost_settings: self.ghost_settings.clone(),
             ..self.prefs.clone()
         });
     }
@@ -1146,15 +1190,8 @@ impl AnimApp {
     }
 
     fn saved_props(&self) -> Vec<SavedProp> {
-        self.attached_props
-            .iter()
-            .map(|p| SavedProp {
-                source: p.source.clone(),
-                socket_bone: p.socket_bone,
-                local_offset: p.local_offset,
-                grip_local_pos: p.grip_local_pos,
-                visible: p.visible,
-            })
+        self.attached_props.iter().enumerate()
+            .map(|(i, prop)| self.committed_prop(i).cloned().unwrap_or_else(|| SavedProp::from(prop)))
             .collect()
     }
 
@@ -1808,13 +1845,18 @@ impl AnimApp {
                     self.stop_playing();
                 } else if self.active_stack.is_some() {
                     self.playing = true;
-                    // Without repeat the playhead rests on the last frame, where playing on would stop at once.
                     let (start, end) = self.tool_range();
-                    if !self.looping && self.play_time >= end - 1e-6 {
+                    self.play_time = self.play_time.clamp(start, end);
+                    if self.reverse && self.play_time <= start {
+                        self.play_time = end;
+                    } else if !self.reverse && self.play_time >= end {
                         self.play_time = start;
                     }
+                    self.sync_working_pose();
                 }
             }
+            Action::PrevKey | Action::NextKey => self.jump_to_key(action == Action::NextKey),
+            Action::PrevMarker | Action::NextMarker => self.jump_to_marker(action == Action::NextMarker),
             Action::PrevFrame => self.step_frame(-1),
             Action::NextFrame => self.step_frame(1),
             Action::GoStart => {
@@ -2038,20 +2080,179 @@ impl AnimApp {
             "켜 두면 본을 움직이거나 돌릴 때 반대쪽 본이 거울처럼 함께 움직입니다. \
              반대쪽 짝이 없는 본(척추, 머리)은 그 본만 움직이고, 고정한 손발은 따라오지 않습니다.",
         );
-        let space_lbl = match self.gizmo.space {
+        self.draw_gizmo_spaces(ui);
+    }
+
+    fn set_gizmo_space(&mut self, mode: Option<GizmoMode>, space: GizmoSpace) {
+        for tool in [GizmoMode::Rotate, GizmoMode::Translate, GizmoMode::Scale] {
+            if mode.is_none_or(|m| m == tool) {
+                self.gizmo.set_space_for(tool, space);
+            }
+        }
+        self.prefs.gizmo_spaces = self.gizmo.spaces;
+        self.persist_ui_prefs();
+    }
+
+    fn draw_gizmo_spaces(&mut self, ui: &mut egui::Ui) {
+        let tool_name = |mode| match mode {
+            GizmoMode::Rotate => t("회전", "Rotate"),
+            GizmoMode::Translate => t("이동", "Move"),
+            GizmoMode::Scale => t("크기", "Scale"),
+        };
+        let space_name = |space| match space {
             GizmoSpace::Local => t("본 축", "Local"),
             GizmoSpace::World => t("월드 축", "World"),
         };
-        if ui
-            .button(space_lbl)
-            .on_hover_text("화면 손잡이의 방향을 본이 향한 쪽(본 축)과 화면 전체의 위·앞·옆(월드 축) 사이에서 바꿉니다. 본을 똑바로 위나 앞으로 옮기고 싶을 때 월드 축을 씁니다.")
-            .clicked()
-        {
-            self.gizmo.space = match self.gizmo.space {
+        let space = self.gizmo.active_space();
+        let label = format!("{}: {}", tool_name(self.gizmo.mode), space_name(space));
+        if ui.button(label).on_hover_text(t(
+            "현재 도구의 축만 바꿉니다. 본의 방향을 따르려면 본 축을, 본이 기울어져도 손잡이 방향을 고정하려면 월드 축을 쓰세요.",
+            "Switch axes for this tool only. Local follows the bone. World keeps the handles aligned with the scene.",
+        )).clicked() {
+            let next = match space {
                 GizmoSpace::Local => GizmoSpace::World,
                 GizmoSpace::World => GizmoSpace::Local,
             };
+            self.set_gizmo_space(Some(self.gizmo.mode), next);
         }
+        sticky_menu(ui, t("축 ▼", "Axes ▼"), |ui| {
+            ui.horizontal(|ui| {
+                for (space, label, hint) in [
+                    (GizmoSpace::Local, t("전체: 본 축", "All: Local"), t(
+                        "회전·이동·크기 손잡이를 모두 본이 향한 방향에 맞춥니다.",
+                        "Align all three tools with the selected bone.")),
+                    (GizmoSpace::World, t("전체: 월드 축", "All: World"), t(
+                        "회전·이동·크기 손잡이를 모두 장면의 X·Y·Z축에 맞춥니다.",
+                        "Align all three tools with the scene's X, Y and Z axes.")),
+                ] {
+                    if ui.button(label).on_hover_text(hint).clicked() {
+                        self.set_gizmo_space(None, space);
+                    }
+                }
+            });
+            ui.separator();
+            egui::Grid::new("gizmo_spaces").show(ui, |ui| {
+                for mode in [GizmoMode::Rotate, GizmoMode::Translate, GizmoMode::Scale] {
+                    ui.label(tool_name(mode));
+                    for (space, hint) in [
+                        (GizmoSpace::Local, t("이 도구의 손잡이가 본과 함께 돌아갑니다.", "Make this tool follow the bone's orientation.")),
+                        (GizmoSpace::World, t("본이 돌아가도 이 도구의 손잡이는 장면의 축을 따릅니다.", "Keep this tool aligned with the scene as the bone turns.")),
+                    ] {
+                        if ui.selectable_label(self.gizmo.space_for(mode) == space, space_name(space))
+                            .on_hover_text(hint).clicked()
+                        {
+                            self.set_gizmo_space(Some(mode), space);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        }).on_hover_text(t(
+            "세 도구의 축을 한꺼번에 맞추거나 도구마다 따로 정합니다. 다음에 앱을 열어도 유지됩니다.",
+            "Set axes for all tools or each tool separately. Your choices are saved for the next session.",
+        ));
+        sticky_menu(ui, t("스냅·크기 ▼", "Snap & Size ▼"), |ui| {
+            self.draw_gizmo_settings(ui);
+        }).on_hover_text(t(
+            "손잡이 크기와 일정한 간격으로 움직이는 스냅을 설정합니다. 끄는 동안 Shift로 세밀하게 움직이거나 Ctrl로 스냅을 잠시 바꿀 수 있습니다.",
+            "Set handle size and snap intervals. Hold Shift for fine control or Ctrl to toggle snapping while dragging.",
+        ));
+    }
+
+    fn draw_gizmo_settings(&mut self, ui: &mut egui::Ui) {
+        let mut settings = self.prefs.gizmo_settings;
+        let mut room_size = self.prefs.room_gizmo_sizes.get(&self.room_name).copied();
+        ui.strong(t("스냅 간격", "Snap intervals"));
+        ui.horizontal(|ui| {
+            if ui.button(t("전체 켜기", "Enable all")).on_hover_text(t(
+                "세 도구에서 마지막으로 고른 간격을 다시 사용합니다. 처음에는 15°, 5 cm, 0.1입니다.",
+                "Use each tool's last interval. The initial steps are 15°, 5 cm and 0.1.",
+            )).clicked() {
+                settings.set_all_snaps(true);
+            }
+            if ui.button(t("전체 끄기", "Disable all")).on_hover_text(t(
+                "고른 간격은 기억하고 세 도구를 모두 자유롭게 움직입니다.",
+                "Turn off snapping for all three tools and keep their intervals.",
+            )).clicked() {
+                settings.set_all_snaps(false);
+            }
+        });
+        egui::Grid::new("gizmo_snap_steps").show(ui, |ui| {
+            for (mode, name, unit, snap) in [
+                (GizmoMode::Rotate, t("회전", "Rotate"), "°", &mut settings.rotate),
+                (GizmoMode::Translate, t("이동", "Move"), " cm", &mut settings.translate),
+                (GizmoMode::Scale, t("크기", "Scale"), "", &mut settings.scale),
+            ] {
+                ui.label(name);
+                if ui.selectable_label(!snap.enabled, t("끄기", "Off")).on_hover_text(t(
+                    "이 도구만 간격에 맞추지 않고 자유롭게 움직입니다.",
+                    "Move freely with this tool while keeping its last snap interval.",
+                )).clicked() {
+                    snap.enabled = false;
+                }
+                let tip = match mode {
+                    GizmoMode::Rotate => t("고리를 끌면 선택한 각도씩 돌아갑니다.", "Turn the ring in steps of this angle."),
+                    GizmoMode::Translate => t("화살표를 끌면 선택한 거리씩 움직입니다.", "Move the arrow in steps of this distance."),
+                    GizmoMode::Scale => t("처음 크기를 1로 보고 선택한 간격만큼 배율을 바꿉니다.", "Change the scale factor in steps from 1 at the start of the drag."),
+                };
+                for (preset, value) in [SnapPreset::Small, SnapPreset::Medium, SnapPreset::Large]
+                    .into_iter().zip(mode.snap_values())
+                {
+                    if ui.selectable_label(snap.enabled && snap.preset == preset, format!("{value}{unit}"))
+                        .on_hover_text(tip).clicked()
+                    {
+                        snap.enabled = true;
+                        snap.preset = preset;
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        ui.label(t("Ctrl로 스냅을 잠시 반대로 바꿉니다.", "Hold Ctrl to invert snapping."));
+        ui.label(t("Shift로 스냅 없이 세밀하게 움직입니다.", "Hold Shift for fine movement without snapping."));
+        ui.separator();
+        ui.strong(t("세밀 조작과 손잡이 크기", "Fine control and handle size"));
+        egui::Grid::new("gizmo_multipliers").show(ui, |ui| {
+            grid_slider(ui, t("Shift 속도", "Shift speed"), &mut settings.fine_mul, 0.05..=0.95,
+                egui::SliderClamping::Edits, Some(2), false, "×", t(
+                    "모든 작업실에서 Shift를 누르고 끌 때의 속도입니다. 0.20이면 평소의 5분의 1만큼 움직입니다.",
+                    "Set fine control speed in all rooms. At 0.20, holding Shift moves one fifth as far.",
+                ));
+            grid_slider(ui, t("전역 크기", "Global size"), &mut settings.gizmo_scale_mul, 0.5..=2.0,
+                egui::SliderClamping::Edits, Some(2), false, "×", t(
+                    "크기를 따로 정하지 않은 작업실의 손잡이를 키우거나 줄입니다. 본의 크기는 그대로입니다.",
+                    "Resize the handles in rooms without an override. Bone size stays the same.",
+                ));
+            let mut size = room_size.unwrap_or(settings.gizmo_scale_mul);
+            if grid_slider(ui, t("이 작업실", "This room"), &mut size, 0.5..=2.0,
+                egui::SliderClamping::Edits, Some(2), false, "×", t(
+                    "이 값을 바꾸면 현재 작업실 이름에만 손잡이 크기를 따로 저장합니다.",
+                    "Change this value to save a separate handle size for this room name.",
+                )).changed()
+            {
+                room_size = Some(size);
+            }
+        });
+        if ui.add_enabled(room_size.is_some(), egui::Button::new(t("전역 크기로 되돌리기", "Use global size")))
+            .on_hover_text(t("이 작업실의 크기 설정을 지우고 전역 크기를 따릅니다.", "Clear this room's override and follow the global size."))
+            .on_disabled_hover_text(t("이미 전역 크기를 사용합니다.", "This room already uses the global size.")).clicked()
+        {
+            room_size = None;
+        }
+        if settings != self.prefs.gizmo_settings || room_size != self.prefs.room_gizmo_sizes.get(&self.room_name).copied() {
+            self.save_gizmo_settings(settings, room_size);
+        }
+    }
+
+    fn save_gizmo_settings(&mut self, settings: GizmoSettings, room_size: Option<f32>) {
+        self.prefs.gizmo_settings = settings;
+        if let Some(size) = room_size {
+            self.prefs.room_gizmo_sizes.insert(self.room_name.clone(), size);
+        } else {
+            self.prefs.room_gizmo_sizes.remove(&self.room_name);
+        }
+        self.gizmo.settings = self.prefs.gizmo_for_room(&self.room_name);
+        self.persist_ui_prefs();
     }
 
     fn draw_display_toggles(&mut self, ui: &mut egui::Ui) {
@@ -2063,6 +2264,7 @@ impl AnimApp {
             .on_hover_text("관절을 고르는 점과 돌리고 옮기는 손잡이를 보이거나 숨깁니다. 결과만 깔끔하게 볼 때 끕니다.");
         ui.checkbox(&mut self.show_com, t("무게중심", "CoM"))
             .on_hover_text("몸의 무게가 모인 점과 딛고 선 발을 보여 줍니다. 초록이면 넘어지지 않는 자세, 빨강이면 쓰러질 자세입니다. 균형을 확인할 때 켭니다.");
+        let old_display = (self.show_ghosts, self.render_opts.show_grid);
         ui.checkbox(&mut self.show_ghosts, t("잔상", "Ghost"))
             .on_hover_text("앞뒤 프레임의 자세를 흐린 모습으로 겹쳐 보여 줍니다. 움직임이 고르게 이어지는지 볼 때 켭니다.");
         if ui
@@ -2076,6 +2278,9 @@ impl AnimApp {
             .on_hover_text("고른 본이 동작 내내 지나가는 길을 선으로 그립니다. 손이나 무기가 그리는 호를 다듬을 때 켭니다.");
         ui.checkbox(&mut self.render_opts.show_grid, t("바닥 격자", "Grid"))
             .on_hover_text("바닥의 격자무늬와 가운데 기준선을 보이거나 숨깁니다. 캐릭터가 얼마나 움직였는지 볼 때 씁니다.");
+        if old_display != (self.show_ghosts, self.render_opts.show_grid) {
+            self.save_view_defaults();
+        }
         ui.checkbox(&mut self.render_opts.show_floor_shadow, t("그림자", "Shadow"))
             .on_hover_text("캐릭터 바로 아래 바닥에 그림자를 그립니다. 발이 땅에 닿았는지, 얼마나 떠 있는지 볼 때 켭니다.");
         ui.checkbox(&mut self.render_opts.silhouette, t("실루엣", "Silhouette"))
@@ -2809,6 +3014,7 @@ impl AnimApp {
 
         let rs = rs.clone();
         let props = self.attached_props.clone();
+        let prop_clip = self.active_stack;
         let twist = self.auto_twist;
         let base_cam = self.camera.clone();
         let mut opts = RenderOptions {
@@ -2843,7 +3049,7 @@ impl AnimApp {
                 if turntable {
                     cam.yaw += (u as f32) * std::f32::consts::TAU;
                 }
-                opts.prop_world_matrices = compute_prop_world_matrices(&world_mats, &props);
+                opts.prop_skins = prop_skins(&world_mats, &props, prop_clip, t);
                 off.show_morphs(&rs.queue, &model, Some(&st), t);
                 off.render(
                     &rs.device,
@@ -3904,6 +4110,7 @@ impl AnimApp {
                 }
             }
             ProductionUiAction::RemoveProp(index) => {
+                self.clear_prop_target();
                 let prop = self.attached_props.remove(index);
                 if let Some(rs) = render_state {
                     self.window.as_mut().unwrap().renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
@@ -4102,6 +4309,35 @@ impl AnimApp {
     fn stopped_time(&self) -> f64 {
         if !self.playing { return self.play_time; }
         self.snap_time_if_enabled(self.play_time, false).min(self.current_stack().map_or(0., |s| s.duration()))
+    }
+
+    fn advance_playback(&mut self, dt: f64) {
+        let (start, end) = self.tool_range();
+        let span = end - start;
+        if span <= 0.0 {
+            self.play_time = start;
+            self.playing = false;
+            return;
+        }
+        let distance = dt * f64::from(self.playback_speed);
+        let pos = self.play_time.clamp(start, end) - start;
+        let travel = if self.reverse { span - pos } else { pos } + distance;
+        let offset = if self.ping_pong {
+            let phase = travel.rem_euclid(2.0 * span);
+            if phase >= span {
+                self.reverse = !self.reverse;
+                phase - span
+            } else {
+                phase
+            }
+        } else if self.looping {
+            travel.rem_euclid(span)
+        } else {
+            self.playing = travel < span;
+            travel.min(span)
+        };
+        self.play_time = if self.reverse { end - offset } else { start + offset };
+        self.sync_working_pose();
     }
 
     fn stop_playing(&mut self) {
@@ -4401,6 +4637,7 @@ impl AnimApp {
     }
 
     fn select_all_bones(&mut self, enable: bool) {
+        self.clear_prop_target();
         if enable && self.model.is_none() {
             return;
         }
@@ -4417,6 +4654,7 @@ impl AnimApp {
     }
 
     fn set_selected_bones(&mut self, bones: Vec<usize>, preferred_active: Option<usize>) {
+        self.clear_prop_target();
         self.all_bones_selected = false;
         self.render_opts.all_bones_selected = false;
         let max_len = self.model.as_ref().map(|m| m.skeleton.bones.len()).unwrap_or(usize::MAX);
@@ -4684,6 +4922,7 @@ impl AnimApp {
     /// both hold a copy of the clip they started on and would write it into whatever clip is
     /// active next; this puts that copy back into `idx` (the clip they belong to) and stops them.
     fn abandon_clip_edits(&mut self, idx: Option<usize>) {
+        self.cancel_prop_drag();
         let restore = |stacks: &mut Vec<LayerStack>, snap: LayerStack| {
             if let Some(slot) = idx.and_then(|i| stacks.get_mut(i)) {
                 *slot = snap;
@@ -4962,10 +5201,41 @@ impl AnimApp {
         self.stacks[stack_idx].set_bone_pose_at(&model.skeleton, t, bone_index, desired_local, KEY_EPS);
     }
 
+    fn record_visibility(&mut self, label: &str, before: LayerStack) {
+        // Inspecting the stack must not start a new correction or discard a paused one.
+        let pending = self.simple.edit;
+        self.record_clip(label, before);
+        self.simple.edit = pending;
+    }
+
     fn record_history(&mut self, label: impl Into<String>) {
         if let Some(stack) = self.current_stack().cloned() {
             self.record_clip(label, stack);
         }
+    }
+
+    fn edit_clip_time(&mut self, label: &str, edit: ClipTimeEdit<'_>) {
+        let Some(at) = self.active_stack.filter(|&i| i < self.stacks.len()) else { return };
+        self.abandon_clip_edits(Some(at));
+        self.track_side_edits();
+        let before = self.stacks[at].clone();
+        let layout = self.stage_layout();
+        edit.apply(&mut self.stacks[at], at, self.attached_props.iter_mut().flat_map(|p| &mut p.tracks));
+        if self.stacks[at] != before || !self.prop_tracks_match(&layout) {
+            self.record_time_edit(label, at, before, layout);
+        }
+    }
+
+    fn prop_tracks_match(&self, layout: &crate::undo::StageLayout) -> bool {
+        self.attached_props.iter().map(|p| &p.tracks).eq(layout.2.iter())
+    }
+
+    fn record_time_edit(&mut self, label: impl Into<String>, at: usize, before: LayerStack, layout: crate::undo::StageLayout) {
+        self.simple.edit = Some(at);
+        self.history.record(label, UndoStep::Clips {
+            at, remove: 1, insert: vec![before], active: Some(at), layout: Some(Box::new(layout)),
+        });
+        self.sync_prop_tracks_to_side();
     }
 
     /// `before` is the active clip as it was before an edit.
@@ -5015,6 +5285,7 @@ impl AnimApp {
 
     /// Another model or project is open: the steps of the last one mean nothing in it.
     fn forget_history(&mut self) {
+        self.clear_prop_target();
         self.simple.reset_project();
         self.history.clear();
         self.side_seen = None;
@@ -5043,10 +5314,18 @@ impl AnimApp {
 
     fn set_side(&mut self, side: Side) {
         if side.props != self.saved_props() {
-            if let Some(w) = self.set_props(&side.props) {
-                self.status_msg = w;
+            if side.props.len() == self.attached_props.len() && side.props.iter().zip(&self.attached_props)
+                .all(|(saved, p)| saved.source == p.source && !p.model.primitives.is_empty()) {
+                for (saved, p) in side.props.iter().zip(&mut self.attached_props) {
+                    saved.apply_to(p);
+                }
+            } else {
+                self.clear_prop_target();
+                if let Some(w) = self.set_props(&side.props) {
+                    self.status_msg = w;
+                }
+                self.props_upload = true;
             }
-            self.props_upload = true;
         }
         let p = &mut self.physics_ui;
         p.colliders = side.colliders;
@@ -5072,6 +5351,7 @@ impl AnimApp {
 
     /// Records a change of `side()` since the last step. One mouse press or typing run is one step.
     fn track_side_edits(&mut self) {
+        if self.prop_drag.is_some() { return; }
         self.drop_empty_step();
         let now = self.side();
         let Some(seen) = self.side_seen.as_ref() else {
@@ -5094,8 +5374,10 @@ impl AnimApp {
         if std::mem::replace(&mut self.history_checked, self.history.revision()) == self.history.revision() {
             return;
         }
-        if let Some(UndoStep::Clips { at, remove, insert, .. }) = self.history.last() {
-            if self.stacks.get(*at..at + remove).is_some_and(|now| now == insert.as_slice()) {
+        if let Some(UndoStep::Clips { at, remove, insert, layout, .. }) = self.history.last() {
+            if self.stacks.get(*at..at + remove).is_some_and(|now| now == insert.as_slice())
+                && layout.as_ref().is_none_or(|old| self.prop_tracks_match(old))
+            {
                 self.drop_last_record();
                 self.edit_run = None;
             }
@@ -5104,7 +5386,17 @@ impl AnimApp {
 
     /// Clips at `at` were swapped for others: whatever points at a later clip follows it.
     fn stage_layout(&self) -> crate::undo::StageLayout {
-        (self.stage_tools.nla.clone(),self.stage_tools.blend_space.clone())
+        (self.stage_tools.nla.clone(), self.stage_tools.blend_space.clone(),
+            self.attached_props.iter().map(|p| p.tracks.clone()).collect())
+    }
+
+    // Structural clip changes own their prop keys. Do not also record a second Side step.
+    fn sync_prop_tracks_to_side(&mut self) {
+        if let Some(seen) = &mut self.side_seen {
+            for (saved, p) in seen.props.iter_mut().zip(&self.attached_props) {
+                saved.tracks = p.tracks.clone();
+            }
+        }
     }
 
     fn clips_moved(&mut self, at: usize, removed: usize, added: usize) {
@@ -5113,6 +5405,12 @@ impl AnimApp {
             _ if i >= at + removed => Some(i - removed + added),
             _ => (removed == added).then_some(i),
         };
+        if removed != added {
+            for prop in &mut self.attached_props {
+                prop.tracks.retain_mut(|t| new_index(t.clip).map(|i| t.clip = i).is_some());
+            }
+            self.sync_prop_tracks_to_side();
+        }
         self.simple.clips = std::mem::take(&mut self.simple.clips).into_iter()
             .filter_map(|(i, c)| new_index(i).map(|j| (j, c))).collect();
         self.review.compare = self.review.compare.and_then(new_index);
@@ -5144,7 +5442,7 @@ impl AnimApp {
 
     fn set_model_state(&mut self, st: ModelState) {
         self.reset_bone_indexed_state();
-        (self.stage_tools.nla,self.stage_tools.blend_space) = st.layout;
+        (self.stage_tools.nla, self.stage_tools.blend_space, _) = st.layout;
         self.bone_hulls = st.model.compute_bone_local_hulls();
         self.mesh_identity = Default::default();
         self.model = Some(st.model);
@@ -5170,7 +5468,7 @@ impl AnimApp {
     fn apply_step(&mut self, step: UndoStep) -> UndoStep {
         match step {
             UndoStep::Clips { at, remove, insert, active, layout } => {
-                let reverse_layout = (remove != insert.len()).then(|| Box::new(self.stage_layout()));
+                let reverse_layout = (layout.is_some() || remove != insert.len()).then(|| Box::new(self.stage_layout()));
                 let (was_active, put) = (self.active_stack, insert.len());
                 let at = at.min(self.stacks.len());
                 let end = (at + remove).min(self.stacks.len());
@@ -5178,7 +5476,12 @@ impl AnimApp {
                 self.active_stack = active.filter(|&i| i < self.stacks.len());
                 self.clips_moved(at, out.len(), put);
                 if let Some(layout) = layout {
-                    (self.stage_tools.nla,self.stage_tools.blend_space) = *layout;
+                    let (nla, space, tracks) = *layout;
+                    self.stage_tools.nla = nla;
+                    self.stage_tools.blend_space = space;
+                    for (p, keys) in self.attached_props.iter_mut().zip(tracks) {
+                        p.tracks = keys;
+                    }
                 }
                 // Going back shows the clips it brings back, whichever clip is open by then.
                 let active = if out.is_empty() { was_active } else { Some(at) };
@@ -5293,6 +5596,21 @@ impl AnimApp {
                 model.skeleton.compute_world_matrices(&self.working_pose),
                 model.skeleton.compute_skin_matrices(&self.working_pose),
             )
+        }
+    }
+
+    fn jump_to_marker(&mut self, forward: bool) {
+        let Some(st) = self.current_stack() else { return };
+        let mut times = st.markers.iter().map(|m| m.time);
+        let target = if forward {
+            times.find(|&time| time > self.play_time + KEY_EPS)
+        } else {
+            times.rev().find(|&time| time < self.play_time - KEY_EPS)
+        };
+        if let Some(time) = target {
+            self.playing = false;
+            self.play_time = time;
+            self.sync_working_pose();
         }
     }
 
@@ -5771,7 +6089,7 @@ impl AnimApp {
         }
         if r.target_on || r.trail {
             if let Ok(overlay) = anim_core::capture_overlay(&m.skeleton, st, weapon, &params) {
-                crate::renderer::apply_capture_overlay(&mut self.render_opts, &overlay, &m.skeleton, Some(st));
+                crate::renderer::apply_capture_overlay(&mut self.render_opts, &overlay, &m.skeleton, Some(st), &self.attached_props, self.active_stack);
             }
         }
         let other = r.compare.filter(|&i| Some(i) != self.active_stack).and_then(|i| self.stacks.get(i));
@@ -5790,7 +6108,7 @@ impl AnimApp {
             self.render_opts.ghost_poses.push((world_m.clone(), orange));
             self.render_opts.ghost_meshes.push((moved(m.skeleton.compute_skin_matrices(&pose)), orange));
             if !self.attached_props.is_empty() {
-                self.render_opts.ghost_props.push((compute_prop_world_matrices(&world_m, &self.attached_props), orange));
+                self.render_opts.ghost_props.push((prop_skins(&world_m, &self.attached_props, r.compare, self.play_time.min(other.duration())), orange));
             }
         }
     }
@@ -5816,7 +6134,7 @@ impl AnimApp {
         } else if req.method == "capture_viewport" {
             self.handle_capture_viewport_rpc(req_id, &req.params, render_state)
         } else if matches!(req.method.as_str(), "undo" | "redo") {
-            // The app's own history: it holds more than the session's, which knows only clips.
+            // Use the app history, which also records viewport and panel edits.
             let undo = req.method == "undo";
             self.stop_playing();
             match self.step_history(undo) {
@@ -5838,7 +6156,7 @@ impl AnimApp {
             let only_reads = matches!(
                 req.method.as_str(),
                 "get_scene_info" | "get_auto_fix" | "get_main_joints"
-                    | "get_bone_pose"
+                    | "get_prop_bones" | "get_bone_pose"
                     | "list_presets"
                     | "check_loop"
                     | "sample_bone_curve"
@@ -5924,6 +6242,12 @@ impl AnimApp {
                     self.clips_moved(at, 1, remove);
                     self.history.record(format!("MCP {method}"), UndoStep::Clips { at, remove, insert: vec![clip], active: Some(at), layout });
                 }
+                if method == "duplicate_clip" {
+                    for (p, saved) in self.attached_props.iter_mut().zip(&new_props) {
+                        p.tracks.clone_from(&saved.tracks);
+                    }
+                    self.sync_prop_tracks_to_side();
+                }
                 if self.stacks.len() > prev_count {
                     let remove = self.stacks.len() - prev_count;
                     let added = UndoStep::Clips { at: prev_count, remove, insert: Vec::new(), active: prev_active, layout: None };
@@ -5935,7 +6259,16 @@ impl AnimApp {
                 }
                 for (label, snap) in steps {
                     if let Some(clip) = snap.stack {
-                        self.record_clip(label, clip);
+                        if matches!(method, "trim_clip" | "retime_segments") {
+                            let at = self.active_stack.expect("a time edit has an active clip");
+                            let layout = self.stage_layout();
+                            for (p, saved) in self.attached_props.iter_mut().zip(&new_props) {
+                                p.tracks.clone_from(&saved.tracks);
+                            }
+                            self.record_time_edit(label, at, clip, layout);
+                        } else {
+                            self.record_clip(label, clip);
+                        }
                     }
                 }
             }
@@ -5953,7 +6286,8 @@ impl AnimApp {
                 }
             }
             // A parked editor owns CPU props only. Upload on the next visible frame.
-            if reload_gpu || (rpc_res.is_ok() && matches!(method, "attach_prop" | "detach_prop")) {
+            if reload_gpu || (rpc_res.is_ok() && matches!(method, "attach_prop" | "detach_prop" | "set_prop_transform" | "set_prop_bone_pose")) {
+                self.clear_prop_target();
                 if let Some(w) = self.set_props(&new_props) {
                     self.status_msg = w;
                 }
@@ -6057,7 +6391,7 @@ impl AnimApp {
             ghost_bone_filter: self.render_opts.ghost_bone_filter.clone(),
             motion_trail: self.render_opts.motion_trail.clone(),
             overlay_lines: Vec::new(),
-            prop_world_matrices: Vec::new(),
+            prop_skins: Vec::new(),
             weight_bone: self.render_opts.weight_bone,
             shading_mode: self.render_opts.shading_mode,
             show_floor_shadow: self.render_opts.show_floor_shadow,
@@ -6071,7 +6405,7 @@ impl AnimApp {
         if let (Some(m), Some(st)) = (&self.model, self.current_stack()) {
             match anim_core::capture_overlay(&m.skeleton, st, self.held_weapon(), params) {
                 Ok(overlay) => {
-                    crate::renderer::apply_capture_overlay(&mut opts, &overlay, &m.skeleton, Some(st));
+                    crate::renderer::apply_capture_overlay(&mut opts, &overlay, &m.skeleton, Some(st), &self.attached_props, self.active_stack);
                     legend = overlay.legend;
                 }
                 Err(e) => return RpcResponse { id, ok: false, result: serde_json::Value::Null, error: Some(e) },
@@ -6123,7 +6457,7 @@ impl AnimApp {
             if let Some(m) = focus.and_then(|b| world_mats.get(b)) {
                 cam.look_closely(m.w_axis.truncate(), focus_radius);
             }
-            opts.prop_world_matrices = compute_prop_world_matrices(&world_mats, &self.attached_props);
+            opts.prop_skins = prop_skins(&world_mats, &self.attached_props, self.active_stack, t);
             if let Some(m) = &self.model {
                 temp_renderer.show_morphs(&rs.queue, m, self.current_stack(), t);
             }
@@ -6297,31 +6631,8 @@ impl eframe::App for AnimApp {
 
         // Advance playback
         if self.playing {
-            if let Some(stack) = self.current_stack() {
-                let dur = stack.duration();
-                let (range_start, range_end) = if self.use_work_range && self.work_end > self.work_start + 1e-3 {
-                    (self.work_start.clamp(0.0, dur), self.work_end.clamp(0.0, dur))
-                } else {
-                    (0.0, dur)
-                };
-                self.play_time += dt * self.playback_speed as f64;
-                if self.play_time < range_start {
-                    self.play_time = range_start;
-                }
-                if self.play_time >= range_end {
-                    if self.looping {
-                        let span = (range_end - range_start).max(1e-4);
-                        self.play_time = range_start + ((self.play_time - range_start) % span);
-                    } else {
-                        self.play_time = range_end;
-                        self.playing = false;
-                    }
-                }
-                self.sync_working_pose();
-                ctx.request_repaint();
-            } else {
-                self.playing = false;
-            }
+            self.advance_playback(dt);
+            ctx.request_repaint();
         }
 
         // Keyboard shortcuts (suppress single-key gizmo hotkeys while Unreal RMB fly is active)
@@ -6341,13 +6652,9 @@ impl eframe::App for AnimApp {
                 // The key was an answer, not a command: nothing else may react to it.
                 ctx.input_mut(|i| i.events.clear());
             }
-        } else if !ctx.egui_wants_keyboard_input() && !self.close_prompt && !self.overwrite_prompt {
+        } else if !self.close_prompt && !self.overwrite_prompt {
             let in_tl = self.timeline_hovered && self.bottom_tab == BottomTab::Timeline && self.rig_ui.draft.is_none();
-            let chord = ctx
-                .input(pressed_chords)
-                .into_iter()
-                .find(|c| !(unreal_rmb_flying && c.is_plain_letter()));
-            if let Some(chord) = chord {
+            if let Some(chord) = crate::shortcuts::command_chord(&ctx, unreal_rmb_flying) {
                 let on_timeline = in_tl.then(|| self.prefs.shortcuts.find(chord, true)).flatten();
                 if !on_timeline.is_some_and(|a| self.run_timeline_action(a, &ctx)) {
                     if let Some(a) = self.prefs.shortcuts.find(chord, false) {
@@ -6510,7 +6817,7 @@ impl eframe::App for AnimApp {
             self.show_ghost_settings = open;
             if prefs_dirty {
                 self.show_ghosts = true;
-                self.persist_ui_prefs();
+                self.save_view_defaults();
             }
         }
 
@@ -6797,6 +7104,9 @@ impl eframe::App for AnimApp {
                                             self.draw_style_ai_sections(ui);
                                             ui.separator();
                                         }
+                                    }
+                                    if props_tab && self.shown(Feature::PropGrip) {
+                                        self.prop_panel(ui);
                                     }
                                     pending_prod_action = draw_production_panel(
                                         ui,
@@ -7943,10 +8253,16 @@ impl AnimApp {
                 .show_ui(ui, |ui| {
                     if let Some(idx) = self.active_stack {
                         let count = self.stacks[idx].layers.len();
+                        let mut isolation = if count == 0 { None } else {
+                            crate::constraints_ui::isolation_controls(ui, self.stacks[idx].layers.iter().any(|l| l.enabled_before_isolation.is_some()))
+                        };
                         for li in (0..count).rev() {
                             if self.stacks[idx].is_layer_auto_fix(li) {
                                 let hint = t("자동 보정 레이어는 직접 편집할 수 없습니다. 고치려면 '레이어 설정 ▼ > 일반 레이어로 바꾸기'를 누르세요.", "Use Layer Settings > Convert to regular layer to edit this layer.");
-                                ui.add_enabled(false, egui::Button::new(t("자동 보정", "Auto fix"))).on_hover_text(hint).on_disabled_hover_text(hint);
+                                ui.horizontal(|ui| {
+                                    if crate::constraints_ui::solo_button(ui) { isolation = Some(anim_core::layer::Isolation::Solo(li)); }
+                                    ui.add_enabled(false, egui::Button::new(t("자동 보정", "Auto fix"))).on_hover_text(hint).on_disabled_hover_text(hint);
+                                });
                                 continue;
                             }
                             let is_active = self.stacks[idx].active_layer == Some(li);
@@ -7968,13 +8284,24 @@ impl AnimApp {
                                     layer_changed = true;
                                 }
                                 if ui
-                                    .selectable_label(is_active, format!("{disp} · {mode_tag}"))
+                                    .small_button(t("S", "S")).on_hover_text(t("단독 보기(솔로)로 바탕 위에 이 레이어만 켭니다.", "Solo this layer above the base.")).clicked() {
+                                    isolation = Some(anim_core::layer::Isolation::Solo(li));
+                                }
+                                if ui
+                                    .selectable_label(is_active, format!("{} · {mode_tag}", crate::lang::name_tail(&disp, 18)))
                                     .on_hover_text("누르면 이 레이어를 편집 대상으로 고릅니다. 목록은 다시 누르거나 Esc를 누를 때까지 열려 있습니다.")
                                     .clicked()
                                 {
                                     pick_layer = Some(Some(li));
                                 }
                             });
+                        }
+                        if let Some(op) = isolation {
+                            let before = self.stacks[idx].clone();
+                            if self.stacks[idx].isolate(false, op) {
+                                self.record_visibility(t("레이어 단독 보기·우회·복원", "Change layer visibility"), before);
+                                layer_changed = true;
+                            }
                         }
                         if count > 0 {
                             ui.separator();
@@ -8449,11 +8776,8 @@ impl AnimApp {
                         .on_disabled_hover_text("클립과 타임라인의 작업 구간이 필요합니다.")
                         .clicked()
                     {
-                        self.record_history("구간만 남기기");
                         let (s, e) = self.tool_range();
-                        if let Some(st) = self.current_stack_mut() {
-                            trim_stack(st, s, e);
-                        }
+                        self.edit_clip_time(t("구간만 남기기", "Trim"), ClipTimeEdit::Trim(s, e));
                         self.play_time = 0.0;
                         self.reset_clip_view();
                         self.sync_working_pose();
@@ -8465,12 +8789,9 @@ impl AnimApp {
                         .on_disabled_hover_text("클립이 없습니다.")
                         .clicked()
                     {
-                        self.record_history("속도 바꾸기");
                         let (start, end) = self.tool_range();
                         let seg = RetimeSegment { start, end, speed: self.cleanup_speed };
-                        if let Some(st) = self.current_stack_mut() {
-                            retime_stack(st, &[seg]);
-                        }
+                        self.edit_clip_time(t("속도 바꾸기", "Retime"), ClipTimeEdit::Retime(&[seg]));
                         self.reset_clip_view();
                         if ranged {
                             (self.work_start, self.work_end) = (start, start + (end - start) / self.cleanup_speed);
@@ -9096,7 +9417,11 @@ impl AnimApp {
                     self.play_time,
                 );
                 if let Some(lbl) = c_res.undo_label {
-                    self.record_run("constraints_ui", lbl);
+                    if c_res.isolated {
+                        self.record_visibility(lbl, self.stacks[si].clone());
+                    } else {
+                        self.record_run("constraints_ui", lbl);
+                    }
                 }
                 if c_res.edited {
                     self.stacks[si] = st_copy;
@@ -9660,6 +9985,23 @@ impl AnimApp {
         BodyPartGroup::ALL.into_iter().filter(|p| *p != BodyPartGroup::Other && body.parts.contains(p)).collect()
     }
 
+    // Mirror the world handle, not the resulting local scale ratios: the two
+    // bones can have different orientations. Resolve pins after scaling both.
+    fn world_scale_targets(&self, skel: &anim_core::Skeleton, targets: &mut Vec<usize>) {
+        if !self.symmetry {
+            return;
+        }
+        let body = read_body(skel);
+        for bi in anim_core::filter_top_selected_bones(skel, targets) {
+            let Some(partner) = body.mirror.get(bi).copied().flatten() else { continue };
+            let pinned = body.limb_with(skel, partner)
+                .is_some_and(|limb| self.kinematics.pinned.contains(&limb.end()));
+            if !pinned && !targets.contains(&partner) {
+                targets.push(partner);
+            }
+        }
+    }
+
     /// With 좌우 대칭 on, the edit `before` -> `next` also moves the partners of the dragged bones,
     /// except in a limb the user pinned.
     fn with_symmetry(
@@ -9853,7 +10195,14 @@ impl AnimApp {
                     self.abandon_clip_edits(self.active_stack);
                     if let Some(mut dup) = self.current_stack().cloned() {
                         dup.base.name = format!("{}_copy", dup.base.name);
+                        let source = self.active_stack;
+                        let dest = self.stacks.len();
                         self.add_clips("클립 복제", vec![dup]);
+                        for p in &mut self.attached_props {
+                            let copy: Vec<_> = p.tracks.iter().filter(|t| Some(t.clip) == source).cloned().collect();
+                            p.tracks.extend(copy.into_iter().map(|mut t| { t.clip = dest; t }));
+                        }
+                        self.sync_prop_tracks_to_side();
                         self.status_msg = "클립 복제 완료".to_string();
                     }
                 }
@@ -9891,8 +10240,8 @@ impl AnimApp {
             ui.separator();
             if ui
                 .add_enabled(has_stack, egui::Button::new(t("◀ 키", "◀ Key")))
-                .on_hover_text("고른 본의 바로 앞 키로 시간을 옮깁니다. 본을 안 골랐으면 모든 본의 키 중에서 찾습니다.")
-                .on_disabled_hover_text("클립이 없습니다.")
+                .on_hover_text(format!("{} ({})", t("고른 본의 바로 앞 키로 이동합니다. 선택이 없으면 모든 본에서 찾습니다.", "Jump to the previous key on selected bones, or all bones with no selection."), self.prefs.shortcuts.text(Action::PrevKey)))
+                .on_disabled_hover_text(t("클립이 없습니다.", "Open a clip first."))
                 .clicked()
             {
                 self.jump_to_key(false);
@@ -9905,9 +10254,13 @@ impl AnimApp {
             {
                 self.step_frame(-1);
             }
+            ui.toggle_value(&mut self.reverse, t("◀ 역재생", "◀ Reverse"))
+                .on_hover_text(t("재생 방향을 바꿉니다. 시작점에서 역재생하면 구간 끝부터 재생합니다.", "Reverse direction. From the start, play backwards from the end."));
+            ui.toggle_value(&mut self.ping_pong, t("⇄ 왕복", "⇄ Ping-pong"))
+                .on_hover_text(t("작업 구간 또는 클립 양끝에서 방향을 바꿔 계속 재생합니다. 반복 설정보다 우선합니다.", "Keep reversing at range or clip ends. Overrides repeat."));
             let play_txt = if self.playing { t("■ 멈춤", "■ Pause") } else { t("▶ 재생", "▶ Play") };
             if ui
-                .add_enabled(has_stack, egui::Button::new(play_txt))
+                .add_enabled(has_stack, egui::Button::new(play_txt).min_size(egui::vec2(68., 0.)))
                 .on_hover_text(format!("애니메이션 재생/일시정지 (단축키: {})", self.prefs.shortcuts.text(Action::PlayPause)))
                 .on_disabled_hover_text("재생할 클립이 없습니다.")
                 .clicked()
@@ -9924,8 +10277,8 @@ impl AnimApp {
             }
             if ui
                 .add_enabled(has_stack, egui::Button::new(t("키 ▶", "Key ▶")))
-                .on_hover_text("고른 본의 바로 다음 키로 시간을 옮깁니다. 본을 안 골랐으면 모든 본의 키 중에서 찾습니다.")
-                .on_disabled_hover_text("클립이 없습니다.")
+                .on_hover_text(format!("{} ({})", t("고른 본의 바로 다음 키로 이동합니다. 선택이 없으면 모든 본에서 찾습니다.", "Jump to the next key on selected bones, or all bones with no selection."), self.prefs.shortcuts.text(Action::NextKey)))
+                .on_disabled_hover_text(t("클립이 없습니다.", "Open a clip first."))
                 .clicked()
             {
                 self.jump_to_key(true);
@@ -9934,11 +10287,15 @@ impl AnimApp {
             crate::lang::sticky_combo("play_speed", format!("{:.2}x", self.playback_speed), 58.0)
                 .show_ui(ui, |ui| {
                     for spd in [0.25_f32, 0.5, 1.0, 2.0] {
-                        ui.selectable_value(&mut self.playback_speed, spd, format!("{spd:.2}x"));
+                        if ui.selectable_value(&mut self.playback_speed, spd, format!("{spd:.2}x"))
+                            .on_hover_text(t("재생 속도만 바꿉니다. 작업실 줄에서 이 방에만 적용할 수 있습니다.", "Change preview speed. Use the room bar to limit changes to this room.")).changed() {
+                            self.save_view_defaults();
+                        }
                     }
                 })
                 .response
-                .on_hover_text("재생 빠르기를 고릅니다. 0.25x·0.5x는 느리게 보며 빠른 동작을 살필 때 씁니다. 파일의 동작 길이는 바뀌지 않습니다.");
+                .on_hover_text(crate::lang::playback_speed_tip())
+                .on_disabled_hover_text(crate::lang::playback_speed_tip());
             if let Some(st) = self.current_stack() {
                 let (label, worst) = format_timeline_counter(self.play_time, st.duration(), st.fps());
                 let font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -10049,6 +10406,13 @@ impl AnimApp {
                 let marker_count = self.current_stack().map_or(0, |s| s.markers.len());
                 let (mut jump_to, mut delete_idx, mut rename, mut add) = (None, None, None, false);
                 sticky_menu(ui, format!("{} ({marker_count}) ▼", t("마커", "Markers")), |ui| {
+                    for (action, label) in [(Action::PrevMarker, t("이전 마커", "Previous marker")), (Action::NextMarker, t("다음 마커", "Next marker"))] {
+                        if ui.add_enabled(marker_count > 0, egui::Button::new(label).shortcut_text(self.prefs.shortcuts.text(action)))
+                            .on_hover_text(t("재생을 멈추고 이 방향의 가까운 마커로 이동합니다.", "Stop at the nearest marker in this direction."))
+                            .on_disabled_hover_text(t("먼저 마커를 추가하세요.", "Add a marker first.")).clicked() {
+                            self.jump_to_marker(action == Action::NextMarker);
+                        }
+                    }
                     add = ui
                         .add_enabled(has_stack, egui::Button::new(t("+ 지금 시간에 마커", "+ Marker Here")).shortcut_text(self.prefs.shortcuts.text(Action::AddMarker)))
                         .on_hover_text("'발 닿음', '타격'처럼 중요한 순간을 표시해 둡니다. 이름에 적은 말은 AI도 읽습니다(list_markers).")
@@ -11881,7 +12245,8 @@ impl AnimApp {
             return;
         };
         let mut stack_copy = self.stacks[stack_idx].clone();
-        let res = self.graph_editor.draw(ui, &mut stack_copy, stack_idx, bi, play_time, snap);
+        let selected = self.effective_selected_bones();
+        let res = self.graph_editor.draw(ui, &mut stack_copy, stack_idx, bi, &selected, play_time, snap);
         if res.stop_playing {
             self.stop_playing();
         }
@@ -12031,7 +12396,14 @@ impl AnimApp {
                             }
                         }
                         GhostStepMode::Keys => {
-                            let keys = st.active_clip().all_key_times();
+                            let mut keys = st.active_clip().all_key_times();
+                            for p in self.attached_props.iter().filter(|p| p.visible) {
+                                for track in p.tracks.iter().filter(|tr| Some(tr.clip) == self.active_stack) {
+                                    keys.extend(track.keys.iter().map(|k| k.0));
+                                }
+                            }
+                            keys.sort_by(f64::total_cmp);
+                            keys.dedup_by(|a, b| (*a - *b).abs() < KEY_EPS);
                             for &kt in keys
                                 .iter()
                                 .rev()
@@ -12079,7 +12451,7 @@ impl AnimApp {
                             if let Some(wm) = &world_m {
                                 if !self.attached_props.is_empty() {
                                     ghost_props.push((
-                                        compute_prop_world_matrices(wm, &self.attached_props),
+                                        prop_skins(wm, &self.attached_props, self.active_stack, t),
                                         col,
                                     ));
                                 }
@@ -12136,7 +12508,7 @@ impl AnimApp {
             }
             self.render_opts.floor_y = self.floor_y;
             self.render_opts.visible_bones = self.visible_bones_for_viewport();
-            self.render_opts.prop_world_matrices = compute_prop_world_matrices(&world_mats, &self.attached_props);
+            self.render_opts.prop_skins = prop_skins(&world_mats, &self.attached_props, self.active_stack, self.play_time);
             let aspect = (px_w as f32) / (px_h as f32).max(1.0);
             let view_proj = self.camera.view_proj(aspect);
 
@@ -12414,7 +12786,21 @@ impl AnimApp {
             let mut ring_click = false;
             // Placing joints or painting weights owns the left mouse button.
             let rig_mode = self.rig_ui.draft.is_some() || self.rig_ui.paint;
-            if self.show_controls && !rig_mode {
+            let mut prop_hit = None;
+            if self.prop_target.is_some() && !rig_mode && self.show_controls {
+                if let Some(model) = &self.model {
+                    draw_control_points(
+                        &vp_painter, &model.skeleton, &world_mats, view_proj, rect, None, &[], false,
+                        vp_marquee_rect, self.render_opts.visible_bones.as_deref().unwrap_or(&[]),
+                        &self.main_joint_overrides,
+                    );
+                }
+                let can_start = !gizmo_busy && owns_pointer && !ctx.input(|i| i.modifiers.alt);
+                let (busy, click, hit) = self.prop_viewport(ctx, &vp_painter, rect, view_proj, &world_mats, can_start);
+                gizmo_busy |= busy;
+                ring_click = click;
+                prop_hit = hit;
+            } else if self.show_controls && !rig_mode {
                 if let Some(model) = &self.model {
                     let skel_clone = model.skeleton.clone();
                     draw_control_points(
@@ -12482,7 +12868,7 @@ impl AnimApp {
                             new_local,
                             delta,
                         } => {
-                            let targets = self.gizmo_target_bones();
+                            let mut targets = self.gizmo_target_bones();
                             let base_pose = self
                                 .ik_drag_start_pose
                                 .clone()
@@ -12511,6 +12897,10 @@ impl AnimApp {
                                 self.apply_pose_diff_to_working_and_key(&skel_clone, &solved);
                                 self.apply_floor_to_working_pose(Some(bone_index));
                             } else {
+                                let world_scale = matches!(delta, GizmoDragDelta::Scale { world_axis: Some(_), .. });
+                                if world_scale {
+                                    self.world_scale_targets(&skel_clone, &mut targets);
+                                }
                                 let mut next_pose = apply_gizmo_delta_to_pose(
                                     &skel_clone,
                                     &base_pose,
@@ -12522,8 +12912,9 @@ impl AnimApp {
                                 );
                                 next_pose =
                                     apply_pinned_limbs_ik(&skel_clone, &base_pose, &next_pose, &self.kinematics);
-                                let mut next_pose =
-                                    self.with_symmetry(&skel_clone, &base_pose, next_pose, &targets, bone_index);
+                                if !world_scale {
+                                    next_pose = self.with_symmetry(&skel_clone, &base_pose, next_pose, &targets, bone_index);
+                                }
                                 self.gizmo.limit_hit = self.hold_joint_limits(&skel_clone, &mut next_pose);
                                 self.apply_pose_diff_to_working_and_key(&skel_clone, &next_pose);
                                 self.apply_floor_to_working_pose(Some(bone_index));
@@ -12683,7 +13074,9 @@ impl AnimApp {
                     let rmin = Vec2::new(rect.min.x, rect.min.y);
                     let rsize = Vec2::new(rect.width(), rect.height());
                     let (ids, mats) = shown_bones(&world_mats, self.render_opts.visible_bones.as_deref());
-                    if let Some(picked) =
+                    if let Some(target) = prop_hit {
+                        self.select_prop(target);
+                    } else if let Some(picked) =
                         pick_bone_2d(Vec2::new(pos.x, pos.y), rmin, rsize, view_proj, &mats, 18.0).map(|k| ids[k])
                     {
                         if shift || ctrl {
@@ -12697,7 +13090,7 @@ impl AnimApp {
                         } else {
                             self.select_single_bone(Some(picked));
                         }
-                    } else if !shift && !ctrl && !ring_click && self.has_any_bone_selected() {
+                    } else if !shift && !ctrl && !ring_click && (self.has_any_bone_selected() || self.prop_target.is_some()) {
                         self.select_single_bone(None);
                         self.status_msg = "본 선택 해제".to_string();
                     }
@@ -13182,6 +13575,92 @@ mod tests {
         app
     }
 
+    #[test]
+    fn reverse_and_ping_pong_preserve_overshoot_in_clip_and_work_range() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        app.playback_speed = 1.;
+        app.reverse = true;
+        app.looping = false;
+        app.run_action(Action::PlayPause, &egui::Context::default());
+        assert_eq!(app.play_time, 2.);
+        app.advance_playback(2.25);
+        assert_eq!(app.play_time, 0.);
+        assert!(!app.playing);
+        app.looping = true;
+        app.playing = true;
+        app.use_work_range = true;
+        (app.work_start, app.work_end) = (0.5, 1.5);
+        app.play_time = 0.75;
+        app.advance_playback(0.5);
+        assert_eq!(app.play_time, 1.25);
+        app.ping_pong = true;
+        app.advance_playback(0.75);
+        assert_eq!((app.play_time, app.reverse), (0.5, false));
+        app.advance_playback(3.25);
+        assert_eq!((app.play_time, app.reverse), (1.25, true));
+        app.advance_playback(1.);
+        assert_eq!((app.play_time, app.reverse), (0.75, false));
+        app.use_work_range = false;
+        app.advance_playback(1.5);
+        assert_eq!((app.play_time, app.reverse), (1.75, true));
+    }
+
+    #[test]
+    fn key_and_marker_actions_stop_and_skip_the_current_time() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        let ctx = egui::Context::default();
+        for time in [0.25, 1.25] {
+            app.stacks[0].base.set_bone_key(0, time, Transform::IDENTITY, KEY_EPS);
+            app.stacks[0].add_marker(time + 0.25, "beat");
+        }
+        app.playing = true;
+        for (action, expected) in [
+            (Action::NextKey, 0.25), (Action::NextKey, 1.25),
+            (Action::NextMarker, 1.5), (Action::PrevMarker, 0.5), (Action::PrevKey, 0.25),
+        ] {
+            app.run_action(action, &ctx);
+            assert_eq!(app.play_time, expected);
+            assert!(!app.playing);
+        }
+    }
+
+    #[test]
+    fn layer_and_constraint_isolation_are_independent_and_undoable() {
+        use anim_core::layer::Isolation::*;
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        let st = &mut app.stacks[0];
+        for name in ["A", "B", "C"] {
+            st.add_layer(name, LayerMode::Override);
+            st.constraints.push(anim_core::constraints::RigConstraint::new_aim(name, 0, Vec3::Z, 0.));
+        }
+        st.layers[1].enabled = false;
+        st.constraints[0].enabled = false;
+        let original = st.clone();
+        for group in [false, true] {
+            let st = &mut app.stacks[0];
+            assert!(st.isolate(group, Solo(1)));
+            let switches = |st: &LayerStack| -> Vec<bool> {
+                if group { st.constraints.iter().map(|c| c.enabled).collect() }
+                else { st.layers.iter().map(|l| l.enabled).collect() }
+            };
+            assert_eq!(switches(st), [false, true, false]);
+            assert!(st.isolate(group, Solo(2)));
+            assert!(st.isolate(group, Bypass));
+            assert_eq!(switches(st), [false; 3]);
+            let bypassed = st.clone();
+            assert!(st.isolate(group, Restore));
+            assert_eq!(*st, original);
+            app.record_visibility("restore", bypassed.clone());
+            app.step_history(true).unwrap();
+            assert_eq!(app.stacks[0], bypassed);
+            app.step_history(false).unwrap();
+            assert_eq!(app.stacks[0], original);
+        }
+    }
+
     fn rig_fixture() -> AnimApp {
         let mut app = regression_app();
         let model = app.model.as_mut().unwrap();
@@ -13440,6 +13919,37 @@ mod tests {
         }
 
         #[test]
+        fn non_human_room_edits_and_reverse_ghosts_keep_attached_sword() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            call(&mut app, None, "attach_prop", json!({"bone":"tip","builtin":"sword"}));
+            let props = app.saved_props();
+            assert_eq!(props.len(), 1);
+            for time in [0., 1.] {
+                app.stacks[0].base.set_bone_key(0, time, Transform::IDENTITY, KEY_EPS);
+            }
+            clone_room(&mut app, "other");
+            call(&mut app, Some("other"), "edit_curves", json!({"kind":"interpolation","mode":"smooth","all_layers":true}));
+            app.prefs.sync_room_view = true;
+            app.play_time = 1.;
+            app.switch_room("other");
+            app.reverse = true;
+            app.playback_speed = 1.;
+            app.advance_playback(0.5);
+            assert_eq!(app.play_time, 0.5);
+            assert_eq!(app.saved_props(), props);
+            app.show_ghosts = true;
+            app.ghost_settings = GhostSettings::default();
+            let ctx = egui::Context::default();
+            let mut frame = eframe::Frame::_new_kittest();
+            frame.wgpu_render_state = Some(shared_test_render_state());
+            ctx.run_ui(Default::default(), |ui| app.draw_viewport_panel(ui, &ctx, &mut frame)).textures_delta.clear();
+            assert!(!app.render_opts.ghost_props.is_empty());
+            assert!(app.render_opts.ghost_props.iter().all(|(props, _)| props[0].is_some()));
+            assert_eq!(app.render_opts.ghost_props.len(), app.render_opts.ghost_meshes.len());
+        }
+
+        #[test]
         fn background_clone_saves_and_reopens_props_limits_colliders_and_poses() {
             let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
             let mut app = rig_fixture();
@@ -13476,6 +13986,8 @@ mod tests {
             )]);
             anim_core::set_anatomical_limit_overrides(anatomical.clone());
             call(&mut app, None, "attach_prop", json!({"bone":"tip","builtin":"sword"}));
+            call(&mut app, None, "set_prop_transform", json!({"index":0,"translation":[0.2,0,0]}));
+            call(&mut app, None, "set_prop_bone_pose", json!({"index":0,"bone":0,"scale":[1,2,1]}));
             call(
                 &mut app,
                 None,
@@ -13495,6 +14007,8 @@ mod tests {
             call(&mut app, Some("b"), "open_project", json!({"path":path}));
             let b = app.room("b").unwrap();
             assert_eq!(b.attached_props.len(), 1);
+            assert_eq!(b.attached_props[0].local_offset.translation.x, 0.2);
+            assert_eq!(b.attached_props[0].bone_poses[0].scale.y, 2.);
             assert_eq!(app.main_joint_overrides, b.main_joint_overrides);
             assert_eq!(app.physics_ui.colliders, b.physics_ui.colliders);
             assert_eq!(app.pose_library, b.pose_library);
@@ -13502,6 +14016,34 @@ mod tests {
             anim_core::set_joint_limit_overrides(Default::default());
             anim_core::clear_anatomical_limit_overrides();
             std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn clip_time_edits_undo_props_together_in_editor_and_window_rpc() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = regression_app();
+            let mut p = create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, 0);
+            p.set_local(None, Transform::IDENTITY, Some((0, 1.)));
+            app.attached_props.push(p);
+            app.side_seen = Some(app.side());
+            let before = app.attached_props[0].tracks.clone();
+            app.edit_clip_time("trim", ClipTimeEdit::Trim(0.25, 1.25));
+            assert_eq!(app.attached_props[0].tracks[0].keys[1].0, 0.75);
+            app.track_side_edits();
+            app.step_history(true).unwrap();
+            assert_eq!(app.stacks[0].duration(), 2.);
+            assert_eq!(app.attached_props[0].tracks, before);
+            assert!(!app.history.can_undo());
+            call(&mut app, None, "retime_segments", json!({"segments":[{"start":0,"end":2,"speed":2}]}));
+            assert_eq!(app.attached_props[0].tracks[0].keys[0].0, 0.5);
+            app.track_side_edits();
+            app.step_history(true).unwrap();
+            assert_eq!(app.stacks[0].duration(), 2.);
+            assert_eq!(app.attached_props[0].tracks, before);
+            assert!(!app.history.can_undo());
+            app.step_history(false).unwrap();
+            assert_eq!(app.stacks[0].duration(), 1.);
+            assert_eq!(app.attached_props[0].tracks[0].keys[0].0, 0.5);
         }
 
         #[test]
@@ -14157,7 +14699,125 @@ mod tests {
     }
 
     #[test]
-    fn gizmo_click_keeps_playback_and_keys_and_picks_under_arrow() {
+    fn gizmo_spaces_load_old_and_partial_preferences() {
+        let old: UiPrefs = serde_json::from_str(r#"{"fly_speed": 3.5}"#).unwrap();
+        assert_eq!(old.fly_speed, 3.5);
+        assert_eq!(old.gizmo_spaces, GizmoSpaces::default());
+        let partial: UiPrefs = serde_json::from_str(r#"{"gizmo_spaces":{"scale":"World"}}"#).unwrap();
+        let restored: UiPrefs = serde_json::from_slice(&serde_json::to_vec(&partial).unwrap()).unwrap();
+        let app = AnimApp::empty_editor(MAIN_ROOM.into(), restored);
+        assert_eq!(app.gizmo.space_for(GizmoMode::Rotate), GizmoSpace::Local);
+        assert_eq!(app.gizmo.space_for(GizmoMode::Translate), GizmoSpace::Local);
+        assert_eq!(app.gizmo.space_for(GizmoMode::Scale), GizmoSpace::World);
+    }
+
+    #[test]
+    fn gizmo_bulk_and_individual_choices_persist_immediately() {
+        use GizmoMode::*;
+        use GizmoSpace::*;
+        let dir = bundle_directory().unwrap();
+        let path = dir.join("ui_prefs.json");
+        let old = TEST_PREFS_PATH.replace(Some(path.clone()));
+        let mut app = AnimApp::empty_editor(MAIN_ROOM.into(), UiPrefs::default());
+        for (mode, space, expected) in [
+            (None, World, [World, World, World]),
+            (Some(Rotate), Local, [Local, World, World]),
+            (None, Local, [Local, Local, Local]),
+            (Some(Translate), World, [Local, World, Local]),
+        ] {
+            app.set_gizmo_space(mode, space);
+            let (prefs, _) = load_ui_prefs();
+            app = AnimApp::empty_editor(MAIN_ROOM.into(), prefs);
+            assert_eq!([Rotate, Translate, Scale].map(|m| app.gizmo.space_for(m)), expected);
+        }
+        TEST_PREFS_PATH.set(old);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn gizmo_snap_speed_and_room_size_survive_reload_and_reset() {
+        let legacy: UiPrefs = serde_json::from_str(r#"{"gizmo_spaces":{"scale":"World"}}"#).unwrap();
+        assert_eq!(legacy.gizmo_for_room("A"), GizmoSettings::default());
+        assert!(legacy.room_gizmo_sizes.is_empty());
+        let dir = bundle_directory().unwrap();
+        let path = dir.join("ui_prefs.json");
+        let old = TEST_PREFS_PATH.replace(Some(path.clone()));
+        let mut app = AnimApp::empty_editor("A".into(), legacy);
+        let mut settings = app.gizmo.settings;
+        assert_eq!(settings.fine_mul, 0.2);
+        assert_eq!(settings.gizmo_scale_mul, 1.0);
+        assert!(!settings.rotate.enabled && !settings.translate.enabled && !settings.scale.enabled);
+        settings.gizmo_scale_mul = 1.5;
+        settings.fine_mul = 0.35;
+        settings.set_all_snaps(true);
+        settings.rotate.preset = SnapPreset::Large;
+        settings.translate.enabled = false;
+        settings.scale.preset = SnapPreset::Small;
+        app.save_gizmo_settings(settings, Some(0.75));
+        let (prefs, _) = load_ui_prefs();
+        assert_eq!(prefs.gizmo_settings, settings);
+        assert_eq!(prefs.gizmo_for_room("B"), settings);
+        let mut a = AnimApp::empty_editor("A".into(), prefs);
+        assert_eq!(a.gizmo.settings, GizmoSettings { gizmo_scale_mul: 0.75, ..settings });
+        assert_eq!(a.gizmo.space_for(GizmoMode::Scale), GizmoSpace::World);
+        settings.set_all_snaps(false);
+        settings.gizmo_scale_mul = 2.0;
+        a.save_gizmo_settings(settings, None);
+        let (mut prefs, _) = load_ui_prefs();
+        assert!(prefs.room_gizmo_sizes.is_empty());
+        assert_eq!(prefs.gizmo_for_room("A"), settings);
+        prefs.gizmo_settings.set_all_snaps(true);
+        let snaps = prefs.gizmo_settings;
+        assert!(snaps.rotate.enabled && snaps.translate.enabled && snaps.scale.enabled);
+        assert_eq!(snaps.rotate.preset, SnapPreset::Large);
+        assert_eq!(snaps.scale.preset, SnapPreset::Small);
+        TEST_PREFS_PATH.set(old);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn gizmo_world_scale_uses_each_quadruped_paw_basis_and_respects_pins() {
+        let draft = quadruped_template(-Vec3::ONE, Vec3::ONE);
+        let skel = anim_core::Skeleton {
+            bones: draft.joints.iter().map(|j| anim_core::Bone {
+                name: j.name.clone(),
+                parent: j.parent,
+                rest_local: Transform::new(j.pos - j.parent.map_or(Vec3::ZERO, |p| draft.joints[p].pos),
+                                           Quat::IDENTITY, Vec3::ONE),
+                inverse_bind: Mat4::IDENTITY,
+            }).collect(),
+        };
+        let index = |name: &str| skel.bones.iter().position(|b| b.name == name).unwrap();
+        let (left, right) = (index("hand_l"), index("hand_r"));
+        let mut start = skel.rest_pose();
+        start[index("lowerarm_r")].rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let world = skel.compute_world_matrices(&start);
+        let mut app = AnimApp::empty_editor(MAIN_ROOM.into(), UiPrefs::default());
+        app.symmetry = true;
+        let mut targets = vec![left];
+        app.world_scale_targets(&skel, &mut targets);
+        assert_eq!(targets, [left, right]);
+        let delta = GizmoDragDelta::Scale {
+            axis: crate::gizmo::GizmoAxis::X, world_axis: Some(Vec3::X), factor: 2.0,
+        };
+        let next = apply_gizmo_delta_to_pose(&skel, &start, &world, &targets, left, start[left], delta);
+        assert!(next[left].scale.abs_diff_eq(Vec3::new(2.0, 1.0, 1.0), 1e-6));
+        assert!(next[right].scale.abs_diff_eq(Vec3::new(1.0, 2.0, 1.0), 1e-6));
+        let sword = create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, right);
+        let sockets = skel.compute_world_matrices(&next);
+        let props = anim_core::compute_prop_world_matrices(&sockets, std::slice::from_ref(&sword));
+        assert!((props[0].unwrap().transform_vector3(Vec3::Y).length() - 2.0).abs() < 1e-5);
+        let skins = prop_skins(&sockets, &[sword], None, 0.);
+        assert!(skins[0].as_ref().unwrap()[0].abs_diff_eq(props[0].unwrap(), 1e-5));
+        app.kinematics.pinned.insert(right);
+        let mut targets = vec![left];
+        app.world_scale_targets(&skel, &mut targets);
+        assert_eq!(targets, [left]);
+    }
+
+    fn hand_viewport() -> (AnimApp, impl FnMut(&mut AnimApp, Vec<egui::Event>)) {
         let (ctx, mut frame, mut app) = viewport_fixture();
         app.camera = OrbitCamera {
             target: Vec3::ZERO, yaw: 0.0, pitch: 0.0, distance: 3.0,
@@ -14175,14 +14835,9 @@ mod tests {
         });
         app.ensure_active_stack();
         app.select_single_bone(Some(0));
-        app.gizmo.mode = GizmoMode::Translate;
-        app.kinematics.set_all(KinematicMode::Ik);
         app.auto_key = true;
         app.symmetry = true;
-        app.playing = true;
-        app.play_time = 0.5;
-        let before = serde_json::to_vec(&app.stacks).unwrap();
-        let mut draw = |app: &mut AnimApp, events| {
+        let draw = move |app: &mut AnimApp, events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 800.0))),
                 events, ..Default::default()
@@ -14190,6 +14845,48 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| app.draw_viewport_panel(ui, &ctx, &mut frame));
             output.textures_delta.clear();
         };
+        (app, draw)
+    }
+
+    #[test]
+    fn gizmo_world_scale_keys_both_hands_and_undo_restores_the_clip() {
+        let (mut app, mut draw) = hand_viewport();
+        app.gizmo.mode = GizmoMode::Scale;
+        app.gizmo.set_space_for(GizmoMode::Scale, GizmoSpace::World);
+        // Put the two hands on opposite sides of the symmetry plane.
+        app.camera.target = -Vec3::X * 0.3;
+        let skel = &mut app.model.as_mut().unwrap().skeleton;
+        skel.bones[0].rest_local.translation = app.camera.target;
+        skel.bones[1].rest_local.rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        assert_eq!(read_body(skel).mirror[0], Some(1));
+        app.working_pose = skel.rest_pose();
+        let before = serde_json::to_vec(&app.stacks).unwrap();
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let rect = app.last_viewport_rect.unwrap();
+        let p = rect.center() + egui::vec2(rect.height() * 0.035, 0.0);
+        let q = p + egui::vec2(125.0, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(p), button(p, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(q)]);
+        draw(&mut app, vec![button(q, false)]);
+        app.sync_working_pose();
+        assert!(app.working_pose[0].scale.abs_diff_eq(Vec3::new(2.0, 1.0, 1.0), 1e-5));
+        assert!(app.working_pose[1].scale.abs_diff_eq(Vec3::new(1.0, 2.0, 1.0), 1e-5));
+        app.step_history(true).unwrap();
+        assert_eq!(serde_json::to_vec(&app.stacks).unwrap(), before);
+    }
+
+    #[test]
+    fn gizmo_click_keeps_playback_and_keys_and_picks_under_arrow() {
+        let (mut app, mut draw) = hand_viewport();
+        app.gizmo.mode = GizmoMode::Translate;
+        app.kinematics.set_all(KinematicMode::Ik);
+        app.playing = true;
+        app.play_time = 0.5;
+        let before = serde_json::to_vec(&app.stacks).unwrap();
         let click = |app: &AnimApp| {
             assert!(app.playing);
             assert_eq!(serde_json::to_vec(&app.stacks).unwrap(), before);
@@ -14506,6 +15203,9 @@ impl AnimApp {
                 .on_hover_text(t("고리를 끌어 부위를 돌립니다.", "Drag the ring to rotate."));
             ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Translate, t("이동", "Move"))
                 .on_hover_text(t("화살표를 끌어 위치를 바꿉니다.", "Drag the arrows to move."));
+            ui.selectable_value(&mut self.gizmo.mode, GizmoMode::Scale, t("크기", "Scale"))
+                .on_hover_text(t("네모 손잡이를 끌어 본을 키우거나 줄입니다.", "Drag a square handle to resize the bone."));
+            self.draw_gizmo_spaces(ui);
         });
         egui::ScrollArea::vertical().show(ui, |ui| {
             if PickerStudioUiState::has_body(&sk) {
@@ -14560,6 +15260,7 @@ impl AnimApp {
                             ));
                             return;
                         }
+                        self.prop_panel(ui);
                         if let Some(a) = simple::props(ui, &mut self.attached_props) {
                             if matches!(a, ProductionUiAction::BakeTwoHandGrip) {
                                 if let Some((r, l)) = self.model.as_ref().and_then(|m| find_hand_pair(&m.skeleton)) {
@@ -14812,6 +15513,15 @@ impl AnimApp {
         if level.is_none() && weight.is_none() && !speed && !looping && !reduce {
             return;
         }
+        if speed {
+            let (start, end) = self.tool_range();
+            let seg = RetimeSegment { start, end, speed: self.cleanup_speed };
+            self.edit_clip_time(t("속도 바꾸기", "Retime"), ClipTimeEdit::Retime(&[seg]));
+            self.play_time = self.play_time.min(self.stacks[idx].duration());
+            self.reset_clip_view();
+            self.sync_working_pose();
+            return;
+        }
         let mut work = st.clone();
         simple::replace_fix(&mut work, None);
         let target = work.active_layer;
@@ -14891,16 +15601,6 @@ impl AnimApp {
                 if let Some(l) = work.layers.last_mut().filter(|_| made > 0) { l.name = "일반 무게감".into(); }
                 work.active_layer = active;
             }
-        } else if speed {
-            let (start, end) = self.tool_range();
-            retime_stack(
-                &mut work,
-                &[RetimeSegment {
-                    start,
-                    end,
-                    speed: self.cleanup_speed,
-                }],
-            );
         } else if looping {
             make_seamless_loop(&mut work, 0.15);
         } else if reduce {
@@ -14915,10 +15615,6 @@ impl AnimApp {
         if work != *st {
             self.record_history(label);
             self.stacks[idx] = work;
-            if speed {
-                self.play_time = self.play_time.min(self.stacks[idx].duration());
-                self.reset_clip_view();
-            }
             self.sync_working_pose();
         }
     }
@@ -15106,6 +15802,11 @@ impl AnimApp {
                 continue;
             };
             // Undo, reopening a project and queued results all pass through this gate.
+            if st.layers.iter().any(|l| l.enabled_before_isolation.is_some())
+                || st.constraints.iter().any(|c| c.enabled_before_isolation.is_some()) {
+                // Keep a queued correction from covering the isolated preview.
+                continue;
+            }
             if !basic && !st.auto_fix.expert_enabled {
                 c.task = None;
                 c.due = None;

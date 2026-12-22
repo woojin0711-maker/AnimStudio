@@ -158,12 +158,19 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 - **AI가 마커가 없다고 합니다.** 마커는 클립마다 따로 있습니다. 마커를 찍은 클립을 골라 두세요.
 - **고친 뒤 마커 시간이 안 맞습니다.** 구간을 자르거나 속도를 바꾸면 마커는 따라가지 않습니다.
 
+## 커브와 레이어를 묶어서 고치기
+
+- `edit_curves {"kind":"interpolation","mode":"step","bones":[0],"times":[0.2]}`는 60fps의 12프레임에서 시작하는 구간을 계단으로 바꿉니다. 키가 있는 시각을 초로 지정합니다.
+- `edit_curves {"kind":"tangent","mode":"flat","all_layers":true}`는 바탕과 모든 일반 레이어의 기울기를 평평하게 합니다. `kind`를 `ease`, `mode`를 `ease_in`으로 바꾸면 천천히 출발하도록 설정합니다. 직접 지정한 탄젠트가 있으면 이징보다 우선합니다.
+- `isolate_items {"group":"layers","action":"solo","index":0}`로 첫 레이어만 켜고 `action`을 `bypass`로 바꿔 모두 끈 뒤 `restore`로 원복합니다. 제약은 `group`에 `constraints`를 씁니다. 복원이 안 되면 같은 작업실과 클립, 같은 묶음인지 확인하세요.
+
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 107개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
+AI가 쓰는 명령은 112개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
+| 커브 일괄 적용과 단독 보기 | 선택한 본·시각·레이어에 적용, 레이어·제약 켜짐 상태 비교 | `edit_curves`, `isolate_items` |
 | 작업실 | 목록 확인, 복제, 클립 가져오기, 닫기 | `list_rooms`, `create_room`, `merge_room_clips`, `close_room` |
 | 파일과 내보내기 | 모델·동작·프로젝트 열기, 저장, IK 리타겟, GLB·FBX·BVH·OpenUSD·일괄 내보내기, 노티파이 | `load_model`, `load_anim`, `retarget_anim`, `export_glb`, `export_fbx`, `export_bvh`, `export_usda`, `batch_export`, `export_notifies` |
 | 클립 | 고르기, 복제, 이름 바꾸기, 지우기, 자르기, 잇기, 구간 복사 | `select_clip`, `duplicate_clip`, `rename_clip`, `delete_clip`, `trim_clip`, `stitch_clips`, `copy_range` |
@@ -177,6 +184,7 @@ AI가 쓰는 명령은 107개입니다. 이름을 외울 필요는 없고 하고
 | 걸음과 자세 순서 | 걷기·달리기 반복 클립 만들기(사람·네발), 한 자세로 새 클립 만들기, 바닥 아래로 못 내려가게 막기 | `make_gait`, `new_clip`, `keep_above_floor` |
 | 상체 | 한 자세 잡기, 상체 진단, 보정 레이어 만들기 | `pose_upper_body`, `analyze_upper_body`, `polish_upper_body` |
 | 두 손 무기 | 무기를 쥐지 않은 손이 자루를 따라 잡게 하기 | `hold_with_both_hands` |
+| 소품 | 위치와 크기, 내부 본 조회와 자세, 클립별 키 | `set_prop_transform`, `get_prop_bones`, `set_prop_bone_pose` |
 | 그 밖에 | 소품 붙이기, 프리셋, 점·구간 마커, 화면 찍기(멈춘 그림, 움직이는 GIF), 되돌리기, 일괄 호출 | `attach_prop`, `apply_anim_preset`, `add_marker`, `list_markers`, `capture_viewport`, `undo`, `batch` |
 
 앱에서는 되지만 AI는 못 하는 일도 있습니다. 관절 놓기와 가중치 칠하기 같은 **리그** 탭의 일은 직접 해야 합니다.
@@ -566,3 +574,16 @@ animation_guide에 {"topic":"upper_body"}를 주면 제작 순서를 읽습니�
 - pose_upper_body로 한 자세를 잡습니다. {"time":0.5,"spine":{"turn_deg":20},"head":{"stabilize":1}}은 가슴을 오른쪽으로 돌리며 시선을 유지합니다.
 - analyze_upper_body로 자세를 읽습니다. {"time":0.5,"two_handed":true}에서 issues와 two_hand_drift를 확인합니다.
 - polish_upper_body로 구간을 다듬습니다. {"start_time":0.1,"end_time":0.9,"wrist_relief":true}를 주고 before_score와 after_score를 비교합니다.
+
+## 소품과 내부 본을 조작하는 예
+
+1초 이상인 클립에서 `attach_prop`으로 뚜껑이 있는 소품을 붙인 뒤 반환된 `index`를 씁니다. 예시는 첫 소품(0번)에 `lid`라는 본이 있는 경우입니다.
+
+1. `get_prop_bones`에 `{"index":0}`을 보내 본 이름, 부모 번호, 처음 자세와 현재 자세를 확인합니다.
+2. `set_prop_transform`에 `{"index":0,"translation":[0,0.02,0],"scale":[1,1,1]}`을 보내 붙인 본에서 2 cm 위로 옮깁니다.
+3. `set_prop_bone_pose`에 `{"index":0,"bone":"lid","time":0,"reset":true}`를 보내 시작 자세를 기록합니다. 이어서 `{"index":0,"bone":"lid","time":0.5,"rotation_deg":[60,0,0]}`을 보냅니다.
+4. `get_prop_bones`에 `{"index":0,"time":0.25}`를 보내 중간 자세를 봅니다. `undo`와 `redo`로 되돌리고 다시 적용할 수 있습니다.
+
+`set_prop_bone_pose`는 작업실 관절 제한 설정을 따릅니다. 한 번만 제한을 적용하거나 끄려면 `apply_limits`를 `true` 또는 `false`로 보냅니다. 요청한 자세가 제한에 걸려 바뀌면 응답의 `clamped`가 `true`입니다.
+
+두 편집 도구 모두 `time`이 있으면 활성 클립의 해당 초에 키를 찍고, 생략하면 정적 기본값을 바꿉니다. 키가 있으면 그 값이 우선합니다. `set_prop_bone_pose`에 `{"index":0,"bone":"lid","clear_keys":true}`를 보내면 이 클립에서 뚜껑 키를 지우고 기본 자세로 돌아갑니다. 위치는 부모 기준 m, 회전은 XYZ 순서의 각도이며 조회 결과의 회전은 [x,y,z,w] 쿼터니언입니다. 크기는 각 축에 양수를 씁니다. 일부만 전달하면 나머지는 유지합니다. 소품을 떼면 뒤 번호가 바뀌므로 `get_scene_info`로 확인하세요.

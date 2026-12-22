@@ -15,7 +15,7 @@ use crate::auto_physics::{bake_auto_physics_to_layer, AutoPhysicsConfig};
 use crate::bone_edit::BoneEdit;
 use crate::cleanup::{
     body_travel, check_loop_continuity, extract_root_motion, fix_rotation_flips, insert_stack_range, make_in_place,
-    make_seamless_loop, reduce_keys, retime_stack, smooth_bone_range, travel_clip, trim_stack, RetimeSegment,
+    make_seamless_loop, reduce_keys, smooth_bone_range, travel_clip, ClipTimeEdit, RetimeSegment,
 };
 use crate::clip::{Clip, Interpolation, KeyKind};
 use crate::compose::{compose, Guard, Solids, Weapon};
@@ -133,11 +133,31 @@ impl RoomView<'_> {
 pub struct ClipMerge {
     pub replaced: Vec<(usize, LayerStack)>,
     tail: Vec<LayerStack>,
+    prop_tracks: Option<Vec<Vec<crate::motion_ops::PropTrack>>>,
     keep: usize,
     active: Option<usize>,
 }
 
 impl ClipMerge {
+    pub fn apply_with_props<'a>(
+        &mut self, stacks: &mut Vec<LayerStack>, active: &mut Option<usize>,
+        tracks: impl Iterator<Item = &'a mut Vec<crate::motion_ops::PropTrack>>,
+    ) {
+        // Props belong to the destination rig. Never play its old keys on a replaced motion.
+        if let Some(previous) = &mut self.prop_tracks {
+            for (current, saved) in tracks.zip(previous) {
+                std::mem::swap(current, saved);
+            }
+        } else if !self.replaced.is_empty() {
+            self.prop_tracks = Some(tracks.map(|channels| {
+                let before = channels.clone();
+                channels.retain(|tr| !self.replaced.iter().any(|(i, _)| *i == tr.clip));
+                before
+            }).collect());
+        }
+        self.apply(stacks, active);
+    }
+
     pub fn apply(&mut self, stacks: &mut Vec<LayerStack>, active: &mut Option<usize>) {
         for (i, other) in &mut self.replaced {
             std::mem::swap(&mut stacks[*i], other);
@@ -185,6 +205,7 @@ impl ClipMerge {
         let mut change = Self {
             replaced: vec![],
             tail: vec![],
+            prop_tracks: None,
             keep: dst.stacks.len(),
             active: None,
         };
@@ -222,7 +243,28 @@ impl ClipMerge {
 }
 
 pub fn stand_only<'a>(stacks: impl IntoIterator<Item = &'a LayerStack>, has_model: bool) -> Vec<LayerStack> {
-    if let Some(st) = stacks.into_iter().find(|s| s.base.name.eq_ignore_ascii_case("Stand")) {
+    stand_only_with_tracks(stacks, has_model, std::iter::empty())
+}
+
+/// Keep only the tracks belonging to the retained Stand, now at index zero.
+/// A newly synthesized Stand must not inherit the source's first clip keys.
+pub fn stand_only_with_tracks<'a, 'b>(
+    stacks: impl IntoIterator<Item = &'a LayerStack>,
+    has_model: bool,
+    tracks: impl IntoIterator<Item = &'b mut Vec<crate::motion_ops::PropTrack>>,
+) -> Vec<LayerStack> {
+    let stand = stacks.into_iter().enumerate().find(|(_, s)| s.base.name.eq_ignore_ascii_case("Stand"));
+    for channels in tracks {
+        channels.retain_mut(|track| {
+            if stand.is_some_and(|(index, _)| track.clip == index) {
+                track.clip = 0;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    if let Some((_, st)) = stand {
         vec![st.clone()]
     } else if has_model {
         vec![LayerStack::from_base(Clip::new_empty("Stand", 1.0, 60.0))]
@@ -324,6 +366,7 @@ pub struct AnimSession {
 pub struct HistorySnapshot {
     // Only a room merge changes multiple clips in a single session step.
     merge: Option<ClipMerge>,
+    props: Option<Vec<SavedProp>>,
     pub stack: Option<LayerStack>,
     pub main_joint_overrides: BTreeMap<String, bool>,
 }
@@ -405,8 +448,19 @@ impl AnimSession {
         self.history.record(label, snap);
     }
 
+    fn edit_clip_time(&mut self, label: &str, edit: ClipTimeEdit<'_>) -> Result<(), String> {
+        let i = self.active_stack.filter(|&i| i < self.stacks.len()).ok_or("활성 클립이 없습니다.")?;
+        let mut before = self.snapshot();
+        before.props = Some(self.props.clone());
+        edit.apply(&mut self.stacks[i], i, self.props.iter_mut().flat_map(|p| &mut p.tracks));
+        if before.stack.as_ref() != self.stacks.get(i) || before.props.as_ref() != Some(&self.props) {
+            self.history.record(label, before);
+        }
+        Ok(())
+    }
+
     fn snapshot(&self) -> HistorySnapshot {
-        HistorySnapshot { merge: None, stack: self.current_stack().cloned(), main_joint_overrides: self.main_joint_overrides.clone() }
+        HistorySnapshot { props: None, merge: None, stack: self.current_stack().cloned(), main_joint_overrides: self.main_joint_overrides.clone() }
     }
 
     fn restore(&mut self, snap: HistorySnapshot) {
@@ -571,17 +625,24 @@ impl AnimSession {
     }
 
     pub fn merge_room(&mut self, mut change: ClipMerge) {
-        change.apply(&mut self.stacks, &mut self.active_stack);
+        change.apply_with_props(&mut self.stacks, &mut self.active_stack, self.props.iter_mut().map(|p| &mut p.tracks));
         self.history.record("작업실 클립 가져오기", HistorySnapshot {
-            merge: Some(change), stack: None, main_joint_overrides: BTreeMap::new(),
+            props: None, merge: Some(change), stack: None, main_joint_overrides: BTreeMap::new(),
         });
         self.sync_working_pose();
     }
 
     fn step_history(&mut self, undo: bool) -> Option<String> {
         let (label, mut snap) = self.history.take(undo)?;
-        let reverse = if let Some(change) = &mut snap.merge {
-            change.apply(&mut self.stacks, &mut self.active_stack);
+        let reverse = if let Some(props) = &mut snap.props {
+            std::mem::swap(props, &mut self.props);
+            if let (Some(stack), Some(current)) = (&mut snap.stack, self.current_stack_mut()) {
+                std::mem::swap(stack, current);
+                self.sync_working_pose();
+            }
+            snap
+        } else if let Some(change) = &mut snap.merge {
+            change.apply_with_props(&mut self.stacks, &mut self.active_stack, self.props.iter_mut().map(|p| &mut p.tracks));
             self.sync_working_pose();
             snap
         } else {
@@ -875,20 +936,35 @@ impl AnimSession {
     /// Live expert edits must not restart a correction owned by the simple UI.
     pub fn execute_rpc_in_mode(&mut self, method: &str, params: &Value, expert: bool) -> Result<Value, String> {
         self.use_own_limits();
+        // Prop edits are independent of character layers, including automatic corrections.
+        if matches!(method, "attach_prop" | "detach_prop" | "set_prop_transform" | "set_prop_bone_pose") {
+            let previous = self.props.clone();
+            let result = self.run_tool(method, params)?;
+            if previous != self.props {
+                self.history.record(format!("MCP {method}"), HistorySnapshot {
+                    props: Some(previous), stack: None, merge: None, main_joint_overrides: BTreeMap::new(),
+                });
+            }
+            return Ok(result);
+        }
         let before = self.history.revision();
         // With auto fix on, the old fix layer would cover an edit: hide it while editing, then recompute it.
         let fixing = self
             .active_stack
             .filter(|&i| self.stacks.get(i).is_some_and(|s| s.auto_fix.enabled))
-            .filter(|_| !matches!(method, "undo" | "redo" | "set_auto_fix" | "get_auto_fix"));
-        let muted = fixing.filter(|_| AUTO_FIX_MUTED_EDITS.contains(&method));
+            .filter(|_| !matches!(method, "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"));
+        // Only restore a layer this call actually hid. Bypass and solo can
+        // already have disabled the correction before the RPC started.
+        let muted = fixing.filter(|&i| AUTO_FIX_MUTED_EDITS.contains(&method)
+            && self.stacks[i].auto_fix_layer_index().is_some_and(|li| self.stacks[i].layers[li].enabled));
+        let previous_time = self.play_time;
         if let Some(i) = muted {
             self.stacks[i].set_auto_fix_muted(true);
             self.sync_working_pose();
         }
         let mut out = self.run_tool(method, params);
         match fixing {
-            Some(i) if self.history.revision() != before => {
+            Some(i) if out.is_ok() && self.history.revision() != before => {
                 // The step was recorded with the fix hidden; undo has to bring it back shown.
                 if muted.is_some() {
                     if let Some((label, mut snap)) = self.history.take(true) {
@@ -913,6 +989,10 @@ impl AnimSession {
                     self.sync_working_pose();
                 }
             }
+        }
+        if out.is_err() && method == "set_bone_pose" && self.play_time != previous_time {
+            self.play_time = previous_time;
+            self.sync_working_pose();
         }
         // A call that failed or changed nothing leaves no step for undo.
         let recorded = self.history.revision() != before && !matches!(method, "undo" | "redo");
@@ -1730,14 +1810,55 @@ impl AnimSession {
             }
             "trim_clip" => {
                 let (s, e) = time_span(params)?;
-                self.record_history("MCP Trim Clip");
-                let st = self
-                    .current_stack_mut()
-                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                trim_stack(st, s, e);
+                self.edit_clip_time("MCP Trim Clip", ClipTimeEdit::Trim(s, e))?;
                 self.play_time = 0.0;
                 self.sync_working_pose();
                 Ok(json!({ "duration": self.current_stack().unwrap().duration() }))
+            }
+            "isolate_items" => {
+                use crate::layer::Isolation;
+                let constraints = match params["group"].as_str() {
+                    Some("layers") => false,
+                    Some("constraints") => true,
+                    _ => return Err("group은 layers 또는 constraints입니다.".into()),
+                };
+                let action = match params["action"].as_str() {
+                    Some("solo") => Isolation::Solo(params["index"].as_u64().ok_or("solo에는 index가 필요합니다.")? as usize),
+                    Some("bypass") => Isolation::Bypass,
+                    Some("restore") => Isolation::Restore,
+                    _ => return Err("action은 solo, bypass, restore 중 하나입니다.".into()),
+                };
+                let mut next = self.current_stack().ok_or("활성 클립이 없습니다.")?.clone();
+                if !next.isolate(constraints, action) {
+                    return Err("변경할 항목이 없습니다. 번호와 현재 상태를 확인하세요.".into());
+                }
+                self.record_history("MCP Isolate Items");
+                *self.current_stack_mut().unwrap() = next;
+                self.sync_working_pose();
+                Ok(json!({"updated": true}))
+            }
+            "edit_curves" => {
+                use crate::layer::CurveEdit;
+                let mode = params["mode"].as_str().ok_or("mode가 필요합니다.")?;
+                let edit = match params["kind"].as_str() {
+                    Some("interpolation") => CurveEdit::Interpolation(Interpolation::parse(mode).ok_or("보간 값을 확인하세요.")?),
+                    Some("tangent") => CurveEdit::Tangent(TangentMode::parse(mode).filter(|m| !m.has_own_slopes()).ok_or("auto, flat, linear, step 중 하나를 쓰세요.")?),
+                    Some("ease") => CurveEdit::Ease(EasePreset::parse(mode).ok_or("이징 이름을 확인하세요.")?),
+                    _ => return Err("kind는 interpolation, tangent, ease 중 하나입니다.".into()),
+                };
+                if !params["bones"].is_null() && !params["bones"].is_array() { return Err("bones는 배열입니다.".into()); }
+                let bones = self.resolve_bone_filter(params)?;
+                let times = if params["times"].is_null() { None } else {
+                    Some(serde_json::from_value::<Vec<f64>>(params["times"].clone()).map_err(|_| "times는 초 단위 숫자 배열입니다.")?)
+                };
+                let mut next = self.current_stack().ok_or("활성 클립이 없습니다.")?.clone();
+                let changed = next.edit_curves(edit, params["all_layers"] == true, bones.as_deref(), times.as_deref());
+                if changed {
+                    self.record_history("MCP Edit Curves");
+                    *self.current_stack_mut().unwrap() = next;
+                    self.sync_working_pose();
+                }
+                Ok(json!({"updated": changed}))
             }
             "set_interpolation" => {
                 let mode = match params["mode"].as_str() {
@@ -1761,10 +1882,10 @@ impl AnimSession {
                     Some(i) if i < st.layers.len() => format!("layer {i}"),
                     _ => "base".to_string(),
                 };
-                let clip = st.active_clip_mut();
                 if let Some(mode) = mode {
-                    clip.interpolation = mode;
+                    st.edit_curves(crate::layer::CurveEdit::Interpolation(mode), false, None, None);
                 }
+                let clip = st.active_clip_mut();
                 if let Some(looping) = looping {
                     clip.looping = looping;
                 }
@@ -1886,11 +2007,7 @@ impl AnimSession {
                 if segs.iter().any(|g| g.end <= g.start || g.speed <= 0.0) {
                     return Err("segments: end는 start보다, speed는 0보다 커야 합니다.".to_string());
                 }
-                self.record_history("MCP Retime");
-                let st = self
-                    .current_stack_mut()
-                    .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                retime_stack(st, &segs);
+                self.edit_clip_time("MCP Retime", ClipTimeEdit::Retime(&segs))?;
                 self.sync_working_pose();
                 Ok(json!({ "duration": self.current_stack().unwrap().duration() }))
             }
@@ -2448,6 +2565,13 @@ impl AnimSession {
                     return Err(format!("클립 인덱스 범위 초과: {i}"));
                 }
                 let name = self.stacks.remove(i).base.name;
+                for prop in &mut self.props {
+                    prop.tracks.retain_mut(|t| {
+                        if t.clip == i { return false; }
+                        if t.clip > i { t.clip -= 1; }
+                        true
+                    });
+                }
                 self.active_stack = match self.active_stack {
                     _ if self.stacks.is_empty() => None,
                     Some(a) if a > i => Some(a - 1),
@@ -2475,6 +2599,10 @@ impl AnimSession {
                     .unwrap_or_else(|| format!("{}_copy", st.base.name));
                 self.stacks.push(st);
                 let idx = self.stacks.len() - 1;
+                for prop in &mut self.props {
+                    let copy: Vec<_> = prop.tracks.iter().filter(|t| t.clip == i).cloned().collect();
+                    prop.tracks.extend(copy.into_iter().map(|mut t| { t.clip = idx; t }));
+                }
                 self.active_stack = Some(idx);
                 self.play_time = 0.0;
                 self.history.clear();
@@ -2775,6 +2903,82 @@ impl AnimSession {
                 self.sync_working_pose();
                 Ok(json!({ "bones": curl.len(), "amount": amount }))
             }
+            "get_prop_bones" | "set_prop_transform" | "set_prop_bone_pose" => {
+                let index = params["index"].as_u64().map(|n| n as usize)
+                    .filter(|&i| i < self.props.len()).ok_or("붙인 소품의 index를 확인하세요.")?;
+                let mut prop = self.props[index].rebuild(&PresetStore::new(PresetStore::default_root_dir()))?;
+                let time = if params["time"].is_null() { None } else {
+                    Some(params["time"].as_f64().filter(|t| t.is_finite() && *t >= 0.0)
+                        .ok_or("time은 0 이상의 초 단위 숫자입니다.")?)
+                };
+                let skel = &prop.model.skeleton;
+                if method == "get_prop_bones" {
+                    let (offset, pose) = prop.evaluated(self.active_stack, time.unwrap_or(self.play_time));
+                    let bones: Vec<_> = skel.bones.iter().enumerate().map(|(i, b)| json!({
+                        "index": i, "name": b.name, "parent": b.parent, "local": pose[i], "rest": b.rest_local
+                    })).collect();
+                    return Ok(json!({"index":index, "local_offset":offset, "bones":bones}));
+                }
+                let bone = if method == "set_prop_bone_pose" {
+                    let b = &params["bone"];
+                    Some(b.as_str().and_then(|n| skel.find_bone_by_name(n))
+                        .or_else(|| b.as_u64().map(|n| n as usize).filter(|&i| i < skel.bones.len()))
+                        .ok_or("소품 본을 찾을 수 없습니다. get_prop_bones로 확인하세요.")?)
+                } else { None };
+                if params["clear_keys"] == true {
+                    if time.is_some() || ["translation", "rotation_deg", "scale", "reset"].iter().any(|k| !params[*k].is_null()) {
+                        return Err("clear_keys는 다른 편집 값과 함께 쓸 수 없습니다.".into());
+                    }
+                    let clip = self.active_stack.ok_or("활성 클립이 없습니다.")?;
+                    let name = bone.map(|i| skel.bones[i].name.as_str());
+                    let tracks = &mut self.props[index].tracks;
+                    let before = tracks.len();
+                    tracks.retain(|tr| tr.clip != clip || tr.bone.as_deref() != name);
+                    let mut result = json!({"index": index, "cleared": tracks.len() < before});
+                    if bone.is_some() { result["clamped"] = json!(false); }
+                    return Ok(result);
+                }
+                let key = if let Some(time) = time {
+                    if !self.current_stack().is_some_and(|st| time <= st.duration() + 1e-6) {
+                        return Err("활성 클립 길이 안에서 time을 지정하세요.".into());
+                    }
+                    self.active_stack.map(|i| (i, time))
+                } else { None };
+                let (offset, pose) = prop.evaluated(key.map(|k| k.0), time.unwrap_or_default());
+                let mut value = bone.map_or(offset, |i| pose[i]);
+                let reset = params["reset"] == true;
+                if reset {
+                    value = bone.map_or(Transform::IDENTITY, |i| skel.bones[i].rest_local);
+                }
+                let mut changed = reset;
+                for field in ["translation", "rotation_deg", "scale"] {
+                    if params[field].is_null() { continue; }
+                    let v = serde_json::from_value::<[f32; 3]>(params[field].clone())
+                        .map(Vec3::from_array).map_err(|_| format!("{field}: 숫자 3개가 필요합니다."))?;
+                    if !v.is_finite() || (field == "scale" && v.min_element() <= 0.0) {
+                        return Err(format!("{field}: 유한한 수를 쓰세요. 크기는 0보다 커야 합니다."));
+                    }
+                    match field {
+                        "translation" => value.translation = v,
+                        "scale" => value.scale = v,
+                        _ => value.rotation = Quat::from_euler(EulerRot::XYZ, v.x.to_radians(), v.y.to_radians(), v.z.to_radians()),
+                    }
+                    changed = true;
+                }
+                if !changed { return Err("translation, rotation_deg, scale 또는 reset이 필요합니다.".into()); }
+                let mut clamped = false;
+                if let Some(b) = bone.filter(|_| params["apply_limits"].as_bool().unwrap_or(self.ik_limits)) {
+                    let mut next = pose.clone();
+                    next[b] = value;
+                    clamped = !crate::anatomy::clamp_pose_to_joint_limits(skel, &pose, &mut next, &[b]).is_empty();
+                    value = next[b];
+                }
+                prop.set_local(bone, value, key);
+                self.props[index] = SavedProp::from(&prop);
+                let mut result = json!({"index": index, "bone": bone, "local": value, "time":time});
+                if bone.is_some() { result["clamped"] = json!(clamped); }
+                Ok(result)
+            }
             "attach_prop" => {
                 let bone = self.resolve_bone(&params["bone"])?;
                 let source = if let Some(p) = params["path"].as_str() {
@@ -2797,6 +3001,8 @@ impl AnimSession {
                     _ => None,
                 };
                 let saved = crate::project::SavedProp {
+                    bone_poses: Vec::new(),
+                    tracks: Vec::new(),
                     source,
                     socket_bone: bone,
                     local_offset: grip.unwrap_or_else(|| prop_offset(params)),
@@ -2809,7 +3015,10 @@ impl AnimSession {
                 let same = self.props.iter().position(|p| p.source == saved.source && p.socket_bone == bone);
                 let index = same.unwrap_or(self.props.len());
                 match same {
-                    Some(i) => self.props[i] = saved,
+                    Some(i) => {
+                        self.props[i].local_offset = saved.local_offset;
+                        self.props[i].visible = saved.visible;
+                    }
                     None => self.props.push(saved),
                 }
                 Ok(json!({ "attached": prop.name, "socket_bone": bone, "index": index, "props": self.props_info() }))
@@ -3851,6 +4060,89 @@ mod tests {
         };
         s.sync_working_pose();
         s
+    }
+
+    #[test]
+    fn trim_and_retime_map_prop_and_joint_keys_with_the_active_clip() {
+        let mut s = session();
+        let mut p = crate::create_builtin_weapon_prop(BuiltinPropKind::Sword, 0);
+        for bone in [None, Some(0)] {
+            for time in [0., 1., 2.] {
+                let mut tf = Transform::IDENTITY;
+                tf.translation.x = time as f32;
+                p.set_local(bone, tf, Some((0, time)));
+            }
+        }
+        p.set_local(None, Transform::IDENTITY, Some((1, 1.)));
+        s.props.push(SavedProp::from(&p));
+        let before = s.props.clone();
+        let clip = s.stacks[0].clone();
+        for (method, args, expected) in [
+            ("trim_clip", json!({"start_time":0.5,"end_time":1.5}), vec![(0.,0.5),(0.5,1.),(1.,1.5)]),
+            ("retime_segments", json!({"segments":[{"start":0.5,"end":1.5,"speed":2}]}),
+                vec![(0.,0.),(0.5,0.5),(0.75,1.),(1.,1.5),(1.5,2.)]),
+        ] {
+            s.execute_rpc(method, &args).unwrap();
+            let edited = s.props.clone();
+            for tr in &edited[0].tracks[..2] {
+                assert_eq!(tr.keys.iter().map(|(t, tf)| (*t, tf.translation.x)).collect::<Vec<_>>(), expected);
+            }
+            assert_eq!(edited[0].tracks[2], before[0].tracks[2]);
+            let duration = expected.last().unwrap().0;
+            assert_eq!(s.stacks[0].duration(), duration);
+            s.undo().unwrap();
+            assert_eq!(s.props, before);
+            assert_eq!(s.stacks[0], clip);
+            assert!(s.undo().is_none());
+            s.redo().unwrap();
+            assert_eq!(s.props, edited);
+            assert_eq!(s.stacks[0].duration(), duration);
+            s.undo().unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_pose_keeps_bypassed_layers_auto_fix_and_history() {
+        let mut s = session();
+        let st = &mut s.stacks[0];
+        st.add_layer("edit", LayerMode::Override);
+        let fix = st.add_layer("fix", LayerMode::Override);
+        st.layers[fix].is_auto_fix = true;
+        st.auto_fix.enabled = true;
+        s.execute_rpc("isolate_items", &json!({"group":"layers","action":"bypass"})).unwrap();
+        let before = s.stacks.clone();
+        let rev = s.history.revision();
+        assert!(s.execute_rpc("set_bone_pose", &json!({"bone":"pelvis","time":1.0,"from":"invalid"})).is_err());
+        assert_eq!(s.stacks, before);
+        assert_eq!(s.history.revision(), rev);
+        assert_eq!(s.play_time, 0.);
+        s.execute_rpc("isolate_items", &json!({"group":"layers","action":"restore"})).unwrap();
+        assert!(s.stacks[0].layers.iter().all(|l| l.enabled));
+    }
+
+    #[test]
+    fn prop_bone_pose_honors_session_and_per_call_limits() {
+        let mut s = session();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        s.joint_limits.insert("prop_root".into(), crate::JointLimit {
+            min_deg: Vec3::splat(-15.), max_deg: Vec3::splat(15.),
+        });
+        for (limits, request, clamped) in [
+            (true, Value::Null, true), (true, json!(false), false),
+            (false, Value::Null, false), (false, json!(true), true),
+        ] {
+            s.ik_limits = limits;
+            let result = s.execute_rpc("set_prop_bone_pose", &json!({
+                "index":0, "bone":0, "rotation_deg":[60,0,0], "time":0.5, "apply_limits":request
+            })).unwrap();
+            assert_eq!(result["clamped"], clamped);
+            let rotation = s.props[0].tracks[0].keys[0].1.rotation;
+            let expected = if clamped { 15. } else { 60. };
+            assert!((rotation.angle_between(Quat::IDENTITY).to_degrees() - expected).abs() < 0.01);
+            s.undo().unwrap();
+            assert!(s.props[0].tracks.is_empty());
+        }
+        crate::set_joint_limit_overrides(Default::default());
     }
 
     #[test]

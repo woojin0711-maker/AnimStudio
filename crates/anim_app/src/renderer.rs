@@ -59,13 +59,17 @@ pub struct LineVertex {
 
 /// Adds what a capture asked for to `opts`: the overlay's lines, and the skeleton at each of
 /// its ghost times.
-pub fn apply_capture_overlay(opts: &mut RenderOptions, overlay: &anim_core::CaptureOverlay, skel: &anim_core::Skeleton, stack: Option<&anim_core::LayerStack>) {
+pub fn apply_capture_overlay(opts: &mut RenderOptions, overlay: &anim_core::CaptureOverlay, skel: &anim_core::Skeleton, stack: Option<&anim_core::LayerStack>, props: &[AttachedProp], clip: Option<usize>) {
     opts.overlay_lines.extend(overlay.lines.iter().map(|l| LineVertex { position: [l[0], l[1], l[2]], color: [l[3], l[4], l[5], l[6]] }));
     for &t in stack.iter().flat_map(|_| &overlay.ghost_times) {
         let pose = stack.unwrap().evaluate(skel, t);
         // White would vanish on the light background of a silhouette.
         let color = if opts.silhouette { [0.35, 0.35, 0.4, 0.6] } else { [0.95, 0.95, 0.95, 0.45] };
-        opts.ghost_poses.push((skel.compute_world_matrices(&pose), color));
+        let sockets = skel.compute_world_matrices(&pose);
+        if !props.is_empty() {
+            opts.ghost_props.push((prop_skins(&sockets, props, clip, t), color));
+        }
+        opts.ghost_poses.push((sockets, color));
     }
 }
 
@@ -79,13 +83,13 @@ pub struct RenderOptions {
     pub all_bones_selected: bool,
     pub ghost_poses: Vec<(Vec<Mat4>, [f32; 4])>,
     pub ghost_meshes: Vec<(Vec<Mat4>, [f32; 4])>,
-    pub ghost_props: Vec<(Vec<Option<Mat4>>, [f32; 4])>,
+    pub ghost_props: Vec<(PropSkins, [f32; 4])>,
     pub ghost_bone_filter: Option<Vec<usize>>,
     pub motion_trail: Vec<Vec<Vec3>>,
     /// Lines a capture asked for: paths, the weapon at other moments, the enemy's place.
     pub overlay_lines: Vec<LineVertex>,
     /// One per uploaded prop, in upload order; `None` hides it.
-    pub prop_world_matrices: Vec<Option<Mat4>>,
+    pub prop_skins: PropSkins,
     /// Weight painting: colour the mesh by this bone's skin weight instead of its material.
     pub weight_bone: Option<usize>,
     /// Viewport shading style (PBR / Studio MatCap / Neutral Clay).
@@ -118,7 +122,7 @@ impl Default for RenderOptions {
             ghost_bone_filter: None,
             motion_trail: Vec::new(),
             overlay_lines: Vec::new(),
-            prop_world_matrices: Vec::new(),
+            prop_skins: Vec::new(),
             weight_bone: None,
             shading_mode: ShadingMode::Pbr,
             show_floor_shadow: true,
@@ -166,6 +170,8 @@ pub struct ViewportRenderer {
     line_xray_pipeline: wgpu::RenderPipeline,
 
     mesh_uniform_buffer: wgpu::Buffer,
+    prop_uniform_buffer: wgpu::Buffer,
+    prop_shadow_buffer: wgpu::Buffer,
     shadow_uniform_buffer: wgpu::Buffer,
     mesh_group0_layout: wgpu::BindGroupLayout,
     tex_group1_layout: wgpu::BindGroupLayout,
@@ -516,6 +522,17 @@ impl ViewportRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        // DQS preserves only uniform scale. Prop axes can be resized independently,
+        // so prop meshes and their shadows use matrix skinning, like prop ghosts.
+        let prop_buffer = |label| device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: mesh_uniform_buffer.size(),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let prop_uniform_buffer = prop_buffer("prop_uniform");
+        let prop_shadow_buffer = prop_buffer("prop_shadow");
+
         let shadow_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shadow_uniform_buffer"),
             contents: bytemuck::bytes_of(&SceneUniforms {
@@ -593,6 +610,8 @@ impl ViewportRenderer {
             line_depth_pipeline,
             line_xray_pipeline,
             mesh_uniform_buffer,
+            prop_uniform_buffer,
+            prop_shadow_buffer,
             shadow_uniform_buffer,
             mesh_group0_layout,
             tex_group1_layout,
@@ -633,7 +652,7 @@ impl ViewportRenderer {
         true
     }
 
-    fn build_gpu_model(&self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model) -> GpuModel {
+    fn build_gpu_model(&self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model, uniform: &wgpu::Buffer) -> GpuModel {
         let primitives = model
             .primitives
             .iter()
@@ -713,7 +732,7 @@ impl ViewportRenderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.mesh_uniform_buffer.as_entire_binding(),
+                    resource: uniform.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -737,7 +756,7 @@ impl ViewportRenderer {
     }
 
     pub fn upload_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, model: &Model) {
-        self.gpu_model = Some(self.build_gpu_model(device, queue, model));
+        self.gpu_model = Some(self.build_gpu_model(device, queue, model, &self.mesh_uniform_buffer));
         self.shown_morphs.clear();
     }
 
@@ -779,7 +798,7 @@ impl ViewportRenderer {
 
     /// Replaces every uploaded prop.
     pub fn upload_props(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, props: &[AttachedProp]) {
-        self.prop_gpus = props.iter().map(|p| self.build_gpu_model(device, queue, &p.model)).collect();
+        self.prop_gpus = props.iter().map(|p| self.build_gpu_model(device, queue, &p.model, &self.prop_uniform_buffer)).collect();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -795,33 +814,33 @@ impl ViewportRenderer {
         opts: &RenderOptions,
     ) {
         let dqs_f = if opts.use_dqs { 1.0 } else { 0.0 };
-        queue.write_buffer(
-            &self.mesh_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&SceneUniforms {
-                view_proj: view_proj.to_cols_array_2d(),
-                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
-                flags: [
-                    if opts.silhouette { 1.0 } else { 0.0 },
-                    0.0,
-                    if opts.weight_bone.is_some() { 1.0 } else { 0.0 },
-                    opts.weight_bone.unwrap_or(0) as f32,
-                ],
-                tint_color: [1.0, 1.0, 1.0, 1.0],
-                flags2: [opts.shading_mode.as_f32(), dqs_f, opts.floor_y, 0.0],
-            }),
-        );
-        queue.write_buffer(
-            &self.shadow_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&SceneUniforms {
-                view_proj: view_proj.to_cols_array_2d(),
-                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
-                flags: [0.0; 4],
-                tint_color: [0.0, 0.0, 0.0, 0.45],
-                flags2: [0.0, dqs_f, opts.floor_y, 1.0],
-            }),
-        );
+        let mut scene = SceneUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+            flags: [
+                if opts.silhouette { 1.0 } else { 0.0 },
+                0.0,
+                if opts.weight_bone.is_some() { 1.0 } else { 0.0 },
+                opts.weight_bone.unwrap_or(0) as f32,
+            ],
+            tint_color: [1.0, 1.0, 1.0, 1.0],
+            flags2: [opts.shading_mode.as_f32(), dqs_f, opts.floor_y, 0.0],
+        };
+        let mut shadow = SceneUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+            flags: [0.0; 4],
+            tint_color: [0.0, 0.0, 0.0, 0.45],
+            flags2: [0.0, dqs_f, opts.floor_y, 1.0],
+        };
+        queue.write_buffer(&self.mesh_uniform_buffer, 0, bytemuck::bytes_of(&scene));
+        queue.write_buffer(&self.shadow_uniform_buffer, 0, bytemuck::bytes_of(&shadow));
+        if !self.prop_gpus.is_empty() {
+            scene.flags2[1] = 0.0;
+            shadow.flags2[1] = 0.0;
+            queue.write_buffer(&self.prop_uniform_buffer, 0, bytemuck::bytes_of(&scene));
+            queue.write_buffer(&self.prop_shadow_buffer, 0, bytemuck::bytes_of(&shadow));
+        }
         queue.write_buffer(
             &self.line_uniform_buffer,
             0,
@@ -839,9 +858,9 @@ impl ViewportRenderer {
         }
 
         if opts.show_mesh {
-            for (prop_gpu, prop_m) in self.prop_gpus.iter().zip(&opts.prop_world_matrices) {
+            for (prop_gpu, prop_m) in self.prop_gpus.iter().zip(&opts.prop_skins) {
                 let Some(prop_m) = prop_m else { continue };
-                let prop_mats = vec![prop_m.to_cols_array_2d(); prop_gpu.bone_count];
+                let prop_mats: Vec<_> = prop_m.iter().take(prop_gpu.bone_count).map(Mat4::to_cols_array_2d).collect();
                 queue.write_buffer(&prop_gpu.skin_buffer, 0, bytemuck::cast_slice(&prop_mats));
             }
         }
@@ -919,7 +938,7 @@ impl ViewportRenderer {
                     self.prop_gpus.iter().enumerate().zip(prop_mats_opt)
                 {
                     let Some(prop_m) = prop_m else { continue };
-                    let g_mats = vec![prop_m.to_cols_array_2d(); prop_gpu.bone_count];
+                    let g_mats: Vec<_> = prop_m.iter().take(prop_gpu.bone_count).map(Mat4::to_cols_array_2d).collect();
                     let g_skin_buf =
                         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("ghost_prop_skin_buffer"),
@@ -973,7 +992,7 @@ impl ViewportRenderer {
                 self.prop_gpus
                     .iter()
                     .enumerate()
-                    .zip(&opts.prop_world_matrices)
+                    .zip(&opts.prop_skins)
                     .filter_map(|((pi, pg), m)| {
                         m.as_ref()?;
                         Some((
@@ -984,7 +1003,7 @@ impl ViewportRenderer {
                                 entries: &[
                                     wgpu::BindGroupEntry {
                                         binding: 0,
-                                        resource: self.shadow_uniform_buffer.as_entire_binding(),
+                                        resource: self.prop_shadow_buffer.as_entire_binding(),
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 1,
@@ -1135,8 +1154,8 @@ impl ViewportRenderer {
                     draw_gpu_primitives(&mut pass, gpu_model, &self.fallback_tex_bind_group);
                 }
 
-                // Props share the scene uniform, so they would show weight colours too.
-                let shown = self.prop_gpus.iter().zip(&opts.prop_world_matrices);
+                // Hide props while painting character weights.
+                let shown = self.prop_gpus.iter().zip(&opts.prop_skins);
                 for (prop_gpu, _) in shown.filter(|(_, m)| m.is_some() && opts.weight_bone.is_none()) {
                     pass.set_pipeline(&self.mesh_pipeline);
                     pass.set_bind_group(0, &prop_gpu.mesh_bind_group, &[]);
@@ -1687,7 +1706,7 @@ mod tests {
             show_mesh: true,
             show_bones: false,
             show_grid: false,
-            prop_world_matrices: vec![Some(Mat4::IDENTITY)],
+            prop_skins: vec![Some(vec![Mat4::IDENTITY])],
             ..Default::default()
         };
         renderer.render(&device, &queue, vp, eye, None, &[], &[], &base_opts);
@@ -1697,9 +1716,9 @@ mod tests {
             show_mesh: true,
             show_bones: false,
             show_grid: false,
-            prop_world_matrices: vec![Some(Mat4::IDENTITY)],
+            prop_skins: vec![Some(vec![Mat4::IDENTITY])],
             ghost_props: vec![(
-                vec![Some(Mat4::from_translation(Vec3::new(0.35, 0.0, 0.0)))],
+                vec![Some(vec![Mat4::from_translation(Vec3::new(0.35, 0.0, 0.0))])],
                 [0.15, 0.55, 1.0, 0.55],
             )],
             ..Default::default()
@@ -1726,6 +1745,37 @@ mod tests {
             .filter(|px| px[0] != 30 || px[1] != 33 || px[2] != 40)
             .count();
         assert_eq!(non_bg, 0, "props and prop ghosts must be hidden in weight view");
+
+        // Moving the child alone must affect both passes. All vertices follow that child,
+        // so the result must match the rigid control rendered at the same world location.
+        let mut rig = create_builtin_weapon_prop(BuiltinPropKind::Sword, 0);
+        let mut child = rig.model.skeleton.bones[0].clone();
+        child.name = "hinge".into();
+        child.parent = Some(0);
+        rig.model.skeleton.bones.push(child);
+        rig.bone_poses = rig.model.skeleton.rest_pose();
+        for v in rig.model.primitives.iter_mut().flat_map(|p| &mut p.vertices) {
+            v.joints[0] = 1;
+        }
+        let shifted = anim_core::Transform { translation: Vec3::X * 0.35, ..Default::default() };
+        rig.set_local(Some(1), anim_core::Transform::IDENTITY, Some((0, 0.)));
+        rig.set_local(Some(1), shifted, Some((0, 1.)));
+        let props = [rig];
+        renderer.upload_props(&device, &queue, &props);
+        let mut rig_opts = RenderOptions {
+            show_grid: false, show_bones: false, use_dqs: true,
+            prop_skins: prop_skins(&[], &props, Some(0), 0.),
+            ghost_props: vec![(prop_skins(&[], &props, Some(0), 1.), [0.15, 0.55, 1.0, 0.55])],
+            ..Default::default()
+        };
+        renderer.render(&device, &queue, vp, eye, None, &[], &[], &rig_opts);
+        let rendered = renderer.readback_rgba(&device, &queue);
+        assert!(rendered == ghost_rgba, "child skin palette was not used by the ghost");
+        rig_opts.ghost_props.clear();
+        rig_opts.prop_skins = prop_skins(&[], &props, Some(0), 1.);
+        renderer.render(&device, &queue, vp, eye, None, &[], &[], &rig_opts);
+        let shifted_rgba = renderer.readback_rgba(&device, &queue);
+        assert!(shifted_rgba != base_rgba, "moving a weighted child must change the rendered prop");
     }
 
     #[test]
@@ -1743,7 +1793,7 @@ mod tests {
             silhouette: true,
             show_bones: false,
             show_grid: false,
-            prop_world_matrices: vec![Some(Mat4::from_translation(Vec3::Y * 0.4))],
+            prop_skins: vec![Some(vec![Mat4::from_translation(Vec3::Y * 0.4)])],
             ..Default::default()
         };
         renderer.render(&device, &queue, cam.view_proj(1.0), cam.eye(), None, &[], &[], &opts);
@@ -1792,7 +1842,7 @@ mod tests {
             show_grid: false,
             show_bones: false,
             show_floor_shadow: false,
-            prop_world_matrices: vec![Some(elevated)],
+            prop_skins: vec![Some(vec![elevated])],
             ..Default::default()
         };
         renderer.render(&device, &queue, vp, eye, None, &[], &[], &no_shadow);
@@ -1871,4 +1921,11 @@ fn gui_43_wireframe_uses_morph() {
     });
     let lines = build_wireframe_lines(&model, &[], &BTreeMap::from([("smile".into(), 0.5)]));
     assert_eq!(lines[0].position, [0., 0.5, 0.]);
+}
+
+/// World-space joint palettes in upload order, including slots for hidden props.
+pub type PropSkins = Vec<Option<Vec<Mat4>>>;
+
+pub fn prop_skins(sockets: &[Mat4], props: &[AttachedProp], clip: Option<usize>, time: f64) -> PropSkins {
+    props.iter().map(|p| p.visible.then(|| p.world_skin(sockets, clip, time))).collect()
 }

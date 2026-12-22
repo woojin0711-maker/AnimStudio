@@ -10,7 +10,11 @@ use anim_core::project::SavedProp;
 use anim_core::rig::RigDraft;
 use anim_core::{AnatomicalJointLimit, BoneEdit, JointLimit, KinematicMode, LayerStack, Model, PoseLibrary};
 
-pub type StageLayout = (anim_core::sequencer::NlaTimeline, anim_core::sequencer::BlendSpace2D);
+pub type StageLayout = (
+    anim_core::sequencer::NlaTimeline,
+    anim_core::sequencer::BlendSpace2D,
+    Vec<Vec<anim_core::motion_ops::PropTrack>>,
+);
 
 /// Applying a step returns the step that reverses it.
 #[derive(Clone)]

@@ -8,6 +8,7 @@ use crate::ik::is_strict_descendant;
 use crate::layer::{weight_curve_at, AnimLayer, LayerMode, LayerStack};
 use crate::pose_tools::find_pelvis_or_root_bone;
 use crate::skeleton::Skeleton;
+use crate::motion_ops::PropTrack;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RetimeSegment {
@@ -401,15 +402,45 @@ fn trim_channel<T: Copy>(
     out
 }
 
+/// A prop and its internal joints share the character clip's time mapping.
+pub enum ClipTimeEdit<'a> {
+    Trim(f64, f64),
+    Retime(&'a [RetimeSegment]),
+}
+
+impl ClipTimeEdit<'_> {
+    pub fn apply<'a>(self, stack: &mut LayerStack, clip: usize, tracks: impl Iterator<Item = &'a mut PropTrack>) {
+        let tracks = tracks.filter(|t| t.clip == clip);
+        match self {
+            Self::Trim(start, end) => trim_with_props(stack, start, end, tracks),
+            Self::Retime(segments) => retime_with_props(stack, segments, tracks),
+        }
+    }
+}
+
 /// `trim_clip` for a clip with its layers, constraints and markers, which would otherwise stay at their old times
 /// while the motion below them moved.
 pub fn trim_stack(stack: &mut LayerStack, t_start: f64, t_end: f64) {
+    trim_with_props(stack, t_start, t_end, std::iter::empty());
+}
+
+fn trim_with_props<'a>(stack: &mut LayerStack, t_start: f64, t_end: f64, tracks: impl Iterator<Item = &'a mut PropTrack>) {
     let dur = stack.duration();
     let ts = t_start.min(t_end).clamp(0.0, dur);
     let te = t_start.max(t_end).clamp(ts + 0.05, dur.max(ts + 0.05));
     for clip in every_clip(stack) {
         clip.duration = clip.duration.max(dur);
         trim_clip(clip, ts, te);
+    }
+    for track in tracks {
+        let keys = &mut track.keys;
+        // Sample before discarding the outside keys so both cut poses stay intact.
+        let Some(start) = PropTrack::sample_keys(keys, ts) else { continue };
+        let end = PropTrack::sample_keys(keys, te).unwrap();
+        keys.retain(|k| k.0 > ts + 1e-4 && k.0 < te - 1e-4);
+        keys.iter_mut().for_each(|k| k.0 -= ts);
+        keys.insert(0, (0.0, start));
+        keys.push((te - ts, end));
     }
     for l in &mut stack.layers {
         l.active_range = l.active_range.map(|(a, b)| (a - ts, b - ts));
@@ -440,6 +471,10 @@ fn trim_weights(keys: &mut Vec<(f64, f32)>, ts: f64, te: f64) {
 
 /// Changes the speed of parts of a clip, with its layers, constraints and markers.
 pub fn retime_stack(stack: &mut LayerStack, segments: &[RetimeSegment]) {
+    retime_with_props(stack, segments, std::iter::empty());
+}
+
+fn retime_with_props<'a>(stack: &mut LayerStack, segments: &[RetimeSegment], tracks: impl Iterator<Item = &'a mut PropTrack>) {
     let dur = stack.duration();
     let Some((map_t, new_dur, borders)) = retime_map(dur, segments) else {
         return;
@@ -458,6 +493,10 @@ pub fn retime_stack(stack: &mut LayerStack, segments: &[RetimeSegment]) {
     for keys in stack.morph_tracks.values_mut() {
         add_keys_at(keys, &borders, |k, t| Some(weight_curve_at(k, t)), |a, b| a == b);
         keys.iter_mut().for_each(|k| k.0 = map_out(k.0));
+    }
+    for track in tracks {
+        add_keys_at(&mut track.keys, &borders, PropTrack::sample_keys, |a, b| a == b);
+        track.keys.iter_mut().for_each(|k| k.0 = map_out(k.0));
     }
     let retime = MoveKeys { borders: &borders, map: map_out };
     stack.constraints.iter_mut().for_each(|c| c.edit_times(&retime));
