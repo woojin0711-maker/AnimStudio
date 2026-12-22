@@ -398,9 +398,9 @@ impl LayerStack {
                     .unwrap_or(Transform::IDENTITY)
             });
         // Keying a pose as it already is must not widen a layer the user limited to some bones.
-        if target.translation.distance(under.translation) > 1e-5
-            || rotation_gap(target.rotation, under.rotation) > 1e-4
-            || target.scale.distance(under.scale) > 1e-4
+        if (!hidden[0] && target.translation.distance(under.translation) > 1e-5)
+            || (!hidden[1] && rotation_gap(target.rotation, under.rotation) > 1e-4)
+            || (!hidden[2] && target.scale.distance(under.scale) > 1e-4)
         {
             self.let_active_layer_move(bone_index);
         }
@@ -444,17 +444,10 @@ impl LayerStack {
         let (t, r, s) = clip
             .sample_track_transform(bone_index, time_sec)
             .unwrap_or_default();
-        let unkeyed = if additive { Transform::IDENTITY } else { under };
-        if hidden[0] {
-            key.translation = t.unwrap_or(unkeyed.translation);
-        }
-        if hidden[1] {
-            key.rotation = r.unwrap_or(unkeyed.rotation);
-        }
-        if hidden[2] {
-            key.scale = s.unwrap_or(unkeyed.scale);
-        }
-        clip.set_bone_key(bone_index, time_sec, key, eps);
+        clip.set_bone_key_channels(bone_index, time_sec,
+            if hidden[0] { t } else { Some(key.translation) },
+            if hidden[1] { r } else { Some(key.rotation) },
+            if hidden[2] { s } else { Some(key.scale) }, eps);
     }
 
     /// Call before keying `bone` at `time` in an additive layer: keys the layer's present value where
@@ -478,15 +471,22 @@ impl LayerStack {
         } else {
             [Some(lo), Some(hi)]
         };
-        for t in walls.into_iter().flatten().filter(|t| (-eps..=dur + eps).contains(t)) {
+        let span = layer.clip.loop_span();
+        let old = layer.clip.tracks.iter().find(|tr| tr.bone_index == bone && layer.clip.interpolation == Interpolation::Smooth).cloned();
+        let walls: Vec<_> = walls.into_iter().flatten().filter(|t| (-eps..=dur + eps).contains(t)).map(|t| (t,layer.clip.sample_track_transform(bone,t).unwrap_or_default())).collect();
+        for &(t,(tr,rot,sc)) in &walls {
             // A key on the existing curve does not bend it, and a layer without keys adds nothing.
-            let (tr, rot, sc) = layer.clip.sample_track_transform(bone, t).unwrap_or_default();
             let now = Transform::new(
                 tr.unwrap_or(Vec3::ZERO),
                 rot.unwrap_or(Quat::IDENTITY),
                 sc.unwrap_or(Vec3::ONE),
             );
             layer.clip.set_bone_key(bone, t, now, eps);
+        }
+        if let (Some(old), Some(track)) = (old, layer.clip.tracks.iter_mut().find(|tr| tr.bone_index == bone)) {
+            for (wall,_) in walls {
+                track.preserve_smooth_wall(&old,wall,wall < time,span,eps);
+            }
         }
     }
 

@@ -291,18 +291,18 @@ pub fn sample_bone_motion_arc(
     let fps = stack.fps().max(1.0) as f64;
     let total_frames = ((dur * fps).round() as usize).clamp(2, max_samples.max(2));
     let key_times = stack.active_clip().bone_key_times(bone_index);
-    let key_tol = (0.5 / fps).max(2e-3);
-
-    let mut samples = Vec::with_capacity(total_frames + 1);
-    for i in 0..=total_frames {
-        let t = (dur * (i as f64) / (total_frames as f64)).clamp(0.0, dur);
+    let mut times: Vec<_> = (0..=total_frames).map(|i| (dur * i as f64 / total_frames as f64, false)).collect();
+    times.extend(key_times.into_iter().map(|t| (t,true)));
+    times.sort_by(|a,b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+    times.dedup_by(|a,b| a.0 == b.0);
+    let mut samples = Vec::with_capacity(times.len());
+    for (t,is_key) in times {
         let pose = stack.evaluate(skeleton, t);
         let world = skeleton.compute_world_matrices(&pose);
         let pos = world
             .get(bone_index)
             .map(|m| m.transform_point3(Vec3::ZERO))
             .unwrap_or(Vec3::ZERO);
-        let is_key = key_times.iter().any(|&kt| (kt - t).abs() <= key_tol);
         samples.push(ArcSample {
             time: t,
             world_pos: pos,
@@ -315,7 +315,7 @@ pub fn sample_bone_motion_arc(
         for i in 0..samples.len() {
             let p_prev = samples[i.saturating_sub(1)].world_pos;
             let p_next = samples[(i + 1).min(samples.len() - 1)].world_pos;
-            let span = if i == 0 || i + 1 == samples.len() { dt } else { 2.0 * dt };
+            let span = (samples[(i+1).min(samples.len()-1)].time - samples[i.saturating_sub(1)].time).max(1e-9) as f32;
             samples[i].speed = (p_next - p_prev).length() / span;
         }
     }

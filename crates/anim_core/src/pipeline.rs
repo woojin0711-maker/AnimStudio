@@ -251,11 +251,13 @@ pub fn save_animpack(
             let _ = std::fs::create_dir_all(parent);
         }
     }
+    let mut project = project.clone();
+    project.bone_edits.clear(); // Embedded GLB already includes the edits.
     let bundle = AnimPackBundle {
         version: 1,
         model_filename: model_filename.to_string(),
         model_glb_bytes,
-        project: project.clone(),
+        project,
     };
     let json = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
     let mut enc = GzEncoder::new(Vec::new(), Compression::fast());

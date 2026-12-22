@@ -949,6 +949,81 @@ pub fn slerp_extrapolate(q0: Quat, mut q1: Quat, alpha: f32) -> Quat {
     (q0 * Quat::from_axis_angle(axis, angle * alpha)).normalize()
 }
 
+// Keep the split and its adjacent outside interval. A later edit to either
+// endpoint invalidates the saved polynomial automatically.
+fn preserved_span(
+    track: &Track,
+    group: usize,
+    a: (f64, [f32; 4]),
+    b: (f64, [f32; 4]),
+) -> Option<crate::curve::SmoothSpan> {
+    let span = track.key_tangent_at(a.0, 1e-6)?.smooth[group]?;
+    let matches = |(t, value): (f64, [f32; 4])| {
+        let v = glam::Vec4::from_array(value);
+        let sampled = glam::Vec4::from_array(span.at(t));
+        if group == 1 {
+            v.normalize().dot(sampled.normalize()).abs() >= 1. - 1e-6
+        } else {
+            v.abs_diff_eq(sampled, 1e-5)
+        }
+    };
+    (a.0 >= span.times[0] && b.0 <= span.times[1] && matches(a) && matches(b)).then_some(span)
+}
+
+impl Track {
+    pub(crate) fn preserve_smooth_wall(&mut self, old: &Track, wall: f64, left: bool, span: Option<f64>, eps: f64) {
+        for group in 0..3 {
+            let packed = |tr: &Track| -> Vec<_> {
+                if group == 1 {
+                    tr.rotations.iter().map(|&(t, q)| (t, q.normalize().to_array())).collect()
+                } else {
+                    let keys = if group == 0 { &tr.translations } else { &tr.scales };
+                    keys.iter().map(|&(t, v)| (t, v.extend(0.).to_array())).collect()
+                }
+            };
+            let before = packed(old);
+            let after = packed(self);
+            let Some(idx) = after.iter().position(|k| (k.0 - wall).abs() <= eps) else { continue };
+            for j in 0..after.len().saturating_sub(1) {
+                let outside = if left { j < idx } else { j >= idx };
+                if !outside || (j.abs_diff(idx) > 2 && span.is_none()) {
+                    continue;
+                }
+                let (a, b) = (after[j], after[j + 1]);
+                let Some((i, k, _)) = key_segment(&before, (a.0 + b.0) * 0.5) else { continue };
+                let (x, y) = (before[i], before[k]);
+                let saved = preserved_span(old, group, x, y).unwrap_or_else(|| {
+                    let (prev, next) = segment_neighbours(&before, i, k, span);
+                    let align = |mut key: (f64, [f32; 4]), ref_v| {
+                        if group == 1 && glam::Vec4::from_array(key.1).dot(glam::Vec4::from_array(ref_v)) < 0. {
+                            key.1 = key.1.map(|v| -v);
+                        }
+                        key
+                    };
+                    let y = align(y, x.1);
+                    let slope = |p: Option<(f64, [f32; 4])>, c: (f64, [f32; 4]), n: Option<(f64, [f32; 4])>| {
+                        std::array::from_fn(|axis: usize| {
+                            let scalar = |v: (f64, [f32; 4])| (v.0, v.1[axis]);
+                            auto_clamped_slope(p.map(scalar), scalar(c), n.map(scalar))
+                        })
+                    };
+                    crate::curve::SmoothSpan {
+                        times: [x.0, y.0],
+                        values: [x.1, y.1],
+                        slopes: [
+                            slope(prev.map(|p| align(p, x.1)), x, Some(y)),
+                            slope(Some(x), y, next.map(|n| align(n, y.1))),
+                        ],
+                    }
+                });
+                let mut ts = self.key_tangent_at(a.0, eps).unwrap_or_default();
+                ts.smooth[group] = Some(saved);
+                self.set_key_tangent(a.0, ts, eps);
+            }
+        }
+    }
+}
+
 pub fn sample_track_vec3(
     track: &Track,
     is_translation: bool,
@@ -983,10 +1058,12 @@ pub fn sample_track_vec3(
         Interpolation::Step => TangentMode::Step,
         Interpolation::Smooth => TangentMode::Auto,
     };
+    let packed = |i: usize| (keys[i].0,keys[i].1.extend(0.).to_array());
+    let saved = (mode == Interpolation::Smooth).then(|| preserved_span(track,if is_translation {0} else {2},packed(i0),packed(i1))).flatten();
     let base_vec = if let Some(warped) = ts0.and_then(|s| s.eval_segment_ease(u as f32)) {
         keys[i0].1.lerp(keys[i1].1, warped)
     } else {
-        sample_vec3_looped(keys, t, mode, loop_span).unwrap_or(keys[i0].1)
+        saved.map(|s| glam::Vec4::from_array(s.at(t)).truncate()).unwrap_or_else(|| sample_vec3_looped(keys, t, mode, loop_span).unwrap_or(keys[i0].1))
     };
     let mut out = base_vec.to_array();
     for a in 0..3 {
@@ -1061,6 +1138,12 @@ pub fn sample_track_quat(
     }
     if let Some(warped) = ts0.and_then(|s| s.eval_segment_ease(u as f32)) {
         return Some(slerp_extrapolate(keys[i0].1, keys[i1].1, warped));
+    }
+    if mode == Interpolation::Smooth {
+        let packed = |i: usize| (keys[i].0,keys[i].1.to_array());
+        if let Some(saved) = preserved_span(track,1,packed(i0),packed(i1)) {
+            return Some(Quat::from_array(saved.at(t)).normalize());
+        }
     }
     sample_quat_looped(keys, t, mode, loop_span)
 }

@@ -996,7 +996,7 @@ impl ViewportRenderer {
 
         let wire_vb = if opts.show_mesh && opts.show_wireframe {
             model.and_then(|m| {
-                let verts = build_wireframe_lines(m, skin_mats);
+                let verts = build_wireframe_lines(m, skin_mats, &self.shown_morphs);
                 if verts.is_empty() {
                     None
                 } else {
@@ -1578,12 +1578,13 @@ pub fn sheet_cols(n: usize) -> u32 {
     ((n as f32).sqrt().ceil() as u32).clamp(1, 4)
 }
 
-fn build_wireframe_lines(model: &Model, skin_mats: &[Mat4]) -> Vec<LineVertex> {
+fn build_wireframe_lines(model: &Model, skin_mats: &[Mat4], weights: &BTreeMap<String,f32>) -> Vec<LineVertex> {
     let mut verts = Vec::new();
     let col = [0.08, 0.12, 0.18, 0.55];
     for prim in &model.primitives {
         let mut skinned: Vec<Vec3> = Vec::with_capacity(prim.vertices.len());
-        for v in &prim.vertices {
+        let morphed = (!weights.is_empty() && !prim.morph_targets.is_empty()).then(|| prim.morphed_vertices(weights));
+        for v in morphed.as_ref().unwrap_or(&prim.vertices) {
             let p = Vec3::from(v.position);
             let mut out = Vec3::ZERO;
             let mut wsum = 0.0_f32;
@@ -1833,4 +1834,30 @@ mod tests {
         assert_eq!((lines[6].position, lines[7].position), ([0.0, 0.0, 0.0], [0.0, 2.0, 0.0]));
         assert!(lines.iter().all(|v| (v.position[1] - 1.0).abs() > 0.1), "nothing drawn at the hidden bone");
     }
+}
+
+#[test]
+fn gui_43_wireframe_uses_morph() {
+    let mut model = Model {
+        name: "face".into(),
+        skeleton: anim_core::Skeleton { bones: vec![] },
+        materials: vec![],
+        clips: vec![],
+        primitives: vec![],
+        bounds_min: Vec3::ZERO,
+        bounds_max: Vec3::ONE,
+    };
+    model.primitives.push(anim_core::mesh::MeshPrimitive {
+        name: "lip".into(),
+        indices: vec![0, 1, 2],
+        material_index: None,
+        vertices: vec![bytemuck::Zeroable::zeroed(); 3],
+        morph_targets: vec![anim_core::mesh::MorphTarget {
+            name: "smile".into(),
+            position_deltas: vec![[0., 1., 0.]; 3],
+            normal_deltas: vec![],
+        }],
+    });
+    let lines = build_wireframe_lines(&model, &[], &BTreeMap::from([("smile".into(), 0.5)]));
+    assert_eq!(lines[0].position, [0., 0.5, 0.]);
 }

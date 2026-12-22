@@ -175,7 +175,7 @@ pub fn grid_slider_around(
 /// the numbers the user set: read back from the rotation, Y would turn round at 90 degrees.
 pub fn euler_deg(ui: &egui::Ui, id: egui::Id, q: glam::Quat) -> [f32; 3] {
     if let Some((kept, deg)) = ui.data(|d| d.get_temp::<(glam::Quat, [f32; 3])>(id)) {
-        if kept.dot(q).abs() > 1.0 - 1e-6 {
+        if kept.abs_diff_eq(q, 1e-7) || kept.abs_diff_eq(-q, 1e-7) {
             return deg;
         }
     }
@@ -225,6 +225,16 @@ mod tests {
         let (_, changed, v) = draw(vec![egui::Event::PointerMoved(rect.right_center() + egui::vec2(100.0, 0.0))]);
         assert!(changed);
         assert_eq!(v, 10.0);
+    }
+
+    #[test]
+    fn gui_23_euler_cache_keeps_small_changes() {
+        egui::__run_test_ui(|ui| {
+            let id = egui::Id::unique("tiny change");
+            keep_euler(ui,id,[0.;3]);
+            let q = glam::Quat::from_rotation_y(0.1f32.to_radians());
+            assert!((euler_deg(ui,id,q)[1] - 0.1).abs() < 1e-5);
+        });
     }
 
     #[test]

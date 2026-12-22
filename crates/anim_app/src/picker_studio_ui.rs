@@ -20,7 +20,7 @@ pub struct PickerStudioUiState {
     pub new_global_name: String,
     pub new_global_tag: String,
     pub global_search: String,
-    pub active_blend: Option<(usize, f32, Vec<Transform>)>,
+    pub active_blend: Option<(usize, f32)>,
 }
 
 impl Default for PickerStudioUiState {
@@ -44,6 +44,7 @@ impl Default for PickerStudioUiState {
 pub struct PickerStudioResult {
     pub select_bone: Option<(usize, bool)>, // (bone_idx, additive_shift)
     pub pose_changed: bool,
+    pub blend: Option<(usize, f32)>,
     pub changed_bones: Vec<usize>,
     pub undo_label: Option<&'static str>,
     pub status_msg: Option<String>,
@@ -54,6 +55,7 @@ impl Default for PickerStudioResult {
         Self {
             select_bone: None,
             pose_changed: false,
+            blend: None,
             changed_bones: Vec::new(),
             undo_label: None,
             status_msg: None,
@@ -477,8 +479,13 @@ impl PickerStudioUiState {
                         tag: self.new_global_tag.trim().to_string(),
                         pose: asset,
                     });
-                    let _ = self.global_store.save_default();
-                    res.status_msg = Some(format!("공용 포즈 저장 완료: {name}"));
+                    res.status_msg = Some(match self.global_store.save_default() {
+                        Ok(()) => format!("공용 포즈 저장 완료: {name}"),
+                        Err(e) => {
+                            self.global_store.entries.pop();
+                            format!("{} {e}", t("공용 포즈 저장 실패", "Failed to save shared pose"))
+                        }
+                    });
                 }
             }
         });
@@ -507,7 +514,7 @@ impl PickerStudioUiState {
                         .iter()
                         .zip(&next)
                         .enumerate()
-                        .filter_map(|(i, (a, b))| (a != b).then_some(i))
+                        .filter_map(|(i, (a, b))| (!a.same_pose(*b)).then_some(i))
                         .collect();
                     *working_pose = next;
                     res.pose_changed = true;
@@ -525,40 +532,26 @@ impl PickerStudioUiState {
             let mut alpha = self
                 .active_blend
                 .as_ref()
-                .filter(|(i, _, _)| *i == ei)
-                .map(|(_, a, _)| *a)
+                .filter(|(i, _)| *i == ei)
+                .map(|(_, a)| *a)
                 .unwrap_or(0.0);
             let sl = ui
                 .add(egui::Slider::new(&mut alpha, 0.0..=1.0).clamping(egui::SliderClamping::Edits).text(t("섞기", "Blend")))
                 .on_hover_text("지금 자세에서 저장한 포즈 쪽으로 원하는 비율(0~1)만큼 자연스럽게 섞습니다. 본을 고르면 그 부위만 섞입니다.");
-            if sl.drag_started() {
-                self.active_blend = Some((ei, 0.0, working_pose.clone()));
-            }
             if sl.changed() {
-                if let Some((bi, a, base)) = &mut self.active_blend {
-                    if *bi == ei {
-                        *a = alpha;
-                        let next = blend_pose_asset(skeleton, base, &entry.pose, alpha, selected_bone);
-                        let mod_bones: Vec<usize> = base
-                            .iter()
-                            .zip(&next)
-                            .enumerate()
-                            .filter_map(|(i, (x, y))| (x != y).then_some(i))
-                            .collect();
-                        *working_pose = next;
-                        res.pose_changed = true;
-                        res.changed_bones = mod_bones;
-                        res.undo_label = Some("공용 포즈 섞기");
-                    }
-                }
+                self.active_blend = Some((ei, alpha));
+                res.blend = self.active_blend;
             }
-            if sl.drag_stopped() {
+            if sl.drag_stopped() || (sl.changed() && !sl.dragged() && !sl.has_focus()) {
                 self.active_blend = None;
             }
         }
         if let Some(ri) = remove_idx {
-            self.global_store.entries.remove(ri);
-            let _ = self.global_store.save_default();
+            let entry = self.global_store.entries.remove(ri);
+            if let Err(e) = self.global_store.save_default() {
+                self.global_store.entries.insert(ri, entry);
+                res.status_msg = Some(format!("{} {e}", t("공용 포즈 삭제 실패", "Failed to delete shared pose")));
+            }
         }
     }
 }

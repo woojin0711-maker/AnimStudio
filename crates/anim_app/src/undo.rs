@@ -10,6 +10,8 @@ use anim_core::project::SavedProp;
 use anim_core::rig::RigDraft;
 use anim_core::{AnatomicalJointLimit, BoneEdit, JointLimit, KinematicMode, LayerStack, Model, PoseLibrary};
 
+pub type StageLayout = (anim_core::sequencer::NlaTimeline, anim_core::sequencer::BlendSpace2D);
+
 /// Applying a step returns the step that reverses it.
 pub enum UndoStep {
     /// Puts `insert` in place of `remove` clips from `at` on. A clip edit swaps one for one.
@@ -18,6 +20,7 @@ pub enum UndoStep {
         remove: usize,
         insert: Vec<LayerStack>,
         active: Option<usize>,
+        layout: Option<Box<StageLayout>>,
     },
     Side(Box<Side>),
     Model(Box<ModelState>),
@@ -83,6 +86,8 @@ pub struct ModelState {
     pub model_path: Option<PathBuf>,
     pub bone_edits: Vec<BoneEdit>,
     pub rig_unsaved: bool,
+    pub rig_hash: Option<u64>,
+    pub layout: StageLayout,
     pub stacks: Vec<LayerStack>,
     pub active: Option<usize>,
     pub bone_modes: BTreeMap<usize, KinematicMode>,

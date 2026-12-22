@@ -139,6 +139,7 @@ impl StageToolsUiState {
         painter: &egui::Painter,
         rect: egui::Rect,
         cur_frame: i64,
+        owns_pointer: bool,
     ) -> bool {
         let to_screen = |p: [f32; 2]| {
             egui::pos2(rect.min.x + p[0] * rect.width(), rect.min.y + p[1] * rect.height())
@@ -233,7 +234,7 @@ impl StageToolsUiState {
         }
         if let Some(mp) = pointer {
             if rect.contains(mp) && mp.y > rect.min.y + 42.0 {
-                if primary_down {
+                if primary_down && owns_pointer {
                     let norm = to_norm(mp);
                     match &mut self.active_stroke {
                         Some(st) => {
@@ -488,14 +489,7 @@ impl StageToolsUiState {
 
                 if self.bs_active {
                     // WASD keyboard drive!
-                    let (w, s, a, d) = ctx.input(|i| {
-                        (
-                            i.key_down(egui::Key::W),
-                            i.key_down(egui::Key::S),
-                            i.key_down(egui::Key::A),
-                            i.key_down(egui::Key::D),
-                        )
-                    });
+                    let [w,s,a,d] = blend_keys(ctx);
                     let tx = (if d { 1.0 } else { 0.0 }) - (if a { 1.0 } else { 0.0 });
                     let ty = (if w { 1.0 } else { 0.0 }) - (if s { 1.0 } else { 0.0 });
                     if w || s || a || d {
@@ -652,5 +646,45 @@ impl StageToolsUiState {
             });
         self.show_nla_window = open;
         (override_pose, baked_clip)
+    }
+}
+
+fn blend_keys(ctx: &egui::Context) -> [bool; 4] {
+    if ctx.egui_wants_keyboard_input() {
+        return [false; 4];
+    }
+    ctx.input_mut(|i| {
+        if !i.modifiers.is_none() {
+            return [false; 4];
+        }
+        [egui::Key::W, egui::Key::S, egui::Key::A, egui::Key::D].map(|key| {
+            let down = i.key_down(key);
+            i.consume_key(egui::Modifiers::NONE, key);
+            down
+        })
+    })
+}
+
+#[test]
+fn gui_40_blend_keys_respect_text_focus_and_consume_shortcuts() {
+    for typing in [true, false] {
+        let ctx = egui::Context::default();
+        let event = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let input = egui::RawInput { events: vec![event], ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            if typing {
+                ui.text_edit_singleline(&mut String::new()).request_focus();
+            }
+            assert_eq!(blend_keys(&ctx)[2], !typing);
+            assert_eq!(ctx.input(crate::shortcuts::pressed_chords).is_empty(), !typing);
+        })
+        .textures_delta
+        .clear();
     }
 }

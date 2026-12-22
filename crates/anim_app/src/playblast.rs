@@ -218,12 +218,12 @@ fn lzw_encode_gif(data: &[u8]) -> Vec<u8> {
 /// Encodes RGBA frames to `.mp4` (H.264) or `.webm` (VP9) via system `ffmpeg` if installed.
 pub fn write_video_ffmpeg(
     path: &Path,
-    frames: &[Vec<u8>],
+    frames: impl ExactSizeIterator<Item = Vec<u8>>,
     w: u32,
     h: u32,
     fps: f32,
 ) -> Result<(), String> {
-    if frames.is_empty() {
+    if frames.len() == 0 {
         return Err("프레임이 비어 있습니다.".into());
     }
     let ext = path
@@ -233,7 +233,7 @@ pub fn write_video_ffmpeg(
         .to_ascii_lowercase();
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
-        "-y",
+        "-loglevel", "error", "-nostats", "-y",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -258,25 +258,40 @@ pub fn write_video_ffmpeg(
     let mut child = cmd.spawn().map_err(|_| {
         "FFmpeg를 찾을 수 없습니다. PATH에 ffmpeg를 설치하거나 GIF로 내보내세요.".to_string()
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        for f in frames {
-            stdin
-                .write_all(f)
-                .map_err(|e| format!("FFmpeg 프레임 전송 실패: {e}"))?;
-        }
+    let stderr = child.stderr.take().expect("piped FFmpeg stderr");
+    let errors = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        BufReader::new(stderr).lines().map_while(Result::ok).last().unwrap_or_default()
+    });
+    let mut stdin = child.stdin.take().ok_or("FFmpeg 입력을 열지 못했습니다.")?;
+    let sent = stream_frames(&mut stdin, frames);
+    drop(stdin);
+    let status = child.wait().map_err(|e| format!("FFmpeg 실행 오류: {e}"))?;
+    let error = errors.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("FFmpeg 인코딩 실패: {error}"));
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("FFmpeg 실행 오류: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("FFmpeg 인코딩 실패: {}", err.lines().last().unwrap_or("")));
+    sent
+}
+
+fn stream_frames(out: &mut impl Write, frames: impl Iterator<Item = Vec<u8>>) -> Result<(), String> {
+    for frame in frames {
+        out.write_all(&frame).map_err(|e| format!("FFmpeg 프레임 전송 실패: {e}"))?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gui_44_video_stops_rendering_on_broken_pipe() {
+        let mut count = 0;
+        let frames = (0..600).map(|_| { count += 1; vec![1;4] });
+        let mut buf = [0;8];
+        assert!(super::stream_frames(&mut &mut buf[..],frames).is_err());
+        assert_eq!(count,3);
+    }
+
     use super::*;
 
     #[test]

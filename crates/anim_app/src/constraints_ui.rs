@@ -51,6 +51,8 @@ impl ConstraintsUiState {
         }
     }
 
+    pub fn cancel_drag(&mut self) { self.drag = None; }
+
     pub fn is_dragging(&self) -> bool {
         self.drag.is_some()
     }

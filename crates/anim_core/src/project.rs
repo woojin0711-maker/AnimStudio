@@ -134,6 +134,28 @@ impl AnimProject {
     pub fn load_model(&mut self, file: &Path) -> Result<Model, String> {
         let mut model = crate::io::load_model(file).map_err(|e| e.to_string())?;
         apply_bone_edits(&mut model, &self.bone_edits)?;
+        let count = model.skeleton.bones.len();
+        if self.colliders.iter().flatten().any(|c| c.bone_index >= count) {
+            return Err("충돌 캡슐의 본 번호가 모델 범위를 벗어났습니다.".into());
+        }
+        for stack in &self.stacks {
+            use crate::constraints::ConstraintKind;
+            if stack.layers.iter().flat_map(|l| &l.bone_mask).any(|&i| i >= count)
+                || stack.constraints.iter().any(|c| match &c.kind {
+                    ConstraintKind::IkTarget { end_bone,.. } => *end_bone >= count,
+                    ConstraintKind::FootRoll { foot_bone,toe_bone,.. } => *foot_bone >= count || toe_bone.is_some_and(|i| i >= count),
+                    ConstraintKind::AimLookAt { bone,.. } => *bone >= count,
+                    ConstraintKind::SpaceSwitch { child_bone,switches } => *child_bone >= count || switches.iter().any(|s| s.parent_bone.is_some_and(|i| i >= count)),
+                })
+            {
+                return Err(format!("클립 {}의 레이어 또는 제약에 모델 범위를 벗어난 본 번호가 있습니다.",stack.base.name));
+            }
+            for clip in std::iter::once(&stack.base).chain(stack.layers.iter().map(|l| &l.clip)) {
+                if let Some(track) = clip.tracks.iter().find(|tr| tr.bone_index >= model.skeleton.bones.len()) {
+                    return Err(format!("클립 {}의 본 번호 {}가 모델 범위를 벗어났습니다. 원래 모델을 확인하세요.", clip.name, track.bone_index));
+                }
+            }
+        }
         let is_fbx = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx"));
         if self.version < 2 && is_fbx {
             let mut was = crate::io::fbx_loader::read_fbx(file, true).map_err(|e| e.to_string())?;
@@ -203,11 +225,13 @@ pub fn save_project_compressed(path: &Path, project: &AnimProject, work: (u64, &
 }
 
 /// Write then rename, so a crash mid-write never leaves a half-written project behind.
-fn write_then_rename(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
+pub(crate) fn write_then_rename(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 

@@ -111,9 +111,10 @@ pub struct GraphEditorState {
     pub clamp_overshoot: bool,
     drag: Option<DragTarget>,
     drag_last_pos: Option<egui::Pos2>,
-    drag_orig_time: f64,
+    drag_base: Option<anim_core::Clip>,
+    selection_base: BTreeSet<(GraphChannel, usize)>,
     last_bone: Option<usize>,
-    last_clip_name: String,
+    last_target: Option<(usize, Option<usize>)>,
 }
 
 impl Default for GraphEditorState {
@@ -137,9 +138,10 @@ impl Default for GraphEditorState {
             clamp_overshoot: true,
             drag: None,
             drag_last_pos: None,
-            drag_orig_time: 0.0,
+            drag_base: None,
+            selection_base: BTreeSet::new(),
             last_bone: None,
-            last_clip_name: String::new(),
+            last_target: None,
         }
     }
 }
@@ -165,10 +167,19 @@ impl Default for GraphEditorResult {
 }
 
 impl GraphEditorState {
+    pub fn reset_selection(&mut self) {
+        self.selected.clear();
+        self.selection_base.clear();
+        self.drag = None;
+        self.drag_base = None;
+        self.last_target = None;
+    }
+
     pub fn draw(
         &mut self,
         ui: &mut egui::Ui,
         stack: &mut LayerStack,
+        stack_index: usize,
         bone_index: usize,
         play_time: f64,
         snap_frames: bool,
@@ -176,14 +187,12 @@ impl GraphEditorState {
         let mut res = GraphEditorResult::default();
         let dur = stack.duration().max(0.1);
         let fps = stack.fps().max(1.0) as f64;
-        let clip_name = stack.active_clip().name.clone();
-
-        if self.last_bone != Some(bone_index) || self.last_clip_name != clip_name {
+        let target = Some((stack_index, stack.active_layer));
+        if self.last_bone != Some(bone_index) || self.last_target != target {
+            self.reset_selection();
             self.last_bone = Some(bone_index);
-            self.last_clip_name = clip_name;
-            self.selected.clear();
+            self.last_target = target;
             self.view_fitted = false;
-            self.drag = None;
         }
 
         // Top toolbar row 1: channel toggles + groups + view options
@@ -648,7 +657,7 @@ impl GraphEditorState {
             self.drag = Some(DragTarget::Pan);
             self.drag_last_pos = resp.interact_pointer_pos();
         } else if resp.drag_started_by(egui::PointerButton::Primary) {
-            if let Some(mpos) = resp.interact_pointer_pos() {
+            if let Some(mpos) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
                 if mpos.y <= rect.min.y + ruler_h {
                     self.drag = Some(DragTarget::Scrub);
                     res.stop_playing = true;
@@ -678,7 +687,7 @@ impl GraphEditorState {
                         }
                         self.selected.insert((ch, idx));
                         self.active_channel = ch;
-                        self.drag_orig_time = channel_curves.iter().find(|(c, _)| *c == ch).unwrap().1[idx].time;
+                        self.drag_base = Some(stack.active_clip().clone());
                         self.drag = Some(DragTarget::Key { ch, idx });
                         res.stop_playing = true;
                     } else {
@@ -693,7 +702,7 @@ impl GraphEditorState {
                     }
                     self.selected.insert((ch, idx));
                     self.active_channel = ch;
-                    self.drag_orig_time = channel_curves.iter().find(|(c, _)| *c == ch).unwrap().1[idx].time;
+                    self.drag_base = Some(stack.active_clip().clone());
                     self.drag = Some(DragTarget::Key { ch, idx });
                     res.stop_playing = true;
                 } else {
@@ -703,6 +712,7 @@ impl GraphEditorState {
                     self.drag = Some(DragTarget::BoxSelect { start: [mpos.x, mpos.y] });
                 }
             }
+            self.selection_base = self.selected.clone();
         } else if resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(mpos) = resp.interact_pointer_pos() {
                 if mpos.y <= rect.min.y + ruler_h {
@@ -751,6 +761,7 @@ impl GraphEditorState {
                             res.play_time_changed = Some(t);
                         }
                         DragTarget::BoxSelect { start } => {
+                            self.selected.clone_from(&self.selection_base);
                             let sel_rect = egui::Rect::from_two_pos(egui::pos2(start[0], start[1]), mpos);
                             plot_painter.rect_filled(sel_rect, 1.0, egui::Color32::from_rgba_unmultiplied(90, 170, 255, 45));
                             plot_painter.rect_stroke(
@@ -769,23 +780,42 @@ impl GraphEditorState {
                             }
                         }
                         DragTarget::Key { ch, idx } => {
-                            if let Some((_, ks)) = channel_curves.iter_mut().find(|(c, _)| *c == ch) {
-                                if let Some(k) = ks.get_mut(idx) {
-                                    let new_v = if mods.ctrl { k.value } else { v_for_y(mpos.y) };
-                                    let new_t = if mods.shift {
-                                        k.time
-                                    } else {
-                                        snap_if(t_for_x(mpos.x), fps, snap_frames && !mods.alt).max(0.0)
-                                    };
-                                    let old_t = self.drag_orig_time;
-                                    k.value = new_v;
-                                    res.record_undo_label = Some("커브 키 편집");
-                                    write_key_value(stack.active_clip_mut(), bone_index, ch, idx, new_v, self.clamp_overshoot);
-                                    if (new_t - old_t).abs() > 1e-4 {
-                                        if stack.active_clip_mut().move_bone_key(bone_index, old_t, new_t, KEY_EPS) {
-                                            self.drag_orig_time = new_t;
+                            if let Some(base) = &self.drag_base {
+                                let t = (!mods.shift).then(|| snap_if(t_for_x(mpos.x), fps, snap_frames && !mods.alt).max(0.));
+                                let value = (!mods.ctrl).then(|| v_for_y(mpos.y));
+                                let clip = stack.active_clip_mut();
+                                if let Some(new_idx) = drag_key(base, clip, bone_index, ch, idx, t, value, self.clamp_overshoot) {
+                                    self.selected.clear();
+                                    self.selected.insert((ch, new_idx));
+                                    // Retain other selected channels by time, even if key order changed.
+                                    let old_track = base.tracks.iter().find(|tr| tr.bone_index == bone_index);
+                                    let new_track = clip.tracks.iter().find(|tr| tr.bone_index == bone_index);
+                                    let old_time = extract_channel_keys(old_track, ch, base.interpolation)[idx].time;
+                                    for other in GraphChannel::ALL {
+                                        let selected = self.selection_base.range((other, 0)..=(other, usize::MAX));
+                                        if selected.clone().next().is_none() {
+                                            continue;
+                                        }
+                                        let original = extract_channel_keys(old_track, other, base.interpolation);
+                                        let updated = extract_channel_keys(new_track, other, clip.interpolation);
+                                        for &(_, old_idx) in selected {
+                                            if let Some(k) = original.get(old_idx) {
+                                                let time = if (k.time - old_time).abs() <= KEY_EPS { t.unwrap_or(old_time) } else { k.time };
+                                                let i = updated.partition_point(|k| k.time < time - KEY_EPS);
+                                                if updated.get(i).is_some_and(|k| (k.time - time).abs() <= KEY_EPS) {
+                                                    self.selected.insert((other, i));
+                                                }
+                                            }
                                         }
                                     }
+                                    for (channel, keys) in &mut channel_curves {
+                                        *keys = extract_channel_keys(
+                                            clip.tracks.iter().find(|tr| tr.bone_index == bone_index),
+                                            *channel,
+                                            clip.interpolation,
+                                        );
+                                    }
+                                    res.record_undo_label = Some("커브 키 편집");
                                     res.edited = true;
                                 }
                             }
@@ -856,6 +886,7 @@ impl GraphEditorState {
             } else {
                 self.drag = None;
                 self.drag_last_pos = None;
+                self.drag_base = None;
             }
         }
 
@@ -882,7 +913,7 @@ impl GraphEditorState {
                 plot_painter.circle_filled(p, if is_sel { 5.0 } else { 3.8 }, col);
                 if is_sel {
                     plot_painter.circle_stroke(p, 5.5, egui::Stroke::new(1.2, egui::Color32::from_rgb(255, 195, 50)));
-                    if matches!(self.drag, Some(DragTarget::Key { ch: dc, idx: di }) if dc == *ch && di == ki) {
+                    if matches!(self.drag, Some(DragTarget::Key { ch: dc, .. }) if dc == *ch) && is_sel {
                         plot_painter.text(
                             p + egui::vec2(8.0, -10.0),
                             egui::Align2::LEFT_BOTTOM,
@@ -990,6 +1021,31 @@ fn extract_channel_keys(track: Option<&Track>, ch: GraphChannel, interp: Interpo
             })
             .collect(),
     }
+}
+
+fn drag_key(
+    base: &anim_core::Clip,
+    clip: &mut anim_core::Clip,
+    bone: usize,
+    ch: GraphChannel,
+    idx: usize,
+    time: Option<f64>,
+    value: Option<f32>,
+    clamp: bool,
+) -> Option<usize> {
+    clip.clone_from(base);
+    let keys = |c: &anim_core::Clip| {
+        extract_channel_keys(c.tracks.iter().find(|tr| tr.bone_index == bone), ch, c.interpolation)
+    };
+    let old = keys(clip).get(idx)?.time;
+    if let Some(value) = value {
+        write_key_value(clip, bone, ch, idx, value, clamp);
+    }
+    let time = time.unwrap_or(old);
+    if (old - time).abs() > 1e-4 {
+        clip.move_bone_key(bone, old, time, KEY_EPS);
+    }
+    keys(clip).iter().position(|k| (k.time - time).abs() <= KEY_EPS)
 }
 
 fn write_key_value(
@@ -1101,4 +1157,58 @@ fn apply_ease_preset_to_selected(
         tr.set_key_ease(t, ease, KEY_EPS);
     }
     true
+}
+
+#[cfg(test)]
+mod v137_tests {
+    use super::*;
+    fn base() -> anim_core::Clip {
+        let mut clip = anim_core::Clip::new_empty("a", 3., 60.);
+        for x in [1., 2.] {
+            clip.set_bone_key_channels(0, x, Some(glam::Vec3::X * x as f32), None, None, KEY_EPS);
+        }
+        clip
+    }
+
+    #[test]
+    fn gui_27_drag_retracks_sorted_index() {
+        let base = base();
+        let mut clip = base.clone();
+        for val in [8., 9.] {
+            assert_eq!(drag_key(&base, &mut clip, 0, GraphChannel::Tx, 0, Some(2.1), Some(val), true), Some(1));
+            assert_eq!(clip.tracks[0].translations[0].1.x, 2.);
+            assert_eq!(clip.tracks[0].translations[1].1.x, val);
+        }
+    }
+
+    #[test]
+    fn gui_28_crossed_key_reappears_after_collision() {
+        let base = base();
+        let mut clip = base.clone();
+        drag_key(&base, &mut clip, 0, GraphChannel::Tx, 0, Some(2.), None, true);
+        assert_eq!(clip.tracks[0].translations.len(), 1);
+        drag_key(&base, &mut clip, 0, GraphChannel::Tx, 0, Some(2.5), None, true);
+        assert_eq!(clip.bone_key_times(0), vec![2., 2.5]);
+        assert_eq!(clip.tracks[0].translations[0].1.x, 2.);
+    }
+
+    #[test]
+    fn gui_29_same_name_layers_reset_selection() {
+        let mut stack = LayerStack::from_base(base());
+        for _ in 0..2 {
+            stack.add_layer("same", anim_core::LayerMode::Override);
+        }
+        let mut state = GraphEditorState::default();
+        let ctx = egui::Context::default();
+        for i in 0..2 {
+            stack.active_layer = Some(i);
+            ctx.run_ui(Default::default(), |ui| {
+                state.draw(ui, &mut stack, 0, 0, 0., true);
+            })
+            .textures_delta
+            .clear();
+            assert!(state.selected.is_empty());
+            state.selected.insert((GraphChannel::Tx, 0));
+        }
+    }
 }

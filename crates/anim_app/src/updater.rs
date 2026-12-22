@@ -44,11 +44,14 @@ pub fn spawn_install(rel: Release, ctx: egui::Context) -> Receiver<Result<(), St
         let res = std::env::current_exe()
             .map_err(|e| e.to_string())
             .and_then(|exe| {
-                install_asset(&rel.app_url, &exe)?;
                 let mcp = exe.with_file_name(MCP_ASSET);
                 match &rel.mcp_url {
-                    Some(url) if mcp.exists() => install_asset(url, &mcp),
-                    _ => Ok(()),
+                    Some(url) if mcp.exists() => {
+                        let app_new = download_asset(&rel.app_url,&exe)?;
+                        let mcp_new = download_asset(url,&mcp).inspect_err(|_| { let _ = std::fs::remove_file(&app_new); })?;
+                        install_pair(&exe,&app_new,&mcp,&mcp_new)
+                    }
+                    _ => install_asset(&rel.app_url,&exe),
                 }
             });
         let _ = tx.send(res);
@@ -154,8 +157,12 @@ fn fetch_latest() -> Result<Option<Release>, String> {
 /// Downloads `url` next to `target`, then swaps it in. A running exe can be renamed on Windows
 /// but not overwritten, so the current one moves to `<name>.old` and is deleted on the next start.
 fn install_asset(url: &str, target: &Path) -> Result<(), String> {
+    let new = download_asset(url,target)?;
+    swap_asset(target,&new).map(drop)
+}
+
+fn download_asset(url: &str, target: &Path) -> Result<PathBuf,String> {
     let new = with_suffix(target, "new");
-    let old = free_old_slot(target);
     let status = curl(600)
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(&new)
@@ -170,15 +177,32 @@ fn install_asset(url: &str, target: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(&new);
         return Err("내려받은 파일이 실행 파일이 아닙니다.".to_string());
     }
+    Ok(new)
+}
+
+fn install_pair(app: &Path, new: &Path, mcp: &Path, mcp_new: &Path) -> Result<(), String> {
+    let old = swap_asset(app, new).inspect_err(|_| {
+        let _ = std::fs::remove_file(mcp_new);
+    })?;
+    if let Err(e) = swap_asset(mcp, mcp_new) {
+        std::fs::rename(&old, app).map_err(|r| format!("{e}, 앱 복원 실패 {r} ({})", old.display()))?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn swap_asset(target: &Path, new: &Path) -> Result<PathBuf, String> {
+    let old = free_old_slot(target);
     std::fs::rename(target, &old).map_err(|e| {
         let _ = std::fs::remove_file(&new);
         format!("기존 파일을 옮기지 못했습니다 (설치 폴더에 쓰기 권한이 있는지 확인하세요): {e}")
     })?;
     if let Err(e) = std::fs::rename(&new, target) {
-        let _ = std::fs::rename(&old, target); // put the working exe back
+        let _ = std::fs::remove_file(new);
+        std::fs::rename(&old, target).map_err(|r| format!("{e}, 복원 실패 {r} ({})", old.display()))?;
         return Err(format!("새 파일로 교체하지 못했습니다: {e}"));
     }
-    Ok(())
+    Ok(old)
 }
 
 fn looks_like_exe(path: &Path) -> bool {
@@ -223,6 +247,24 @@ fn curl(max_secs: u32) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_45_second_swap_failure_restores_pair() {
+        let dir = std::env::temp_dir().join(format!("anim_update_pair_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let app = dir.join("app.exe");
+        let mcp = dir.join("mcp.exe");
+        let new = dir.join("app.new");
+        for file in [&app, &mcp] {
+            std::fs::write(file, b"old").unwrap();
+        }
+        std::fs::write(&new, b"new").unwrap();
+        assert!(install_pair(&app, &new, &mcp, &dir.join("missing")).is_err());
+        for file in [&app, &mcp] {
+            assert_eq!(std::fs::read(file).unwrap(), b"old");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn version_compare() {

@@ -194,12 +194,15 @@ impl GlobalPoseStore {
     }
 
     pub fn save_default(&self) -> Result<(), String> {
-        let p = Self::default_path();
+        self.save_to(&Self::default_path())
+    }
+
+    pub fn save_to(&self, p: &std::path::Path) -> Result<(), String> {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(p, json).map_err(|e| e.to_string())
+        crate::project::write_then_rename(p, json.as_bytes()).map_err(|e| e.to_string())
     }
 }
 

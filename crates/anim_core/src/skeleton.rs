@@ -11,6 +11,12 @@ pub struct Transform {
 }
 
 impl Transform {
+    pub fn same_pose(self, other: Self) -> bool {
+        self.translation.abs_diff_eq(other.translation, 1e-6)
+            && self.scale.abs_diff_eq(other.scale, 1e-6)
+            && self.rotation.normalize().dot(other.rotation.normalize()).abs() >= 1.0 - 1e-6
+    }
+
     pub const IDENTITY: Self = Self {
         translation: Vec3::ZERO,
         rotation: Quat::IDENTITY,

@@ -1194,6 +1194,7 @@ pub fn solve_fk_drag_swing(
     base_pose: &[Transform],
     bone_index: usize,
     delta_world: Vec3,
+    apply_limits: bool,
 ) -> Vec<Transform> {
     let mut pose = base_pose.to_vec();
     if bone_index >= pose.len() || delta_world.length_squared() < 1e-12 {
@@ -1221,7 +1222,7 @@ pub fn solve_fk_drag_swing(
     let v1 = cur_pos + delta_world - parent_pos;
     if v0.length_squared() > 1e-8 && v1.length_squared() > 1e-8 {
         let dq = Quat::from_rotation_arc(v0.normalize(), v1.normalize());
-        apply_world_rotation_delta(skeleton, &mut pose, parent_idx, dq, false);
+        apply_world_rotation_delta(skeleton, &mut pose, parent_idx, dq, apply_limits);
     }
     pose
 }
@@ -1451,7 +1452,7 @@ pub fn solve_viewport_translate_drag(
                     translate_bone_world(skeleton, &mut pose, b, delta_world);
                     moved_root = true;
                 } else {
-                    pose = solve_fk_drag_swing(skeleton, &pose, b, delta_world);
+                    pose = solve_fk_drag_swing(skeleton, &pose, b, delta_world, cfg.apply_limits);
                 }
             }
             if moved_root {
@@ -1459,7 +1460,21 @@ pub fn solve_viewport_translate_drag(
             }
             return pose;
         }
-        return solve_fk_drag_swing(skeleton, base_pose, active_bone, delta_world);
+        return solve_fk_drag_swing(skeleton, base_pose, active_bone, delta_world, cfg.apply_limits);
+    }
+
+    // Each independent effector has its own original world target.
+    if target_bones.len() > 1 {
+        let mut pose = base_pose.to_vec();
+        for &b in target_bones {
+            if b >= pose.len() || target_bones.iter().any(|&other| other < pose.len() && other != b && is_strict_descendant(skeleton, other, b)) {
+                continue;
+            }
+            let world = skeleton.compute_world_matrices(&pose);
+            let delta = world_pos(base_world,b) + delta_world - world_pos(&world,b);
+            pose = solve_viewport_translate_drag(skeleton,&pose,&world,&[b],b,delta,cfg,floor_clamp_y);
+        }
+        return pose;
     }
 
     // IK Route 1: Pelvis / Root / Armature direct world translation + pinned limbs
@@ -1526,7 +1541,7 @@ pub fn solve_viewport_translate_drag(
         if chain.len() >= 2 {
             return solve_fabrik(skeleton, base_pose, &chain, target_world, 16, 1e-4, cfg.apply_limits);
         }
-        return solve_fk_drag_swing(skeleton, base_pose, active_bone, delta_world);
+        return solve_fk_drag_swing(skeleton, base_pose, active_bone, delta_world, cfg.apply_limits);
     }
 
     // IK Route 4: Arms & Legs
@@ -1544,7 +1559,7 @@ pub fn solve_viewport_translate_drag(
             Some(i) if i > 0 => {
                 solve_fabrik(skeleton, base_pose, &limb.joints[..=i], target_world, 8, 1e-4, cfg.apply_limits)
             }
-            _ => solve_fk_drag_swing(skeleton, base_pose, active_bone, delta_world),
+            _ => solve_fk_drag_swing(skeleton, base_pose, active_bone, delta_world, cfg.apply_limits),
         };
         return apply_pinned_limbs_ik_except(skeleton, base_pose, &pose, cfg, Some(active_bone));
     }
@@ -1567,7 +1582,7 @@ pub fn solve_viewport_translate_drag(
     if rev.len() >= 2 {
         solve_fabrik(skeleton, base_pose, &rev, target_world, 16, 1e-4, cfg.apply_limits)
     } else {
-        solve_fk_drag_swing(skeleton, base_pose, active_bone, delta_world)
+        solve_fk_drag_swing(skeleton, base_pose, active_bone, delta_world, cfg.apply_limits)
     }
 }
 

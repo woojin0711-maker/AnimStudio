@@ -62,6 +62,7 @@ fn bone_selector_combo(
     label: &str,
     selected: &mut Option<usize>,
     bone_names: &[String],
+    required: bool,
 ) -> bool {
     let mut changed = false;
     let current_text = selected
@@ -73,7 +74,7 @@ fn bone_selector_combo(
         let opening = !egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(id_salt));
         crate::lang::sticky_combo(id_salt, crate::lang::name_tail(&current_text, 22), 150.0)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(selected.is_none(), "(선택 없음)").clicked() {
+                if !required && ui.selectable_label(selected.is_none(), t("(선택 없음)", "(None)")).clicked() {
                     *selected = None;
                     changed = true;
                 }
@@ -89,7 +90,11 @@ fn bone_selector_combo(
                 }
             })
             .response
-            .on_hover_text("목록에서 본을 고릅니다. 맨 위 '(선택 없음)'을 고르면 비웁니다. 목록은 다시 누르거나 Esc를 누를 때까지 열려 있습니다.");
+            .on_hover_text(if required {
+                t("소품이 따라 움직일 본을 고릅니다. 소품을 떼려면 빼기를 누르세요.", "Choose the bone the prop follows. Use Remove to detach it.")
+            } else {
+                t("목록에서 본을 고릅니다. 맨 위 '(선택 없음)'을 고르면 비웁니다. 목록은 다시 누르거나 Esc를 누를 때까지 열려 있습니다.", "Choose a bone or select None to clear it. Press Esc to close the list.")
+            });
     });
     changed
 }
@@ -213,7 +218,7 @@ pub fn draw_production_panel(
                     "prod_prop_socket_bone",
                     t("붙일 본", "Attach to"),
                     &mut state.prop_socket_bone,
-                    bone_names,
+                    bone_names, false,
                 );
 
                 ui.horizontal_wrapped(|ui| {
@@ -255,7 +260,7 @@ pub fn draw_production_panel(
                             }
                         });
                         let mut socket = Some(prop.socket_bone);
-                        bone_selector_combo(ui, "prod_prop_bone", t("붙은 본", "Bone"), &mut socket, bone_names);
+                        bone_selector_combo(ui, "prod_prop_bone", t("붙은 본", "Bone"), &mut socket, bone_names, true);
                         prop.socket_bone = socket.unwrap_or(prop.socket_bone);
                         let rot_id = egui::Id::unique(("prop rotation", i));
                         let mut deg = euler_deg(ui, rot_id, prop.local_offset.rotation);
@@ -293,14 +298,14 @@ pub fn draw_production_panel(
                     "prod_two_hand_primary",
                     t("주 손", "Primary hand"),
                     &mut state.two_hand_primary,
-                    bone_names,
+                    bone_names, false,
                 );
                 bone_selector_combo(
                     ui,
                     "prod_two_hand_secondary",
                     t("보조 손", "Secondary hand"),
                     &mut state.two_hand_secondary,
-                    bone_names,
+                    bone_names, false,
                 );
                 ui.small(range_note)
                     .on_hover_text("타임라인의 작업 구간 동안만 잡습니다. 작업 구간을 끄면 클립 전체에 적용됩니다.");

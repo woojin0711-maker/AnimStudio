@@ -316,10 +316,34 @@ impl ChannelTangent {
 }
 
 /// Optional per-key curve tangent & segment easing metadata stored alongside a track's key times.
+/// The original Hermite polynomial of a Smooth segment cut by a work-range wall.
+/// Quaternion components are kept before normalization so splitting is exact.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SmoothSpan {
+    pub times: [f64; 2],
+    pub values: [[f32; 4]; 2],
+    pub slopes: [[f32; 4]; 2],
+}
+
+impl SmoothSpan {
+    pub fn at(&self, t: f64) -> [f32; 4] {
+        let dt = self.times[1] - self.times[0];
+        let u = ((t - self.times[0]) / dt).clamp(0., 1.) as f32;
+        let v = 1. - u;
+        std::array::from_fn(|i| {
+            self.values[0][i] * (1. + 2. * u) * v * v
+                + self.values[1][i] * (1. + 2. * v) * u * u
+                + dt as f32 * u * v * (v * self.slopes[0][i] - u * self.slopes[1][i])
+        })
+    }
+}
+
 /// Sparse: keys without custom tangents do not store an entry, keeping project files small and
 /// preserving 100% identical playback on existing clips.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct KeyTangentSet {
+    #[serde(default, skip_serializing_if = "no_spans")]
+    pub smooth: [Option<SmoothSpan>; 3],
     #[serde(default, skip_serializing_if = "is_all_none")]
     pub t: [Option<ChannelTangent>; 3],
     #[serde(default, skip_serializing_if = "is_all_none")]
@@ -334,13 +358,17 @@ pub struct KeyTangentSet {
     pub custom_bezier: Option<[f32; 4]>,
 }
 
+fn no_spans(arr: &[Option<SmoothSpan>; 3]) -> bool {
+    arr.iter().all(Option::is_none)
+}
+
 fn is_all_none(arr: &[Option<ChannelTangent>; 3]) -> bool {
     arr.iter().all(Option::is_none)
 }
 
 impl KeyTangentSet {
     pub fn is_empty(&self) -> bool {
-        is_all_none(&self.t)
+        no_spans(&self.smooth) && is_all_none(&self.t)
             && is_all_none(&self.r)
             && is_all_none(&self.s)
             && self.ease.is_none()
