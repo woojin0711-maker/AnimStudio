@@ -401,6 +401,18 @@ impl AnimApp {
         self.editor_rpc(req, rs)
     }
 
+    pub(super) fn cycle_room(&mut self, forward: bool) {
+        if self.window.is_none() { return; }
+        // Use the tab order, skipping rooms with a command still in flight.
+        let mut names = self.names();
+        names.sort_by_key(|&n| (n != MAIN_ROOM, n));
+        if names.len() < 2 { return; }
+        let i = names.iter().position(|n| *n == self.room_name).unwrap();
+        let offset = if forward { 1 } else { names.len() - 1 };
+        let next = names[(i + offset) % names.len()].to_owned();
+        self.switch_room(&next);
+    }
+
     pub(super) fn switch_room(&mut self, name: &str) {
         let Some(mut next) = self.window.as_mut().unwrap().parked.remove(name) else {
             return;
@@ -483,7 +495,7 @@ impl AnimApp {
         self.abandon_clip_edits(self.active_stack);
         self.track_side_edits();
         self.apply_room_merge(&mut change);
-        self.history.record(
+        self.record_project(
             t("작업실 클립 가져오기", "Import room clips"),
             UndoStep::RoomMerge(change),
         );

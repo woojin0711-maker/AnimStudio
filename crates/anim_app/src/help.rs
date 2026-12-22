@@ -63,6 +63,30 @@ struct Page {
     body_lower: String,
 }
 
+impl Page {
+    fn display_title(&self) -> &'static str {
+        if self.topic == HelpTopic::Shortcuts { t(self.title, "Shortcuts") } else { self.title }
+    }
+}
+
+const SHORTCUTS_EN: &str = "### Pin selected limbs
+
+1. Select one foot, then Shift-click the other. Press `Shift+P` to pin both feet, even if only one was pinned before.
+2. Drag the pelvis. To release both feet, select them again and press `Shift+P`. Use `Ctrl+Z` to undo and `Ctrl+Y` to redo. Changing pins stops playback.
+3. Pins hold limbs while you pose the character. To keep a foot planted during playback, use the Pin tab in Expert mode. Pressing `P` alone selects the previous clip.
+
+### Assign and clear shortcuts
+
+Choose **Settings > Shortcuts** and click **+** beside **Unset**. Try assigning `Alt+F10` to **Symmetry**. Click a binding to replace it or press `Esc` to cancel. **×** removes one binding. **Clear** removes all bindings for that action, even after a restart.
+
+Assigning a key moves it from the previous action in the same context. Timeline shortcuts are separate. If you already assigned `Shift+P` to another global action, that binding takes priority. The list below shows your current bindings, including 22 actions that start unset.
+
+### Jump between keys and markers
+
+At 60 fps, add hand keys at frames 12, 24 and 36 and markers at frames 18 and 30. From frame 24, use `Shift+←` and `Shift+→` to jump between keys on selected bones, or all bones on the current layer if none are selected. Use `Ctrl+Shift+←` and `Ctrl+Shift+→` to jump between markers. Click outside text fields first.
+
+Finish or cancel a handle drag before hiding controls. Confirm or cancel a timeline key edit before using a solo or bypass shortcut.";
+
 /// Every page in reading order. Pages of one category are next to each other.
 fn pages() -> &'static [Page] {
     static P: OnceLock<Vec<Page>> = OnceLock::new();
@@ -108,8 +132,14 @@ fn add_pages(out: &mut Vec<Page>, files: &[&'static str], topic: fn(usize) -> He
 /// Pages whose title has `query`, then pages that only mention it in the text.
 fn search(query: &str) -> (Vec<&'static Page>, Vec<&'static Page>) {
     let q = query.to_lowercase();
-    let (by_title, rest): (Vec<_>, Vec<_>) = pages().iter().partition(|p| p.title.to_lowercase().contains(&q));
-    (by_title, rest.into_iter().filter(|p| p.body_lower.contains(&q)).collect())
+    let (by_title, rest): (Vec<_>, Vec<_>) = pages().iter().partition(|p| p.display_title().to_lowercase().contains(&q));
+    (by_title, rest.into_iter().filter(|p| {
+        if p.topic == HelpTopic::Shortcuts && crate::lang::is_english() {
+            SHORTCUTS_EN.to_lowercase().contains(&q)
+        } else {
+            p.body_lower.contains(&q)
+        }
+    }).collect())
 }
 
 /// The page a `[text](#title)` link opens; a page of the same category wins over a namesake.
@@ -232,7 +262,8 @@ impl HelpUi {
     }
 
     fn row(&mut self, ui: &mut egui::Ui, p: &Page) -> egui::Response {
-        let r = ui.add(egui::Button::selectable(self.topic == p.topic, p.title).truncate()).on_hover_text(p.category);
+        let category = if p.overview { p.display_title() } else { p.category };
+        let r = ui.add(egui::Button::selectable(self.topic == p.topic, p.display_title()).truncate()).on_hover_text(category);
         if r.clicked() {
             self.topic = p.topic;
         }
@@ -245,14 +276,14 @@ impl HelpUi {
         let p = &all[at];
         ui.set_max_width(ui.available_width().min(READING_WIDTH));
         ui.add_space(4.0);
-        ui.weak(if p.overview { p.category.to_string() } else { format!("{}  >  {}", p.category, p.title) });
+        ui.weak(if p.overview { p.display_title().to_string() } else { format!("{}  >  {}", p.category, p.title) });
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(p.title).size(26.0).strong());
+        ui.label(egui::RichText::new(p.display_title()).size(26.0).strong());
         ui.add_space(6.0);
         ui.separator();
         let mut link = None;
         if p.topic == HelpTopic::Shortcuts {
-            markdown(ui, p.body, &mut link);
+            markdown(ui, t(p.body, SHORTCUTS_EN), &mut link);
             shortcut_list(ui, shortcuts);
         } else {
             markdown(ui, p.body, &mut link);
@@ -269,7 +300,7 @@ impl HelpUi {
                 }
             }
             if let Some(next) = all.get(at + 1) {
-                if ui.button(format!("{}: {} ▶", t("다음", "Next"), next.title)).clicked() {
+                if ui.button(format!("{}: {} ▶", t("다음", "Next"), next.display_title())).clicked() {
                     self.topic = next.topic;
                 }
             }
@@ -279,10 +310,11 @@ impl HelpUi {
 }
 
 fn shortcut_list(ui: &mut egui::Ui, shortcuts: &Shortcuts) {
-    ui.label("지금 설정된 키입니다. 설정 > 단축키에서 바꿉니다.");
+    ui.label(t("현재 단축키입니다. 설정 > 단축키에서 +로 지정하거나 지우기로 해제합니다.",
+        "Current shortcuts. Use + to assign keys or Clear to remove them in Settings > Shortcuts."));
     for (group, items) in GROUPS {
         ui.add_space(6.0);
-        ui.strong(*group);
+        ui.strong(crate::shortcuts::group_name(group));
         egui::Grid::new(("help_shortcuts", *group)).num_columns(2).min_col_width(170.0).striped(true).show(ui, |ui| {
             for (action, label, _) in *items {
                 ui.label(action.localized_name(label)).on_hover_text(t("설정에서 단축키를 바꿀 수 있습니다.", "Reassign this shortcut in Settings."));
@@ -293,11 +325,16 @@ fn shortcut_list(ui: &mut egui::Ui, shortcuts: &Shortcuts) {
     }
     markdown(
         ui,
-        "### 마우스\n\
+        t("### 마우스\n\
          - **본 선택**: 클릭, Shift/Ctrl+클릭으로 여러 개, 빈 곳 드래그로 박스 선택(Shift 추가, Ctrl 제외)\n\
          - **기즈모**: 드래그 중 우클릭이나 Esc로 취소\n\
          - **타임라인**: 위쪽 눈금 드래그로 시간 이동, 아래 빈 곳 드래그로 키 선택, 휠로 확대, 휠클릭·우클릭 드래그로 좌우 이동\n\
          - **카메라**: 설정 > 카메라에서 고른 방식을 따릅니다",
+        "### Mouse\n\
+         - **Bone selection** Click a bone or Shift/Ctrl-click to select several. Drag in empty space to box-select. Shift adds, Ctrl removes.\n\
+         - **Gizmo** Right-click or press Esc to cancel a drag.\n\
+         - **Timeline** Drag the ruler to scrub or drag in empty space below to select keys. Scroll to zoom. Middle-drag or right-drag to pan.\n\
+         - **Camera** Use the navigation mode chosen in Settings > Camera."),
         &mut None,
     );
 }
@@ -588,6 +625,7 @@ mod tests {
         let categories: Vec<&[Page]> = pages().chunk_by(|a, b| a.category == b.category).collect();
         // The manual, the tutorial, the examples and the shortcut list, each under its own name.
         assert_eq!(categories.len(), MANUAL.len() + 3);
+        assert_eq!(categories.len(), 24);
         for c in &categories {
             assert!(!c[0].category.is_empty() && !c[0].category.contains('#'), "{}", c[0].category);
             assert_eq!(categories.iter().filter(|o| o[0].category == c[0].category).count(), 1, "{}", c[0].category);
@@ -614,6 +652,9 @@ mod tests {
                         assert!(rows.len() > 1, "{at}: table without rows");
                         for row in &rows {
                             assert_eq!(row.len(), rows[0].len(), "{at}: {row:?}");
+                            for link in row.iter().flat_map(|cell| runs(cell)).filter_map(|r| r.link) {
+                                assert!(find_page(&link, p.category).is_some(), "{at}: no page called {link}");
+                            }
                         }
                     }
                     Block::Text(s) | Block::Item { text: s, .. } => {

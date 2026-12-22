@@ -504,10 +504,11 @@ fn part_name(p: BodyPartGroup, four_legged: bool) -> &'static str {
     t(ko, en)
 }
 
-fn set_pinned(pins: &mut std::collections::BTreeSet<usize>, ends: impl IntoIterator<Item = usize>, on: bool) {
-    for end in ends {
-        if on { pins.insert(end) } else { pins.remove(&end) };
-    }
+// Pins are editor state. Keep their undo entries small and independent of the project snapshot.
+#[derive(Clone)]
+enum EditorStep {
+    Project(UndoStep),
+    Pins(std::collections::BTreeSet<usize>),
 }
 
 /// What the user did to the rows of the skeleton list this frame.
@@ -598,7 +599,7 @@ pub struct AnimApp {
     stacks: Vec<LayerStack>,
     active_stack: Option<usize>,
     working_pose: Vec<Transform>,
-    history: EditHistory<UndoStep>,
+    history: EditHistory<EditorStep>,
     /// `side()` as the last undo step left it. `None` takes whatever is there as the new start.
     side_seen: Option<Side>,
     /// One value changing over many frames, and the history revision its step was recorded at.
@@ -1726,6 +1727,89 @@ impl AnimApp {
         self.status_msg = format!("키 {marked}개를 '{}'(으)로 표시했습니다.", next.label());
     }
 
+    fn selected_pin_ends(&self) -> Vec<usize> {
+        let Some(model) = &self.model else { return Vec::new() };
+        let body = read_body(&model.skeleton);
+        if self.all_bones_selected {
+            return body.limbs.iter().map(|l| l.end()).collect();
+        }
+        let mut ends: Vec<_> = self.effective_selected_bones().into_iter()
+            .filter_map(|bi| body.limb_of(bi).map(|l| l.end())).collect();
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    }
+
+    fn sync_pin_modes(&mut self) {
+        if let Some((_, expert, _, _)) = &mut self.simple.expert {
+            expert.pinned.clone_from(&self.kinematics.pinned);
+        }
+    }
+
+    fn toggle_pins(&mut self, ends: &[usize]) {
+        if ends.is_empty() {
+            self.status_msg = t("고정할 팔이나 다리의 본을 선택하세요.", "Select a bone in an arm or leg to pin.").into();
+            return;
+        }
+        self.stop_playing();
+        self.track_side_edits();
+        let pins = &mut self.kinematics.pinned;
+        let pin = !ends.iter().all(|e| pins.contains(e));
+        let label = if pin { t("부위 고정", "Pin limbs") } else { t("부위 고정 해제", "Unpin limbs") };
+        self.history.record(label, EditorStep::Pins(pins.clone()));
+        for &end in ends {
+            if pin { pins.insert(end); } else { pins.remove(&end); }
+        }
+        self.sync_pin_modes();
+        self.status_msg = format!("{label} ({})", ends.len());
+    }
+
+    fn pin_tip(&self) -> String {
+        let mut tip = t("다른 본을 끌 때 손발을 제자리에 둡니다. 단축키는 선택한 팔다리에 함께 적용합니다.",
+            "Keep hands and feet in place while dragging other bones. The shortcut toggles all selected limbs.").to_owned();
+        if !self.prefs.shortcuts.chords(Action::TogglePinSelected).is_empty() {
+            tip.push_str(&format!(" ({})", self.prefs.shortcuts.text(Action::TogglePinSelected)));
+        }
+        tip
+    }
+
+    fn toggle_isolation(&mut self, action: Action) {
+        use anim_core::layer::Isolation;
+        // The timeline rebuilds its preview from the original stack each frame.
+        // Recording the preview here would leave an orphaned undo step.
+        if self.timeline_key_action.is_some() { return; }
+        let Some(st) = self.current_stack_mut() else { return };
+        let constraints = action == Action::ToggleConstraintsBypass;
+        let solo = if action == Action::ToggleLayerSolo {
+            let Some(i) = st.active_layer else {
+                self.status_msg = t("먼저 바탕 위의 레이어를 고르세요.", "Select a layer above the base first.").into();
+                return;
+            };
+            Some(i)
+        } else { None };
+        let restore = if constraints {
+            st.constraints.iter().all(|c| c.enabled_before_isolation.is_some() && !c.enabled)
+        } else {
+            st.layers.iter().enumerate().all(|(i, l)| l.enabled_before_isolation.is_some() && l.enabled == (solo == Some(i)))
+        };
+        let op = if restore { Isolation::Restore } else { solo.map_or(Isolation::Bypass, Isolation::Solo) };
+        let before = st.clone();
+        if st.isolate(constraints, op) {
+            let label = if constraints { t("제약 우회·복원", "Change constraint visibility") }
+                else { t("레이어 단독 보기·우회·복원", "Change layer visibility") };
+            self.record_visibility(label, before);
+            self.sync_working_pose();
+        }
+    }
+
+    fn toggle_gizmo_space(&mut self) {
+        let next = match self.gizmo.active_space() {
+            GizmoSpace::Local => GizmoSpace::World,
+            GizmoSpace::World => GizmoSpace::Local,
+        };
+        self.set_gizmo_space(Some(self.gizmo.mode), next);
+    }
+
     fn run_action(&mut self, action: Action, ctx: &egui::Context) {
         use std::f32::consts::{FRAC_PI_2, PI};
         match action {
@@ -1818,6 +1902,39 @@ impl AnimApp {
                     self.status_msg = format!("{name} 모드 전환: {mode_str}");
                 }
             }
+            Action::TogglePinSelected => self.toggle_pins(&self.selected_pin_ends()),
+            Action::ToggleSymmetry => self.symmetry = !self.symmetry,
+            Action::ToggleGizmoSpace => self.toggle_gizmo_space(),
+            Action::ToggleGizmoSnap => {
+                let mut s = self.prefs.gizmo_settings;
+                s.set_all_snaps(!(s.rotate.enabled && s.translate.enabled && s.scale.enabled));
+                self.save_gizmo_settings(s, self.prefs.room_gizmo_sizes.get(&self.room_name).copied());
+            }
+            Action::ToggleJointLimits => self.kinematics.apply_limits = !self.kinematics.apply_limits,
+            Action::ToggleFullBodyPull => self.kinematics.full_body_pull = !self.kinematics.full_body_pull,
+            Action::ToggleAutoKey => self.auto_key = !self.auto_key,
+            Action::ResetPoseAll => self.reset_transform_channels(true, true, true, true),
+            Action::TogglePingPong => self.ping_pong = !self.ping_pong,
+            Action::ToggleLoop => self.looping = !self.looping,
+            Action::ToggleWorkRange => self.use_work_range = !self.use_work_range,
+            Action::ToggleLayerSolo | Action::ToggleLayersBypass | Action::ToggleConstraintsBypass => self.toggle_isolation(action),
+            Action::ToggleMesh => self.render_opts.show_mesh = !self.render_opts.show_mesh,
+            Action::ToggleBones => self.render_opts.show_bones = !self.render_opts.show_bones,
+            Action::ToggleControls => {
+                if self.can_toggle_controls() {
+                    self.show_controls = !self.show_controls;
+                }
+            }
+            Action::ToggleCom => self.show_com = !self.show_com,
+            Action::ToggleGhosts => {
+                self.show_ghosts = !self.show_ghosts;
+                self.save_view_defaults();
+            }
+            Action::ToggleRoomSync => {
+                self.prefs.sync_room_view = !self.prefs.sync_room_view;
+                self.persist_ui_prefs();
+            }
+            Action::NextRoom | Action::PrevRoom => self.cycle_room(action == Action::NextRoom),
             Action::ResetRotation => self.reset_transform_channels(false, true, false, self.all_bones_selected),
             Action::ResetLocation => self.reset_transform_channels(true, false, false, self.all_bones_selected),
             Action::ResetScale => self.reset_transform_channels(false, false, true, self.all_bones_selected),
@@ -1840,10 +1957,11 @@ impl AnimApp {
                     self.delete_keys_at_current_time(action == Action::DeleteKeysAll || self.all_bones_selected);
                 }
             }
-            Action::PlayPause => {
-                if self.playing {
+            Action::PlayPause | Action::PlayReverse => {
+                if self.playing && (action == Action::PlayPause || self.reverse) {
                     self.stop_playing();
                 } else if self.active_stack.is_some() {
+                    if action == Action::PlayReverse { self.reverse = true; }
                     self.playing = true;
                     let (start, end) = self.tool_range();
                     self.play_time = self.play_time.clamp(start, end);
@@ -2109,11 +2227,7 @@ impl AnimApp {
             "현재 도구의 축만 바꿉니다. 본의 방향을 따르려면 본 축을, 본이 기울어져도 손잡이 방향을 고정하려면 월드 축을 쓰세요.",
             "Switch axes for this tool only. Local follows the bone. World keeps the handles aligned with the scene.",
         )).clicked() {
-            let next = match space {
-                GizmoSpace::Local => GizmoSpace::World,
-                GizmoSpace::World => GizmoSpace::Local,
-            };
-            self.set_gizmo_space(Some(self.gizmo.mode), next);
+            self.toggle_gizmo_space();
         }
         sticky_menu(ui, t("축 ▼", "Axes ▼"), |ui| {
             ui.horizontal(|ui| {
@@ -2255,13 +2369,19 @@ impl AnimApp {
         self.persist_ui_prefs();
     }
 
+    fn can_toggle_controls(&self) -> bool {
+        // The visible gizmo must receive the release/cancel event to finish the edit.
+        !self.gizmo.is_dragging() && self.gizmo_drag_snapshot.is_none() && self.prop_drag.is_none()
+    }
+
     fn draw_display_toggles(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.render_opts.show_mesh, t("메시", "Mesh"))
             .on_hover_text("캐릭터의 겉모습(살과 옷)을 보이거나 숨깁니다. 뼈만 보며 자세를 잡을 때 끕니다.");
         ui.checkbox(&mut self.render_opts.show_bones, t("본", "Bones"))
             .on_hover_text("몸 안의 뼈대 선을 몸 위에 비쳐 보이게 합니다. 뼈가 어디 있는지 보면서 고칠 때 켭니다.");
-        ui.checkbox(&mut self.show_controls, t("조작점", "Controls"))
-            .on_hover_text("관절을 고르는 점과 돌리고 옮기는 손잡이를 보이거나 숨깁니다. 결과만 깔끔하게 볼 때 끕니다.");
+        ui.add_enabled(self.can_toggle_controls(), egui::Checkbox::new(&mut self.show_controls, t("조작점", "Controls")))
+            .on_hover_text(t("관절을 고르는 점과 돌리고 옮기는 손잡이를 보이거나 숨깁니다.", "Show or hide joint markers and transform handles."))
+            .on_disabled_hover_text(t("손잡이를 놓거나 Esc로 취소한 뒤 조작점을 숨길 수 있습니다.", "Release the handle or press Esc before hiding controls."));
         ui.checkbox(&mut self.show_com, t("무게중심", "CoM"))
             .on_hover_text("몸의 무게가 모인 점과 딛고 선 발을 보여 줍니다. 초록이면 넘어지지 않는 자세, 빨강이면 쓰러질 자세입니다. 균형을 확인할 때 켭니다.");
         let old_display = (self.show_ghosts, self.render_opts.show_grid);
@@ -3226,7 +3346,7 @@ impl AnimApp {
         ui.separator();
         if ui
             .button(t("단축키...", "Shortcuts..."))
-            .on_hover_text("모든 단축키를 한눈에 보고 원하는 키로 바꿉니다. 다른 프로그램과 같은 키로 맞출 때 씁니다.")
+            .on_hover_text(t("현재 단축키를 보고 원하는 키를 지정하거나 지웁니다.", "View, assign or clear shortcuts."))
             .clicked()
         {
             ui.close();
@@ -3783,7 +3903,7 @@ impl AnimApp {
                     if !self.stash_unsaved_work(None) { return; }
                     self.abandon_clip_edits(self.active_stack);
                     match self.model_state() {
-                        Some(before) => self.history.record("캐릭터 바꾸기", UndoStep::Model(Box::new(before))),
+                        Some(before) => self.record_project("캐릭터 바꾸기", UndoStep::Model(Box::new(before))),
                         None => self.history.clear(),
                     }
                     self.reset_bone_indexed_state();
@@ -5201,6 +5321,10 @@ impl AnimApp {
         self.stacks[stack_idx].set_bone_pose_at(&model.skeleton, t, bone_index, desired_local, KEY_EPS);
     }
 
+    fn record_project(&mut self, label: impl Into<String>, step: UndoStep) {
+        self.history.record(label, EditorStep::Project(step));
+    }
+
     fn record_visibility(&mut self, label: &str, before: LayerStack) {
         // Inspecting the stack must not start a new correction or discard a paused one.
         let pending = self.simple.edit;
@@ -5232,7 +5356,7 @@ impl AnimApp {
 
     fn record_time_edit(&mut self, label: impl Into<String>, at: usize, before: LayerStack, layout: crate::undo::StageLayout) {
         self.simple.edit = Some(at);
-        self.history.record(label, UndoStep::Clips {
+        self.record_project(label, UndoStep::Clips {
             at, remove: 1, insert: vec![before], active: Some(at), layout: Some(Box::new(layout)),
         });
         self.sync_prop_tracks_to_side();
@@ -5242,7 +5366,7 @@ impl AnimApp {
     fn record_clip(&mut self, label: impl Into<String>, before: LayerStack) {
         if let Some(at) = self.active_stack {
             self.simple.edit = Some(at);
-            self.history.record(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: Some(at), layout: None });
+            self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: Some(at), layout: None });
         }
     }
 
@@ -5268,7 +5392,7 @@ impl AnimApp {
     /// Call before `count` clips are added to the end of the list.
     fn record_added_clips(&mut self, label: &str, count: usize) {
         let (at, active) = (self.stacks.len(), self.active_stack);
-        self.history.record(label, UndoStep::Clips { at, remove: count, insert: Vec::new(), active, layout: None });
+        self.record_project(label, UndoStep::Clips { at, remove: count, insert: Vec::new(), active, layout: None });
     }
 
     /// Adds clips to the end of the list as one undo step and opens the first of them.
@@ -5364,7 +5488,7 @@ impl AnimApp {
         let seen = self.side_seen.replace(now);
         let id = egui::Id::unique(label);
         if self.edit_run != Some((id, self.history.revision())) {
-            self.history.record(label, UndoStep::Side(Box::new(seen.expect("checked above"))));
+            self.record_project(label, UndoStep::Side(Box::new(seen.expect("checked above"))));
             self.edit_run = Some((id, self.history.revision()));
         }
     }
@@ -5374,7 +5498,7 @@ impl AnimApp {
         if std::mem::replace(&mut self.history_checked, self.history.revision()) == self.history.revision() {
             return;
         }
-        if let Some(UndoStep::Clips { at, remove, insert, layout, .. }) = self.history.last() {
+        if let Some(EditorStep::Project(UndoStep::Clips { at, remove, insert, layout, .. })) = self.history.last() {
             if self.stacks.get(*at..at + remove).is_some_and(|now| now == insert.as_slice())
                 && layout.as_ref().is_none_or(|old| self.prop_tracks_match(old))
             {
@@ -5526,7 +5650,18 @@ impl AnimApp {
         self.abandon_clip_edits(self.active_stack);
         let (label, step) = self.history.take(undo)?;
         let (clip, dur) = (self.active_stack, self.current_stack().map(|s| s.duration()));
-        self.status_msg = format!("{}: {label}", if undo { "되돌림" } else { "다시 실행" });
+        self.status_msg = format!("{}: {label}", if undo { t("되돌림", "Undo") } else { t("다시 실행", "Redo") });
+        let step = match step {
+            EditorStep::Project(step) => step,
+            EditorStep::Pins(mut pins) => {
+                self.stop_playing();
+                std::mem::swap(&mut self.kinematics.pinned, &mut pins);
+                self.sync_pin_modes();
+                self.history.put_back(undo, label.clone(), EditorStep::Pins(pins));
+                self.edit_run = None;
+                return Some(label);
+            }
+        };
         self.simple.invalidate();
         self.simple.edit = None;
         self.simple.manual = false;
@@ -5545,7 +5680,7 @@ impl AnimApp {
             }
         }
         let reverse = self.apply_step(step);
-        self.history.put_back(undo, label.clone(), reverse);
+        self.history.put_back(undo, label.clone(), EditorStep::Project(reverse));
         self.side_seen = Some(self.side());
         self.edit_run = None;
         let new_dur = self.current_stack().map(|s| s.duration());
@@ -6240,7 +6375,7 @@ impl AnimApp {
                     let remove = usize::from(method != "delete_clip");
                     let layout = (remove == 0).then(|| Box::new(self.stage_layout()));
                     self.clips_moved(at, 1, remove);
-                    self.history.record(format!("MCP {method}"), UndoStep::Clips { at, remove, insert: vec![clip], active: Some(at), layout });
+                    self.record_project(format!("MCP {method}"), UndoStep::Clips { at, remove, insert: vec![clip], active: Some(at), layout });
                 }
                 if method == "duplicate_clip" {
                     for (p, saved) in self.attached_props.iter_mut().zip(&new_props) {
@@ -6251,7 +6386,7 @@ impl AnimApp {
                 if self.stacks.len() > prev_count {
                     let remove = self.stacks.len() - prev_count;
                     let added = UndoStep::Clips { at: prev_count, remove, insert: Vec::new(), active: prev_active, layout: None };
-                    self.history.record(format!("MCP {method}"), added);
+                    self.record_project(format!("MCP {method}"), added);
                 }
                 // Main-joint marks are recorded by `track_side_edits`; only the clip is taken here.
                 if method == "set_auto_fix" && !steps.is_empty() {
@@ -6645,8 +6780,8 @@ impl eframe::App for AnimApp {
                     let taken = self.prefs.shortcuts.bind(action, slot, chord);
                     self.persist_ui_prefs();
                     self.status_msg = match taken {
-                        Some(from) => format!("단축키 {} 지정: '{from}'에서 쓰던 키를 옮겼습니다.", chord.text()),
-                        None => format!("단축키 {} 지정", chord.text()),
+                        Some(from) => format!("{} {} ({from})", t("다른 동작에서 가져온 키", "Reassigned shortcut"), chord.text()),
+                        None => format!("{} {}", t("지정한 단축키", "Assigned shortcut"), chord.text()),
                     };
                 }
                 // The key was an answer, not a command: nothing else may react to it.
@@ -6657,7 +6792,7 @@ impl eframe::App for AnimApp {
             if let Some(chord) = crate::shortcuts::command_chord(&ctx, unreal_rmb_flying) {
                 let on_timeline = in_tl.then(|| self.prefs.shortcuts.find(chord, true)).flatten();
                 if !on_timeline.is_some_and(|a| self.run_timeline_action(a, &ctx)) {
-                    if let Some(a) = self.prefs.shortcuts.find(chord, false) {
+                    if let Some(a) = self.prefs.shortcuts.command(&ctx, chord) {
                         if self.rig_ui.draft.is_none() || matches!(a, Action::Help | Action::Save | Action::SaveAs | Action::Undo | Action::Redo) {
                             self.run_action(a, &ctx);
                         }
@@ -6711,7 +6846,7 @@ impl eframe::App for AnimApp {
             let mut open = true;
             egui::Window::new(t("단축키 설정", "Shortcuts"))
                 .open(&mut open)
-                .default_size([460.0, 520.0])
+                .default_size([600.0, 520.0])
                 .show(&ctx, |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         if self.prefs.shortcuts.editor(ui, &mut self.shortcut_capture) {
@@ -7310,7 +7445,7 @@ impl AnimApp {
             self.model_upload = true;
         }
         let label = if matches!(edit, BoneEdit::Add { .. }) { "본 추가" } else { "본 삭제" };
-        self.history.record(label, UndoStep::Model(Box::new(before)));
+        self.record_project(label, UndoStep::Model(Box::new(before)));
         self.side_seen = None;
         self.bone_edits.push(edit);
         self.bone_remove_confirm = None;
@@ -7366,7 +7501,7 @@ impl AnimApp {
                         (v.joints,v.weights) != (j,w)
                     });
                     if !before.is_empty() {
-                        self.history.record(label, UndoStep::Weights(before));
+                        self.history.record(label, EditorStep::Project(UndoStep::Weights(before)));
                         self.bone_hulls = m.compute_bone_local_hulls();
                         self.mesh_identity = Default::default();
                         self.rig_ui.needs_upload = true;
@@ -7432,7 +7567,7 @@ impl AnimApp {
         self.selected_keys.clear();
         self.pose_clipboard = None;
         self.render_opts.ghost_bone_filter = None;
-        self.history.record("리그 적용", UndoStep::Model(Box::new(before)));
+        self.record_project("리그 적용", UndoStep::Model(Box::new(before)));
         self.side_seen = None;
         self.init_model_helpers();
         self.select_single_bone(None);
@@ -7626,7 +7761,7 @@ impl AnimApp {
             }
             // A stroke that never touched the mesh has nothing to undo.
             if !changed.is_empty() {
-                self.history.record("가중치 칠하기", UndoStep::Weights(changed));
+                self.history.record("가중치 칠하기", EditorStep::Project(UndoStep::Weights(changed)));
             }
             self.bone_hulls = model.compute_bone_local_hulls();
         }
@@ -7951,6 +8086,9 @@ impl AnimApp {
             {
                 let body = read_body(&model.skeleton);
                 let part_group = body.parts[bi];
+                let ends = self.selected_pin_ends();
+                let pin_tip = self.pin_tip();
+                let mut toggle_pin = false;
                 let cur_mode = self.kinematics.mode_for_bone(&model.skeleton, bi);
                 let free = self.kinematics.free_move;
                 ui.horizontal_wrapped(|ui| {
@@ -7983,17 +8121,13 @@ impl AnimApp {
                         }
                         self.gizmo.mode = GizmoMode::Translate;
                     }
-                    if let Some(limb) = body.limb_of(bi) {
-                        let mut pinned = self.kinematics.pinned.contains(&limb.end());
-                        if ui
-                            .checkbox(&mut pinned, t("고정", "Pin"))
-                            .on_hover_text("다른 부위를 움직여도 이 팔다리의 끝은 지금 자리에 남습니다.")
-                            .changed()
-                        {
-                            set_pinned(&mut self.kinematics.pinned, [limb.end()], pinned);
-                        }
+                    if !ends.is_empty() {
+                        let mut pinned = ends.iter().all(|e| self.kinematics.pinned.contains(e));
+                        toggle_pin = ui.checkbox(&mut pinned, t("고정", "Pin"))
+                            .on_hover_text(&pin_tip).on_disabled_hover_text(&pin_tip).changed();
                     }
                 });
+                if toggle_pin { self.toggle_pins(&ends); }
                 let mut tf = cur_tf;
                 let rot_id = egui::Id::unique(("bone rotation", bi, self.active_stack, self.current_stack().and_then(|s| s.active_layer), self.play_time.to_bits()));
                 let mut deg = euler_deg(ui, rot_id, tf.rotation);
@@ -9536,10 +9670,11 @@ impl AnimApp {
                                 let mut pinned = ends.iter().all(|e| self.kinematics.pinned.contains(e));
                                 if ui
                                     .checkbox(&mut pinned, t("고정", "Pin"))
-                                    .on_hover_text("다른 부위를 움직여도 이 손이나 발은 지금 자리에 남습니다.")
+                                    .on_hover_text(self.pin_tip())
+                                    .on_disabled_hover_text(self.pin_tip())
                                     .changed()
                                 {
-                                    set_pinned(&mut self.kinematics.pinned, ends, pinned);
+                                    self.toggle_pins(&ends);
                                 }
                             }
                             ui.end_row();
@@ -10219,7 +10354,7 @@ impl AnimApp {
                             let gone = self.stacks.remove(idx);
                             let layout = Some(Box::new(self.stage_layout()));
                             self.clips_moved(idx, 1, 0);
-                            self.history.record("클립 삭제", UndoStep::Clips { at: idx, remove: 0, insert: vec![gone], active: Some(idx), layout });
+                            self.record_project("클립 삭제", UndoStep::Clips { at: idx, remove: 0, insert: vec![gone], active: Some(idx), layout });
                             self.active_stack = if self.stacks.is_empty() {
                                 None
                             } else {
@@ -13576,6 +13711,139 @@ mod tests {
     }
 
     #[test]
+    fn pin_shortcut_groups_selected_limbs_and_undoes_without_changing_the_clip() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        let draft = quadruped_template(-Vec3::ONE, Vec3::ONE);
+        let skeleton = anim_core::Skeleton {
+            bones: draft.joints.iter().map(|j| anim_core::Bone {
+                name: j.name.clone(), parent: j.parent,
+                rest_local: Transform::new(j.pos - j.parent.map_or(Vec3::ZERO, |p| draft.joints[p].pos),
+                                           Quat::IDENTITY, Vec3::ONE),
+                inverse_bind: Mat4::IDENTITY,
+            }).collect(),
+        };
+        let find = |name| skeleton.find_bone_by_name(name).unwrap();
+        let (l, r, elbow) = (find("hand_l"), find("hand_r"), find("lowerarm_r"));
+        app.working_pose = skeleton.rest_pose();
+        app.model.as_mut().unwrap().skeleton = skeleton;
+        let original = app.stacks.clone();
+        app.set_selected_bones(vec![l, r, elbow], Some(r));
+        app.kinematics.pinned.insert(r);
+        let ctx = egui::Context::default();
+        let chord = crate::shortcuts::Chord { key: egui::Key::P, shift: true, ctrl: false, alt: false };
+        let pin = app.prefs.shortcuts.find(chord, false).unwrap();
+        assert_eq!(pin, Action::TogglePinSelected);
+        assert_eq!(app.prefs.shortcuts.find(crate::shortcuts::Chord { shift: false, ..chord }, false), Some(Action::PrevClip));
+        assert!(app.pin_tip().contains("Shift+P"));
+        app.playing = true;
+        app.run_action(pin, &ctx);
+        assert!(!app.playing);
+        assert_eq!(app.kinematics.pinned, [l, r].into());
+        app.playing = true;
+        app.run_action(Action::Undo, &ctx);
+        assert!(!app.playing);
+        assert_eq!(app.kinematics.pinned, [r].into());
+        assert!(!app.history.can_undo());
+        app.playing = true;
+        app.run_action(Action::Redo, &ctx);
+        assert!(!app.playing);
+        assert_eq!(app.kinematics.pinned, [l, r].into());
+        app.run_action(pin, &ctx);
+        assert!(app.kinematics.pinned.is_empty());
+        app.run_action(Action::Undo, &ctx);
+        assert_eq!(app.kinematics.pinned, [l, r].into());
+        assert_eq!(app.stacks, original);
+        app.select_single_bone(None);
+        let rev = app.history.revision();
+        app.run_action(pin, &ctx);
+        assert_eq!(app.history.revision(), rev);
+        app.prefs.shortcuts.clear(pin);
+        assert!(!app.pin_tip().contains('('));
+    }
+
+    #[test]
+    fn user_shortcuts_bind_dispatch_and_stay_cleared_after_prefs_reload() {
+        let dir = bundle_directory().unwrap();
+        let path = dir.join("ui_prefs.json");
+        let old = TEST_PREFS_PATH.replace(Some(path.clone()));
+        let mut app = AnimApp::empty_editor(MAIN_ROOM.into(), UiPrefs::default());
+        let key = crate::shortcuts::Chord { key: egui::Key::F10, shift: false, ctrl: false, alt: true };
+        assert_eq!(app.prefs.shortcuts.find(key, false), None);
+        app.prefs.shortcuts.bind(Action::ToggleSymmetry, 0, key);
+        save_ui_prefs(&app.prefs);
+        app.prefs = load_ui_prefs().0;
+        let action = app.prefs.shortcuts.find(key, false).unwrap();
+        assert_eq!(action, Action::ToggleSymmetry);
+        app.run_action(action, &egui::Context::default());
+        assert!(app.symmetry);
+        app.prefs.shortcuts.clear(action);
+        app.prefs.shortcuts.clear(Action::TogglePinSelected);
+        save_ui_prefs(&app.prefs);
+        let prefs = load_ui_prefs().0;
+        assert_eq!(prefs.shortcuts.find(key, false), None);
+        for a in [action, Action::TogglePinSelected] {
+            assert!(prefs.shortcuts.chords(a).is_empty());
+        }
+        TEST_PREFS_PATH.set(old);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn shortcut_toggles_keep_room_settings_and_restore_isolated_items() {
+        use anim_core::session::RoomStore;
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        let dir = bundle_directory().unwrap();
+        let path = dir.join("ui_prefs.json");
+        let old = TEST_PREFS_PATH.replace(Some(path.clone()));
+        let ctx = egui::Context::default();
+        app.run_action(Action::PlayReverse, &ctx);
+        assert!(app.playing && app.reverse);
+        app.run_action(Action::PlayReverse, &ctx);
+        assert!(!app.playing);
+        let st = &mut app.stacks[0];
+        st.add_layer("a", LayerMode::Override);
+        st.active_layer = Some(st.add_layer("b", LayerMode::Override));
+        st.constraints.push(anim_core::constraints::RigConstraint::new_aim("a", 0, Vec3::Z, 0.));
+        let original = st.clone();
+        for a in [Action::ToggleLayerSolo, Action::ToggleLayersBypass, Action::ToggleConstraintsBypass] {
+            app.run_action(a, &ctx);
+            let st = &app.stacks[0];
+            if a == Action::ToggleConstraintsBypass {
+                assert!(!st.constraints[0].enabled);
+            } else {
+                assert!(!st.layers[0].enabled);
+                assert_eq!(st.layers[1].enabled, a == Action::ToggleLayerSolo);
+            }
+            app.run_action(a, &ctx);
+            assert_eq!(app.stacks[0], original);
+        }
+        app.prefs.room_gizmo_sizes.insert(MAIN_ROOM.into(), 1.5);
+        app.run_action(Action::ToggleGizmoSnap, &ctx);
+        let g = app.gizmo.settings;
+        assert!(g.rotate.enabled && g.translate.enabled && g.scale.enabled);
+        assert_eq!(g.gizmo_scale_mul, 1.5);
+        app.run_action(Action::ToggleGizmoSpace, &ctx);
+        assert_eq!(app.gizmo.active_space(), GizmoSpace::World);
+        app.run_action(Action::ToggleRoomSync, &ctx);
+        app.run_action(Action::ToggleGhosts, &ctx);
+        app.create("b", Some(MAIN_ROOM), true);
+        app.create("a", Some(MAIN_ROOM), true);
+        app.run_action(Action::NextRoom, &ctx);
+        assert_eq!(app.room_name, "a");
+        assert!(app.prefs.sync_room_view && app.show_ghosts);
+        app.run_action(Action::PrevRoom, &ctx);
+        assert_eq!(app.room_name, MAIN_ROOM);
+        app.run_action(Action::PrevRoom, &ctx);
+        assert_eq!(app.room_name, "b");
+        TEST_PREFS_PATH.set(old);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn reverse_and_ping_pong_preserve_overshoot_in_clip_and_work_range() {
         let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = regression_app();
@@ -14548,6 +14816,53 @@ mod tests {
     }
 
     #[test]
+    fn modal_key_edits_block_isolation_shortcuts_until_confirmed() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        for action in [Action::TimelineMove, Action::TimelineScale] {
+            let mut app = regression_app();
+            let ctx = egui::Context::default();
+            let st = &mut app.stacks[0];
+            st.add_layer("a", LayerMode::Override);
+            st.active_layer = Some(st.add_layer("b", LayerMode::Override));
+            st.constraints.push(anim_core::constraints::RigConstraint::new_aim("aim", 0, Vec3::Z, 0.));
+            for time in [0.25, 0.75] {
+                st.active_clip_mut().set_bone_key(0, time, Transform::IDENTITY, KEY_EPS);
+                app.selected_keys.push((0, time));
+            }
+            let original = st.clone();
+            let frame = |app: &mut AnimApp, event| {
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 600.))),
+                    events: vec![event], ..Default::default()
+                }, |ui| app.draw_timeline_panel(ui)).textures_delta.clear();
+            };
+            frame(&mut app, egui::Event::PointerMoved(egui::pos2(400., 300.)));
+            assert!(app.run_timeline_action(action, &ctx));
+            frame(&mut app, egui::Event::PointerMoved(egui::pos2(800., 300.)));
+            let preview = app.stacks[0].clone();
+            assert_ne!(preview, original);
+            for shortcut in [Action::ToggleLayerSolo, Action::ToggleLayersBypass, Action::ToggleConstraintsBypass] {
+                app.run_action(shortcut, &ctx);
+                assert!(app.timeline_key_action.is_some());
+                assert_eq!(app.stacks[0], preview);
+                assert!(!app.history.can_undo());
+            }
+            frame(&mut app, egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+            });
+            assert!(app.timeline_key_action.is_none());
+            assert_eq!(app.stacks[0], preview);
+            app.step_history(true).unwrap();
+            assert_eq!(app.stacks[0], original);
+            assert!(!app.history.can_undo());
+            app.step_history(false).unwrap();
+            assert_eq!(app.stacks[0], preview);
+            app.run_action(Action::ToggleLayersBypass, &ctx);
+            assert!(app.stacks[0].layers.iter().all(|l| !l.enabled));
+        }
+    }
+
+    #[test]
     fn gui_31_modal_save_uses_confirmed_stack() {
         let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = regression_app();
@@ -14846,6 +15161,54 @@ mod tests {
             output.textures_delta.clear();
         };
         (app, draw)
+    }
+
+    #[test]
+    fn hiding_controls_cannot_interrupt_bone_or_prop_drag_before_save() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        for prop in [false, true] {
+            let (mut app, mut draw) = hand_viewport();
+            app.model_path = Some("hands.glb".into());
+            app.symmetry = false;
+            app.gizmo.mode = GizmoMode::Scale;
+            if prop {
+                app.attached_props.push(create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, 0));
+                app.select_prop((0, None));
+            }
+            let ctx = egui::Context::default();
+            let saved = |app: &AnimApp| {
+                let project = app.build_project().unwrap();
+                (project.stacks, project.props)
+            };
+            draw(&mut app, vec![]);
+            draw(&mut app, vec![]);
+            app.track_side_edits();
+            let before = saved(&app);
+            let rect = app.last_viewport_rect.unwrap();
+            let p = rect.center() + egui::vec2(rect.height() * 0.035, 0.);
+            let q = p + egui::vec2(60., 0.);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+            };
+            draw(&mut app, vec![egui::Event::PointerMoved(p), button(p, true)]);
+            draw(&mut app, vec![egui::Event::PointerMoved(q)]);
+            assert!(app.gizmo.is_dragging());
+            assert_eq!(app.prop_drag.is_some(), prop);
+            assert_eq!(app.gizmo_drag_snapshot.is_some(), !prop);
+            app.run_action(Action::ToggleControls, &ctx);
+            assert!(app.show_controls);
+            assert_eq!(saved(&app), before);
+            draw(&mut app, vec![button(q, false)]);
+            app.track_side_edits();
+            assert!(!app.gizmo.is_dragging() && app.prop_drag.is_none() && app.gizmo_drag_snapshot.is_none());
+            let after = saved(&app);
+            assert_eq!(after.0 != before.0, !prop);
+            assert_eq!(after.1 != before.1, prop);
+            app.run_action(Action::ToggleControls, &ctx);
+            assert!(!app.show_controls);
+            app.step_history(true).unwrap();
+            assert_eq!(saved(&app), before);
+        }
     }
 
     #[test]
