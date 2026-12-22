@@ -253,7 +253,7 @@ fn smooth(x: &[f32]) -> Vec<f32> {
 }
 
 /// Speed along a path, per second.
-fn speed(p: &[Vec3], dt: f32) -> Vec<f32> {
+pub(crate) fn speed(p: &[Vec3], dt: f32) -> Vec<f32> {
     let n = p.len();
     smooth(&(0..n).map(|i| p[(i + 1).min(n - 1)].distance(p[i.saturating_sub(1)]) / (dt * ((i + 1).min(n - 1) - i.saturating_sub(1)) as f32)).collect::<Vec<_>>())
 }
@@ -286,13 +286,198 @@ fn argmax(x: &[f32], from: usize, until: usize) -> usize {
     (from..=until.min(x.len() - 1)).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap_or(from)
 }
 
+pub(crate) struct Impact {
+    peak_at: usize,
+    nearest: usize,
+    pub hit: usize,
+    miss: f32,
+}
+
+/// Use the same smoothed tip speeds and contact rule for composing and reading back a clip.
+pub(crate) fn impact_frames(speeds: &[f32], target: Option<(Target, Vec3)>, ends: impl Fn(usize) -> (Vec3, Vec3)) -> Impact {
+    let peak = argmax(speeds, 0, speeds.len() - 1);
+    let Some((target, foot)) = target else {
+        return Impact { peak_at: peak, nearest: peak, hit: peak, miss: 0.0 };
+    };
+    let (nearest, miss) = (0..speeds.len())
+        .filter(|&i| speeds[i] >= 0.5 * speeds[peak])
+        .map(|i| {
+            let (e, o) = ends(i);
+            (i, target.gap(foot, e, o, 0.35))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((peak, f32::INFINITY));
+    Impact { peak_at: peak, nearest, hit: if miss <= 0.3 { nearest } else { peak }, miss }
+}
+
+fn moving_peak(values: &[f32], from: usize, until: usize, minimum: f32) -> Option<usize> {
+    let i = argmax(values, from, until);
+    (values[i] >= minimum).then_some(i)
+}
+
+fn millis_precision(s: f64) -> f64 {
+    (s * 1000.0).round() / 1000.0
+}
+
+#[derive(Clone, Copy)]
+struct FootStep {
+    foot: &'static str,
+    lift: f64,
+    plant: f64,
+    dist: f32,
+}
+
+// Use the ball when available so a heel pivot alone does not count as a step.
+// Speeds are interval measurements: the first moving interval starts at lift.
+fn foot_steps(times: &[f64], feet: &[Vec<Vec3>; 2], leg: f32) -> Vec<FootStep> {
+    let mut steps = Vec::new();
+    for (foot, path) in ["left", "right"].into_iter().zip(feet) {
+        let mut start = None;
+        let floor = path.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        for i in 1..times.len() {
+            let moving = flat(path[i] - path[i - 1]).length() > 0.12 * (times[i] - times[i - 1]) as f32;
+            if moving {
+                start.get_or_insert(i - 1);
+                // There is no following still interval to confirm a last-frame contact.
+                if i + 1 < times.len() || path[i].y > floor + 0.02 * leg {
+                    continue;
+                }
+            }
+            if let Some(first) = start.take() {
+                let last = if moving { i } else { i - 1 };
+                let dist = flat(path[last] - path[first]).length();
+                if dist >= (0.05 * leg).max(0.025) {
+                    steps.push(FootStep { foot, lift: times[first], plant: times[last], dist });
+                }
+            }
+        }
+    }
+    steps.sort_by(|a, b| a.lift.total_cmp(&b.lift));
+    steps
+}
+
+// The last step launched before impact, excluding a preparation that ended at the wind-up.
+pub(crate) fn is_attack_step(lift: f64, plant: f64, apex: f64, hit: f64) -> bool {
+    lift < hit && (plant > apex + 0.05 || lift >= apex - 0.05 || plant >= hit - 0.05)
+}
+
+fn hand_launch(times: &[f64], speed: &[f32], deepest: usize, hit: usize) -> f64 {
+    let threshold = speed[argmax(speed, deepest, hit)] * 0.25;
+    let i = (deepest..=hit).find(|&i| speed[i] >= threshold).unwrap_or(hit);
+    if i == deepest {
+        return times[i];
+    }
+    let fraction = (threshold - speed[i - 1]) / (speed[i] - speed[i - 1]);
+    times[i - 1] + (times[i] - times[i - 1]) * f64::from(fraction)
+}
+
+fn sync(step: Option<FootStep>, launch: bool, events: &[(&str, f64)], falling_forward: bool) -> Value {
+    let foot_time = step.map(|s| if launch { s.lift } else { s.plant });
+    let closest = foot_time.and_then(|at| events.iter().min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs())));
+    let ms = foot_time.zip(closest).map(|(at, event)| millis_precision((at - event.1) * 1000.0));
+    let (kind, key) = if launch { ("이륙이", "lift") } else { ("착지가", "plant") };
+    let (verdict, fix) = match ms {
+        None => ("참고", "해당 구간에 관측된 걸음이 없습니다.".to_string()),
+        Some(d) if d.abs() <= 50.0 => ("좋음", String::new()),
+        Some(d) if falling_forward && !launch && (50.0..=100.0).contains(&d) => (
+            "참고",
+            "전진 낙하 관성 공격에서만 30fps 기준 3프레임까지 늦어도 됩니다. 기본은 타격·최대 뻗기와 동시 착지입니다.".to_string(),
+        ),
+        Some(d) => {
+            let (when, adjust) = if d < 0.0 { ("이릅니다", "늦추세요") } else { ("늦습니다", "앞당기세요") };
+            let event = closest.unwrap();
+            let label = match event.0 {
+                "hand_launch" => "손 출발",
+                "windup_apex" => "감기 끝",
+                "follow_stop" => "여운 정지",
+                "peak_force" => "무기 끝 최고 속도",
+                "max_reach" => "최대 뻗기",
+                _ => "타격",
+            };
+            let fix = format!("발 {kind} {label}보다 {:.1}ms({:.1}f@30fps) {when}. steps[].{key}를 {:.3}초 근처로 {adjust}.", d.abs(), d.abs() * 0.03, event.1);
+            (if d.abs() <= 120.0 { "약함" } else { "없음" }, fix)
+        }
+    };
+    let mut out = json!({
+        "foot": step.map(|s| s.foot), "dist_m": step.map(|s| millis_precision(s.dist.into())),
+        "matched_event": closest.map(|e| e.0), "event_s": closest.map(|e| millis_precision(e.1)),
+        "signed_ms": ms, "delta_frames_30fps": ms.map(|v| millis_precision(v * 0.03)),
+        "verdict": verdict, "fix": fix,
+    });
+    if step.is_none() {
+        out["reason"] = json!("no_step");
+    }
+    out[if launch { "foot_lift_s" } else { "foot_plant_s" }] = json!(foot_time.map(millis_precision));
+    for &(name, time) in events {
+        out[format!("{name}_s")] = json!(millis_precision(time));
+    }
+    out
+}
+
+struct TimingEvents {
+    apex: f64,
+    launch: f64,
+    hit: f64,
+    force: f64,
+    reach: f64,
+    stop: f64,
+}
+
+impl TimingEvents {
+    fn step_sync(&self, steps: &[FootStep], falling_forward: bool) -> (Value, Value) {
+        let attack = steps.iter().rposition(|s| is_attack_step(s.lift, s.plant, self.apex, self.hit));
+        let strike = attack.map(|i| steps[i]);
+        let nearest = |at: f64, before: bool| {
+            steps.iter().enumerate()
+                .filter(|(i, s)| Some(*i) != attack && (s.plant <= self.hit) == before)
+                .map(|(_, s)| *s)
+                .min_by(|a, b| (a.plant - at).abs().total_cmp(&(b.plant - at).abs()))
+        };
+        let launch = sync(strike, true, &[("hand_launch", self.launch)], false);
+        let events = [("hit", self.hit), ("peak_force", self.force), ("max_reach", self.reach)];
+        let plant = json!({
+            "strike_plant": sync(strike, false, &events, falling_forward),
+            "windup_stop_plant": sync(nearest(self.apex, true), false, &[("windup_apex", self.apex)], false),
+            "follow_stop_plant": sync(nearest(self.stop, false), false, &[("follow_stop", self.stop)], false),
+        });
+        (launch, plant)
+    }
+}
+
+fn kinetic_chain(times: [Option<f64>; 4]) -> Value {
+    let parts = [("골반", "hips·pelvis"), ("가슴", "chest"), ("손", "hand"), ("무기 끝", "weapon")];
+    let mut inversions = Vec::new();
+    let mut fixes = Vec::new();
+    for i in 1..4 {
+        let (Some(previous), Some(current)) = (times[i - 1], times[i]) else { continue };
+        let lead = previous - current;
+        if lead > 0.017 + 1e-9 {
+            let ((before, a), (after, b)) = (parts[i - 1], parts[i]);
+            inversions.push(format!("{after}({current:.3}s)이 {before}({previous:.3}s)보다 {lead:.3}s 빠름"));
+            fixes.push(format!("{a} 가속 키를 앞당기거나 {b} 키를 {lead:.3}초 늦추세요."));
+        }
+    }
+    let [pelvis, chest, hand, weapon] = times.map(|time| time.map(millis_precision));
+    json!({
+        "pelvis_peak_s": pelvis, "chest_peak_s": chest, "hand_peak_s": hand, "weapon_peak_s": weapon,
+        "ordered": inversions.is_empty(), "inversions": inversions, "fix": fixes.join(" "),
+    })
+}
+
 /// Reads sampled poses as an attack and holds it against what it is for. `target` is where the
 /// enemy stands; without one the place the weapon is fastest stands in for it.
 #[allow(clippy::too_many_lines)]
 pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: Option<Weapon>, use_butt: bool, target: Option<Target>) -> Result<Value, String> {
+    review_with_edge(skel, times, poses, weapon, use_butt, target, "auto")
+}
+
+pub(crate) fn review_with_edge(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: Option<Weapon>, use_butt: bool, target: Option<Target>, cut_edge: &str) -> Result<Value, String> {
     let n = poses.len();
     if n < 12 {
         return Err("의도를 읽기에는 동작이 너무 짧습니다(12프레임 이상 필요).".to_string());
+    }
+    if times.len() != n || times.iter().any(|t| !t.is_finite()) || times.windows(2).any(|w| w[1] <= w[0]) {
+        return Err("자세마다 증가하는 시각이 하나씩 필요합니다.".to_string());
     }
     let dt = ((times[n - 1] - times[0]) / (n - 1) as f64) as f32;
     let t = |i: usize| times[i.min(n - 1)];
@@ -332,25 +517,13 @@ pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: 
     let (v_end, v_hand, v_pelvis, v_com) = (speed(&end_p, dt), speed(&hand_p, dt), speed(&pelvis_p, dt), speed(&com, dt));
     let v_foot = [speed(&foot_p[0], dt), speed(&foot_p[1], dt)];
     let (r_head, r_chest, r_hips) = (turning(&head_f, dt), turning(&chest_f, dt), turning(&hips_f, dt));
-    let peak_at = argmax(&v_end, 0, n - 1);
+    let foot = target.map(|tg| tg.foot(skel, pos(&worlds[0][pelvis])) * unit);
+    let Impact { peak_at, nearest, hit, miss } = impact_frames(&v_end, target.zip(foot), |i| ends(&worlds[i]));
     let peak = v_end[peak_at];
     if peak < 1.5 {
         return Err(format!("타격으로 읽을 만큼 빠른 움직임이 없습니다(무기 끝 최고 {peak:.1}m/s)."));
     }
 
-    // ---- where the enemy is, and when it is hit
-    let foot = target.map(|tg| tg.foot(skel, pos(&worlds[0][pelvis])) * unit);
-    let gap = |i: usize| match (target, foot) {
-        (Some(tg), Some(f)) => {
-            let (e, o) = ends(&worlds[i]);
-            tg.gap(f, e, o, 0.35)
-        }
-        _ => 0.0,
-    };
-    // The pass at speed, not the wind-up brushing by. A weapon that never comes near has no such
-    // moment, and is read by where it is fastest instead.
-    let nearest = (0..n).filter(|&i| v_end[i] >= 0.5 * peak).min_by(|&a, &b| gap(a).total_cmp(&gap(b))).unwrap_or(peak_at);
-    let hit = if target.is_some() && gap(nearest) <= 0.3 { nearest } else { peak_at };
     let aim_at = match (target, foot) {
         (Some(tg), Some(f)) => f + Vec3::Y * (0.5 * (tg.height[0] + tg.height[1])),
         // No enemy given: one is taken to stand where the weapon lands, and no nearer than a
@@ -518,26 +691,34 @@ pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: 
     } else if carried <= -0.4 * step {
         add("무게 싣기", "없음", found, "치면서 몸이 적에게서 물러납니다. 타격 시각에 weight를 적 쪽 발로 옮기고 pelvis를 적 쪽으로 보내세요. 준비 때는 반대쪽 발에 실어 두면 넘어가는 폭이 커집니다.");
     } else {
-        add("무게 싣기", "약함", found, "팔과 상체로만 칩니다. 준비 때 weight를 적 반대쪽 발에 두었다가 타격 직전에 적 쪽 발로 넘기고, pelvis를 적 쪽으로 5~15cm 보내면서 조금 낮추세요. 디디는 발(steps)이 타격 직전에 닿으면 더 실립니다.");
+        add("무게 싣기", "약함", found, "팔과 상체로만 칩니다. 준비 때 weight를 적 반대쪽 발에 두었다가 타격 직전에 적 쪽 발로 넘기고, pelvis를 적 쪽으로 5~15cm 보내면서 조금 낮추세요. 디디는 발(steps)이 최대 힘(타격)·최대 사거리 순간에 맞춰 닿으면 힘이 제대로 실립니다.");
     }
 
     // ---- order: hips, chest, hand, weapon
     let from = s0.saturating_sub((0.3 / dt) as usize);
     let drive: Vec<f32> = (0..n).map(|i| v_pelvis[i] + r_hips[i].to_radians() * 0.3).collect();
-    let peaks = [("골반", argmax(&drive, from, s1)), ("가슴", argmax(&r_chest, from, s1)), ("손", argmax(&v_hand, from, s1)), ("무기 끝", peak_at)];
-    let said: Vec<String> = peaks.iter().map(|(name, i)| format!("{name} {:.2}초", t(*i))).collect();
+    // Ignore sub-5 cm/s translation (including equivalent hip rotation) and sub-10°/s chest noise.
+    let peaks = [
+        ("골반", moving_peak(&drive, from, s1, 0.05)),
+        ("가슴", moving_peak(&r_chest, from, s1, 10.0)),
+        ("손", moving_peak(&v_hand, from, s1, 0.05)),
+        ("무기 끝", Some(peak_at)), // Already required to reach 1.5 m/s.
+    ];
+    let said: Vec<String> = peaks.iter().map(|(name, i)| match i {
+        Some(i) => format!("{name} {:.2}초", t(*i)),
+        None => format!("{name} 정지"),
+    }).collect();
     add(
         "힘의 순서",
         "참고",
         format!("가장 빠른 순간: {}.", said.join(", ")),
-        "골반 → 가슴 → 손 → 무기 끝 순서로 조금씩 늦게 빨라지면 채찍처럼 보입니다. 이 순서의 판정은 전문 동작과 견주는 score_motion의 flow 묶음을 따르세요.",
+        "골반 → 가슴 → 손 → 무기 끝 순서로 조금씩 늦게 빨라지면 채찍처럼 보입니다. timing.kinetic_chain에서 역전을 확인하고 score_motion의 flow 묶음으로 전문 동작과 견주어 보세요.",
     );
 
     // ---- reach: the arm opens into the hit, and the weapon gets there
     let stretch = stretch(hit);
     let end_height = end_p[hit].y;
     let mut found = format!("맞는 순간 팔이 {:.0}% 펴져 있고, 무기 끝은 높이 {end_height:.2}m를 {:.1}m/s로 지납니다.", 100.0 * stretch, v_end[hit]);
-    let miss = gap(nearest);
     if target.is_some() {
         found += &if miss <= 0.01 { " 적에게 닿습니다.".to_string() } else { format!(" 적에게서 {:.0}cm 빗나갑니다.", 100.0 * miss) };
     }
@@ -556,14 +737,21 @@ pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: 
     }
 
     // ---- edge: a blade cuts with its edge, not with its flat side
-    let edge_off = weapon.filter(|_| !use_butt).and_then(|w| w.edge_off(rot(&worlds[hit][w.bone]), end_p[(hit + 1).min(n - 1)] - end_p[hit.saturating_sub(1)]));
-    if let Some(off) = edge_off {
-        add(
-            "칼날",
-            if off <= 30.0 { "좋음" } else if off <= 50.0 { "약함" } else { "없음" },
-            format!("맞는 순간 칼날이 지나가는 방향에서 {off:.0}도 돌아가 있습니다(0도면 날로 베고 90도면 옆면으로 때림)."),
-            "날이 아니라 옆면으로 칩니다. compose_motion은 손목이 허락하는 만큼 날을 알아서 맞추니, 남은 차이는 hand가 지나는 길을 날이 향한 쪽으로 바꾸거나 attach_prop의 offset_rotation_deg로 칼을 자루 축으로 돌려 쥐어 줄이세요.",
-        );
+    let edge_hit = weapon.filter(|_| !use_butt).and_then(|w| {
+        w.edge_hit(rot(&worlds[hit][w.bone]), end_p[(hit + 1).min(n - 1)] - end_p[hit.saturating_sub(1)], cut_edge)
+    });
+    if let Some((off, used)) = edge_hit {
+        if off > 120.0 || used == "back_spine" {
+            add("칼날", "없음", format!("{} 지정한 날과 진행 방향 차이 {off:.0}도.", crate::compose::wrong_edge(cut_edge, used)),
+                "외날이면 cut_edge를 outer로 두고 attach_prop의 blade_edge와 손잡이 회전을 확인하세요. 양날이면 원하는 날과 hand 궤적을 맞추세요.");
+        } else {
+            add(
+                "칼날",
+                if off <= 30.0 { "좋음" } else if off <= 50.0 { "약함" } else { "없음" },
+                format!("맞는 순간 {used} 쪽으로 치며 날이 진행 방향에서 {off:.0}도 돌아가 있습니다."),
+                "hand가 지나는 길을 날이 향한 쪽으로 바꾸거나 attach_prop의 offset_rotation_deg로 칼을 자루 축으로 돌려 쥐세요.",
+            );
+        }
     }
 
     // ---- after: the weapon carries through, the eyes stay, and the body ends somewhere meant
@@ -589,6 +777,37 @@ pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: 
         format!("끝날 때 골반은 적에게서 {end_off:.0}도 돌아서 있습니다."),
         "뒤나 옆의 적을 쳤다면 그쪽을 본 채 끝나야 다음 동작으로 이어집니다(end.turn). 원래 방향으로 돌아가야 하는 공격이면 그대로 두세요.",
     );
+
+    // Measure around the existing beats without changing the checks used by refinement.
+    let reach = |i: usize| end_p[i].dot(toward).max(hand_p[i].dot(toward));
+    let furthest = (s0..=s1).max_by(|&i, &j| reach(i).total_cmp(&reach(j))).unwrap_or(hit);
+    // A recovery swing may begin before the tip comes to rest. Keep the first braking
+    // minimum instead of following that second swing to the very end of the clip.
+    let stop = (s1..settled).find(|&i| {
+        v_end[i] <= 0.08 * peak || (v_end[i] <= 0.25 * peak && v_end[i + 1] > v_end[i])
+    }).unwrap_or(settled);
+    let events = TimingEvents {
+        apex: t(deepest), launch: hand_launch(times, &v_hand, deepest, hit),
+        hit: t(hit), force: t(peak_at), reach: t(furthest), stop: t(stop),
+    };
+    let steps = foot_steps(times, &foot_p, leg);
+    let falling_forward = com_speed > 0.0 && carried > 0.0 && com[hit].y < com[s0].y;
+    let (launch_sync, plant_sync) = events.step_sync(&steps, falling_forward);
+    // Remove translation of the torso from both arms before testing counter-motion.
+    let counter = bone_for_role(skel, if side == "R" { "Hand_L" } else { "Hand_R" }).and_then(|other| {
+        let (lo, hi) = (hit.saturating_sub(1), (hit + 1).min(n - 1));
+        let delta = |b: usize| (pos(&worlds[hi][b]) - pos(&worlds[lo][b])) * unit - (chest_p[hi] - chest_p[lo]);
+        Some(delta(hand).try_normalize()?.dot(delta(other).try_normalize()?) < 0.0)
+    });
+    let timing = json!({
+        "launch_sync": launch_sync, "plant_sync": plant_sync,
+        "kinetic_chain": kinetic_chain(peaks.map(|(_, i)| i.map(t))),
+        "support_balance": {
+            "on_lead_foot_pct": r2(100.0 * on_near), "stance_width_m": millis_precision(a.distance(b).into()),
+            "offhand_counterbalance": counter,
+            "note": "앞발 지지는 무게중심 투영 추정치입니다. 한손 공격은 offhand를 반대로 보내 균형을 잡고 양손 파지는 자루 접촉을 우선하세요.",
+        }
+    });
 
     let mut beats: Vec<(f64, String)> = vec![
         (t(begins), "준비 시작(몸이 움직이기 시작)".to_string()),
@@ -617,13 +836,15 @@ pub fn review(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], weapon: 
         "aimed_at": if target.is_some() { "target으로 준 적의 자리" } else { "target이 없어, 무기 끝이 가장 빠른 곳을 적의 자리로 봤습니다" },
         "beats": beats.iter().map(|(time, what)| json!({ "time": (time * 100.0).round() / 100.0, "name": what })).collect::<Vec<_>>(),
         "checks": checks,
+        "timing": timing,
         "numbers": {
             "wind_up_seconds": r2(wind), "strike_seconds": r2(swing), "weapon_peak_speed": r2(peak), "wind_up_peak_speed": r2(wind_peak),
             "head_off_target_at_start": r2(off_target[0]), "head_off_target_at_hit": r2(off_target[hit]),
             "weight_toward_target_m": r2(carried), "weight_on_near_foot": r2(on_near), "pelvis_drop_m": r2(drop),
             "arm_stretch_at_hit": r2(stretch), "gap_to_target_m": r2(miss), "moving_together": r2(together),
             "head_alone_seconds": r2(alone.1 as f32 * dt),
-            "body_speed_at_hit": r2(v_com[hit]), "edge_off_deg": edge_off.map(r2),
+            "body_speed_at_hit": r2(v_com[hit]), "edge_off_deg": edge_hit.map(|v| r2(v.0)),
+            "cut_edge_used": edge_hit.map(|v| v.1), "weapon_double_edged": weapon.filter(|w| w.edge.is_some()).map(|w| w.double_edged),
         },
     }))
 }
@@ -639,6 +860,125 @@ mod tests {
             for c in 0..3 {
                 assert!((got[c] - want[c]).abs() < 0.05, "{facing}: {got:?} {want:?}");
             }
+        }
+    }
+
+    fn beats() -> TimingEvents {
+        TimingEvents { apex: 0.5, launch: 0.6, hit: 0.9, force: 0.93, reach: 0.96, stop: 1.2 }
+    }
+
+    fn step(foot: &'static str, lift: f64, plant: f64) -> FootStep {
+        FootStep { foot, lift, plant, dist: 0.2 }
+    }
+
+    #[test]
+    fn a_hound_without_human_roles_gets_the_existing_review_error() {
+        let skel = crate::limbs::tests::rig(crate::limbs::tests::HOUND);
+        let times: Vec<_> = (0..30).map(|i| i as f64 / 30.0).collect();
+        let error = review(&skel, &times, &vec![skel.rest_pose(); times.len()], None, false, None).unwrap_err();
+        assert!(error.contains("사람형 본"), "{error}");
+    }
+
+    #[test]
+    fn launch_sync_preserves_sign_and_boundaries_and_skips_missing_steps() {
+        for (lift, ms, verdict) in [(0.45, -150, "없음"), (0.48, -120, "약함"), (0.55, -50, "좋음"), (0.65, 50, "좋음"), (0.70, 100, "약함")] {
+            let (v, _) = beats().step_sync(&[step("right", lift, 0.9)], false);
+            assert_eq!(v["verdict"], verdict);
+            assert_eq!(v["signed_ms"], f64::from(ms));
+            assert_eq!(v["delta_frames_30fps"], f64::from(ms) * 30.0 / 1000.0);
+            if verdict != "좋음" {
+                assert!(v["fix"].as_str().unwrap().contains(if ms < 0 { "늦추세요" } else { "앞당기세요" }));
+            }
+        }
+        let (v, p) = beats().step_sync(&[step("left", 0.2, 0.5)], false);
+        assert_eq!(v["reason"], "no_step");
+        assert!(v["foot"].is_null() && v["signed_ms"].is_null());
+        assert_eq!(p["follow_stop_plant"]["verdict"], "참고");
+    }
+
+    #[test]
+    fn plants_match_distinct_windup_strike_and_braking_events() {
+        for (at, name) in [(0.9, "hit"), (0.93, "peak_force"), (0.97, "max_reach")] {
+            let steps = [step("left", 0.2, 0.49), step("right", 0.6, at), step("left", 1.0, 1.23)];
+            let (_, p) = beats().step_sync(&steps, false);
+            assert_eq!(p["strike_plant"]["matched_event"], name);
+            assert_eq!(p["windup_stop_plant"]["signed_ms"], -10.0);
+            assert_eq!(p["follow_stop_plant"]["signed_ms"], 30.0);
+            for key in ["strike_plant", "windup_stop_plant", "follow_stop_plant"] {
+                assert_eq!(p[key]["verdict"], "좋음");
+            }
+        }
+    }
+
+    #[test]
+    fn only_forward_falling_strikes_get_extra_landing_time() {
+        for (at, falling, verdict) in [(1.06, true, "참고"), (1.06, false, "약함"), (1.061, true, "약함"), (0.8, true, "약함"), (1.1, true, "없음")] {
+            let (_, p) = beats().step_sync(&[step("left", 0.6, at)], falling);
+            assert_eq!(p["strike_plant"]["verdict"], verdict);
+        }
+    }
+
+    #[test]
+    fn kinetic_chain_allows_half_a_frame_but_flags_a_chest_lead() {
+        for chest in [0.8, 0.783] {
+            assert_eq!(kinetic_chain([0.8, chest, 0.85, 0.9].map(Some))["ordered"], true);
+        }
+        let reversed = kinetic_chain([0.92, 0.85, 0.95, 1.0].map(Some));
+        assert_eq!(reversed["ordered"], false);
+        assert_eq!(reversed["inversions"].as_array().unwrap().len(), 1);
+        assert!(reversed["fix"].as_str().unwrap().contains("chest"));
+    }
+
+    #[test]
+    fn a_final_moving_interval_counts_only_if_the_foot_has_landed() {
+        let times = [0.0, 0.1, 0.2, 0.3];
+        let path = |height| vec![Vec3::ZERO, Vec3::ZERO, Vec3::new(0.1, 0.1, 0.0), Vec3::new(0.2, height, 0.0)];
+        let steps = foot_steps(&times, &[path(0.0), path(0.08)], 0.9);
+        assert_eq!(steps.len(), 1);
+        assert_eq!((steps[0].foot, steps[0].lift, steps[0].plant, steps[0].dist), ("left", 0.1, 0.3, 0.2));
+    }
+
+    #[test]
+    fn stationary_body_and_hand_have_no_peak_or_false_inversion_during_a_wrist_cut() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let hand = bone_for_role(&skel, "Hand_R").unwrap();
+        let weapon = Weapon { bone: hand, tip: Vec3::Y, butt: Vec3::ZERO, edge: Some(Vec3::X), double_edged: true };
+        let times: Vec<_> = (0..=60).map(|i| i as f64 / 60.0).collect();
+        let mut poses = vec![skel.rest_pose(); times.len()];
+        for (i, p) in poses.iter_mut().enumerate() {
+            p[hand].rotation = Quat::from_rotation_z((i as f32 - 20.0).clamp(0.0, 12.0) * 0.1);
+            // A tiny late displacement would give all three stationary parts a peak after impact.
+            if i == 32 {
+                p[2].translation.x += 0.0001;
+                p[5].rotation = Quat::from_rotation_y(0.001);
+            }
+        }
+        let review = review(&skel, &times, &poses, Some(weapon), false, None).unwrap();
+        let chain = &review["timing"]["kinetic_chain"];
+        for key in ["pelvis_peak_s", "chest_peak_s", "hand_peak_s"] {
+            assert!(chain[key].is_null(), "{chain}");
+        }
+        assert!(chain["weapon_peak_s"].is_number());
+        assert_eq!(chain["inversions"], json!([]));
+        assert_eq!(chain["ordered"], true);
+    }
+
+    #[test]
+    fn horizontal_steps_and_interpolated_launch_agree_at_30_and_60_fps() {
+        for fps in [30, 60] {
+            let times: Vec<f64> = (0..=fps * 2).map(|i| i as f64 / fps as f64).collect();
+            let feet = [vec![Vec3::ZERO; times.len()], times.iter().map(|&t| Vec3::Z * (t - 0.6).clamp(0.0, 0.3) as f32).collect()];
+            let steps = foot_steps(&times, &feet, 0.9);
+            assert_eq!(steps.len(), 1);
+            let speed: Vec<_> = times.iter().map(|&t| ((t - 0.5) * 10.0).clamp(0.0, 3.0) as f32).collect();
+            let mut events = beats();
+            events.launch = hand_launch(&times, &speed, fps / 2, fps * 9 / 10);
+            let (v, p) = events.step_sync(&steps, false);
+            assert_eq!(v["hand_launch_s"], 0.575);
+            assert_eq!(v["signed_ms"], 25.0);
+            assert_eq!(v["verdict"], "좋음");
+            assert_eq!(p["strike_plant"]["signed_ms"], 0.0);
+            assert_eq!(p["strike_plant"]["dist_m"], 0.3);
         }
     }
 

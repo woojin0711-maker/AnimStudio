@@ -247,6 +247,33 @@ AnimStudio v1.4.0에서 AI가 쓰는 명령은 112개입니다. 이름을 외울
 
 보정 전 동작으로 돌아가려면 분리하기 전에 `set_auto_fix`에 `{"enabled":false}`를 보냅니다. **활성 클립이 없습니다.** 오류가 나면 동작을 먼저 고릅니다.
 
+## 무기 날 지정과 베기 확인
+
+```json
+{"name":"attach_prop","arguments":{"bone":"hand_r","builtin":"sword","blade_edge":[1,0,0],"double_edged":true}}
+```
+
+1. `blade_edge`는 무기 로컬 방향입니다. `"+x"`처럼 부호 있는 축도 됩니다. `double_edged`를 false로 주면 외날입니다. 생략 시 단면에서 추정합니다. `get_scene_info`의 `props`와 `compose_motion`의 `report.start_pose`에서 `blade_edge_local`(무기), `blade_edge`(손), `grip_edge_side`(바깥은 `outer`, 안쪽은 `inner`, 손가락 본이 없으면 `unknown`)를 확인하세요.
+2. 0.90초에 정베기를 하려면 계획의 `cut_edge`를 `outer`로, 양날의 반대날로 역베기를 하려면 `inner`로 둡니다. 기본 `auto`는 양날이면 편한 날을 씁니다. 외날은 `inner`를 지정해도 앞날만 허용하며 칼등 경고가 나옵니다.
+3. `report.weapon_double_edged`, `report.cut_edge_used`, `report.edge_off_deg`를 확인합니다. `review_intent`에도 같은 `target`과 `cut_edge`를 주고 칼날 항목과 `numbers.cut_edge_used`를 봅니다. `flat`은 옆면, `back_spine`은 칼등입니다. 지정한 날과 120° 넘게 어긋나면 파지와 진행 방향을 확인하세요.
+
+## 공격의 발·손 동기화와 운동사슬 확인
+
+사람형 공격을 활성화하고 `review_intent`로 합성된 움직임을 읽습니다. 적을 생략하면 무기 끝이 가장 빠른 시각을 타격으로 봅니다. 무기가 없으면 오른손을 사용합니다.
+
+```json
+{ "name": "review_intent", "arguments": { "target": { "distance": 1.5, "angle": 0, "height": [0.9, 1.5] }, "weapon_end": "tip" } }
+```
+
+| `timing` 안의 항목 | 읽고 고치는 방법 |
+|---|---|
+| `launch_sync` | `signed_ms`는 발 이륙 시각에서 손 출발 시각을 뺀 값입니다. +100ms라면 `steps`의 `lift`를 0.10초 앞당깁니다. `delta_frames_30fps`의 3은 60fps에서 6프레임입니다. |
+| `plant_sync` | `strike_plant.matched_event`는 타격, 무기 끝 최고속, 최대 뻗기 중 착지와 가장 가까운 순간입니다. `windup_stop_plant`와 `follow_stop_plant`는 감기와 여운의 정지를 봅니다. `no_step`이면 비교할 걸음이 없습니다. |
+| `kinetic_chain` | `ordered`가 false면 `inversions`와 `fix`에 따라 골반 → 가슴 → 손 → 무기 끝 순으로 가속 키를 조정합니다. 17ms 이내 차이는 허용합니다. |
+| `support_balance` | `on_lead_foot_pct`는 앞발 쪽 무게중심 비율, `stance_width_m`는 양발 수평 거리입니다. `offhand_counterbalance`는 두 손이 반대로 움직이는지 보여 줍니다. 양손 무기에서는 자루 접촉을 우선합니다. |
+
+`compose_motion`의 `plan`에 `target`과 `strike`를 넣으면 `intent.timing.plan_check`에서 계획한 `planned_steps`와 조정할 `notes`를 볼 수 있습니다. 예를 들어 감기 끝 0.50초에 왼발을 디디고 손 출발 0.65초에 오른발을 떼어 타격 0.90초에 디딥니다. 합성 후 실측값도 ±50ms 이내인지 확인하세요. 전진 낙하 관성 타격만 +100ms까지 허용합니다. 계획 대조는 기존 `report.warnings`와 분리되며 단독 `review_intent`에는 계획이 없습니다.
+
 ## 성긴 키로 공격 만들기
 
 ### 무엇을 하나

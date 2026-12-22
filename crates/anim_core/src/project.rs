@@ -21,6 +21,10 @@ pub const PROJECT_VERSION: u32 = 2;
 /// An attached prop without its mesh: enough to rebuild it from `source` on load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedProp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blade_edge_local: Option<Vec3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_edged: Option<bool>,
     pub source: PropSource,
     pub socket_bone: usize,
     pub local_offset: Transform,
@@ -39,6 +43,8 @@ impl From<&crate::motion_ops::AttachedProp> for SavedProp {
             .filter(|(bone, value)| bone.rest_local != **value)
             .map(|(bone, value)| (bone.name.clone(), *value)));
         Self {
+            blade_edge_local: prop.blade_edge_local,
+            double_edged: prop.double_edged,
             source: prop.source.clone(),
             socket_bone: prop.socket_bone,
             local_offset: prop.local_offset,
@@ -73,6 +79,8 @@ impl SavedProp {
         prop.bone_poses = prop.model.skeleton.rest_pose();
         prop.unresolved_poses.clear();
         prop.socket_bone = self.socket_bone;
+        prop.blade_edge_local = self.blade_edge_local;
+        prop.double_edged = self.double_edged;
         prop.local_offset = self.local_offset;
         prop.grip_local_pos = self.grip_local_pos;
         prop.visible = self.visible;
@@ -94,6 +102,8 @@ impl SavedProp {
         };
         crate::motion_ops::AttachedProp {
             name: format!("{} (못 찾음)", file.unwrap_or_else(|| "프리셋".to_string())),
+            blade_edge_local: self.blade_edge_local,
+            double_edged: self.double_edged,
             source: self.source.clone(),
             socket_bone: self.socket_bone,
             local_offset: self.local_offset,
@@ -409,6 +419,8 @@ mod tests {
         assert_eq!(lost, Path::new(r"Q:\old\models\other.glb"));
 
         let saved = SavedProp {
+            blade_edge_local: None,
+            double_edged: None,
             bone_poses: Vec::new(),
             tracks: Vec::new(),
             source: PropSource::File("gone.glb".into()),
@@ -449,6 +461,8 @@ mod tests {
             }]),
             props: vec![
                 SavedProp {
+                    blade_edge_local: None,
+                    double_edged: None,
                     bone_poses: Vec::new(),
                     tracks: Vec::new(),
                     source: PropSource::File("sword.glb".to_string()),
@@ -458,6 +472,8 @@ mod tests {
                     visible: false,
                 },
                 SavedProp {
+                    blade_edge_local: None,
+                    double_edged: None,
                     bone_poses: vec![("prop_root".into(), Transform { translation: Vec3::X, ..Transform::IDENTITY })],
                     tracks: vec![crate::motion_ops::PropTrack {
                         clip: 0, bone: None, keys: vec![(0.25, Transform::IDENTITY)],

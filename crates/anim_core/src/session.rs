@@ -720,7 +720,7 @@ impl AnimSession {
             .model
             .as_ref()
             .and_then(|m| pick_weapon(&m.skeleton, self.props.iter().map(|p| (p.socket_bone, p.visible))));
-        pick.map(|i| saved_prop_weapon(&self.props[i])).transpose()
+        pick.map(|i| saved_prop_weapon(&self.props[i], self.model.as_ref().map(|m| &m.skeleton))).transpose()
     }
 
     /// `(socket bone, tip, butt)` of the weapon.
@@ -777,7 +777,15 @@ impl AnimSession {
         self.props
             .iter()
             .enumerate()
-            .map(|(i, p)| json!({ "index": i, "source": p.source, "bone": name(p.socket_bone), "visible": p.visible }))
+            .map(|(i, p)| {
+                let skel = self.model.as_ref().map(|m| &m.skeleton);
+                let w = saved_prop_weapon(p, skel).ok().filter(|w| w.edge.is_some());
+                let edge = w.and_then(|w| w.edge);
+                json!({ "index": i, "source": p.source, "bone": name(p.socket_bone), "visible": p.visible,
+                    "blade_edge": edge, "blade_edge_local": edge.and_then(|e| local_edge(p, e)),
+                    "double_edged": w.map(|w| w.double_edged),
+                    "grip_edge_side": skel.and_then(|s| w.and_then(|w| w.grip_edge_side(s))) })
+            })
             .collect()
     }
 
@@ -861,7 +869,7 @@ impl AnimSession {
     /// A plan that says where the enemy is gets read back against it at once.
     fn read_back(&mut self, plan: &Value) -> Option<Value> {
         let target = plan.get("target").filter(|t| !t.is_null())?;
-        self.execute_rpc("review_intent", &json!({ "target": target, "weapon_end": plan["weapon_end"] })).ok()
+        self.execute_rpc("review_intent", &json!({ "target": target, "weapon_end": plan["weapon_end"], "cut_edge": plan["cut_edge"] })).ok()
     }
 
     /// Scores the active clip as a melee attack against the professional reference.
@@ -1458,7 +1466,7 @@ impl AnimSession {
                             .filter(|p| p.socket_bone == bi)
                             .min_by_key(|p| !p.visible)
                             .ok_or_else(|| "aim_prop_dir에는 end_bone에 붙은 소품이 필요합니다. attach_prop을 먼저 쓰세요.".to_string())?;
-                        let Weapon { tip, butt, .. } = saved_prop_weapon(held)?;
+                        let Weapon { tip, butt, .. } = saved_prop_weapon(held, None)?;
                         Some((dir, (tip - butt).normalize_or(Vec3::Y)))
                     }
                     _ => None,
@@ -2512,7 +2520,7 @@ impl AnimSession {
                 };
                 let limits = params["apply_limits"].as_bool().unwrap_or(self.ik_limits);
                 let mut stack = self.current_stack().ok_or("활성 클립이 없습니다.")?.clone();
-                let weapon = Weapon { bone, tip, butt, edge: None };
+                let weapon = Weapon { bone, tip, butt, edge: None, double_edged: false };
                 let report = crate::motion_ops::bake_aligned_grip(&skel, &mut stack, weapon, other, params, limits)?;
                 self.record_history("MCP Hold With Both Hands");
                 *self.current_stack_mut().unwrap() = stack;
@@ -2736,10 +2744,19 @@ impl AnimSession {
                     .ok_or_else(|| format!("클립 인덱스 범위 초과: {base}"))?;
                 let plan = &params["plan"];
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
-                let (clip, report) = compose(&model.skeleton, &start, weapon, &solids, plan)?;
+                let (clip, mut report) = compose(&model.skeleton, &start, weapon, &solids, plan)?;
+                if let Some(w) = weapon {
+                    let prop = self.props.iter().find(|p| p.socket_bone == w.bone && p.visible);
+                    report.start_pose["blade_edge_local"] = json!(prop.and_then(|p| local_edge(p, w.edge?)));
+                }
                 let (idx, duration) = self.place_composed(base, clip, false);
                 let quality = self.score_active(&json!({ "weapon_end": plan["weapon_end"] })).ok().map(to_work_on);
-                let intent = self.read_back(plan);
+                let mut intent = self.read_back(plan);
+                if let Some(review) = &mut intent {
+                    if let Some(check) = report.timing_plan_check.take() {
+                        review["timing"]["plan_check"] = check;
+                    }
+                }
                 Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report, "quality": quality, "intent": intent }))
             }
             "refine_motion" => {
@@ -2794,7 +2811,8 @@ impl AnimSession {
                 let weapon = self.weapon()?;
                 let (times, poses) = sample_stack(&model.skeleton, st, None);
                 let target = crate::overlay::Target::read(&params["target"])?;
-                crate::intent::review(&model.skeleton, &times, &poses, weapon, params["weapon_end"] == "butt", target)
+                crate::intent::review_with_edge(&model.skeleton, &times, &poses, weapon, params["weapon_end"] == "butt", target,
+                    crate::compose::cut_edge_mode(&params["cut_edge"])?)
             }
             "read_pose_as_plan" => {
                 let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
@@ -3001,6 +3019,9 @@ impl AnimSession {
                     _ => None,
                 };
                 let saved = crate::project::SavedProp {
+                    blade_edge_local: read_blade_edge(&params["blade_edge"])?,
+                    double_edged: params.get("double_edged").filter(|v| !v.is_null())
+                        .map(|v| v.as_bool().ok_or("double_edged는 true 또는 false입니다.")).transpose()?,
                     bone_poses: Vec::new(),
                     tracks: Vec::new(),
                     source,
@@ -3018,6 +3039,12 @@ impl AnimSession {
                     Some(i) => {
                         self.props[i].local_offset = saved.local_offset;
                         self.props[i].visible = saved.visible;
+                        if params.get("blade_edge").is_some() {
+                            self.props[i].blade_edge_local = saved.blade_edge_local;
+                        }
+                        if params.get("double_edged").is_some() {
+                            self.props[i].double_edged = saved.double_edged;
+                        }
                     }
                     None => self.props.push(saved),
                 }
@@ -3974,24 +4001,60 @@ fn unit_quat(a: &[Value], name: &str) -> Result<Quat, String> {
 }
 
 /// A prop as a weapon, its points in the socket bone's space.
-fn saved_prop_weapon(saved: &SavedProp) -> Result<Weapon, String> {
+fn saved_prop_weapon(saved: &SavedProp, skel: Option<&crate::skeleton::Skeleton>) -> Result<Weapon, String> {
     // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
-    static KNOWN: std::sync::Mutex<BTreeMap<String, (Vec3, Vec3, Option<Vec3>)>> = std::sync::Mutex::new(BTreeMap::new());
+    static KNOWN: std::sync::Mutex<BTreeMap<String, (Vec3, Vec3, Option<(Vec3, bool)>)>> = std::sync::Mutex::new(BTreeMap::new());
     let changed = match &saved.source {
         PropSource::File(p) => std::fs::metadata(p).and_then(|m| m.modified()).ok(),
         _ => None,
     };
-    let key = format!("{:?} {:?} {changed:?}", saved.source, saved.local_offset);
+    let key = format!("{:?} {:?} {:?} {:?} {changed:?}", saved.source, saved.local_offset, saved.blade_edge_local, saved.double_edged);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let (tip, butt, edge) = match known.get(&key) {
         Some(ends) => *ends,
         None => {
             let prop = saved.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?;
             let (tip, butt) = crate::motion_ops::prop_ends(&prop);
-            *known.entry(key).or_insert((tip, butt, crate::motion_ops::blade_edge(&prop)))
+            *known.entry(key).or_insert((tip, butt, crate::motion_ops::blade_edge_spec(&prop)))
         }
     };
-    Ok(Weapon { bone: saved.socket_bone, tip, butt, edge })
+    let bone = saved.socket_bone;
+    let double_edged = edge.is_some_and(|s| s.1);
+    let edge = edge.map(|(e, _)| {
+        if double_edged && saved.blade_edge_local.is_none() && skel.and_then(|s| crate::compose::knuckle_axis(s, bone)).is_some_and(|axis| e.dot(axis) < 0.0) {
+            -e
+        } else {
+            e
+        }
+    });
+    Ok(Weapon { bone, tip, butt, edge, double_edged })
+}
+
+fn local_edge(prop: &SavedProp, edge: Vec3) -> Option<Vec3> {
+    let scale = prop.local_offset.scale;
+    if scale.abs().min_element() < 1e-8 {
+        return prop.blade_edge_local;
+    }
+    ((prop.local_offset.rotation.inverse() * edge) / scale).try_normalize()
+}
+
+fn read_blade_edge(v: &Value) -> Result<Option<Vec3>, String> {
+    let bad = "blade_edge는 +x, -x, +y, -y, +z, -z 또는 길이가 0이 아닌 [x,y,z]입니다.";
+    let edge = match v {
+        Value::Null => return Ok(None),
+        Value::String(s) => match s.as_str() {
+            "+x" => Vec3::X, "-x" => -Vec3::X,
+            "+y" => Vec3::Y, "-y" => -Vec3::Y,
+            "+z" => Vec3::Z, "-z" => -Vec3::Z,
+            _ => return Err(bad.into()),
+        },
+        Value::Array(a) if a.len() == 3 => {
+            let n = |i: usize| a[i].as_f64().map(|x| x as f32).ok_or(bad);
+            Vec3::new(n(0)?, n(1)?, n(2)?)
+        }
+        _ => return Err(bad.into()),
+    };
+    edge.try_normalize().map(Some).ok_or_else(|| bad.into())
 }
 
 /// Where a prop sits on its bone: `offset_translation`, `offset_rotation_deg` and `offset_scale`.
@@ -4492,6 +4555,117 @@ mod tests {
         assert!(s.clips_to_export(&json!({ "clips": [] })).is_err());
     }
 
+    #[test]
+    fn signed_blade_metadata_survives_attach_undo_and_project_reload() {
+        let mut s = session();
+        let attach = |edge: Value, double: bool| json!({"bone": "hand_r", "builtin": "sword", "blade_edge": edge, "double_edged": double});
+        let a = s.execute_rpc("attach_prop", &attach(json!("-x"), false)).unwrap();
+        assert_eq!(a["props"][0]["double_edged"], false);
+        let first = s.weapon().unwrap().unwrap();
+        assert_eq!(first.edge, Some(-Vec3::X));
+        assert!(!first.double_edged);
+        let tmp = std::env::temp_dir().join(format!("animstudio_edge_{}.animproj.json", std::process::id()));
+        crate::project::save_project(&tmp, &s.to_project().unwrap()).unwrap();
+        let loaded = crate::project::load_project(&tmp).unwrap();
+        std::fs::remove_file(tmp).unwrap();
+        let store = PresetStore::new(PresetStore::default_root_dir());
+        let restored = loaded.props[0].rebuild(&store).unwrap();
+        assert_eq!(SavedProp::from(&restored), s.props[0]);
+        assert_eq!(crate::motion_ops::blade_edge_spec(&restored), Some((-Vec3::X, false)));
+        let mut legacy = serde_json::to_value(&loaded.props[0]).unwrap();
+        for field in ["double_edged", "blade_edge_local"] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        let old: SavedProp = serde_json::from_value(legacy).unwrap();
+        assert_eq!(crate::motion_ops::blade_edge_spec(&old.rebuild(&store).unwrap()), Some((Vec3::X, true)));
+        s.execute_rpc("attach_prop", &attach(json!([2, 0, 0]), true)).unwrap();
+        let p = &s.execute_rpc("get_scene_info", &json!({})).unwrap()["props"][0];
+        assert_eq!(p["blade_edge_local"], json!([1.0, 0.0, 0.0]));
+        assert_eq!(p["double_edged"], true);
+        assert_eq!(p["grip_edge_side"], "unknown");
+        s.execute_rpc("undo", &json!({})).unwrap();
+        assert_eq!(s.props[0], loaded.props[0]);
+        assert!(s.execute_rpc("attach_prop", &attach(json!([0,0,0]), false)).is_err());
+        assert!(s.execute_rpc("attach_prop", &attach(json!("x"), false)).is_err());
+    }
+
+    #[test]
+    fn a_fingerless_hand_does_not_flip_an_automatic_edge_to_match_a_fallback_axis() {
+        let mut s = session();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r", "builtin":"sword", "offset_rotation_deg":[0,180,0]})).unwrap();
+        let scene = s.execute_rpc("get_scene_info", &json!({})).unwrap();
+        assert_eq!(scene["props"][0]["grip_edge_side"], "unknown");
+        assert!(s.weapon().unwrap().unwrap().edge.unwrap().x < -0.99);
+    }
+
+    fn signed_plan(mode: &str) -> Value {
+        json!({
+            "name": "signed", "duration": 2.0, "life": 0.0, "cut_edge": mode,
+            "hips": [[0.0, 0, 0, 0], [0.7, 30, 0, 0], [1.0, -30, 0, 0], [2.0, 0, 0, 0]],
+            "chest": [[0.0, 0, 0, 0], [0.7, 70, 0, 0], [1.0, -60, 0, 0], [2.0, 0, 0, 0]]
+        })
+    }
+
+    fn signed_swing(double: bool, mode: &str) -> (AnimSession, Value) {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.sync_working_pose();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r", "builtin":"sword", "blade_edge":"+x",
+            "double_edged":double, "offset_rotation_deg":[0,90,0]})).unwrap();
+        let plan = signed_plan(mode);
+        let result = s.execute_rpc("compose_motion", &json!({"plan":plan})).unwrap();
+        (s, result["report"].clone())
+    }
+
+    #[test]
+    fn double_edged_cuts_switch_sides_and_review_rejects_the_opposite() {
+        for (wanted, opposite) in [("outer", "inner"), ("inner", "outer")] {
+            let (mut s, report) = signed_swing(true, wanted);
+            assert_eq!(report["weapon_double_edged"], true);
+            assert_eq!(report["cut_edge_used"], wanted, "{report}");
+            assert!(report["start_pose"]["blade_edge"].is_array());
+            assert_eq!(report["start_pose"]["grip_edge_side"], "unknown");
+            let matching = s.execute_rpc("review_intent", &json!({"cut_edge":wanted})).unwrap();
+            assert_eq!(matching["numbers"]["edge_off_deg"], report["edge_off_deg"]);
+            let review = s.execute_rpc("review_intent", &json!({"cut_edge":opposite})).unwrap();
+            assert_eq!(review["numbers"]["cut_edge_used"], wanted, "{review}");
+            assert!(review["numbers"]["edge_off_deg"].as_f64().unwrap() > 120.0);
+            assert!(review["checks"].as_array().unwrap().iter().any(|v| v["about"] == "칼날" && v["verdict"] == "없음"));
+        }
+    }
+
+    #[test]
+    fn refine_motion_keeps_the_requested_reverse_edge_in_the_plan_and_review() {
+        let (mut s, _) = signed_swing(true, "inner");
+        let mut plan = signed_plan("inner");
+        plan["target"] = json!({"distance":5.0});
+        let result = s.execute_rpc("refine_motion", &json!({"base_clip":0, "seconds":0.5, "plan":plan})).unwrap();
+        assert_eq!(result["plan"]["cut_edge"], "inner");
+        let review = s.execute_rpc("review_intent", &json!({"cut_edge":"inner", "target":{"distance":5.0}})).unwrap();
+        assert_eq!(result["intent"]["numbers"], review["numbers"]);
+        assert_eq!(result["report"]["cut_edge_used"], "inner");
+        assert_eq!(result["report"]["edge_off_deg"], review["numbers"]["edge_off_deg"]);
+    }
+
+    #[test]
+    fn single_edged_reverse_cut_warns_and_optimizes_only_the_front() {
+        let (_, outer) = signed_swing(false, "outer");
+        let (mut s, report) = signed_swing(false, "inner");
+        assert_eq!(report["cut_edge_used"], "outer", "{report}");
+        assert_eq!(report["edge_off_deg"], outer["edge_off_deg"]);
+        assert!(report["warnings"].to_string().contains("칼등"));
+        // Flip only the prop on the baked clip to force a real spine hit without re-optimizing.
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r", "builtin":"sword", "blade_edge":"-x",
+            "double_edged":false, "offset_rotation_deg":[0,90,0]})).unwrap();
+        for mode in ["inner", "outer", "auto"] {
+            let review = s.execute_rpc("review_intent", &json!({"cut_edge":mode})).unwrap();
+            assert_eq!(review["numbers"]["cut_edge_used"], "back_spine");
+            assert!(review["numbers"]["edge_off_deg"].as_f64().unwrap() > 120.0, "{review}");
+            assert!(review["checks"].as_array().unwrap().iter().any(|v| v["about"] == "칼날" && v["verdict"] == "없음" && v["found"].to_string().contains("칼등")));
+        }
+        assert!(s.execute_rpc("review_intent", &json!({"cut_edge":"bad"})).is_err());
+    }
+
     /// The same swing with a round staff and with a sword: only the sword has an edge to lead with.
     #[test]
     fn a_composed_swing_cuts_with_the_edge_of_the_blade() {
@@ -4513,6 +4687,8 @@ mod tests {
             let off = r["report"]["edge_off_deg"].as_f64().unwrap();
             assert!(off <= 30.0, "{turn}: {off}");
             let seen = s.execute_rpc("review_intent", &json!({})).unwrap();
+            assert_eq!(r["report"]["edge_off_deg"], seen["numbers"]["edge_off_deg"]);
+            assert_eq!(r["report"]["cut_edge_used"], seen["numbers"]["cut_edge_used"]);
             assert!(seen["checks"].as_array().unwrap().iter().any(|c| c["about"] == "칼날" && c["verdict"] == "좋음"), "{seen}");
         }
     }
@@ -4702,6 +4878,67 @@ mod tests {
         assert!(same["delta"]["chest"].as_array().unwrap().iter().all(|x| x.as_f64().unwrap().abs() < 0.01), "{same}");
         s.execute_rpc("set_time", &json!({ "time": 1.0 })).unwrap();
         assert_eq!(s.execute_rpc("read_pose_as_plan", &json!({})).unwrap()["pose"], r["pose"]);
+    }
+
+    #[test]
+    fn front_slash_guide_plan_runs_at_both_frame_rates() {
+        let guide = include_str!("../../../docs/공격동작_제작_가이드.md");
+        let example = guide.split("```json").find(|s| s.contains("\"slash_front\"")).unwrap();
+        let mut request: Value = serde_json::from_str(example.split("```").next().unwrap()).unwrap();
+        for fps in [30, 60] {
+            let mut s = session();
+            s.stacks[0].base.tracks.clear();
+            s.sync_working_pose();
+            s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "sword" })).unwrap();
+            request["plan"]["fps"] = json!(fps);
+            let result = s.execute_rpc("compose_motion", &request).unwrap();
+            let timing = &result["intent"]["timing"];
+            let planned = &timing["plan_check"];
+            assert_eq!(planned["windup_apex_s"], 0.5, "{timing}");
+            assert_eq!(planned["hand_launch_s"], 0.65);
+            assert_eq!(planned["notes"], json!([]));
+            assert_eq!(timing["launch_sync"]["foot"], "right");
+            assert_eq!(timing["launch_sync"]["verdict"], "좋음", "{timing}");
+            for key in ["windup_stop_plant", "strike_plant", "follow_stop_plant"] {
+                assert_eq!(timing["plant_sync"][key]["verdict"], "좋음", "{fps} {timing}");
+            }
+            assert_eq!(timing["kinetic_chain"]["ordered"], true, "{timing}");
+            assert!(result["report"]["edge_off_deg"].as_f64().unwrap() <= 30.0);
+            for key in ["edge_off_deg", "cut_edge_used"] {
+                assert_eq!(result["report"][key], result["intent"]["numbers"][key], "{fps} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn compose_compares_authored_steps_to_hand_keys_separately_from_warnings() {
+        let mut s = session();
+        steady(&mut s);
+        let mut plan = json!({
+            "name": "timing", "duration": 1.6, "life": 0.0,
+            "target": {"distance": 1.5, "angle": 0, "height": [0.5, 1.5]}, "strike": {"time": 0.9},
+            "steps": [{"foot": "left", "lift": 0.2, "plant": 0.5, "to": [0.0, -0.1]},
+                      {"foot": "right", "lift": 0.6, "plant": 0.9, "to": [0.0, 0.3]}],
+            "hand": [[0, 0, 0, 0.2], [0.5, 0.2, 0.1, -0.2], [0.6, 0.2, 0.1, -0.2], [0.9, 0, 0, 0.55], [1.3, 0, 0, 0.3]],
+            "chest": [[0, 0, 0, 0], [0.6, 50, 0, 0], [0.9, -30, 10, 0], [1.2, -45, 0, 0]]
+        });
+        let mut run = |p: &Value| s.execute_rpc("compose_motion", &json!({"base_clip": 0, "plan": p})).unwrap();
+        let good = run(&plan);
+        let timing = &good["intent"]["timing"];
+        let check = &timing["plan_check"];
+        assert_eq!(check["windup_apex_s"], 0.5, "{good}");
+        assert_eq!(check["hand_launch_s"], 0.6);
+        assert_eq!(check["notes"], json!([]));
+        assert!(timing["support_balance"]["stance_width_m"].is_number());
+        assert!(timing["kinetic_chain"]["weapon_peak_s"].is_number());
+        assert_eq!(timing["launch_sync"]["foot"], "right", "{timing}");
+        plan["steps"][0]["plant"] = json!(0.38);
+        plan["steps"][1]["lift"] = json!(0.49);
+        plan["steps"][1]["plant"] = json!(1.05);
+        let late = run(&plan);
+        let notes = &late["intent"]["timing"]["plan_check"]["notes"];
+        assert_eq!(notes.as_array().unwrap().len(), 3, "{notes}");
+        assert!(!late["report"]["warnings"].to_string().contains("ms 차이"));
     }
 
     #[test]

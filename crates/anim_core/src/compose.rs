@@ -29,19 +29,66 @@ pub struct Weapon {
     pub butt: Vec3,
     /// The way a blade's edge faces; `None` for a weapon that is round or only pointed.
     pub edge: Option<Vec3>,
+    pub double_edged: bool,
+}
+
+pub(crate) fn cut_edge_mode(value: &Value) -> Result<&'static str, String> {
+    match value.as_str() {
+        None if value.is_null() => Ok("auto"),
+        Some("auto") => Ok("auto"),
+        Some("outer") => Ok("outer"),
+        Some("inner") => Ok("inner"),
+        _ => Err("cut_edge는 auto, outer 또는 inner입니다.".into()),
+    }
+}
+
+fn edge_error(off: f32, mode: &str, double: bool) -> f32 {
+    match mode {
+        "inner" if double => 180.0 - off,
+        "auto" if double => off.min(180.0 - off),
+        _ => off,
+    }
+}
+
+pub(crate) fn wrong_edge(mode: &str, used: &str) -> &'static str {
+    if used == "back_spine" {
+        "앞날(바깥날)이 아니라 칼등으로 칩니다."
+    } else if mode == "inner" {
+        "안쪽날이 아니라 반대쪽 날(바깥날)로 칩니다."
+    } else {
+        "앞날(바깥날)이 아니라 반대쪽 날(안쪽)으로 칩니다."
+    }
 }
 
 impl Weapon {
     /// Degrees between the blade's edge and the way its tip travels: 0 cuts, 90 slaps with the flat.
     /// `None` without a blade, and when the tip runs along the shaft as in a thrust.
     pub fn edge_off(&self, bone_rotation: Quat, tip_velocity: Vec3) -> Option<f32> {
+        self.edge_off_signed(bone_rotation, tip_velocity, "auto")
+    }
+
+    pub fn edge_off_signed(&self, bone_rotation: Quat, tip_velocity: Vec3, cut_edge: &str) -> Option<f32> {
+        self.edge_hit(bone_rotation, tip_velocity, cut_edge).map(|hit| hit.0)
+    }
+
+    pub(crate) fn edge_hit(&self, bone_rotation: Quat, tip_velocity: Vec3, cut_edge: &str) -> Option<(f32, &'static str)> {
         let shaft = bone_rotation * (self.tip - self.butt).normalize_or(Vec3::Y);
         let across = tip_velocity.reject_from_normalized(shaft);
         if across.length() < 0.5 * tip_velocity.length() {
             return None;
         }
         let off = (bone_rotation * self.edge?).angle_between(across.try_normalize()?).to_degrees();
-        Some(off.min(180.0 - off))
+        let used = if off < 60.0 { "outer" } else if off <= 120.0 { "flat" } else if self.double_edged { "inner" } else { "back_spine" };
+        Some((edge_error(off, cut_edge, self.double_edged), used))
+    }
+
+    pub(crate) fn grip_edge_side(&self, skel: &Skeleton) -> Option<&'static str> {
+        let edge = self.edge?;
+        Some(match knuckle_axis(skel, self.bone) {
+            Some(axis) if edge.dot(axis) < 0.0 => "inner",
+            Some(_) => "outer",
+            None => "unknown",
+        })
     }
 }
 
@@ -126,6 +173,10 @@ impl Solids {
     }
 }
 
+fn serialize_edge_off<S: serde::Serializer>(off: &Option<f32>, serializer: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&off.map(|v| (v as f64 * 100.0).round() / 100.0), serializer)
+}
+
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ComposeReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,9 +186,13 @@ pub struct ComposeReport {
     /// Largest angle between hand and forearm, compared with the start pose.
     pub wrist_bend_deg: f32,
     pub lowest_weapon_point: f32,
-    /// With a blade: how far its edge is off the way it travels while it is fast. 0 cuts, 90 slaps.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// With a blade: how far its edge is off the way it travels at measured impact. 0 cuts, 90 slaps.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_edge_off")]
     pub edge_off_deg: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_edge_used: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weapon_double_edged: Option<bool>,
     /// The same problems as one number, for an automatic search. 0 is clean.
     #[serde(skip)]
     pub penalty: f32,
@@ -149,6 +204,8 @@ pub struct ComposeReport {
     /// With `target`: when the weapon's striking end came nearest the enemy, and how near.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strike: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing_plan_check: Option<Value>,
 }
 
 type Keys<const N: usize> = Vec<(f32, [f32; N])>;
@@ -164,6 +221,45 @@ struct Step {
     via: Vec3,
 }
 
+// Compare authored keys before overlap, IK and weapon inertia shift the observed beats.
+fn timing_plan_check(steps: &[Step], hand: &Keys<3>, hit: f32, explicit: bool) -> Value {
+    use serde_json::json;
+    let at_hit = Vec3::from_array(curve(hand, hit));
+    let distance = |k: &(f32, [f32; 3])| at_hit.distance(Vec3::from_array(k.1));
+    let before = hand.iter().take_while(|k| k.0 < hit).filter(|k| distance(k) > 0.001);
+    // A hold has two keys: brake at the first and launch at the last.
+    let apex = before.clone().min_by(|a, b| distance(b).total_cmp(&distance(a)));
+    let launch = apex.and_then(|a| before.skip_while(|k| k.0 < a.0).take_while(|k| k.1 == a.1).last());
+    let round = |t: f32| (f64::from(t) * 1000.0).round() / 1000.0;
+    let foot = |s: &Step| if s.right { "right" } else { "left" };
+    let hit = round(hit);
+    let apex = apex.map(|k| round(k.0));
+    let launch = launch.map(|k| round(k.0));
+    let attack = steps.iter().rposition(|s| crate::intent::is_attack_step(round(s.lift), round(s.plant), apex.unwrap_or(0.0), hit));
+    let prep = apex.and_then(|at| steps.iter().enumerate()
+        .filter(|(i, s)| Some(*i) != attack && round(s.plant) < hit)
+        .min_by(|(_, a), (_, b)| (round(a.plant) - at).abs().total_cmp(&(round(b.plant) - at).abs())).map(|(i, _)| i));
+    let mut notes = Vec::new();
+    let mut compare = |i: usize, field: &str, t: f64, event: &str, at: f64| {
+        let delta = (t - at) * 1000.0;
+        if delta.abs() > 50.0001 {
+            let adjust = if delta < 0.0 { "늦추세요" } else { "앞당기세요" };
+            notes.push(format!("{} 발 {field}가 {event}와 {delta:+.0}ms 차이 납니다. {at:.3}초 근처로 {adjust}", foot(&steps[i])));
+        }
+    };
+    if let Some(i) = attack {
+        if let Some(t) = launch {
+            compare(i, "lift", round(steps[i].lift), "손 출발", t);
+        }
+        compare(i, "plant", round(steps[i].plant), "타격", hit);
+    }
+    if let (Some(i), Some(t)) = (prep, apex) {
+        compare(i, "plant", round(steps[i].plant), "감기 끝", t);
+    }
+    let planned_steps: Vec<_> = steps.iter().map(|s| json!({"foot": foot(s), "lift": round(s.lift), "plant": round(s.plant)})).collect();
+    json!({ "planned_steps": planned_steps, "windup_apex_s": apex, "hand_launch_s": launch, "strike_s": hit, "strike_source": if explicit { "plan" } else { "observed" }, "notes": notes })
+}
+
 struct Pivot {
     right: bool,
     from: f32,
@@ -175,7 +271,7 @@ struct Pivot {
 
 const FIELDS: &[&str] = &[
     "name", "duration", "fps", "start_time", "weapon_end", "pelvis", "weight", "hips", "chest", "look", "hand",
-    "weapon", "offhand", "elbow", "steps", "pivots", "root_motion", "overlap", "life", "heft", "end",
+    "weapon", "cut_edge", "offhand", "elbow", "steps", "pivots", "root_motion", "overlap", "life", "heft", "end",
     "aim", "body_limits", "target", "strike", "two_handed",
 ];
 
@@ -488,6 +584,13 @@ pub fn compose(
         Some("butt") => true,
         Some(o) => return Err(format!("weapon_end는 tip 또는 butt입니다: {o}")),
     };
+    let cut_edge = cut_edge_mode(&plan["cut_edge"])?;
+    if let Some(w) = weapon.filter(|w| w.edge.is_some()) {
+        report.weapon_double_edged = Some(w.double_edged);
+        if !use_butt && !w.double_edged && cut_edge == "inner" {
+            report.warnings.push("외날 무기의 안쪽은 칼등입니다. cut_edge를 outer로 바꾸세요.".into());
+        }
+    }
     // Direction from the grip side to the end that strikes, in the hand's space.
     let blade = weapon.map(|w| if use_butt { (w.butt - w.tip).normalize_or(Vec3::Y) } else { (w.tip - w.butt).normalize_or(Vec3::Y) });
     let front = (-rest_forward.x).atan2(rest_forward.z).to_degrees();
@@ -535,6 +638,9 @@ pub fn compose(
         "hand_from_front": (chest_axes(front).transpose() * (p0(arms[1].hand) - (p0(arms[0].upper) + p0(arms[1].upper)) * 0.5)).to_array().map(round2),
         "offhand": hand0[0].map(round2),
         "weapon": weapon0.map(f32::round),
+        "blade_edge": weapon.and_then(|w| w.edge),
+        "double_edged": report.weapon_double_edged,
+        "grip_edge_side": weapon.and_then(|w| w.grip_edge_side(skel)),
     });
 
     // ---- where the clip ends: the start pose, turned about the root and moved
@@ -1192,7 +1298,7 @@ pub fn compose(
                 (rotation(&w[a.lower]), (position(&w[a.hand]) - position(&w[a.lower])).normalize_or(Vec3::Y))
             })
             .collect();
-        if let (Some(_), Some(b)) = (weapon.filter(|w| w.bone == a.hand), blade) {
+        if let (Some(held_weapon), Some(b)) = (weapon.filter(|w| w.bone == a.hand), blade) {
             let path = wrist_path(&aim, &fore, grip_angle, fps);
             let mut held = Vec::with_capacity(frames);
             for (i, p) in poses.iter_mut().enumerate() {
@@ -1213,7 +1319,7 @@ pub fn compose(
                 let across = moved.iter().zip(&held).map(|(v, q)| v.reject_from_normalized((*q * b).normalize()));
                 (edge, across.map(|v| v.normalize_or_zero() * smoothstep((v.length() / most - 0.3) / 0.3)).collect())
             });
-            let rolled = roll_grip(&held, b, fingers, &fore, &skel.bones[a.hand].rest_local, cut.as_ref().map(|(e, c)| (*e, &c[..])), r30);
+            let rolled = roll_grip(&held, b, fingers, &fore, &skel.bones[a.hand].rest_local, cut.as_ref().map(|(e, c)| (*e, &c[..], cut_edge, held_weapon.double_edged)), r30);
             for ((p, r), f) in poses.iter_mut().zip(rolled).zip(&fore) {
                 p[a.hand].rotation = (f.0.inverse() * r).normalize();
             }
@@ -1290,17 +1396,41 @@ pub fn compose(
         world_before = Some(world);
     }
     if let Some(w) = weapon.filter(|w| w.edge.is_some() && !use_butt) {
-        let hands: Vec<Mat4> = poses.iter().map(|p| skel.compute_world_matrices(p)[w.bone]).collect();
-        let moved = |i: usize| hands[(i + 1).min(frames - 1)].transform_point3(w.tip) - hands[i.saturating_sub(1)].transform_point3(w.tip);
+        // Sample the finished clip on review_intent's time grid, including a fractional last frame.
+        let unit = metres_per_unit(skel);
+        let sample_time = |i: usize| (i as f64 / fps as f64).min(clip.duration);
+        let mut foot = None;
+        let hands: Vec<_> = (0..frames).map(|i| {
+            let pose = crate::clip::sample_pose(skel, &clip, sample_time(i));
+            let world = skel.compute_world_matrices(&pose);
+            if i == 0 {
+                foot = target.map(|t| t.foot(skel, position(&world[pelvis])) * unit);
+            }
+            world[w.bone]
+        }).collect();
+        let tips: Vec<_> = hands.iter().map(|m| m.transform_point3(w.tip) * unit).collect();
+        let dt = (sample_time(frames - 1) / (frames - 1) as f64) as f32;
+        let speeds = crate::intent::speed(&tips, dt);
+        let impact = crate::intent::impact_frames(&speeds, target.zip(foot), |i| {
+            (tips[i], hands[i].transform_point3(w.butt) * unit)
+        });
+        let moved = |i: usize| tips[(i + 1).min(frames - 1)] - tips[i.saturating_sub(1)];
+        let edge = |i: usize| w.edge_hit(rotation(&hands[i]), moved(i), cut_edge);
+        // The search still penalizes a poor pass overall, even when the exact hit is a thrust.
         let most = (0..frames).map(|i| moved(i).length()).fold(0.0, f32::max);
-        let fast: Vec<f32> = (0..frames).filter(|&i| moved(i).length() >= 0.6 * most).filter_map(|i| w.edge_off(rotation(&hands[i]), moved(i))).collect();
-        if !fast.is_empty() {
-            let off = fast.iter().sum::<f32>() / fast.len() as f32;
-            report.edge_off_deg = Some(off.round());
-            report.penalty += (off - 25.0).max(0.0) * 0.5;
-            if off > 35.0 {
+        let fast = (0..frames).filter(|&i| moved(i).length() >= 0.6 * most).filter_map(edge);
+        let (sum, count) = fast.fold((0.0, 0), |(sum, n), (off, _)| (sum + off, n + 1));
+        if count > 0 {
+            report.penalty += (sum / count as f32 - 25.0).max(0.0) * 0.5;
+        }
+        if let Some((off, used)) = edge(impact.hit) {
+            report.edge_off_deg = Some(off);
+            report.cut_edge_used = Some(used);
+            if used == "back_spine" || off > 120.0 {
+                report.warnings.push(format!("{} cut_edge와 blade_edge, 자루를 쥔 방향을 확인하세요.", wrong_edge(cut_edge, used)));
+            } else if off > 35.0 {
                 report.warnings.push(format!(
-                    "칼날이 아니라 옆면으로 칩니다(휘두르는 동안 날이 지나가는 방향에서 평균 {off:.0}도 돌아가 있음). hand가 지나는 길을 날이 향한 쪽으로 바꾸거나, attach_prop의 offset_rotation_deg로 칼을 자루 축으로 돌려 쥐게 하세요."
+                    "칼날이 아니라 옆면으로 칩니다(날과 진행 방향 차이 {off:.0}도). hand가 지나는 길을 바꾸거나 attach_prop의 offset_rotation_deg로 자루 축을 돌려 쥐세요."
                 ));
             }
         }
@@ -1409,6 +1539,7 @@ pub fn compose(
                 )),
                 None => {}
             }
+            report.timing_plan_check = Some(timing_plan_check(&steps, &k_hand, strike.map_or(time(i), |s| s.0), strike.is_some()));
             report.strike = Some(said);
         }
     }
@@ -1566,7 +1697,7 @@ fn turn_about(q: Quat, axis: Vec3) -> f32 {
 /// smooth run that keeps the wrist straight and the forearm within its natural twist; the first and
 /// last frames stay as they are. `cut` is a blade's edge in the hand's space and, per frame, the way
 /// it travels, as long as that matters (0 to 1): the edge then leads the swing.
-fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], rest: &Transform, cut: Option<(Vec3, &[Vec3])>, r30: f32) -> Vec<Quat> {
+fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], rest: &Transform, cut: Option<(Vec3, &[Vec3], &str, bool)>, r30: f32) -> Vec<Quat> {
     const N: usize = 36;
     let step = 360.0 / N as f32;
     let axis = rest.translation.normalize_or(Vec3::X);
@@ -1583,9 +1714,9 @@ fn roll_grip(held: &[Quat], shaft: Vec3, fingers: Vec3, fore: &[(Quat, Vec3)], r
         let q = rolled(i, k as f32 * step);
         let bend = (q * fingers).angle_between(fore[i].1).to_degrees();
         let twist = turn_about(fore[i].0.inverse() * q * rest.rotation.inverse(), axis).abs();
-        let slap = cut.filter(|(_, way)| way[i] != Vec3::ZERO).map_or(0.0, |(edge, way)| {
+        let slap = cut.filter(|(_, way, ..)| way[i] != Vec3::ZERO).map_or(0.0, |(edge, way, mode, double)| {
             let off = (q * edge).angle_between(way[i]).to_degrees();
-            (off.min(180.0 - off) / 20.0).powi(2) * way[i].length()
+            (edge_error(off, mode, double) / 20.0).powi(2) * way[i].length()
         });
         (bend / 35.0).powi(2) + ((twist - 60.0).max(0.0) / 30.0).powi(2) + slap
     };
@@ -1732,7 +1863,18 @@ fn particle<'a>(word: &str, closed: &'a str, open: &'a str) -> &'a str {
     if last < 11172 && last % 28 != 0 { closed } else { open }
 }
 
-/// Direction from the wrist to the fingers in the hand's own space.
+/// Only known knuckles give evidence for naming the outward edge. A socket or IK child does not.
+pub(crate) fn knuckle_axis(skel: &Skeleton, hand: usize) -> Option<Vec3> {
+    let side = ["L", "R"].into_iter().find(|s| bone_for_role(skel, &format!("Hand_{s}")) == Some(hand))?;
+    let world = skel.compute_world_matrices(&skel.rest_pose());
+    let local = world[hand].inverse();
+    ["Index", "Middle", "Ring", "Pinky"].into_iter()
+        .filter_map(|finger| bone_for_role(skel, &format!("{finger}1_{side}")))
+        .map(|i| local.transform_point3(position(&world[i])))
+        .sum::<Vec3>().try_normalize()
+}
+
+/// Wrist solver fallback for rigs without fingers. Never use this to label the edge.
 fn axis_of_hand(skel: &Skeleton, hand: usize) -> Vec3 {
     let kids: Vec<Vec3> = skel
         .bones
@@ -1747,6 +1889,16 @@ fn axis_of_hand(skel: &Skeleton, hand: usize) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::{look_round, wrist_path, Quat, Vec3, WRIST};
+
+    #[test]
+    fn roll_grip_leads_with_the_only_sharp_edge() {
+        let mut way = vec![Vec3::ZERO; 80];
+        way[20..60].fill(-Vec3::X);
+        let rolled = super::roll_grip(&[Quat::IDENTITY; 80], Vec3::Y, Vec3::Z,
+            &[(Quat::IDENTITY, -Vec3::Z); 80], &crate::skeleton::Transform::IDENTITY,
+            Some((Vec3::X, &way, "auto", false)), 1.0);
+        assert!((rolled[40] * Vec3::X).dot(-Vec3::X) > 0.9);
+    }
 
     #[test]
     fn almost_parallel_oblique_aim_stays_on_the_wrist_cone() {

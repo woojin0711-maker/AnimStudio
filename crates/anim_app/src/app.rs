@@ -16153,11 +16153,12 @@ impl AnimApp {
             return;
         };
         let generation = self.simple.generation;
-        let weapon = self.held_weapon().map(|(bone, tip, butt)| anim_core::compose::Weapon {
-            bone,
-            tip,
-            butt,
-            edge: None,
+        let weapon = self.held_weapon().map(|(bone, tip, butt)| {
+            let spec = self.attached_props.iter().find(|p| p.visible && p.socket_bone == bone)
+                .and_then(anim_core::motion_ops::blade_edge_spec);
+            anim_core::compose::Weapon {
+                bone, tip, butt, edge: spec.map(|s| s.0), double_edged: spec.is_some_and(|s| s.1),
+            }
         });
         let mut sync = false;
         for (&i, c) in &mut self.simple.clips {

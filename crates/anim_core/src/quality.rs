@@ -80,7 +80,7 @@ pub const METRICS: &[(&str, &str, bool, bool, &str)] = &[
     ("tempo", "follow_path", true, false, "타격 뒤 무기가 바로 멈춥니다. 여운으로 더 흘려 보내세요."),
     ("tempo", "recover_s", true, true, "타격 뒤 복귀 시간이 보통 범위를 벗어납니다."),
     ("contact", "foot_skate", false, true, "디딘 발이 미끄러집니다. 발을 고정하거나 걸음으로 바꾸세요."),
-    ("contact", "plant_gap_frames", false, true, "마지막 발 착지와 타격 박자가 어긋납니다. 타격 0~5프레임 뒤에 디디세요."),
+    ("contact", "plant_gap_frames", false, true, "마지막 발 착지와 타격 박자가 어긋납니다. 힘이 최대가 되거나 최대 사거리로 뻗는 순간에 맞춰 발을 디디세요(전진 관성형은 +0~3프레임 허용)."),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

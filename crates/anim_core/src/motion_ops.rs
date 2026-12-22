@@ -973,6 +973,8 @@ pub enum PropSource {
 
 #[derive(Debug, Clone)]
 pub struct AttachedProp {
+    pub blade_edge_local: Option<Vec3>,
+    pub double_edged: Option<bool>,
     pub name: String,
     pub source: PropSource,
     pub socket_bone: usize,
@@ -1302,6 +1304,8 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
     model.bounds_max = bmax;
 
     AttachedProp {
+        blade_edge_local: None,
+        double_edged: None,
         name,
         source: PropSource::Builtin(kind),
         socket_bone,
@@ -1338,6 +1342,8 @@ pub fn attach_model_as_prop(mut model: Model, source: PropSource, socket_bone: u
     };
 
     AttachedProp {
+        blade_edge_local: None,
+        double_edged: None,
         name,
         source,
         socket_bone,
@@ -1399,31 +1405,86 @@ pub fn prop_ends(prop: &AttachedProp) -> (Vec3, Vec3) {
 /// that is flat over only a small part of its reach, like a spear with its head.
 // shortcut: the blade's flat side must lie along the mesh's own axes, as `prop_ends` also assumes.
 pub fn blade_edge(prop: &AttachedProp) -> Option<Vec3> {
-    let (lo, hi) = prop.model.compute_bounds();
+    blade_edge_spec(prop).map(|spec| spec.0)
+}
+
+/// Signed cutting edge in socket space and whether its opposite is also sharp.
+/// A symmetric blade has no intrinsic sign. The session orients it to the hand.
+pub fn blade_edge_spec(prop: &AttachedProp) -> Option<(Vec3, bool)> {
+    let round_or_blunt = matches!(prop.source, PropSource::Builtin(BuiltinPropKind::Staff | BuiltinPropKind::Shield | BuiltinPropKind::Gun));
+    let inferred = if round_or_blunt || (prop.blade_edge_local.is_some() && prop.double_edged.is_some()) {
+        None
+    } else {
+        mesh_edge(&prop.model)
+    };
+    let edge = prop.blade_edge_local.or_else(|| inferred.map(|s| s.0))?;
+    let double = prop.double_edged.unwrap_or_else(|| inferred.is_some_and(|s| s.1));
+    let edge = prop.local_offset.to_mat4().transform_vector3(edge).try_normalize()?;
+    Some((edge, double))
+}
+
+fn mesh_edge(model: &Model) -> Option<(Vec3, bool)> {
+    let (lo, hi) = model.compute_bounds();
     let long = (hi - lo).max_position();
     let (u, v) = ((long + 1) % 3, (long + 2) % 3);
     let tip = if hi[long].abs() >= lo[long].abs() { hi[long] } else { lo[long] };
-    // Widths of the mesh cut across at four places between the grip and the tip.
-    let widths = [0.4, 0.55, 0.7, 0.85].map(|part| {
+    let mut votes = [0_i32; 3];
+    let mut asymmetric = [[0_u8; 2]; 3];
+    for part in [0.4, 0.55, 0.7, 0.85] {
         let at = tip * part;
+        let mut points = Vec::new();
         let (mut a, mut b) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for prim in &prop.model.primitives {
+        for prim in &model.primitives {
             for tri in prim.indices.chunks_exact(3) {
                 let p = [0, 1, 2].map(|i| Vec3::from_array(prim.vertices[tri[i] as usize].position));
                 for (p, q) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
-                    if (p[long] - at) * (q[long] - at) < 0.0 {
+                    if (p[long] <= at) != (q[long] <= at) {
                         let c = p.lerp(q, (at - p[long]) / (q[long] - p[long]));
                         (a, b) = (a.min(c), b.max(c));
+                        points.push(c);
                     }
                 }
             }
         }
-        (b[u] - a[u], b[v] - a[v])
-    });
-    let flat = |wide: fn(&(f32, f32)) -> (f32, f32)| widths.iter().map(wide).filter(|(w, t)| *w > 0.0 && *w >= 2.0 * t).count() >= 3;
+        let size = b - a;
+        let (wide, thin) = if size[u] >= size[v] { (u, v) } else { (v, u) };
+        if size[wide] <= 0.0 || size[wide] < 2.0 * size[thin] {
+            continue;
+        }
+        votes[wide] += 1;
+        // Compare thickness at the two margins, then extension from the grip axis.
+        let thickness = |side: f32| {
+            let mut range = (f32::INFINITY, f32::NEG_INFINITY);
+            for p in &points {
+                if (p[wide] - side).abs() <= 0.08 * size[wide] {
+                    range = (range.0.min(p[thin]), range.1.max(p[thin]));
+                }
+            }
+            range.1 - range.0
+        };
+        let taper = thickness(a[wide]) - thickness(b[wide]);
+        let shift = a[wide] + b[wide];
+        let direction = if taper.abs() > 0.35 * size[thin] {
+            taper
+        } else if shift.abs() > 0.2 * size[wide] {
+            shift
+        } else {
+            continue;
+        };
+        asymmetric[wide][usize::from(direction > 0.0)] += 1;
+    }
+    // Neutral slices establish the broad axis but do not outvote a projecting axe head.
+    // Conflicting signs with no majority are inconclusive, not evidence for a second edge.
+    let evidence = |i: usize| (asymmetric[i].iter().sum::<u8>(), votes[i]);
+    let wide = if evidence(u) >= evidence(v) { u } else { v };
+    let [negative, positive] = asymmetric[wide];
+    let double = negative == 0 && positive == 0;
+    if (double && votes[wide] < 3) || (!double && negative == positive) {
+        return None;
+    }
     let mut edge = Vec3::ZERO;
-    edge[if flat(|w| (w.0, w.1)) { u } else if flat(|w| (w.1, w.0)) { v } else { return None }] = 1.0;
-    Some(prop.local_offset.to_mat4().transform_vector3(edge).normalize_or(edge))
+    edge[wide] = if negative > positive { -1.0 } else { 1.0 };
+    Some((edge, double))
 }
 
 /// Where a built-in prop sits in a closed fist: its handle across the palm with the far end on the
@@ -2290,6 +2351,45 @@ mod tests {
     }
 
     #[test]
+    fn a_short_axe_head_outweighs_three_symmetric_handle_sections() {
+        for sign in [-1.0, 1.0] {
+            let mut prop = create_builtin_weapon_prop(BuiltinPropKind::Sword, 0);
+            let mut handle = RigidMeshBuilder::new();
+            handle.add_tapered_box(0.0, 1.0, 0.025, 0.01, 0.025, 0.01);
+            let mut head = RigidMeshBuilder::new();
+            head.add_tapered_box(0.78, 0.95, 0.12, 0.01, 0.12, 0.01);
+            let head = head.moved(Quat::IDENTITY, sign * 0.1 * Vec3::X);
+            prop.model.primitives = vec![handle.into_primitive("handle", 0), head.into_primitive("axe", 1)];
+            assert_eq!(blade_edge_spec(&prop), Some((sign * Vec3::X, false)));
+        }
+    }
+
+    #[test]
+    fn asymmetric_blade_uses_the_projecting_side_and_keeps_its_sign() {
+        let mut prop = create_builtin_weapon_prop(BuiltinPropKind::Sword, 0);
+        assert_eq!(blade_edge_spec(&prop), Some((Vec3::X, true)));
+        for v in &mut prop.model.primitives[2].vertices {
+            if v.position[0] < 0.0 {
+                v.position[0] *= 3.0;
+            }
+        }
+        let (edge, double_edged) = blade_edge_spec(&prop).unwrap();
+        assert_eq!((edge, double_edged), (-Vec3::X, false));
+        let w = crate::compose::Weapon { bone: 0, tip: Vec3::Y, butt: Vec3::ZERO, edge: Some(edge), double_edged };
+        assert!(w.edge_off(Quat::IDENTITY, -Vec3::X).unwrap() < 0.1);
+        assert!(w.edge_off(Quat::IDENTITY, Vec3::X).unwrap() > 179.9);
+        assert_eq!(w.edge_hit(Quat::IDENTITY, Vec3::X, "auto").unwrap().1, "back_spine");
+        let (off, used) = w.edge_hit(Quat::IDENTITY, Vec3::X, "inner").unwrap();
+        assert!(off > 179.9 && used == "back_spine");
+        assert!(w.edge_off_signed(Quat::IDENTITY, -Vec3::X, "inner").unwrap() < 0.1);
+        assert_eq!(w.edge_hit(Quat::IDENTITY, Vec3::Z, "auto").unwrap().1, "flat");
+        assert!(w.edge_off(Quat::IDENTITY, Vec3::Y).is_none());
+        prop.blade_edge_local = Some(Vec3::X);
+        prop.double_edged = Some(true);
+        assert_eq!(blade_edge_spec(&prop), Some((Vec3::X, true)));
+    }
+
+    #[test]
     fn a_sword_has_an_edge_and_sits_across_the_fist() {
         let edge = |kind| blade_edge(&create_builtin_weapon_prop(kind, 0));
         assert_eq!(edge(BuiltinPropKind::Sword), Some(Vec3::X));
@@ -2301,6 +2401,10 @@ mod tests {
         for (name, z) in [("index_01_r", 0.03), ("pinky_01_r", -0.03)] {
             skel.bones.push(make_bone(name, Some(7), Transform::new(Vec3::new(-0.09, 0.0, z), Quat::IDENTITY, Vec3::ONE)));
         }
+        let mut w = crate::compose::Weapon { bone: 7, tip: Vec3::Y, butt: Vec3::ZERO, edge: Some(-Vec3::X), double_edged: true };
+        assert_eq!(w.grip_edge_side(&skel), Some("outer"));
+        w.edge = Some(Vec3::X);
+        assert_eq!(w.grip_edge_side(&skel), Some("inner"));
         let grip = fist_grip(&skel, 7, BuiltinPropKind::Sword).unwrap();
         assert!((grip.rotation * Vec3::Y).distance(Vec3::Z) < 1e-4, "the blade leaves the fist on the thumb's side");
         assert!((grip.rotation * Vec3::X).distance(Vec3::NEG_X) < 1e-4, "the edge points along the knuckles");

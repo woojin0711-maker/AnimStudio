@@ -887,6 +887,7 @@ fn composition_checks_contact_and_body_on_the_baked_grip() {
         tip: Vec3::X,
         butt: Vec3::ZERO,
         edge: None,
+        double_edged: false,
     };
     let mut plan = json!({"duration":1.,"life":0.,"heft":0.,"body_limits":true,
         "two_handed":{"along_m":0.16,"start_time":0.3,"end_time":0.7}});

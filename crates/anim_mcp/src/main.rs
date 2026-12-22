@@ -826,7 +826,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "compose_motion",
-            "description": "plan.two_handed를 true 또는 {along_m,offset,slide,start_time,end_time,elbow_flare}로 주면 양손 파지를 마지막에 맞춥니다. 계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. base_clip(기본 활성 클립)의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] weight와 발이 정한 자리에 더하는 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 골반이 확 튀어 옮겨 가는 구간은 완만하게 펴지고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, too_sudden(확 튀는 구간 수, 0이 정상), sideways_drive_g로 돌아옵니다. 근력과 가속은 사람 기준이 아니라 넉넉한 기준(strength 8, friction 4)으로 봅니다), target(적이 서 있는 자리 {distance(시작 위치에서 m), angle(오른쪽 +도, 뒤는 180), height:[최저,최고], radius}. 주면 look에 [시간, \"target\"] 키를 쓸 수 있어 고개가 그쪽을 보고(그 시각에 가슴이 향한 쪽에서 가까운 어깨 너머로 돌아봄. 목이 도는 만큼만 돌므로 뒤쪽이면 chest·hips도 돌려야 보이고, 처음에 고개와 가슴이 보는 방향은 report.start_pose의 head_facing·chest_facing), 결과의 intent로 review_intent의 의도 되읽기가 함께 오고, report.strike로 무기의 때리는 끝이 빠르게 지나며 적에게 가장 가까웠던 시각 time, 빗나간 거리 gap(0이면 닿음), 그때 속도 end_speed와 높이 height가 돌아옵니다), strike(맞히려는 시각(초) 또는 {time, window}. 그 시각 ±window(기본 0.1초) 안에 닿지 않으면 경고하고, refine_motion이 hits 없이도 이것을 판정으로 씁니다). 처음이면 animation_guide를 먼저 읽고, 만든 뒤에는 review_intent로 의도가 보이는지 확인하세요. 결과의 report.warnings와 quality.metrics(90점 미만만)의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 마지막 발은 타격 0~5프레임 뒤 착지, 준비 중 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
+            "description": "plan.two_handed를 true 또는 {along_m,offset,slide,start_time,end_time,elbow_flare}로 주면 양손 파지를 마지막에 맞춥니다. 계획(plan)으로 전신 공격 동작을 만듭니다. 자세·발 디딤·타이밍만 정하면 곡선, 부위별 시간차, 관성, 발 접지, 착지 충격은 계산됩니다. base_clip(기본 활성 클립)의 start_time 자세에서 출발하고, 같은 name으로 다시 부르면 그 클립을 바꿉니다. 좌표는 시작 자세 기준 오른쪽/위/앞(m), 회전은 도(오른쪽으로 돌 때 +). 키는 [시간, 값...] 또는 [시간, \"start\"](시작 자세 값), [시간, \"end\"](끝 자세 값). 항목: duration, pelvis[t,오른쪽,위,앞] weight와 발이 정한 자리에 더하는 이동, weight[t,w] 체중(0 왼발~1 오른발), hips[t,회전,앞숙임,오른기울기], chest(같은 형식, 월드 기준), look[t,방위,고도], hand·offhand[t,오른쪽,위,앞] 어깨 기준 가슴 방향 좌표, weapon[t,방위,고도] 가슴 기준 방위, weapon_end(tip/butt) 때리는 쪽, cut_edge(auto 기본, outer 앞날 정베기, inner 반대날 역베기). auto는 외날의 칼등 타격을 경고하고 양날은 편한 날을 씁니다. report.start_pose의 blade_edge와 grip_edge_side, report.weapon_double_edged 및 실제 cut_edge_used를 확인하세요.  steps[{foot,lift,plant,to:[오른쪽,앞],turn,height,via:[오른쪽,앞]}] to는 그 발의 시작 위치 기준이거나 \"end\"(끝 자세 자리), via는 거쳐 갈 곳, pivots[{foot,from,until,turn}] 발 회전은 모두 시작 자세 기준 절대값, end{turn,move:[오른쪽,앞]} 끝날 때 몸이 돌아선 각도와 옮겨 간 거리(root_motion을 켜면 루트가 따라감), heft(무기 무게감 1=보통, 끌려오다 뻗어 나가는 정도), aim(\"chest\" 기본, \"front\"는 hand와 weapon을 시작 정면 기준으로 읽어 가슴이 돌아도 찌르는 선이 곧음), root_motion, overlap(겹침 1=보통), life(잔움직임 1=보통), body_limits(true 또는 check_body_limits의 limits와 같은 덮어쓰기. 켜면 허리가 감기는 만큼만 골반이 앞서고 나머지는 골반이 가슴을 따라 돌며, 발목이 꺾이는 만큼만 발바닥이 붙고 뒤꿈치가 들리며, 골반이 확 튀어 옮겨 가는 구간은 완만하게 펴지고, 고개는 목 한계까지만 돕니다. 가슴·손·무기의 키와 박자는 그대로입니다. 엔진이 못 푼 자세는 warnings로, 남은 수치는 report.body의 out_of_range, too_sudden(확 튀는 구간 수, 0이 정상), sideways_drive_g로 돌아옵니다. 근력과 가속은 사람 기준이 아니라 넉넉한 기준(strength 8, friction 4)으로 봅니다), target(적이 서 있는 자리 {distance(시작 위치에서 m), angle(오른쪽 +도, 뒤는 180), height:[최저,최고], radius}. 주면 look에 [시간, \"target\"] 키를 쓸 수 있어 고개가 그쪽을 보고(그 시각에 가슴이 향한 쪽에서 가까운 어깨 너머로 돌아봄. 목이 도는 만큼만 돌므로 뒤쪽이면 chest·hips도 돌려야 보이고, 처음에 고개와 가슴이 보는 방향은 report.start_pose의 head_facing·chest_facing), 결과의 intent로 review_intent의 의도 되읽기가 함께 오고, report.strike로 무기의 때리는 끝이 빠르게 지나며 적에게 가장 가까웠던 시각 time, 빗나간 거리 gap(0이면 닿음), 그때 속도 end_speed와 높이 height가 돌아옵니다), strike(맞히려는 시각(초) 또는 {time, window}. 그 시각 ±window(기본 0.1초) 안에 닿지 않으면 경고하고, refine_motion이 hits 없이도 이것을 판정으로 씁니다). 처음이면 animation_guide를 먼저 읽고, 만든 뒤에는 review_intent로 의도가 보이는지 확인하세요. 결과의 report.warnings와 quality.metrics(90점 미만만)의 advice를 보고 계획을 고쳐 다시 부르세요. 요령: 타격 전 두 걸음, 발 이륙(lift)은 손 출발과 맞추고, 발 착지(plant)는 최대 힘(타격)·최대 사거리·정지(감기 끝/여운)와 맞추기(±50ms, 전진 낙하 관성 타격만 +0~3f@30fps 허용). intent.timing.plan_check에서 계획 키 대조 확인, 준비 도중 불필요하게 멈추지 않기, 타격 때 상체 40~50도 숙임, 골반을 15~30% 낮춤, 휘두르기는 무기를 뒤에 끌다가 타격 때 팔을 다 펴고 끝나면 팔꿈치를 접어 거두기, 몸 회전은 타격 직전부터 늦춰서 무기가 손목 한계까지 바깥으로 뻗으며 닿게 하기(계속 빨라지면 무기가 팔과 직각인 채 지나가 닿는 거리가 짧음), 뒤를 치면 end.turn으로 뒤를 본 채 끝내기, 찌르기는 물러나지 않고 체중을 뒷발에서 앞발로 쏟기. keep_clear는 몸과 겹치면 안 되는 물건(refine_motion과 같은 형식, 예: 방패)이며 몸, 무기, 팔다리의 겹침은 항상 검사해 경고로 알려 줍니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -868,16 +868,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "animation_guide",
-            "description": "동작을 만들기 전에 먼저 읽는 안내서입니다. topic이 upper_body이면 상체와 양손 무기, general이면 공격이 아닌 동작(걷기, 대기, 인사, 손짓, 클립 고치기), attack(기본)이면 공격 동작입니다. 공격 안내서는 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 처음 동작을 만들 때, 그리고 review_intent가 약하다고 한 항목을 고칠 때 읽으세요.",
+            "description": "동작을 만들기 전에 먼저 읽는 안내서입니다. topic이 upper_body이면 상체와 양손 무기, general이면 공격이 아닌 동작(걷기, 대기, 인사, 손짓, 클립 고치기), attack(기본)이면 공격 동작입니다. 공격 안내서는 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 발·손 동기화, 운동사슬과 review_intent의 timing을 읽는 예도 있습니다. 처음 동작을 만들 때, 그리고 review_intent가 약하다고 한 항목을 고칠 때 읽으세요.",
             "inputSchema": { "type": "object", "properties": { "topic": { "type": "string", "enum": ["attack", "general", "upper_body"] } } }
         },
         {
             "name": "review_intent",
-            "description": "활성 클립을 공격으로 읽어, 의도가 보이는지 항목별로 돌려줍니다(읽기 전용). target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리(시작 위치에서 m, 오른쪽 +도, 뒤는 180)이고, 없으면 무기 끝이 가장 빠른 곳을 적의 자리로 봅니다. 보는 것: 시선(치기 전에 고개가 적을 찾는가), 함께 움직임(고개만 먼저 돌고 몸이 멈춰 있지 않은가, 준비 동안 팔·가슴·골반이 겹쳐 움직이는가), 준비와 타격의 박자(준비는 길고 느리게, 타격은 짧고 빠르게, 반대로 감았다가 치는가), 무게 싣기(무게중심이 적 쪽으로 넘어가며 치는가), 힘의 순서(골반 → 가슴 → 손 → 무기 끝), 뻗기와 닿기(맞는 순간 팔이 펴지고 무기가 적에게 닿는가), 타격 뒤(지나쳐 흐르는가, 친 뒤에도 보는가), 끝 자세, 칼날(날이 있는 무기면 옆면이 아니라 날로 치는가). 결과: summary, checks[{about, verdict(좋음·약함·없음·참고), found(잰 값), fix(plan에서 고칠 곳)}], beats[{time, name}](준비 시작, 가장 깊이 감김, 타격 시작, 타격, 회복 끝 등. add_marker의 markers에 그대로 넘기면 타임라인에 찍힘), numbers. 기준값은 경험칙이라, 약함이 나오면 capture_viewport(trail·ghosts·target)로 그 시각을 직접 보고 판단하세요. weapon_end는 때리는 쪽(tip 또는 butt).",
+            "description": "활성 클립을 공격으로 읽어, 의도가 보이는지 항목별로 돌려줍니다(읽기 전용). target {distance, angle, height:[최저,최고], radius}는 적이 서 있는 자리(시작 위치에서 m, 오른쪽 +도, 뒤는 180)이고, 없으면 무기 끝이 가장 빠른 곳을 적의 자리로 봅니다. 보는 것: 시선(치기 전에 고개가 적을 찾는가), 함께 움직임(고개만 먼저 돌고 몸이 멈춰 있지 않은가, 준비 동안 팔·가슴·골반이 겹쳐 움직이는가), 준비와 타격의 박자(준비는 길고 느리게, 타격은 짧고 빠르게, 반대로 감았다가 치는가), 무게 싣기(무게중심이 적 쪽으로 넘어가며 치는가), 힘의 순서(골반 → 가슴 → 손 → 무기 끝), 뻗기와 닿기(맞는 순간 팔이 펴지고 무기가 적에게 닿는가), 타격 뒤(지나쳐 흐르는가, 친 뒤에도 보는가), 끝 자세, 칼날(날이 있는 무기면 옆면이 아니라 날로 치는가). 결과: summary, checks[{about, verdict(좋음·약함·없음·참고), found(잰 값), fix(plan에서 고칠 곳)}], beats[{time, name}](준비 시작, 가장 깊이 감김, 타격 시작, 타격, 회복 끝 등. add_marker의 markers에 그대로 넘기면 타임라인에 찍힘), numbers, timing. timing의 launch_sync와 plant_sync에서 손 출발과 발 이륙, 타격·최대 뻗기·정지와 착지의 차이(signed_ms)를 읽고 fix에 따라 steps를 옮기세요. kinetic_chain.inversions에서 최고 속도 순서가 뒤집힌 부위를 고치고 support_balance에서 앞발 지지와 반대팔을 확인하세요. 기준값은 경험칙이라, 약함이 나오면 capture_viewport(trail·ghosts·target)로 그 시각을 직접 보고 판단하세요. weapon_end는 때리는 쪽(tip 또는 butt). cut_edge(auto, outer 정베기, inner 역베기)를 계획과 같게 주면 칼등과 반대날 타격을 구분합니다. numbers.cut_edge_used와 칼날 항목을 확인하세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "object" },
+                    "cut_edge": { "type": "string", "enum": ["auto", "outer", "inner"] },
                     "weapon_end": { "type": "string", "enum": ["tip", "butt"] }
                 }
             }
@@ -976,13 +977,18 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "attach_prop",
-            "description": "무기·소품을 본에 붙입니다. path(GLB/FBX) 또는 builtin(sword, greatsword, staff, shield, gun). builtin을 offset 없이 손에 붙이면 주먹에 쥔 자리(자루는 손바닥을 가로지르고 칼날은 손가락 쪽)에 놓입니다. 손가락은 curl_fingers로 오므립니다. 부를 때마다 하나씩 더 붙으므로 칼과 방패, 총을 함께 둘 수 있습니다. 같은 물건을 같은 본에 다시 붙이면 늘어나지 않고 위치만 바뀝니다. 다른 무기로 바꿀 때는 먼저 detach_prop으로 떼세요. 여러 개면 보이는 것 중 오른손에 있는 것(없으면 먼저 붙인 것)이 합성·채점·궤적에서 쓰는 무기입니다. 무기가 피해야 할 방패는 compose_motion의 keep_clear로 따로 주세요. 캡처에 보이고 프로젝트에 저장됩니다.",
+            "description": "무기·소품을 본에 붙입니다. blade_edge는 무기 로컬 앞날 방향([x,y,z] 또는 ±x, ±y, ±z), double_edged는 양날(true) 또는 외날(false)입니다. 생략하면 단면에서 추정합니다. get_scene_info의 props에서 blade_edge_local(무기 기준), blade_edge(손 기준), grip_edge_side와 double_edged를 확인하세요. path(GLB/FBX) 또는 builtin(sword, greatsword, staff, shield, gun). builtin을 offset 없이 손에 붙이면 주먹에 쥔 자리(자루는 손바닥을 가로지르고 칼날은 손가락 쪽)에 놓입니다. 손가락은 curl_fingers로 오므립니다. 부를 때마다 하나씩 더 붙으므로 칼과 방패, 총을 함께 둘 수 있습니다. 같은 물건을 같은 본에 다시 붙이면 늘어나지 않고 위치만 바뀝니다. 다른 무기로 바꿀 때는 먼저 detach_prop으로 떼세요. 여러 개면 보이는 것 중 오른손에 있는 것(없으면 먼저 붙인 것)이 합성·채점·궤적에서 쓰는 무기입니다. 무기가 피해야 할 방패는 compose_motion의 keep_clear로 따로 주세요. 캡처에 보이고 프로젝트에 저장됩니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bone": {},
                     "path": { "type": "string" },
                     "builtin": { "type": "string", "enum": ["sword", "greatsword", "staff", "shield", "gun"] },
+                    "blade_edge": { "oneOf": [
+                        { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"] },
+                        { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    ] },
+                    "double_edged": { "type": "boolean" },
                     "visible": { "type": "boolean" },
                     "offset_translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "offset_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1965,6 +1971,24 @@ mod tests {
         assert!(!call("batch", json!({ "scene": "a", "calls": [{ "name": "set_time", "arguments": { "time": 1, "scene": "b" } }] })).0);
         let listed = with_scene(tool_definitions());
         assert!(listed.as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object" && t["inputSchema"]["properties"]["scene"]["type"] == "string"));
+    }
+
+    #[test]
+    fn animation_guides_expose_timing_and_production_checks() {
+        let mut server = Server::default();
+        for (topic, words) in [
+            ("attack", &["launch_sync", "plant_sync", "kinetic_chain", "support_balance", "plan_check", "reduce_keys", "isolated_spikes_count", "fix_self_collision", "cut_edge_used", "back_spine", "79f/71f", "8~17%"][..]),
+            ("general", &["make_gait", "ik_target", "Additive", "cloth_width_m", "reduce_keys", "141°", "14%", "0.60~0.65"]),
+            ("upper_body", &["60~90°", "hand_launch", "offhand", "focus_radius", "grip_edge_side", "cut_edge"]),
+        ] {
+            let guide = server.call_tool("animation_guide", &json!({"topic": topic}), None).unwrap();
+            let text = guide.as_str().unwrap();
+            for word in words {
+                assert!(text.contains(word), "{topic}: {word}");
+            }
+            assert!(!text.contains("## 기준표 다시 만들기"));
+            assert!(!text.contains("0~5프레임 뒤"));
+        }
     }
 
     #[test]

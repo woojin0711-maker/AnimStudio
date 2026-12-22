@@ -193,10 +193,15 @@ impl Judge<'_> {
     /// How much of the attack's intent no longer reads: 1 for each check that is weak, 2 for each
     /// that is missing. The score knows nothing of it, so a search could trade it away for points.
     fn unread(&self, clip: &Clip) -> Option<u32> {
-        let target = crate::overlay::Target::read(&self.original["target"]).ok().flatten()?;
-        let (times, poses) = crate::anatomy::sample_stack(self.skel, &LayerStack::from_base(clip.clone()), None);
+        let target = crate::overlay::Target::read(&self.original["target"]).ok()?;
         let butt = self.original["weapon_end"] == "butt";
-        let said = crate::intent::review(self.skel, &times, &poses, self.weapon, butt, Some(target)).ok()?;
+        let cut_edge = crate::compose::cut_edge_mode(&self.original["cut_edge"]).ok()?;
+        // Without a target, an explicit blade choice is still judged at peak speed.
+        if target.is_none() && (butt || cut_edge == "auto" || self.weapon.and_then(|w| w.edge).is_none()) {
+            return None;
+        }
+        let (times, poses) = crate::anatomy::sample_stack(self.skel, &LayerStack::from_base(clip.clone()), None);
+        let said = crate::intent::review_with_edge(self.skel, &times, &poses, self.weapon, butt, target, cut_edge).ok()?;
         Some(said["checks"].as_array()?.iter().map(|c| if c["verdict"] == "없음" { 2 } else { u32::from(c["verdict"] == "약함") }).sum())
     }
 
@@ -375,4 +380,37 @@ pub fn refine(
         coverage: best.coverage,
         guard_gap: best.guard_gap,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refine_judges_the_original_cut_edge_even_when_both_edges_are_sharp() {
+        let skel = crate::ik::tests::humanoid_skeleton();
+        let hand = bone_for_role(&skel, "Hand_R").unwrap();
+        let start = skel.rest_pose();
+        let weapon = Weapon { bone: hand, tip: Vec3::Y, butt: Vec3::ZERO, edge: Some(Vec3::X), double_edged: true };
+        let mut clip = Clip::new_empty("cut", 1.0, 60.0);
+        for (time, x) in [(0.0, 0.0), (0.4, 0.0), (0.6, 0.5), (1.0, 0.5)] {
+            let mut pose = start[hand];
+            pose.translation.x += x;
+            clip.set_bone_key(hand, time, pose, 1e-5);
+        }
+        let reference = crate::quality::reference();
+        let unread = |mode: &str, target: Value| {
+            let judge = Judge {
+                skel: &skel, start: &start, weapon: Some(weapon), solids: &Solids::default(),
+                goals: &Goals::default(), reference: &reference, keep: 0.0, origin: Vec3::ZERO, forward: Vec3::Z,
+                original: &json!({"target":target, "cut_edge":mode}),
+            };
+            judge.unread(&clip).unwrap()
+        };
+        let target = json!({"distance":5.0});
+        assert_eq!(unread("outer", target.clone()), unread("auto", target.clone()));
+        for target in [target, Value::Null] {
+            assert_eq!(unread("inner", target.clone()), unread("outer", target) + 2);
+        }
+    }
 }
