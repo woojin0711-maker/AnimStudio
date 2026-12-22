@@ -13049,14 +13049,25 @@ fn install_korean_fonts(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+    fn shared_test_render_state() -> egui_wgpu::RenderState {
+        static SHARED: std::sync::OnceLock<egui_wgpu::RenderState> = std::sync::OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let _gpu = crate::renderer::WGPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let config = egui_wgpu::WgpuConfiguration::default();
+                let instance = pollster::block_on(config.wgpu_setup.new_instance());
+                pollster::block_on(egui_wgpu::RenderState::create(
+                    &config, &instance, None, Default::default(),
+                ))
+                .unwrap()
+            })
+            .clone()
+    }
+
     fn viewport_fixture() -> (egui::Context, eframe::Frame, AnimApp) {
         let ctx = egui::Context::default();
         let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let config = egui_wgpu::WgpuConfiguration::default();
-        let instance = pollster::block_on(config.wgpu_setup.new_instance());
-        cc.wgpu_render_state = Some(pollster::block_on(egui_wgpu::RenderState::create(
-            &config, &instance, None, Default::default(),
-        )).unwrap());
+        cc.wgpu_render_state = Some(shared_test_render_state());
         let mut frame = eframe::Frame::_new_kittest();
         frame.wgpu_render_state = cc.wgpu_render_state.clone();
         let mut app = AnimApp::new(&cc, None, None, None);

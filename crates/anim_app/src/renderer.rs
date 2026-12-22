@@ -1636,12 +1636,16 @@ fn draw_gpu_primitives<'a>(
 }
 
 #[cfg(test)]
+pub(crate) static WGPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use anim_core::{create_builtin_weapon_prop, BuiltinPropKind, OrbitCamera};
 
     #[test]
     fn ghost_props_render_and_hide_in_weight_view() {
+        let _gpu = WGPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1721,6 +1725,7 @@ mod tests {
 
     #[test]
     fn a_silhouette_is_black_on_a_light_background() {
+        let _gpu = WGPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
         let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
@@ -1746,6 +1751,7 @@ mod tests {
 
     #[test]
     fn floor_shadow_matcap_and_dqs_render() {
+        let _gpu = WGPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Some(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
