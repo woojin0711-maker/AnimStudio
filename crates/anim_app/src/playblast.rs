@@ -17,7 +17,45 @@ pub fn write_animated_gif(
     h: u16,
     fps: f32,
 ) -> Result<(), String> {
-    if frames.is_empty() || w == 0 || h == 0 {
+    let ends_cs = |frames: usize| (frames as f32 * 100.0 / fps.clamp(0.1, 50.0)).round() as u32;
+    write_gif(path, frames.iter(), w, h, |i| (ends_cs(i + 1) - ends_cs(i)) as u16)
+}
+
+/// A motion review often supplies unevenly spaced instants. Preserve the
+/// difference between adjacent times rather than retiming the whole action.
+pub fn write_capture_gif<F: AsRef<[u8]>>(
+    path: &Path,
+    frames: impl ExactSizeIterator<Item = F>,
+    w: u16,
+    h: u16,
+    times: &[f64],
+) -> Result<(), String> {
+    if frames.len() != times.len() {
+        return Err("촬영 시각과 그림 수가 다릅니다.".into());
+    }
+    let mut elapsed = 0.0;
+    let mut written = 0u64;
+    let mut dt = 0.1;
+    write_gif(path, frames, w, h, |i| {
+        if let Some(next) = times.get(i + 1) {
+            dt = (next - times[i]).abs();
+        }
+        // GIF players commonly treat a 0 or 1 centisecond delay as 100 ms.
+        elapsed += dt * 100.0;
+        let delay = (elapsed.round() as u64).saturating_sub(written).clamp(2, u16::MAX as u64);
+        written += delay;
+        delay as u16
+    })
+}
+
+fn write_gif<F: AsRef<[u8]>>(
+    path: &Path,
+    frames: impl ExactSizeIterator<Item = F>,
+    w: u16,
+    h: u16,
+    mut delay: impl FnMut(usize) -> u16,
+) -> Result<(), String> {
+    if frames.len() == 0 || w == 0 || h == 0 {
         return Err("프레임이 비어 있습니다.".into());
     }
     if let Some(parent) = path.parent() {
@@ -47,9 +85,9 @@ pub fn write_animated_gif(
         idx += 1;
     }
 
-    // A GIF counts in 1/100 seconds, so each frame ends on the nearest one and the length stays right.
-    let ends_cs = |frames: usize| (frames as f32 * 100.0 / fps.clamp(0.1, 50.0)).round() as u32;
-    let mut buf = Vec::with_capacity(frames.len() * (w as usize * h as usize / 2));
+    // Keep compressed output until the entire capture succeeds, but only
+    // request a single uncompressed viewport frame at a time.
+    let mut buf = Vec::new();
 
     // Header + Logical Screen Descriptor
     buf.extend_from_slice(b"GIF89a");
@@ -76,8 +114,9 @@ pub fn write_animated_gif(
     let pixel_count = w as usize * h as usize;
     let mut indexed = vec![0u8; pixel_count];
 
-    for (i, frame) in frames.iter().enumerate() {
-        let delay_cs = (ends_cs(i + 1) - ends_cs(i)) as u16;
+    for (i, frame) in frames.enumerate() {
+        let frame = frame.as_ref();
+        let delay_cs = delay(i);
         if frame.len() < pixel_count * 4 {
             return Err("프레임 크기가 일치하지 않습니다.".into());
         }
@@ -312,6 +351,18 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert!(bytes.starts_with(b"GIF89a"));
         assert_eq!(*bytes.last().unwrap(), 0x3B);
+    }
+
+    #[test]
+    fn capture_keeps_the_requested_rhythm_and_repeats_the_last_interval() {
+        let tmp = std::env::temp_dir().join(format!("animstudio_review_{}.gif", std::process::id()));
+        let frames = vec![vec![128u8; 4]; 5];
+        write_capture_gif(&tmp, frames.iter(), 1, 1, &[0.0, 0.35, 0.65, 0.7, 0.8]).unwrap();
+        let bytes = std::fs::read(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        let delays: Vec<_> = bytes.windows(8).filter(|b| b[..4] == [0x21, 0xF9, 4, 4])
+            .map(|b| u16::from_le_bytes([b[4], b[5]])).collect();
+        assert_eq!(delays, [35, 30, 5, 10, 10]);
     }
 
     #[test]

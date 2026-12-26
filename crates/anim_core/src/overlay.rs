@@ -11,6 +11,41 @@ use crate::pose_tools::character_forward;
 use crate::motion_ops::bone_for_role;
 use crate::skeleton::Skeleton;
 
+/// Reading another take for a capture must not select it: selection in a
+/// headless session clears the undo history of the working clip.
+pub fn capture_clip(params: &Value, active: Option<usize>, stacks: &[LayerStack]) -> Result<Option<usize>, String> {
+    match &params["clip"] {
+        Value::Null => Ok(active),
+        v => v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&i| i < stacks.len())
+            .map(Some).ok_or_else(|| format!("촬영할 클립 번호가 범위를 벗어났습니다. clip = {v}")),
+    }
+}
+
+/// The window and the standalone snapshot use the same timeline. An explicit
+/// clip starts at 0 unless times were supplied. A plain shot keeps the cursor.
+pub fn capture_times(params: &Value, gif: bool, stack: Option<&LayerStack>, cursor: f64) -> Result<Vec<f64>, String> {
+    let mut times = Vec::new();
+    for t in params["times"].as_array().into_iter().flatten() {
+        let t = t.as_f64().filter(|t| t.is_finite()).ok_or("times에는 초 단위 숫자를 넣으세요.")?;
+        times.push(t);
+    }
+    if times.is_empty() {
+        if gif {
+            let fps = params["fps"].as_f64().unwrap_or(15.0).clamp(1.0, 50.0);
+            let len = stack.map_or(0.0, LayerStack::duration);
+            // Do not repeat a looping clip's first frame at the very end.
+            let frames = ((len * fps - 1e-5).ceil() as usize).max(1);
+            if frames > 3600 {
+                return Err("GIF가 너무 깁니다. fps를 낮추거나 times에 일부 구간을 넣어 주세요.".into());
+            }
+            times.extend((0..frames).map(|i| i as f64 / fps));
+        } else {
+            times.push(if params["clip"].is_null() { cursor } else { 0.0 });
+        }
+    }
+    Ok(times)
+}
+
 /// What a capture draws besides the pose.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct CaptureOverlay {
@@ -50,17 +85,28 @@ impl Target {
         if v.is_null() {
             return Ok(None);
         }
-        let num = |k: &str, or: f32| v[k].as_f64().map_or(or, |x| x as f32);
-        let distance = v["distance"].as_f64().ok_or("target: distance(m)가 필요합니다. 예: {\"distance\":2.4, \"angle\":180, \"height\":[0.2,1.6]}")? as f32;
+        let number = |v: &Value, key: &str| {
+            v.as_f64().map(|n| n as f32).filter(|x| x.is_finite())
+                .ok_or_else(|| format!("target.{key}에는 유한한 숫자를 넣으세요."))
+        };
+        let distance = number(&v["distance"], "distance")?;
+        let angle = match v.get("angle") {
+            None | Some(Value::Null) => 0.,
+            Some(a) => number(a, "angle")?,
+        };
+        let radius = match v.get("radius") {
+            None | Some(Value::Null) => 0.34,
+            Some(r) => number(r, "radius")?,
+        };
         let height = match &v["height"] {
             Value::Null => [0.0, 1.7],
-            Value::Array(a) if a.len() == 2 => [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(1.7) as f32],
-            h => {
-                let h = h.as_f64().ok_or("target: height는 숫자(맞힐 높이) 또는 [최저, 최고]입니다.")? as f32;
-                [h, h]
-            }
+            Value::Array(a) if a.len() == 2 => [number(&a[0], "height[0]")?, number(&a[1], "height[1]")?],
+            h => [number(h, "height")?; 2],
         };
-        Ok(Some(Self { distance, angle: num("angle", 0.0), height, radius: num("radius", 0.34) }))
+        if height[0] > height[1] || radius < 0. {
+            return Err("target.height는 [최저, 최고] 순서로 쓰고 radius는 0 이상으로 지정하세요.".into());
+        }
+        Ok(Some(Self { distance, angle, height, radius }))
     }
 
     /// Foot of the target on the floor of a character that starts at `start_pelvis`.
@@ -74,22 +120,44 @@ impl Target {
     /// How far the striking part of a weapon is from touching the target standing on `foot`: the
     /// `part` of it nearest `end`, of a weapon that reaches from `end` to `other`. 0 when it touches.
     pub fn gap(&self, foot: Vec3, end: Vec3, other: Vec3, part: f32) -> f32 {
-        (0..=8)
-            .map(|k| {
-                let p = end.lerp(other, part * k as f32 / 8.0);
-                let on_axis = Vec3::new(foot.x, foot.y + (p.y - foot.y).clamp(self.height[0], self.height[1]), foot.z);
-                (p.distance(on_axis) - self.radius).max(0.0)
-            })
-            .fold(f32::MAX, f32::min)
+        let (p, on_axis) = self.closest(foot, end, other, part);
+        (p.distance(on_axis) - self.radius).max(0.)
+    }
+
+    /// Closest pair on the striking segment and the vertical target axis.
+    /// The minimum is at either tip, opposite an end cap, or at the
+    /// projection in the horizontal plane. Discrete shaft samples can skip a
+    /// small target even while a long blade is passing through its centre.
+    pub(crate) fn closest(&self, foot: Vec3, end: Vec3, other: Vec3, part: f32) -> (Vec3, Vec3) {
+        let line = (other - end) * part;
+        let low = foot + Vec3::Y * self.height[0];
+        let high = foot + Vec3::Y * self.height[1];
+        let flat = |v: Vec3| Vec3::new(v.x, 0., v.z);
+        let project = |v: Vec3, onto: Vec3| {
+            (v.dot(onto) / onto.length_squared().max(f32::MIN_POSITIVE)).clamp(0., 1.)
+        };
+        let times = [
+            0., 1., project(low - end, line), project(high - end, line),
+            project(flat(foot - end), flat(line)),
+        ];
+        let mut closest = (end, low);
+        let mut best = f32::INFINITY;
+        for t in times {
+            let p = end + line * t;
+            let axis = Vec3::new(foot.x, p.y.clamp(low.y, high.y), foot.z);
+            let distance = p.distance_squared(axis);
+            if distance < best {
+                closest = (p, axis);
+                best = distance;
+            }
+        }
+        closest
     }
 
     /// What brings a weapon that missed onto the target, seen from the character at `from`.
     /// "Reach further" is wrong half the time: the weapon may already pass behind the enemy.
     pub fn miss_advice(&self, foot: Vec3, from: Vec3, end: Vec3, other: Vec3, part: f32) -> &'static str {
-        let p = (0..=8)
-            .map(|k| end.lerp(other, part * k as f32 / 8.0))
-            .min_by(|a, b| self.gap(foot, *a, *a, 0.0).total_cmp(&self.gap(foot, *b, *b, 0.0)))
-            .unwrap_or(end);
+        let (p, _) = self.closest(foot, end, other, part);
         let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
         let (to_enemy, to_weapon) = (flat(foot - from), flat(p - from));
         let height = (foot.y + self.height[0] - p.y, p.y - foot.y - self.height[1]);
@@ -227,6 +295,51 @@ mod tests {
     use crate::clip::Clip;
     use crate::ik::tests::humanoid_skeleton;
     use serde_json::json;
+
+    #[test]
+    fn capture_uses_the_requested_take_without_changing_the_cursor() {
+        let clips = [LayerStack::from_base(Clip::new_empty("view", 2.0, 30.0)),
+                     LayerStack::from_base(Clip::new_empty("other", 1.0, 60.0))];
+        let req = json!({"clip":1, "fps":20});
+        let i = capture_clip(&req, Some(0), &clips).unwrap().unwrap();
+        assert_eq!(i, 1);
+        assert!(capture_clip(&json!({"clip":9}), Some(0), &clips).is_err());
+        assert_eq!(capture_times(&json!({}), false, Some(&clips[0]), 1.4).unwrap(), [1.4]);
+        assert_eq!(capture_times(&req, false, Some(&clips[i]), 1.4).unwrap(), [0.0]);
+        let times = capture_times(&req, true, Some(&clips[i]), 1.4).unwrap();
+        assert_eq!(times.len(), 20);
+        assert_eq!(times[19], 0.95);
+        let req = json!({"clip":1, "times":[0.0,0.5,0.55]});
+        assert_eq!(capture_times(&req, true, Some(&clips[i]), 1.4).unwrap(), [0.0, 0.5, 0.55]);
+    }
+
+    #[test]
+    fn target_checks_the_whole_segment_and_both_end_caps() {
+        let t = Target { distance: 2., angle: 0., height: [0.8, 1.2], radius: 0.01 };
+        let foot = Vec3::new(1., -0.5, 2.);
+        let point = |x, y| foot + Vec3::new(x, y, 0.);
+        // The closest point lies between two of the old nine samples.
+        assert_eq!(t.gap(foot, point(-0.061, 1.), point(2.8, 1.), 0.35), 0.);
+        assert!((t.gap(foot, point(-1., 1.4), point(1., 1.4), 1.) - 0.19).abs() < 1e-5);
+        assert!((t.gap(foot, point(0., 0.3), point(0., 0.5), 1.) - 0.29).abs() < 1e-5);
+        assert!((t.gap(foot, point(0.02, 1.), point(0.02, 1.), 0.) - 0.01).abs() < 1e-5);
+        assert_eq!(t.gap(foot, point(0., 0.), point(0., 2.), 1.), 0.);
+        assert!(t.gap(foot, point(-0.6, 1.), point(0.4, 1.), 0.35) > 0.23);
+        let point_target = Target { height: [1.; 2], ..t };
+        assert!(point_target.gap(foot, point(-1., 0.1), point(1., 1.9), 1.) <= 0.);
+    }
+
+    #[test]
+    fn malformed_targets_return_errors_instead_of_panicking_on_clamp() {
+        for t in [
+            json!({"distance":2,"height":[1.8,0.8]}),
+            json!({"distance":2,"height":[0,"oops"]}),
+            json!({"distance":2,"radius":-0.1}),
+            json!({"distance":1e200}),
+        ] {
+            assert!(Target::read(&t).is_err(), "{t}");
+        }
+    }
 
     #[test]
     fn a_trail_has_a_tick_per_frame_and_the_target_stands_behind_when_asked() {

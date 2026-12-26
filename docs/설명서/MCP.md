@@ -166,7 +166,7 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AnimStudio v1.4.0에서 AI가 쓰는 명령은 112개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다.
+AI가 쓰는 명령은 113개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다. 동작을 처음부터 만들거나 시안 둘을 비교할 때는 F1의 **AI 동작 시안** 또는 `animation_guide {"topic":"review"}`에서 실행 예시를 볼 수 있습니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
@@ -180,7 +180,7 @@ AnimStudio v1.4.0에서 AI가 쓰는 명령은 112개입니다. 이름을 외울
 | 컨스트레인트와 레이어 | 실시간 IK·풋롤·시선·공간전환 컨스트레인트, 레이어 추가·고르기·세기·합치기 | `add_constraint`, `list_constraints`, `bake_constraints`, `add_layer`, `select_layer`, `set_layer_weight`, `bake_layers` |
 | 표정과 음성 | 모프 타겟 조회·키 찍기, 자동 눈 깜빡임, WAV 자동 립싱크 | `list_morphs`, `set_morph`, `auto_blink`, `auto_lipsync` |
 | 다듬기와 물리 | 발 붙이기, 바닥 맞추기, 루프, 자동 트위스트, 스프링 물리, 전신 AutoPhysics | `auto_foot_lock`, `make_seamless_loop`, `extract_root_motion`, `bake_auto_twist`, `bake_spring_physics`, `bake_auto_physics` |
-| AI 제작과 검사 | 공격 합성·다듬기, 장르별 채점, 스타일 전이, 스마트 인비트윈, 신체 한계 검사 | `compose_motion`, `refine_motion`, `score_motion`, `score_genre`, `apply_style_transfer`, `smart_inbetween`, `check_body_limits` |
+| AI 제작과 검사 | 공격 합성·다듬기, 선택한 본과 소품의 구간 비교, 장르별 채점, 스타일 전이, 스마트 인비트윈, 신체 한계 검사 | `compose_motion`, `refine_motion`, `review_motion`, `score_motion`, `score_genre`, `apply_style_transfer`, `smart_inbetween`, `check_body_limits` |
 | 걸음과 자세 순서 | 걷기·달리기 반복 클립 만들기(사람·네발), 한 자세로 새 클립 만들기, 바닥 아래로 못 내려가게 막기 | `make_gait`, `new_clip`, `keep_above_floor` |
 | 상체 | 한 자세 잡기, 상체 진단, 보정 레이어 만들기 | `pose_upper_body`, `analyze_upper_body`, `polish_upper_body` |
 | 두 손 무기 | 무기를 쥐지 않은 손이 자루를 따라 잡게 하기 | `hold_with_both_hands` |
@@ -616,3 +616,29 @@ animation_guide에 {"topic":"upper_body"}를 주면 제작 순서를 읽습니�
 `trim_clip`으로 0.5~1.5초를 남기면 1초의 소품 키도 0.5초로 옮겨집니다. `retime_segments`의 배속도 캐릭터와 소품에 함께 적용됩니다. 각 편집은 `undo` 한 번으로 되돌립니다.
 
 두 편집 도구 모두 `time`이 있으면 활성 클립의 해당 초에 키를 찍고, 생략하면 정적 기본값을 바꿉니다. 키가 있으면 그 값이 우선합니다. `set_prop_bone_pose`에 `{"index":0,"bone":"lid","clear_keys":true}`를 보내면 이 클립에서 뚜껑 키를 지우고 기본 자세로 돌아갑니다. 위치는 부모 기준 m, 회전은 XYZ 순서의 각도이며 조회 결과의 회전은 [x,y,z,w] 쿼터니언입니다. 크기는 각 축에 양수를 씁니다. 일부만 전달하면 나머지는 유지합니다. 소품을 떼면 뒤 번호가 바뀌므로 `get_scene_info`로 확인하세요.
+
+## 체형별 공격을 만들고 확인하기
+
+`compose_motion`에서 계획에 목표와 타격 시간을 주면 `report.strike.contact`에 프레임 사이를 포함한 접촉 여부와 속도가 나옵니다. 다듬기 전후의 접촉과 `report.elbow_peak`를 비교하는 절차는 [동작 시안](동작시안.md)에 있습니다.
+
+직접 작성한 계획은 `preview_attack`에 `base_clip`과 `plan`을 보내 먼저 확인합니다. 60fps에서 33f에 찌른 뒤 두 번 일어나면 같은 입력에 `"smooth_recovery":true`를 더해 `recovery.before`와 `after`를 비교합니다. 자세한 절차는 [타격 후 한 번에 일어서는 안을 미리 보기](공격시안.md#타격-후-한-번에-일어서는-안을-미리-보기)를 보세요.
+
+전체 길이와 타격 박자는 따로 정할 수 있습니다. `attack_profile {"kind":"thrust","duration":2.4,"base_clip":0,"hit_time":0.6}`은 36f에 치고, 같은 2.4초에 `hit_time`을 생략하면 73f에 칩니다. 타격 앞뒤에는 각각 27프레임 이상을 둡니다. 실제 시각은 `review_args`를 읽으세요. `rhythm.coupled_grip`을 켠 계획에서 시작과 끝의 손 자세를 잇는 시간은 `rhythm.grip_blend_s`에 초 단위로 따로 지정합니다. 예를 들어 `[0.168,0.063]`은 복귀 쪽을 짧게 둡니다. 각 수는 0.05~0.25초입니다.
+
+[체형별 공격 시안과 타격 검사](공격시안.md)는 `animation_guide {"topic":"combat"}`으로도 읽습니다. 대기 클립 0에 무기를 붙인 상태에서 `attack_profile {"kind":"thrust","duration":2,"base_clip":0,"variant":"auto"}`를 호출합니다. `candidates`의 무기 최저점, 신발 높이 보정(`sole_lift`), 타격 뒤 골반 최저점(`settle`), 가장 빨리 회전한 관절과 경고를 확인하세요. 선택한 `plan`에 새 이름을 붙여 `base_clip:0`과 함께 `compose_motion`에 보내고 `review_attack {"kind":"thrust","start_time":0,"hit_time":1.016667,"recovery_start":1.146667}`으로 검사합니다. 상대가 있으면 프로필에 `"target":{"distance":1.9,"angle":12,"height":[0.8,1.05],"radius":0.16}`을 추가합니다. 같은 목표를 고정하고 끝쪽 중심선의 `target_reached_at_speed`와 실제 표면의 `surface_reached`, `surface_reached_at_speed`를 구분합니다. `surface_contact.first_local`과 `face.edge_fraction`으로 접촉 위치를 봅니다. 3초 찌르기에서 126~154f에 물리는 발에 `"roll":"return"`을 주고 `plan.rise`에 `{"from":1.92,"until":2.98}`을 넣는 [회복 동작 예시](동작시안.md)도 있습니다. `surface_contact.first_offset_ms`가 +50이면 60fps에서 표시보다 3프레임 늦게 닿은 것입니다. `first_part`, `first_side`, `closing_speed_m_s`와 후보별 `aim_fit`, `strike.contact`도 확인합니다. 다른 길이는 프로필에서 받은 `review_args`를 `review_attack`에 그대로 보내면 시안과 같은 방향과 구간으로 봅니다. 2.4초 가로베기의 `variant:"advance"`는 23~42f에 뒷발을 당겨 73f에 타격합니다. `speed_fraction_at_hit`으로 표시 순간의 속도를 확인하고 `delivery`의 30fps 환산값으로 다른 체형과 손 속도, 골반 이동량을 비교합니다. 미리보기와 검사는 편집하지 않습니다.
+
+## 타격 가속과 발 회전
+
+`attack_profile {"kind":"sweep","duration":2.6,"base_clip":0}`에서 선택된 시안의 `adjustments`를 봅니다. `acceleration`이나 `strength`를 지정하면 추가 자동 조절을 건너뜁니다. 직접 합성할 때는 `plan.rhythm.acceleration`(0~1), `plan.pivots` 각 항목의 `heel_deg`(0~30도)를 바꿉니다. [78f 타격 비교](공격시안.md)와 [141~165f 발 회전](동작시안.md)을 참고하세요.
+
+## 뒤에서 보이는 무기와 손의 면적
+
+60fps에서 타격이 78f인 클립에 `review_attack {"kind":"sweep","hit_time":1.3,"prop":0,"view":{}}`을 호출합니다. [체형별 공격 시안과 타격 검사](공격시안.md)에서 `visibility.least_visible_frame`과 실제 자세를 비교하는 방법을 확인하세요. `view`를 주지 않으면 메시를 투영하지 않습니다.
+
+## 타격 뒤 무기의 이동 거리
+
+60fps에서 78f에 내려치는 클립을 `review_attack {"kind":"impact","hit_time":1.3,"prop":0,"end_time":1.65}`로 검사합니다. `follow_through.path_m`은 83~99f의 경로 길이입니다. [내려친 뒤 무기가 멈추는 구간](공격시안.md)에서 무기가 거의 멈춘 시간, 골반에서 옆으로 떨어진 거리와 자동 적용 범위를 확인하세요. 목표가 없는 새 공격은 [타격 박자와 무릎 검사](공격시안.md)에서 `strike_phase`와 `recovery_support`를, 무기가 뒤따라오는 시점은 같은 문서의 `arrival`과 `arm_load`에서 확인하세요. 긴 자루가 몸에 걸리면 [무기 충돌 위치](동작시안.md)에서 `weapon_clashes`를 확인하세요. 실제 목표를 `target`에 주면 `surface_contact.after_hit`에서 처음 닿은 날의 한 점이 81, 84, 87, 93, 99f에 어느 쪽으로 이동했는지도 확인할 수 있습니다.
+
+## 합성한 키에서 신체 한계 확인하기
+
+`check_body_limits {"show_rig":true}`로 전체를 읽고 `findings`에서 최초로 살펴볼 시각을 찾습니다. [신체 한계 검사](#신체 한계 검사)에서 끝 프레임이 소수인 예와 작은 초과량을 읽는 방법을 확인하세요.

@@ -517,7 +517,7 @@ pub(crate) fn review_with_edge(skel: &Skeleton, times: &[f64], poses: &[Vec<Tran
     let (v_end, v_hand, v_pelvis, v_com) = (speed(&end_p, dt), speed(&hand_p, dt), speed(&pelvis_p, dt), speed(&com, dt));
     let v_foot = [speed(&foot_p[0], dt), speed(&foot_p[1], dt)];
     let (r_head, r_chest, r_hips) = (turning(&head_f, dt), turning(&chest_f, dt), turning(&hips_f, dt));
-    let foot = target.map(|tg| tg.foot(skel, pos(&worlds[0][pelvis])) * unit);
+    let foot = target.map(|tg| tg.foot(skel, pos(&worlds[0][pelvis]) * unit));
     let Impact { peak_at, nearest, hit, miss } = impact_frames(&v_end, target.zip(foot), |i| ends(&worlds[i]));
     let peak = v_end[peak_at];
     if peak < 1.5 {
@@ -719,10 +719,22 @@ pub(crate) fn review_with_edge(skel: &Skeleton, times: &[f64], poses: &[Vec<Tran
     let stretch = stretch(hit);
     let end_height = end_p[hit].y;
     let mut found = format!("맞는 순간 팔이 {:.0}% 펴져 있고, 무기 끝은 높이 {end_height:.2}m를 {:.1}m/s로 지납니다.", 100.0 * stretch, v_end[hit]);
+    let touched = target.zip(foot).and_then(|(tg,f)| {
+        (0..n).find(|&i| {
+            let (e,o) = ends(&worlds[i]);
+            tg.gap(f,e,o,0.35) == 0.
+        })
+    });
     if target.is_some() {
-        found += &if miss <= 0.01 { " 적에게 닿습니다.".to_string() } else { format!(" 적에게서 {:.0}cm 빗나갑니다.", 100.0 * miss) };
+        found += &match touched {
+            Some(_) if miss == 0. => " 빠른 구간에 닿습니다.".to_string(),
+            Some(i) => format!(" {:.3}초에 닿지만 빠른 구간에서는 {:.1}cm 떨어져 있습니다.", t(i), 100. * miss),
+            None => format!(" 검사한 프레임 중 빠른 구간에서 {:.1}cm 떨어져 있습니다.", 100. * miss),
+        };
     }
-    if miss > 0.01 {
+    if miss > 0. && touched.is_some() {
+        add("뻗기와 닿기", "약함", found, "목표에는 닿습니다. 타격할 때 속도가 필요하면 손이 나가는 시점과 디딤을 함께 살펴보세요.");
+    } else if miss > 0.01 {
         let fix = target.zip(foot).map_or("", |(tg, f)| {
             let (e, o) = ends(&worlds[nearest]);
             tg.miss_advice(f, pelvis_p[nearest], e, o, 0.35)
@@ -841,7 +853,7 @@ pub(crate) fn review_with_edge(skel: &Skeleton, times: &[f64], poses: &[Vec<Tran
             "wind_up_seconds": r2(wind), "strike_seconds": r2(swing), "weapon_peak_speed": r2(peak), "wind_up_peak_speed": r2(wind_peak),
             "head_off_target_at_start": r2(off_target[0]), "head_off_target_at_hit": r2(off_target[hit]),
             "weight_toward_target_m": r2(carried), "weight_on_near_foot": r2(on_near), "pelvis_drop_m": r2(drop),
-            "arm_stretch_at_hit": r2(stretch), "gap_to_target_m": r2(miss), "moving_together": r2(together),
+            "arm_stretch_at_hit": r2(stretch), "first_touch_s": touched.map(t), "gap_to_target_m": r2(miss), "moving_together": r2(together),
             "head_alone_seconds": r2(alone.1 as f32 * dt),
             "body_speed_at_hit": r2(v_com[hit]), "edge_off_deg": edge_hit.map(|v| r2(v.0)),
             "cut_edge_used": edge_hit.map(|v| v.1), "weapon_double_edged": weapon.filter(|w| w.edge.is_some()).map(|w| w.double_edged),

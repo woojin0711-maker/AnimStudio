@@ -246,8 +246,7 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
     renderer.upload_props(&device, &queue, &props);
 
     let aspect = (cli.width as f32) / (cli.height as f32).max(1.0);
-    let mut frames = Vec::with_capacity(poses.len());
-    for ((pose, (world_mats, skin_mats)), &t) in poses.iter().zip(&mats).zip(&times) {
+    let frames = poses.iter().zip(&mats).zip(&times).map(|((pose, (world_mats, skin_mats)), &t)| {
         let mut cam = camera.clone();
         // A named view follows the character's facing in each frame, unless it is to stay put.
         let view_y = cli
@@ -283,8 +282,8 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
             skin_mats,
             &opts,
         );
-        frames.push(renderer.readback_rgba(&device, &queue));
-    }
+        renderer.readback_rgba(&device, &queue)
+    });
 
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -292,11 +291,9 @@ fn run_headless_snapshot(cli: &CliArgs, out_path: &PathBuf) -> Result<(), String
         }
     }
     if out_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) {
-        // Plays at the pace the times were given in, so evenly spaced times run at true speed.
-        let span = times[times.len() - 1] - times[0];
-        let fps = if span > 1e-3 { ((times.len() - 1) as f64 / span) as f32 } else { 10.0 };
-        crate::playblast::write_animated_gif(out_path, &frames, cli.width as u16, cli.height as u16, fps)?;
+        crate::playblast::write_capture_gif(out_path, frames, cli.width as u16, cli.height as u16, &times)?;
     } else {
+        let frames: Vec<_> = frames.collect();
         let cols = sheet_cols(frames.len());
         let rows = (frames.len() as u32).div_ceil(cols);
         let img = image::RgbaImage::from_raw(

@@ -6300,6 +6300,7 @@ impl AnimApp {
                     | "check_body_limits"
                     | "analyze_upper_body"
                     | "review_intent"
+                    | "attack_profile" | "preview_attack" | "review_attack" | "review_motion"
                     | "read_pose_as_plan"
                     | "list_markers"
                     | "list_keys"
@@ -6341,10 +6342,9 @@ impl AnimApp {
                 panic!("simulated failure after moving model and clips");
             }
             let prev_count = sess.stacks.len();
-            // make_gait replacement already returns a session step, unlike
-            // these replacements. Do not record the same edit twice.
+            // Generated takes carry the replaced slot in the session step.
             let method = req.method.as_str();
-            let before = matches!(method, "delete_clip" | "rename_clip" | "compose_motion" | "refine_motion")
+            let before = matches!(method, "delete_clip" | "rename_clip")
                 .then(|| sess.stacks.clone());
             let rpc_res = sess.execute_rpc_in_mode(&req.method, &req.params, !self.basic());
             let new_props = sess.props.clone();
@@ -6393,7 +6393,13 @@ impl AnimApp {
                     self.simple.manual = true;
                 }
                 for (label, snap) in steps {
-                    if let Some(clip) = snap.stack {
+                    if let Some(change) = snap.merge {
+                        // Additions were recorded by the count change above.
+                        if let Some((at, clip)) = change.replaced.into_iter().next() {
+                            self.clips_moved(at, 1, 1);
+                            self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![clip], active: prev_active, layout: None });
+                        }
+                    } else if let Some(clip) = snap.stack {
                         if matches!(method, "trim_clip" | "retime_segments") {
                             let at = self.active_stack.expect("a time edit has an active clip");
                             let layout = self.stage_layout();
@@ -6498,6 +6504,17 @@ impl AnimApp {
             .as_str()
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("animstudio_capture.png"));
+        let fail = |error| RpcResponse { id, ok: false, result: serde_json::Value::Null, error: Some(error) };
+        let clip = match anim_core::overlay::capture_clip(params, self.active_stack, &self.stacks) {
+            Ok(clip) => clip,
+            Err(e) => return fail(e),
+        };
+        let stack = clip.and_then(|i| self.stacks.get(i));
+        let gif = out_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        let times = match anim_core::overlay::capture_times(params, gif, stack, self.play_time) {
+            Ok(times) => times,
+            Err(e) => return fail(e),
+        };
         let w = params["width"].as_u64().unwrap_or(1280).clamp(64, 4096) as u32;
         let h = params["height"].as_u64().unwrap_or(720).clamp(64, 4096) as u32;
 
@@ -6506,11 +6523,6 @@ impl AnimApp {
             temp_renderer.upload_model(&rs.device, &rs.queue, model);
         }
         temp_renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
-        let times: Vec<f64> = params["times"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
-            .filter(|v: &Vec<f64>| !v.is_empty())
-            .unwrap_or_else(|| vec![self.play_time]);
         let mut opts = RenderOptions {
             show_mesh: self.render_opts.show_mesh,
             show_bones: params["bones"].as_bool().unwrap_or(self.render_opts.show_bones),
@@ -6537,10 +6549,17 @@ impl AnimApp {
             visible_bones: None,
         };
         let mut legend = Vec::new();
-        if let (Some(m), Some(st)) = (&self.model, self.current_stack()) {
+        if !params["clip"].is_null() {
+            // Faint poses and trails from the open clip do not belong to the requested take.
+            opts.ghost_poses.clear();
+            opts.ghost_meshes.clear();
+            opts.ghost_props.clear();
+            opts.motion_trail.clear();
+        }
+        if let (Some(m), Some(st)) = (&self.model, stack) {
             match anim_core::capture_overlay(&m.skeleton, st, self.held_weapon(), params) {
                 Ok(overlay) => {
-                    crate::renderer::apply_capture_overlay(&mut opts, &overlay, &m.skeleton, Some(st), &self.attached_props, self.active_stack);
+                    crate::renderer::apply_capture_overlay(&mut opts, &overlay, &m.skeleton, Some(st), &self.attached_props, clip);
                     legend = overlay.legend;
                 }
                 Err(e) => return RpcResponse { id, ok: false, result: serde_json::Value::Null, error: Some(e) },
@@ -6556,11 +6575,10 @@ impl AnimApp {
             return RpcResponse { id, ok: false, result: serde_json::Value::Null, error: Some(format!("본을 찾을 수 없습니다: {wanted}")) };
         }
         let focus_radius = params["focus_radius"].as_f64().unwrap_or(0.3) as f32;
-        let mut frames = Vec::with_capacity(times.len());
-        for &t in &times {
-            // Only a sheet re-poses; a single shot keeps exactly what the viewport shows.
-            let (world_mats, skin_mats, pose) = match (&self.model, self.current_stack()) {
-                (Some(m), Some(st)) if params["times"].is_array() => {
+        let frames = times.iter().map(|&t| {
+            // Only a plain shot of the open clip uses the unkeyed working pose.
+            let (world_mats, skin_mats, pose) = match (&self.model, stack) {
+                (Some(m), Some(st)) if gif || !params["clip"].is_null() || params["times"].is_array() => {
                     let pose = st.evaluate(&m.skeleton, t);
                     (
                         m.skeleton.compute_world_matrices(&pose),
@@ -6576,7 +6594,7 @@ impl AnimApp {
             let mut cam = self.camera.clone();
             let view_y = params["view"].as_str().and_then(|v| {
                 let m = self.model.as_ref()?;
-                let first = self.current_stack().filter(|_| params["fixed_view"] == true).map(|st| st.evaluate(&m.skeleton, 0.0));
+                let first = stack.filter(|_| params["fixed_view"] == true).map(|st| st.evaluate(&m.skeleton, 0.0));
                 let pose = first.as_ref().unwrap_or(&pose);
                 (pose.len() == m.skeleton.bones.len())
                     .then(|| view_yaw(v, character_forward(&m.skeleton, pose)))
@@ -6592,9 +6610,9 @@ impl AnimApp {
             if let Some(m) = focus.and_then(|b| world_mats.get(b)) {
                 cam.look_closely(m.w_axis.truncate(), focus_radius);
             }
-            opts.prop_skins = prop_skins(&world_mats, &self.attached_props, self.active_stack, t);
+            opts.prop_skins = prop_skins(&world_mats, &self.attached_props, clip, t);
             if let Some(m) = &self.model {
-                temp_renderer.show_morphs(&rs.queue, m, self.current_stack(), t);
+                temp_renderer.show_morphs(&rs.queue, m, stack, t);
             }
             temp_renderer.render(
                 &rs.device,
@@ -6606,8 +6624,18 @@ impl AnimApp {
                 &skin_mats,
                 &opts,
             );
-            frames.push(temp_renderer.readback_rgba(&rs.device, &rs.queue));
+            temp_renderer.readback_rgba(&rs.device, &rs.queue)
+        });
+        if gif {
+            if let Err(e) = crate::playblast::write_capture_gif(&out_path, frames, w as u16, h as u16, &times) {
+                return fail(e);
+            }
+            return RpcResponse {
+                id, ok: true, error: None,
+                result: serde_json::json!({ "path": out_path.display().to_string(), "frames": times.len(), "from": times.first(), "to": times.last() }),
+            };
         }
+        let frames: Vec<_> = frames.collect();
         let cols = sheet_cols(frames.len());
         let rows = (frames.len() as u32).div_ceil(cols);
         let rgba = contact_sheet(&frames, w, h, cols);
@@ -13991,6 +14019,65 @@ mod tests {
 
         fn clone_room(app: &mut AnimApp, name: &str) {
             call(app, None, "create_room", json!({"name": name, "clone_from": "main"}));
+        }
+
+        #[test]
+        fn review_and_capture_keep_the_open_take_and_its_single_undo_step() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            call(&mut app, None, "attach_prop", json!({"bone":"tip","builtin":"sword"}));
+            let initial = app.stacks.clone();
+            call(&mut app, None, "new_clip", json!({"name":"other","duration":0.2}));
+            let after = app.stacks.clone();
+            let props = app.saved_props();
+            assert_eq!(app.active_stack, Some(1));
+            let review = call(&mut app, None, "review_motion", json!({"bone":"tip","compare_clip":0}));
+            assert_eq!(review["current"]["props"][0]["socket"], "tip");
+            assert_eq!(review["reference"]["clip"], 0);
+            let dir = bundle_directory().unwrap();
+            let path = dir.join("take.gif");
+            let r = call(&mut app, None, "capture_viewport", json!({
+                "path":path,"clip":0,"width":96,"height":96,"fps":5,"bones":false
+            }));
+            assert_eq!(r["frames"], 10);
+            let gif = std::fs::read(&path).unwrap();
+            assert_eq!(gif.windows(4).filter(|w| **w == [0x21,0xF9,4,4]).count(), 10);
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+            assert!(!call_response(&mut app, None, "capture_viewport", json!({"clip":12})).ok);
+            assert_eq!(app.active_stack, Some(1));
+            assert_eq!(app.stacks, after);
+            app.step_history(true).unwrap();
+            assert_eq!(app.stacks, initial);
+            assert_eq!(app.active_stack, Some(0));
+            app.step_history(false).unwrap();
+            assert_eq!(app.stacks, after);
+            assert_eq!(app.saved_props(), props);
+        }
+
+        #[test]
+        fn gait_replacement_in_a_different_slot_records_one_reversible_change() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = regression_app();
+            let model = app.model.as_mut().unwrap();
+            anim_core::rig::apply_rig(model, &quadruped_template(-Vec3::ONE, Vec3::ONE)).unwrap();
+            app.working_pose = model.skeleton.rest_pose();
+            call(&mut app, None, "new_clip", json!({"name":"walk","duration":1.2}));
+            call(&mut app, None, "select_clip", json!({"index":0}));
+            let before = app.stacks.clone();
+            call(&mut app, None, "make_gait", json!({"base_clip":0,"plan":{"name":"walk","speed":0.6}}));
+            let after = app.stacks.clone();
+            assert_eq!(after.len(), 2);
+            assert_ne!(before[1], after[1]);
+            assert_eq!(app.active_stack, Some(1));
+            app.step_history(true).unwrap();
+            assert_eq!(app.stacks, before);
+            assert_eq!(app.active_stack, Some(0));
+            app.step_history(false).unwrap();
+            assert_eq!(app.stacks, after);
+            app.step_history(true).unwrap();
+            app.step_history(true).unwrap();
+            assert_eq!(app.stacks.len(), 1);
         }
 
         #[test]

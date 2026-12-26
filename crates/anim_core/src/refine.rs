@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 use crate::clip::Clip;
-use crate::compose::{compose, ComposeReport, Solids, Weapon};
+use crate::compose::{compose_with_soles, ComposeReport, Soles, Solids, Weapon};
 use crate::layer::LayerStack;
 use crate::motion_ops::bone_for_role;
 use crate::quality::{motion_from_stack, score_motion, Reference, QualityReport};
@@ -37,15 +37,15 @@ pub fn hit_from_plan(plan: &Value) -> Result<Option<Hit>, String> {
     let (Some(t), Some(at)) = (crate::overlay::Target::read(&plan["target"])?, strike.as_f64().or_else(|| strike["time"].as_f64())) else {
         return Ok(None);
     };
-    let window = strike["window"].as_f64().unwrap_or(0.1);
+    let window = strike["window"].as_f64().unwrap_or(0.1).clamp(0.02, 1.);
     Ok(Some(Hit {
-        from: at - window,
-        until: at + window,
+        from: (at - window).max(0.),
+        until: (at + window).min(plan["duration"].as_f64().unwrap_or(f64::INFINITY)),
         angles: vec![t.angle],
         distances: vec![t.distance],
         part: 0.35,
-        radius: (t.radius - TARGET.0 + 0.1).max(0.02),
-        thrust: plan["aim"] == "front",
+        radius: t.radius,
+        thrust: plan["rhythm"]["kind"] == "thrust" || (plan["rhythm"].is_null() && plan["aim"] == "front"),
         height: Some(t.height),
     }))
 }
@@ -176,12 +176,44 @@ struct Judged {
     guard_gap: Option<f32>,
 }
 
+/// Preserve timed contact, an accepted right-hand grip and a clean
+/// opt-in body check as the search improves the rest of the motion.
+fn keeps_plan(before: &ComposeReport, after: &ComposeReport) -> bool {
+    let zero_gap = |r: &ComposeReport| {
+        r.strike.as_ref().and_then(|s| s["gap_when_planned"].as_f64()) == Some(0.0)
+    };
+    let contact = |r: &ComposeReport| {
+        r.strike.as_ref().is_some_and(|s| s["contact_when_planned"] == true)
+    };
+    let touched = |r: &ComposeReport, key: &str| {
+        r.strike.as_ref().is_some_and(|s| s["contact"][key] == true)
+    };
+    let clean = |r: &ComposeReport| {
+        r.body.as_ref().is_some_and(|b| b["out_of_range"] == 0 && b["too_sudden"] == 0)
+    };
+    let wrist_ok = |r: &ComposeReport| r.wrist_roll.as_ref().is_some_and(|w| {
+        w["peak_abs_deg"].as_f64().is_some_and(|v| v <= 75.0)
+            && w["span_deg"].as_f64().is_some_and(|v| v <= 110.0)
+            && w["max_step_30fps_deg"].as_f64().is_some_and(|v| v <= 28.0)
+    });
+    let jump = |r: &ComposeReport| r.elbow_peak.as_ref().is_some_and(|e| e["jump"] == true);
+    (!zero_gap(before) || zero_gap(after))
+        && (jump(before) || !jump(after))
+        && (!contact(before) || contact(after))
+        && (!touched(before, "any") || touched(after, "any"))
+        && (!touched(before, "fast") || touched(after, "fast"))
+        && (!clean(before) || clean(after))
+        && (!wrist_ok(before) || wrist_ok(after))
+}
+
 struct Judge<'a> {
     skel: &'a Skeleton,
     start: &'a [Transform],
     weapon: Option<Weapon>,
     solids: &'a Solids,
+    soles: Option<&'a Soles>,
     goals: &'a Goals,
+    use_plan_target: bool,
     reference: &'a Reference,
     original: &'a Value,
     keep: f64,
@@ -206,13 +238,18 @@ impl Judge<'_> {
     }
 
     fn judge(&self, plan: &Value) -> Result<Judged, String> {
-        let (clip, report) = compose(self.skel, self.start, self.weapon, self.solids, plan)?;
+        let (clip, report) = compose_with_soles(self.skel, self.start, self.weapon, self.solids, self.soles, plan)?;
         let stack = LayerStack::from_base(clip);
         let butt = plan["weapon_end"].as_str() == Some("butt");
         // The striking end first.
         let ends = self.weapon.map(|w| (w.bone, if butt { w.butt } else { w.tip }, if butt { w.tip } else { w.butt }));
         let motion = motion_from_stack(self.skel, &stack, ends.map(|e| (e.0, e.1)))?;
         let mut cost = report.penalty as f64 + self.keep * drift(plan, self.original);
+        if let Some(speed) = report.elbow_peak.as_ref().and_then(|e| e["degrees_per_second"].as_f64()) {
+            // Do not reward a slower strike. Penalize only the abrupt fold
+            // that review_attack reports, often just after a long reach.
+            cost += 18. * (speed / f64::from(crate::attack::ELBOW_JUMP_DEG_S) - 1.).max(0.);
+        }
 
         let frame = |t: f64| (t * crate::quality::FPS).round() as usize;
         let mut quality = None;
@@ -257,29 +294,40 @@ impl Judge<'_> {
                         (p.0, p.1)
                     })
                     .collect();
-                let (mut hit, mut short, mut count) = (0, 0.0, 0);
-                for a in &h.angles {
-                    for d in &h.distances {
-                        let r = a.to_radians();
-                        let right = self.forward.cross(Vec3::Y);
-                        let target = self.origin + (self.forward * r.cos() + right * r.sin()) * *d;
-                        let mut near = f32::MAX;
-                        for (s, o) in &path {
-                            for k in 0..=12 {
-                                let p = s.lerp(*o, h.part * k as f32 / 12.0);
-                                let body = Vec3::new(target.x, p.y.clamp(TARGET.1, TARGET.2), target.z);
-                                near = near.min(p.distance(body));
-                            }
-                        }
-                        let miss = (near - TARGET.0 - h.radius).max(0.0);
-                        count += 1;
-                        short += miss;
-                        hit += (miss == 0.0) as usize;
+                let (rate, miss) = if self.use_plan_target {
+                    // Reuse the exact capsule, strike window and final FK
+                    // samples. A fixed player-sized capsule would silently
+                    // turn a near miss against a smaller target into a hit.
+                    let contact = &report.strike.as_ref().ok_or("목표를 측정할 수 없습니다.")?["contact"];
+                    let touched = contact["any"] == true;
+                    let fraction = contact["peak_fraction"].as_f64().unwrap_or(0.);
+                    if touched && plan["rhythm"].is_object() {
+                        cost += 12. * (0.75 - fraction).max(0.);
                     }
-                }
-                let rate = hit as f32 / count.max(1) as f32;
+                    let gap = contact["min_gap_m"].as_f64().unwrap_or(1.) as f32;
+                    (if touched { 1. } else { 0. }, gap)
+                } else {
+                    let (mut hit, mut short, mut count) = (0, 0.0, 0);
+                    let unit = crate::anatomy::metres_per_unit(self.skel);
+                    for &angle in &h.angles {
+                        for &distance in &h.distances {
+                            let r = angle.to_radians();
+                            let right = self.forward.cross(Vec3::Y);
+                            let foot = self.origin * unit + (self.forward * r.cos() + right * r.sin()) * distance;
+                            let target = crate::overlay::Target {
+                                distance, angle, height: [TARGET.1, TARGET.2], radius: TARGET.0 + h.radius,
+                            };
+                            let gap = path.iter().map(|&(s,o)| target.gap(foot, s * unit, o * unit, h.part))
+                                .fold(f32::INFINITY, f32::min);
+                            count += 1;
+                            short += gap;
+                            hit += (gap == 0.) as usize;
+                        }
+                    }
+                    (hit as f32 / count.max(1) as f32, short / count.max(1) as f32)
+                };
                 coverage.push(rate);
-                cost += 150.0 * (short / count.max(1) as f32) as f64 + 12.0 * (1.0 - rate as f64);
+                cost += 150. * miss as f64 + 12. * (1. - rate as f64);
                 if h.thrust {
                     let along: f32 = path
                         .windows(2)
@@ -288,8 +336,9 @@ impl Judge<'_> {
                         / (path.len() - 1) as f32;
                     cost += 22.0 * (1.0 - along as f64);
                 }
-                if let Some([lo, hi]) = h.height {
-                    let off: f32 = path.iter().map(|p| (lo - p.0.y).max(0.0) + (p.0.y - hi).max(0.0)).sum::<f32>() / path.len() as f32;
+                if let Some([lo, hi]) = h.height.filter(|_| !self.use_plan_target) {
+                    let unit = crate::anatomy::metres_per_unit(self.skel);
+                    let off: f32 = path.iter().map(|p| (lo - p.0.y * unit).max(0.0) + (p.0.y * unit - hi).max(0.0)).sum::<f32>() / path.len() as f32;
                     cost += 40.0 * off as f64;
                 }
             }
@@ -330,15 +379,39 @@ pub fn refine(
     keep: f64,
     seed: u64,
 ) -> Result<Refined, String> {
+    refine_with_soles(skel, start, weapon, solids, None, plan, goals, reference, budget, keep, seed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refine_with_soles(
+    skel: &Skeleton,
+    start: &[Transform],
+    weapon: Option<Weapon>,
+    solids: &Solids,
+    soles: Option<&Soles>,
+    plan: &Value,
+    goals: &Goals,
+    reference: &Reference,
+    budget: Duration,
+    keep: f64,
+    seed: u64,
+) -> Result<Refined, String> {
     let w0 = skel.compute_world_matrices(start);
     let pelvis = bone_for_role(skel, "Hips").ok_or("골반 본을 찾을 수 없습니다.")?;
     let p = w0[pelvis].w_axis.truncate();
+    let mut derived = Goals::default();
+    if goals.hits.is_empty() {
+        derived.hits.extend(hit_from_plan(plan)?);
+    }
+    let use_plan_target = !derived.hits.is_empty();
     let judge = Judge {
         skel,
         start,
         weapon,
         solids,
-        goals,
+        soles,
+        goals: if use_plan_target { &derived } else { goals },
+        use_plan_target,
         reference,
         original: plan,
         keep: 0.12 * keep,
@@ -358,7 +431,7 @@ pub fn refine(
         let next = jitter(&best_plan, &mut rng, if left > 0.4 { 0.1 } else { 0.05 }, 0.35 + 0.65 * left);
         tries += 1;
         if let Ok(j) = judge.judge(&next) {
-            if j.cost < best.cost {
+            if j.cost < best.cost && keeps_plan(&best.report, &j.report) {
                 let now = judge.unread(&j.clip);
                 if now.unwrap_or(u32::MAX) > unread.unwrap_or(u32::MAX) {
                     continue;
@@ -387,6 +460,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_accepted_wrist_cannot_gain_a_new_roll_warning() {
+        let report = |peak, span, step| ComposeReport {
+            wrist_roll: Some(json!({"peak_abs_deg":peak, "span_deg":span, "max_step_30fps_deg":step})),
+            ..Default::default()
+        };
+        let ok = report(75, 110, 28);
+        for worse in [report(76, 100, 14), report(58, 111, 13), report(62, 99, 29)] {
+            assert!(!keeps_plan(&ok, &worse));
+            assert!(keeps_plan(&worse, &ok));
+        }
+    }
+
+    #[test]
+    fn a_better_score_cannot_trade_away_a_timed_hit_or_clean_body_check() {
+        let report = |gap: Value, bad: usize, sudden: usize| ComposeReport {
+            strike: Some(json!({"gap_when_planned":gap, "contact_when_planned":gap.as_f64()==Some(0.0)})),
+            body: Some(json!({"out_of_range":bad, "too_sudden":sudden})),
+            ..Default::default()
+        };
+        let good = report(json!(0.0), 0, 0);
+        for worse in [report(json!(0.04), 0, 0), report(Value::Null, 0, 0),
+                      report(json!(0.0), 1, 0), report(json!(0.0), 0, 1)] {
+            assert!(!keeps_plan(&good, &worse));
+            assert!(keeps_plan(&worse, &good));
+        }
+        assert!(keeps_plan(&good, &good));
+        let mut almost = report(json!(0.0), 0, 0);
+        almost.strike.as_mut().unwrap()["contact_when_planned"] = json!(false);
+        assert!(!keeps_plan(&good, &almost));
+        assert!(keeps_plan(&almost, &good));
+        assert!(keeps_plan(&ComposeReport::default(), &ComposeReport::default()));
+    }
+
+    #[test]
+    fn a_better_score_cannot_introduce_an_elbow_jump_on_retraction() {
+        let fine = ComposeReport::default();
+        let abrupt = ComposeReport { elbow_peak: Some(json!({"jump":true})), ..Default::default() };
+        assert!(!keeps_plan(&fine,&abrupt));
+        assert!(keeps_plan(&abrupt,&fine));
+    }
+
+    #[test]
+    fn a_planned_thrust_keeps_the_actual_small_target_and_window() {
+        let hit = hit_from_plan(&json!({
+            "duration":1.0, "aim":"shoulder", "rhythm":{"kind":"thrust"},
+            "target":{"distance":2.2,"radius":0.04,"height":[1.02,1.38]},
+            "strike":{"time":0.95,"window":0.1}
+        })).unwrap().unwrap();
+        assert_eq!(hit.radius,0.04);
+        assert!(hit.thrust);
+        assert_eq!(hit.height,Some([1.02,1.38]));
+        assert!((hit.from-0.85).abs()<1e-6);
+        assert_eq!(hit.until,1.);
+    }
+
+    #[test]
+    fn refinement_also_keeps_decelerating_and_between_key_hits() {
+        let report = |any, fast| ComposeReport {
+            strike: Some(json!({"contact":{"any":any, "fast":fast}})),
+            ..Default::default()
+        };
+        let (miss, slow, fast) = (report(false,false), report(true,false), report(true,true));
+        assert!(!keeps_plan(&slow, &miss));
+        assert!(!keeps_plan(&fast, &slow));
+        assert!(keeps_plan(&slow, &fast));
+    }
+
+    #[test]
     fn refine_judges_the_original_cut_edge_even_when_both_edges_are_sharp() {
         let skel = crate::ik::tests::humanoid_skeleton();
         let hand = bone_for_role(&skel, "Hand_R").unwrap();
@@ -401,8 +542,8 @@ mod tests {
         let reference = crate::quality::reference();
         let unread = |mode: &str, target: Value| {
             let judge = Judge {
-                skel: &skel, start: &start, weapon: Some(weapon), solids: &Solids::default(),
-                goals: &Goals::default(), reference: &reference, keep: 0.0, origin: Vec3::ZERO, forward: Vec3::Z,
+                skel: &skel, start: &start, weapon: Some(weapon), solids: &Solids::default(), soles: None,
+                goals: &Goals::default(), use_plan_target: false, reference: &reference, keep: 0.0, origin: Vec3::ZERO, forward: Vec3::Z,
                 original: &json!({"target":target, "cut_edge":mode}),
             };
             judge.unread(&clip).unwrap()

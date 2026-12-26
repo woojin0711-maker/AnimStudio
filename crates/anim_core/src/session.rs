@@ -18,7 +18,7 @@ use crate::cleanup::{
     make_seamless_loop, reduce_keys, smooth_bone_range, travel_clip, ClipTimeEdit, RetimeSegment,
 };
 use crate::clip::{Clip, Interpolation, KeyKind};
-use crate::compose::{compose, Guard, Solids, Weapon};
+use crate::compose::{compose_with_soles, Guard, Soles, Solids, Weapon};
 use crate::constraints::{bake_constraints_to_layer, RigConstraint};
 use crate::curve::{auto_slope, channel_keys, speed_bezier, EasePreset, TangentMode};
 use crate::dynamics::analyze_dynamics;
@@ -56,7 +56,7 @@ use crate::pose_tools::{
 use crate::posing_studio::{apply_chain_curve, apply_finger_grip, FingerGripParams, HandSide};
 use crate::presets::PresetStore;
 use crate::quality::{motion_from_stack, reference, score_motion};
-use crate::refine::{refine, Goals, Hit};
+use crate::refine::{refine_with_soles, Goals, Hit};
 use crate::project::{load_project, locate, save_project, AnimProject, SavedProp, PROJECT_VERSION};
 use crate::skeleton::Transform;
 use crate::style_ai::{
@@ -74,7 +74,7 @@ const AUTO_FIX_MUTED_EDITS: &[&str] = &[
     "offset_chain_keys", "set_key_ease", "set_key_tangent", "fit_speed_bezier", "set_key_kind", "set_interpolation", "reduce_keys", "fix_flips",
     "auto_foot_lock", "apply_body_limits", "apply_anim_preset", "copy_range", "retime_segments", "trim_clip",
     "make_seamless_loop", "make_in_place", "extract_root_motion", "smart_inbetween", "apply_hitstop",
-    "bake_auto_twist", "refine_motion", "bake_layers", "bake_constraints",
+    "bake_auto_twist", "bake_layers", "bake_constraints",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,8 +364,8 @@ pub struct AnimSession {
 /// What one undo step puts back: the active clip and the main-joint marks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistorySnapshot {
-    // Only a room merge changes multiple clips in a single session step.
-    merge: Option<ClipMerge>,
+    // A reversible change in clip slots (room import or motion generation).
+    pub merge: Option<ClipMerge>,
     props: Option<Vec<SavedProp>>,
     pub stack: Option<LayerStack>,
     pub main_joint_overrides: BTreeMap<String, bool>,
@@ -642,7 +642,12 @@ impl AnimSession {
             }
             snap
         } else if let Some(change) = &mut snap.merge {
-            change.apply_with_props(&mut self.stacks, &mut self.active_stack, self.props.iter_mut().map(|p| &mut p.tracks));
+            if change.prop_tracks.is_some() {
+                change.apply_with_props(&mut self.stacks, &mut self.active_stack, self.props.iter_mut().map(|p| &mut p.tracks));
+            } else {
+                // Generating a new take in the same slot leaves its prop keys intact.
+                change.apply(&mut self.stacks, &mut self.active_stack);
+            }
             self.sync_working_pose();
             snap
         } else {
@@ -790,28 +795,22 @@ impl AnimSession {
     }
 
     /// Makes a composed clip the active one. The same name again replaces the last attempt.
-    fn place_composed(&mut self, base: usize, clip: Clip, gait: bool) -> (usize, f64) {
+    fn place_composed(&mut self, base: Option<usize>, clip: Clip, method: &str) -> (usize, f64) {
         let duration = clip.duration;
-        let same = (0..self.stacks.len()).find(|&i| i != base && self.stacks[i].base.name == clip.name);
+        let same = base.and_then(|b| (0..self.stacks.len()).find(|&i| i != b && self.stacks[i].base.name == clip.name));
+        let idx = same.unwrap_or(self.stacks.len());
         let new = LayerStack::from_base(clip);
-        self.history.clear();
-        let idx = match same {
-            Some(i) => {
-                if gait {
-                    // Snapshot the clip being replaced, even when the selected
-                    // base is another clip. The GUI consumes this same step.
-                    self.active_stack = Some(i);
-                    self.record_history("MCP make_gait");
-                }
-                self.stacks[i] = new;
-                i
-            }
-            None => {
-                self.stacks.push(new);
-                self.stacks.len() - 1
-            }
+        let (replaced, tail) = match same {
+            Some(i) => (vec![(i, new)], Vec::new()),
+            None => (Vec::new(), vec![new]),
         };
-        self.active_stack = Some(idx);
+        let mut change = ClipMerge {
+            replaced, tail, keep: self.stacks.len(), active: Some(idx), prop_tracks: None,
+        };
+        change.apply(&mut self.stacks, &mut self.active_stack);
+        self.history.record(format!("MCP {method}"), HistorySnapshot {
+            merge: Some(change), props: None, stack: None, main_joint_overrides: BTreeMap::new(),
+        });
         self.play_time = 0.0;
         self.sync_working_pose();
         (idx, duration)
@@ -840,9 +839,10 @@ impl AnimSession {
         Ok(goals)
     }
 
-    /// What a capture of the active clip draws over the pose (`trail`, `ghosts`, `target`).
+    /// Overlays and poses always sample the same clip.
     pub fn capture_overlay(&self, params: &Value) -> Result<crate::overlay::CaptureOverlay, String> {
-        let (Some(model), Some(stack)) = (self.model.as_ref(), self.current_stack()) else {
+        let clip = crate::overlay::capture_clip(params, self.active_stack, &self.stacks)?;
+        let (Some(model), Some(stack)) = (self.model.as_ref(), clip.and_then(|i| self.stacks.get(i))) else {
             return Ok(Default::default());
         };
         crate::overlay::capture_overlay(&model.skeleton, stack, self.weapon_ends()?, params)
@@ -960,7 +960,10 @@ impl AnimSession {
         let fixing = self
             .active_stack
             .filter(|&i| self.stacks.get(i).is_some_and(|s| s.auto_fix.enabled))
-            .filter(|_| !matches!(method, "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"));
+            // These tools read the base pose and write a different clip. Never
+            // refresh, remove or mute the base's own corrections in the process.
+            .filter(|_| !matches!(method, "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
+                | "compose_motion" | "refine_motion" | "make_gait" | "new_clip"));
         // Only restore a layer this call actually hid. Bypass and solo can
         // already have disabled the correction before the RPC started.
         let muted = fixing.filter(|&i| AUTO_FIX_MUTED_EDITS.contains(&method)
@@ -1004,7 +1007,7 @@ impl AnimSession {
         }
         // A call that failed or changed nothing leaves no step for undo.
         let recorded = self.history.revision() != before && !matches!(method, "undo" | "redo");
-        if recorded && self.history.last() == Some(&self.snapshot()) {
+        if recorded && self.history.last().is_some_and(|s| s.merge.is_none() && *s == self.snapshot()) {
             self.history.take(true);
         }
         out
@@ -2501,9 +2504,10 @@ impl AnimSession {
                 let stack = self.stacks.get(base).ok_or_else(|| format!("클립 인덱스 범위 초과: {base}"))?;
                 let plan = &params["plan"];
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
-                let (clip, report) = crate::gait::make_gait_with_weapon(&model.skeleton, &start, plan, stack.fps(), if plan["two_handed"].is_object() || plan["two_handed"] == true { self.weapon()? } else { None })?;
-                let (idx, duration) = self.place_composed(base, clip, true);
-                Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "report": report }))
+                let fps = plan["fps"].as_f64().unwrap_or(60.0).clamp(10.0, 120.0) as f32;
+                let (clip, report) = crate::gait::make_gait_with_weapon(&model.skeleton, &start, plan, fps, if plan["two_handed"].is_object() || plan["two_handed"] == true { self.weapon()? } else { None })?;
+                let (idx, duration) = self.place_composed(Some(base), clip, method);
+                Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "fps": fps, "report": report }))
             }
             "hold_with_both_hands" => {
                 let (bone, tip, butt) = self.weapon_ends()?.ok_or_else(|| "손에 붙은 무기가 없습니다. attach_prop으로 먼저 붙이세요.".to_string())?;
@@ -2533,25 +2537,20 @@ impl AnimSession {
                 let duration = params["duration"].as_f64().unwrap_or(1.0).max(1.0 / 60.0);
                 // The pose it holds: a moment of the clip that is open, or the model as it was made.
                 let from = params["from_time"].as_f64().unwrap_or(self.play_time);
-                let (pose, inherited_fps) = match self.current_stack() {
-                    Some(st) if params["rest"] != true => (st.evaluate(skel, from), st.fps()),
-                    _ => (skel.rest_pose(), 60.0),
+                let pose = match self.current_stack() {
+                    Some(st) if params["rest"] != true => st.evaluate(skel, from),
+                    _ => skel.rest_pose(),
                 };
                 let fps = params["fps"]
                     .as_f64()
                     .map(|v| v.clamp(1.0, 240.0) as f32)
-                    .unwrap_or(inherited_fps);
+                    .unwrap_or(60.0);
                 let name = params["name"].as_str().map_or_else(|| format!("Clip_{}", self.stacks.len() + 1), str::to_string);
                 let mut clip = Clip::new_empty(name.clone(), duration, fps);
                 for (bi, tf) in pose.into_iter().enumerate() {
                     clip.set_bone_key(bi, 0.0, tf, KEY_EPS);
                 }
-                self.stacks.push(LayerStack::from_base(clip));
-                let idx = self.stacks.len() - 1;
-                self.active_stack = Some(idx);
-                self.play_time = 0.0;
-                self.history.clear();
-                self.sync_working_pose();
+                let (idx, _) = self.place_composed(None, clip, method);
                 Ok(json!({ "clip_index": idx, "name": name, "duration": duration, "fps": fps }))
             }
             "select_clip" => {
@@ -2744,12 +2743,13 @@ impl AnimSession {
                     .ok_or_else(|| format!("클립 인덱스 범위 초과: {base}"))?;
                 let plan = &params["plan"];
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
-                let (clip, mut report) = compose(&model.skeleton, &start, weapon, &solids, plan)?;
+                let soles = (plan["sole_contact"] == true).then(|| Soles::read(model, &start));
+                let (clip, mut report) = compose_with_soles(&model.skeleton, &start, weapon, &solids, soles.as_ref(), plan)?;
                 if let Some(w) = weapon {
                     let prop = self.props.iter().find(|p| p.socket_bone == w.bone && p.visible);
                     report.start_pose["blade_edge_local"] = json!(prop.and_then(|p| local_edge(p, w.edge?)));
                 }
-                let (idx, duration) = self.place_composed(base, clip, false);
+                let (idx, duration) = self.place_composed(Some(base), clip, method);
                 let quality = self.score_active(&json!({ "weapon_end": plan["weapon_end"] })).ok().map(to_work_on);
                 let mut intent = self.read_back(plan);
                 if let Some(review) = &mut intent {
@@ -2766,10 +2766,7 @@ impl AnimSession {
                 };
                 let weapon = self.weapon()?;
                 let solids = self.read_solids(params)?;
-                let mut goals = self.read_goals(params)?;
-                if goals.hits.is_empty() {
-                    goals.hits.extend(crate::refine::hit_from_plan(&params["plan"])?);
-                }
+                let goals = self.read_goals(params)?;
                 let model = self
                     .model
                     .as_ref()
@@ -2782,11 +2779,13 @@ impl AnimSession {
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
                 // The app waits 30 s for an answer, so a search has to stay well under that.
                 let seconds = params["seconds"].as_f64().unwrap_or(12.0).clamp(0.5, 20.0);
-                let r = refine(
+                let soles = (plan["sole_contact"] == true).then(|| Soles::read(model, &start));
+                let r = refine_with_soles(
                     &model.skeleton,
                     &start,
                     weapon,
                     &solids,
+                    soles.as_ref(),
                     plan,
                     &goals,
                     &reference(),
@@ -2794,7 +2793,7 @@ impl AnimSession {
                     params["keep"].as_f64().unwrap_or(1.0).clamp(0.0, 10.0),
                     params["seed"].as_u64().unwrap_or(1),
                 )?;
-                let (idx, duration) = self.place_composed(base, r.clip, false);
+                let (idx, duration) = self.place_composed(Some(base), r.clip, method);
                 let round = |x: f64| (x * 10.0).round() / 10.0;
                 let quality = serde_json::to_value(r.quality).ok().filter(|q| !q.is_null()).map(to_work_on);
                 let intent = self.read_back(&r.plan);
@@ -2806,6 +2805,14 @@ impl AnimSession {
                 }))
             }
             "score_motion" => self.score_active(params),
+            "review_motion" => crate::motion_review::review(self, params),
+            "preview_attack" => {
+                let weapon = self.weapon()?;
+                let solids = self.read_solids(params)?;
+                crate::attack::preview(self, params, weapon, &solids)
+            }
+            "attack_profile" => crate::attack::profile(self, params),
+            "review_attack" => crate::attack::review(self, params),
             "review_intent" => {
                 let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
                 let weapon = self.weapon()?;
@@ -4001,7 +4008,7 @@ fn unit_quat(a: &[Value], name: &str) -> Result<Quat, String> {
 }
 
 /// A prop as a weapon, its points in the socket bone's space.
-fn saved_prop_weapon(saved: &SavedProp, skel: Option<&crate::skeleton::Skeleton>) -> Result<Weapon, String> {
+pub(crate) fn saved_prop_weapon(saved: &SavedProp, skel: Option<&crate::skeleton::Skeleton>) -> Result<Weapon, String> {
     // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
     static KNOWN: std::sync::Mutex<BTreeMap<String, (Vec3, Vec3, Option<(Vec3, bool)>)>> = std::sync::Mutex::new(BTreeMap::new());
     let changed = match &saved.source {
@@ -4123,6 +4130,464 @@ mod tests {
         };
         s.sync_working_pose();
         s
+    }
+
+
+    #[test]
+    fn preview_attack_runs_on_a_copy_and_matches_the_next_composition() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        let before = s.history.revision();
+        let profile = s.execute_rpc("attack_profile", &json!({"kind":"thrust","variant":"balanced","duration":1.45})).unwrap();
+        let plan = &profile["plan"];
+        let first = s.execute_rpc("preview_attack", &json!({"base_clip":0,"plan":plan})).unwrap();
+        assert_eq!(first["plan"], *plan);
+        assert_eq!(first["recovery"]["requested"], false);
+        assert_eq!(first["recovery"]["tried"], 0);
+        assert!(first["review"]["clip"].is_null());
+        for wrong in [
+            json!({}), json!({"plan":plan,"base_clip":-1}),
+            json!({"plan":plan,"base_clip":1}),json!({"plan":plan,"smooth_recovery":1}),
+            json!({"plan":{"duration":1.5,"rhythm":{"hit_time":1.5,"kind":"thrust"}}}),
+            json!({"plan":plan,"keep_clear":[{}]})
+        ] { assert!(s.execute_rpc("preview_attack", &wrong).is_err()); }
+        let probe=s.execute_rpc("preview_attack",&json!({"plan":plan,"smooth_recovery":true})).unwrap();
+        assert_eq!(s.history.revision(),before);
+        assert_eq!(s.stacks.len(),1);
+        assert_eq!(s.active_stack,Some(0));
+        let mut actual_plan=probe["plan"].clone();
+        actual_plan.as_object_mut().unwrap().remove("rise");
+        let mut expected_plan=plan.clone();
+        expected_plan.as_object_mut().unwrap().remove("rise");
+        assert_eq!(actual_plan,expected_plan);
+        let act=s.execute_rpc("compose_motion",&json!({"base_clip":probe["base_clip"],"plan":probe["plan"]})).unwrap();
+        assert_eq!(act["report"]["warnings"],probe["report"]["warnings"]);
+        let mut result=s.execute_rpc("review_attack",&probe["review_args"]).unwrap();
+        result["clip"]=Value::Null;
+        assert_eq!(probe["review"],result);
+        s.execute_rpc("undo",&json!({})).unwrap();
+        assert_eq!(s.stacks.len(),1);
+        assert_eq!(s.active_stack,Some(0));
+    }
+
+    #[test]
+    fn attack_profile_produces_undoable_drafts_and_read_only_measurements() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        for kind in ["sweep", "thrust", "impact"] {
+            let rev = s.history.revision();
+            let p = s.execute_rpc("attack_profile", &json!({"kind":kind, "duration":2.0})).unwrap();
+            assert_eq!(rev, s.history.revision());
+            assert!(p["right_arm"].as_f64().unwrap() > 0.);
+            assert!(p["tip_from_socket"].as_f64().unwrap() > 0.);
+            assert_eq!(p["base_clip"], 0);
+            assert_eq!(p["plan"]["aim"], "shoulder");
+            assert_eq!(p["plan"]["track_knees"], true);
+            assert_eq!(p["plan"]["sole_contact"], true);
+            assert_eq!(p["plan"]["rhythm"]["coupled_grip"], true);
+            assert_eq!(p["candidates"].as_array().unwrap().len(), 3);
+            let picked = p["candidates"].as_array().unwrap().iter().find(|c| c["variant"] == p["variant"]).unwrap();
+            assert_eq!(s.stacks.len(), 1);
+            assert_eq!(s.active_stack, Some(0));
+            let hit = &p["plan"]["rhythm"]["hit_time"];
+            let act = s.execute_rpc("compose_motion", &json!({"plan":p["plan"],"base_clip":0})).unwrap();
+            assert_eq!(act["clip_index"], 1);
+            let rev = s.history.revision();
+            let v = s.execute_rpc("review_attack", &p["review_args"]).unwrap();
+            assert_eq!(&p["review_args"]["hit_time"], hit);
+            assert_eq!(v["axes_at"]["frame"], 0);
+            let window = s.execute_rpc("review_attack", &json!({"kind":kind,"hit_time":hit})).unwrap();
+            assert_ne!(window["axes_at"]["frame"], v["axes_at"]["frame"]);
+            assert_eq!(window["settle"]["lowest"],v["settle"]["lowest"]);
+            assert_eq!(window["settle"]["drop_after_hit"],v["settle"]["drop_after_hit"]);
+            assert_eq!(v["hit"]["frame"], 61);
+            for field in ["peak", "speed_at_hit", "speed_fraction_at_hit", "reach_fraction_at_hit"] {
+                assert_eq!(v[field], picked[field], "{kind} {field}");
+            }
+            if let Some(before) = picked["adjustments"]["strike_phase"]["before_fraction"].as_f64() {
+                let after = v["speed_fraction_at_hit"].as_f64().unwrap();
+                assert!(before < 0.8 && after >= 0.6 && after > before + 0.10);
+                assert_ne!(kind, "sweep");
+            }
+            assert_eq!(v["fastest_joint"], picked["fastest_joint"]);
+            assert_eq!(v["follow_through"], picked["follow_through"]);
+            assert_eq!(v["recovery_support"], picked["recovery_support"]);
+            let exit=&v["follow_through"];
+            assert_eq!(exit["from_frame"],66);
+            assert_eq!(exit["until_frame"],82);
+            assert_eq!(exit["side_frame"],70);
+            assert!(exit["path_m"].as_f64().unwrap() > 0.);
+            assert!(exit["below_five_percent_s"].as_f64().unwrap() <= exit["duration_s"].as_f64().unwrap());
+            let mut short=p["review_args"].clone();
+            short["end_time"]=json!(1.0667);
+            assert!(s.execute_rpc("review_attack",&short).unwrap()["follow_through"].is_null());
+            short["end_time"]=json!(1.1333);
+            let clipped=s.execute_rpc("review_attack",&short).unwrap();
+            assert_eq!(clipped["follow_through"]["until_frame"],68);
+            assert_eq!(clipped["follow_through"]["side_frame"],68);
+            assert_eq!(v["delivery"], picked["delivery"]);
+            assert_eq!(v["delivery"]["sample_hz"], 30);
+            assert_eq!(v["speed_fraction_at_hit"],picked["speed_fraction_at_hit"]);
+            assert_eq!(act["report"]["sole_lift"], picked["sole_lift"]);
+            assert_eq!(act["report"]["sole_lift"].as_array().unwrap().len(), 2);
+            assert_eq!(v["prop_clearance"], picked["prop_clearance"]);
+            assert_eq!(v["settle"], picked["settle"]);
+            assert_eq!(v["extension_peak_frames"],picked["extension_peak_frames"]);
+            assert_eq!(v["findings"],picked["findings"]);
+            let low = &v["settle"]["lowest"];
+            assert_eq!(low["frame"].as_u64().unwrap(), 61 + v["settle"]["frames_after_hit"].as_u64().unwrap());
+            assert!(v["capture_times"].as_array().unwrap().contains(&low["time"]));
+            assert!(v["settle"]["drop_after_hit"].as_f64().unwrap() >= 0.);
+            assert!(v["fastest_joint"]["step_deg"].as_f64().unwrap() > 0.);
+            let m = s.execute_rpc("review_motion", &json!({"bone":"hand_r","fps":60,"start_time":0})).unwrap();
+            assert_eq!(m["current"]["fastest_joint"]["bone"], v["fastest_joint"]["bone"]);
+            assert_eq!(v["path"][2]["frame"],61);
+            assert_eq!(v["path"][0]["point_from_start"],json!([0.,0.,0.]));
+            assert!(s.execute_rpc("review_attack",&json!({"kind":kind,"hit_time":hit,"recovery_end":0.1})).is_err());
+            assert!(v["peak_speed"].as_f64().unwrap() > 0.);
+            assert_eq!(v["prop"],0);
+            assert_eq!(s.active_stack,Some(1));
+            assert!(s.execute_rpc("review_attack",&json!({"kind":kind,"hit_time":hit,"prop":200})).is_err());
+            assert_eq!(s.history.revision(),rev);
+            s.execute_rpc("undo",&json!({})).unwrap();
+            assert_eq!(s.stacks.len(),1);
+            assert_eq!(s.active_stack,Some(0));
+        }
+    }
+
+    #[test]
+    fn return_step_and_recovery_are_explicit_and_undo_together() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        let rev = s.history.revision();
+        let profile = s.execute_rpc("attack_profile", &json!({"kind":"thrust", "duration":3.})).unwrap();
+        let mut plan = profile["plan"].clone();
+        plan["steps"] = json!([
+            {"foot":"right","height":0.045,"lift":1.25,"plant":1.58,"to":[-0.03,0.18]},
+            {"foot":"right","height":0.02,"lift":2.1,"plant":2.57,"to":[0,0],"roll":"invalid"}
+        ]);
+        let run = |s: &mut AnimSession, p: &Value| {
+            s.execute_rpc("compose_motion", &json!({"base_clip":0,"plan":p}))
+        };
+        assert!(run(&mut s, &plan).unwrap_err().to_string().contains("steps.roll"));
+        plan["steps"][1]["roll"] = json!("return");
+        plan["rise"] = json!({"from":2.5,"until":2.52});
+        assert!(run(&mut s, &plan).unwrap_err().to_string().contains("rise"));
+        assert_eq!(s.history.revision(),rev);
+        assert_eq!(s.stacks.len(),1);
+        plan["rise"] = json!({"from":1.92,"until":2.98,"amount":1.0});
+        let act = run(&mut s, &plan).unwrap();
+        let correction = &act["report"]["rise"];
+        assert_eq!(correction["from_frame"],115);
+        assert_eq!(correction["until_frame"],179);
+        assert!(correction["max_shift_m"].as_f64().unwrap() >= 0.);
+        assert_eq!(s.stacks.len(),2);
+        let review = s.execute_rpc("review_attack", &profile["review_args"]).unwrap();
+        assert_eq!(review["prop"],0);
+        assert!(review["surface_contact"].is_null());
+        s.execute_rpc("undo",&json!({})).unwrap();
+        assert_eq!(s.stacks.len(),1);
+        assert_eq!(s.active_stack,Some(0));
+        plan["steps"][1].as_object_mut().unwrap().remove("roll");
+        plan.as_object_mut().unwrap().remove("rise");
+        let base = run(&mut s, &plan).unwrap();
+        assert!(base["report"]["rise"].is_null());
+        s.execute_rpc("undo",&json!({})).unwrap();
+        plan["steps"][1]["roll"] = json!("forward");
+        let again = run(&mut s, &plan).unwrap();
+        assert_eq!(base["report"],again["report"]);
+    }
+
+    #[test]
+    fn target_preview_keeps_the_goal_and_never_promises_an_unreachable_hit() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        let rev = s.history.revision();
+        let base = json!({"base_clip":0,"variant":"balanced","duration":2.0,"kind":"thrust"});
+        let free = s.execute_rpc("attack_profile", &base).unwrap();
+        assert!(free["plan"].get("target").is_none());
+        assert!(free.get("target_reached_at_speed").is_none());
+        let mut request = base.clone();
+        request["target"] = json!({"distance":20.,"height":[0.65,1.25],"angle":-15,"radius":0.11});
+        let p = s.execute_rpc("attack_profile", &request).unwrap();
+        assert_eq!(p["target_reached_at_speed"], false);
+        assert_eq!(p["plan"]["target"], request["target"]);
+        assert_eq!(p["plan"]["strike"]["time"], free["plan"]["rhythm"]["hit_time"]);
+        let candidate = &p["candidates"][0];
+        assert_eq!(candidate["strike"]["contact"]["any"], false);
+        assert_eq!(p["surface_reached"], false);
+        assert_eq!(candidate["surface_contact"], p["surface_contact"]);
+        assert_eq!(p["review_args"]["target"], request["target"]);
+        assert!(p["surface_contact"]["first_s"].is_null());
+        assert!(p["surface_contact"]["min_gap_m"].as_f64().unwrap() > 1.);
+        assert_eq!(candidate["strike"]["drive"]["to_axis_m"].as_array().unwrap().len(), 3);
+        assert!(candidate["aim_fit"]["step_delta_m"].as_f64().unwrap().abs() < 1.);
+        request["target"]["height"] = json!([1.,0.8]);
+        assert!(s.execute_rpc("attack_profile", &request).is_err());
+        assert_eq!(s.history.revision(), rev);
+        assert_eq!(s.stacks.len(), 1);
+        let act = s.execute_rpc("compose_motion", &json!({"plan":p["plan"],"base_clip":0})).unwrap();
+        assert_eq!(act["report"]["strike"], candidate["strike"]);
+        let measured = s.execute_rpc("review_attack",&p["review_args"]).unwrap();
+        assert_eq!(measured["surface_contact"],candidate["surface_contact"]);
+        s.execute_rpc("undo",&json!({})).unwrap();
+        assert_eq!(s.stacks.len(),1);
+        assert_eq!(s.active_stack,Some(0));
+    }
+
+    #[test]
+    fn advance_sets_an_early_foot_plant_before_the_swing_without_retiming_the_marker() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        let rev = s.history.revision();
+        for kind in ["sweep","thrust","impact"] {
+            let mut ask = json!({"kind":kind,"duration":2.1,"variant":"advance","strength":0.0});
+            let p = s.execute_rpc("attack_profile",&ask).unwrap();
+            let plan = &p["plan"];
+            assert_eq!(plan["rhythm"]["strength"],0.);
+            assert_eq!(plan["rhythm"]["hit_time"],p["review_args"]["hit_time"]);
+            assert_eq!(plan["fps"],60);
+            let steps = plan["steps"].as_array().unwrap();
+            assert_eq!(steps.len(),3);
+            assert_eq!(steps[0]["foot"],"left");
+            assert_eq!(steps[1]["foot"],"right");
+            assert_eq!(steps[2]["foot"],"left");
+            assert!(steps.windows(2).all(|v|v[0]["plant"].as_f64().unwrap()<v[1]["lift"].as_f64().unwrap()));
+            assert!(steps[0]["lift"].as_f64().unwrap()>0.15);
+            assert!(steps[2]["plant"].as_f64().unwrap()<2.1);
+            ask["duration"] = json!(1.9);
+            assert!(s.execute_rpc("attack_profile",&ask).is_err());
+        }
+        assert_eq!(s.history.revision(),rev);
+        assert_eq!(s.stacks.len(),1);
+    }
+
+    #[test]
+    fn attack_profile_checks_inputs_and_keeps_named_drafts_separate() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.stacks[0].base.name = "Draft_impact".into();
+        let query = json!({"kind":"impact","base_clip":0,"variant":"compact"});
+        let empty = s.execute_rpc("attack_profile", &query).unwrap();
+        assert_eq!(empty["plan"]["name"], "Draft_impact_2");
+        assert!(empty["candidates"].is_null() || empty["candidates"] == json!([]));
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"staff"})).unwrap();
+        let rev = s.history.revision();
+        let p = s.execute_rpc("attack_profile", &query).unwrap();
+        assert_eq!(p["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(p["variant"], "compact");
+        for bad in [json!({"variant":"huge"}), json!({"base_clip":1}), json!({"duration":0.9}), json!({"strength":1.1})] {
+            assert!(s.execute_rpc("attack_profile", &bad).is_err());
+        }
+        let mut plan = p["plan"].clone();
+        plan["track_knees"] = json!("true");
+        assert!(s.execute_rpc("compose_motion", &json!({"plan":plan})).is_err());
+        plan["track_knees"] = json!(true);
+        plan["sole_contact"] = json!(1);
+        assert!(s.execute_rpc("compose_motion", &json!({"plan":plan})).is_err());
+        plan["sole_contact"] = json!(true);
+        plan["rhythm"]["coupled_grip"] = json!(1);
+        assert!(s.execute_rpc("compose_motion", &json!({"plan":plan})).is_err());
+        assert_eq!(s.history.revision(), rev);
+        assert_eq!(s.stacks.len(), 1);
+        assert_eq!(s.stacks[0].base.name, "Draft_impact");
+    }
+
+    #[test]
+    fn an_early_draft_carries_one_marker_through_preview_contact_and_undo() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.execute_rpc("attach_prop",&json!({"bone":"hand_r","builtin":"staff"})).unwrap();
+        let rev = s.history.revision();
+        let mut q=json!({"kind":"thrust","duration":2.4,"base_clip":0,"hit_time":0.604});
+        let a=s.execute_rpc("attack_profile",&q).unwrap();
+        assert_eq!(a["hit_frame"],36);
+        assert_eq!(a["candidates"].as_array().unwrap().len(),3);
+        assert_eq!(a["review_args"]["hit_time"],0.6);
+        assert_eq!(a["plan"]["rhythm"]["hit_time"],0.6);
+        assert_eq!(a["plan"]["duration"],2.4);
+        let b=s.execute_rpc("preview_attack",&json!({"plan":a["plan"],"base_clip":0})).unwrap();
+        assert_eq!(b["review_args"]["hit_time"],0.6);
+        assert_eq!(b["review"]["path"][2]["frame"],36);
+        q["variant"]=json!("advance");
+        assert!(s.execute_rpc("attack_profile",&q).is_err());
+        q["variant"]=json!("compact");
+        q["target"]=json!({"distance":1.5,"height":[0.7,1.4],"radius":0.15});
+        let t=s.execute_rpc("attack_profile",&q).unwrap();
+        assert_eq!(t["plan"]["strike"]["time"],0.6);
+        assert_eq!(t["review_args"]["target"],q["target"]);
+        assert_eq!(s.history.revision(),rev);
+        s.execute_rpc("compose_motion",&json!({"base_clip":0,"plan":a["plan"]})).unwrap();
+        let review=s.execute_rpc("review_attack",&a["review_args"]).unwrap();
+        assert_eq!(review["path"],b["review"]["path"]);
+        s.execute_rpc("undo",&json!({})).unwrap();
+        assert_eq!(s.stacks.len(),1);
+        assert_eq!(s.active_stack,Some(0));
+    }
+
+    #[test]
+    fn attack_profile_uses_the_requested_base_and_preserves_explicit_timing() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"staff"})).unwrap();
+        let q = json!({"kind":"thrust","base_clip":0,"duration":1.,"variant":"balanced"});
+        let first = s.execute_rpc("attack_profile", &q).unwrap();
+        let mut manual = q.clone();
+        manual["strength"] = json!(0.75);
+        let custom = s.execute_rpc("attack_profile", &manual).unwrap();
+        assert_eq!(custom["plan"]["rhythm"]["strength"], 0.75);
+        assert!(first["plan"]["rhythm"]["strength"].as_f64().unwrap() < 0.19);
+        s.execute_rpc("compose_motion", &json!({"base_clip":0,"plan":first["plan"]})).unwrap();
+        let rev = s.history.revision();
+        let p = s.execute_rpc("attack_profile", &q).unwrap();
+        assert_eq!(p["base_clip"], 0);
+        assert_eq!(p["plan"]["name"], "Draft_thrust_2");
+        assert_eq!(first["plan"]["pelvis"], p["plan"]["pelvis"]);
+        assert_eq!(first["plan"]["hand"], p["plan"]["hand"]);
+        assert_eq!(first["plan"]["weapon"], p["plan"]["weapon"]);
+        assert_eq!(s.active_stack, Some(1));
+        assert_eq!(s.history.revision(), rev);
+    }
+
+    #[test]
+    fn fractional_attack_reports_the_same_joint_limits_before_and_after_baking() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        for duration in [2.3877, 2.394] {
+            let p = s.execute_rpc("attack_profile", &json!({"kind":"impact","duration":duration,"variant":"balanced"})).unwrap();
+            let out = s.execute_rpc("compose_motion", &json!({"base_clip":0,"plan":p["plan"]})).unwrap();
+            let checked = s.execute_rpc("check_body_limits", &json!({"show_rig":true})).unwrap();
+            let picked = p["candidates"].as_array().unwrap().iter().find(|v| v["variant"] == p["variant"]).unwrap();
+            assert!(checked["counts"].is_object());
+            assert_eq!(checked["counts"],out["report"]["body"]["counts"]);
+            assert_eq!(checked["counts"],picked["limits"]);
+            s.execute_rpc("undo", &json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn attack_profile_respects_explicit_drive_and_heel_rotation_is_undoable() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"staff"})).unwrap();
+        let rev = s.history.revision();
+        let mut ask = json!({"kind":"sweep","duration":2.6,"variant":"balanced"});
+        for value in [json!(-0.2), json!(1.2), json!("manual")] {
+            ask["acceleration"] = value;
+            assert!(s.execute_rpc("attack_profile", &ask).is_err());
+        }
+        for value in [0., 0.375] {
+            ask["acceleration"] = json!(value);
+            let p = s.execute_rpc("attack_profile", &ask).unwrap();
+            assert_eq!(p["plan"]["rhythm"]["acceleration"], value);
+            assert!(p["candidates"].as_array().unwrap().iter().all(|c| c.get("adjustments").is_none()));
+        }
+        ask.as_object_mut().unwrap().remove("acceleration");
+        ask["strength"] = json!(0.5);
+        let p = s.execute_rpc("attack_profile", &ask).unwrap();
+        let mut plan = p["plan"].clone();
+        assert_eq!(plan["rhythm"]["strength"], 0.5);
+        assert!(plan["rhythm"].get("acceleration").is_none());
+        assert!(p["candidates"].as_array().unwrap().iter().all(|c| c.get("adjustments").is_none()));
+        assert_eq!(s.history.revision(), rev);
+        let run = |s: &mut AnimSession, p: &Value| {
+            s.execute_rpc("compose_motion", &json!({"base_clip":0,"plan":p}))
+        };
+        plan["pivots"] = json!([
+            {"foot":"left","from":0.23,"until":0.43,"turn":-10.},
+            {"foot":"left","from":0.46,"until":0.68,"turn":0.}
+        ]);
+        for value in [json!(30.1), json!(-1.), json!("10")] {
+            plan["pivots"][0]["heel_deg"] = value;
+            assert!(run(&mut s, &plan).unwrap_err().to_string().contains("heel_deg"));
+        }
+        assert_eq!(s.history.revision(), rev);
+        let mut reports = vec![];
+        for value in [None, Some(14.), Some(2.5), Some(0.)] {
+            let pivot = plan["pivots"][0].as_object_mut().unwrap();
+            pivot.remove("heel_deg");
+            if let Some(deg) = value {
+                pivot.insert("heel_deg".into(), json!(deg));
+            }
+            reports.push(run(&mut s, &plan).unwrap()["report"].clone());
+            assert_eq!(s.stacks.len(), 2);
+            s.execute_rpc("undo", &json!({})).unwrap();
+            assert_eq!(s.stacks.len(), 1);
+            assert_eq!(s.active_stack, Some(0));
+        }
+        assert_eq!(reports[0], reports[1]);
+    }
+
+    #[test]
+    fn attack_review_tracks_a_keyed_prop_on_a_quadruped() {
+        let mut s = session();
+        let skel = crate::limbs::tests::rig(crate::limbs::tests::HOUND);
+        let head = skel.find_bone_by_name("head").unwrap();
+        s.model.as_mut().unwrap().skeleton = skel;
+        s.stacks[0] = LayerStack::from_base(Clip::new_empty("rest", 1., 30.));
+        let mut prop = crate::create_builtin_weapon_prop(BuiltinPropKind::Staff, head);
+        for time in [0., 1.] {
+            let mut offset = Transform::IDENTITY;
+            offset.translation.x = time as f32;
+            prop.set_local(None, offset, Some((0, time)));
+        }
+        s.props.push(SavedProp::from(&prop));
+        let profile = s.execute_rpc("attack_profile",&json!({})).unwrap();
+        assert!(profile["plan"].is_null());
+        let r = s.execute_rpc("review_attack", &json!({"kind":"thrust","hit_time":0.5,"prop":0})).unwrap();
+        assert!((r["peak_speed"].as_f64().unwrap()-1.).abs()<0.001);
+        assert_eq!(r["grip_translation"],1.0);
+        let exit=&r["follow_through"];
+        assert_eq!(exit["below_five_percent_s"],0.);
+        assert!((exit["duration_s"].as_f64().unwrap()-exit["path_m"].as_f64().unwrap()).abs()<0.0002);
+        assert!(r["delivery"].is_null());
+        assert!(r["settle"]["lean_at_hit_deg"].is_null());
+        let tail = s.execute_rpc("review_attack", &json!({"kind":"sweep","hit_time":0.5,"bone":"tail_02"})).unwrap();
+        assert!(tail["peak"].is_null());
+        assert!(tail["follow_through"].is_null());
+        assert!(tail["worst_edge_deg"].is_null());
+        assert!(r.get("visibility").is_none());
+        let mut request = json!({"kind":"thrust","hit_time":0.5,"prop":0,"view":{}});
+        let no_geometry = s.execute_rpc("review_attack", &request).unwrap();
+        assert_eq!(no_geometry["visibility"]["available"], false);
+        for bad in [json!(true), json!({"yaw":"front"}), json!({"pitch":95.}), json!({"roll":25.})] {
+            request["view"]=bad;
+            assert!(s.execute_rpc("review_attack", &request).is_err());
+        }
+        // A rigid face on the hound's head plus a moving staff and an optional second prop.
+        let points = [[-0.18,0.2,0.], [0.18,0.2,0.], [0.,0.5,0.]];
+        let vertices = points.into_iter().map(|position| crate::mesh::SkinnedVertex {
+            position, normal:[0.,0.,1.], uv:[0.;2], joints:[head as u32,0,0,0], weights:[1.,0.,0.,0.]
+        }).collect();
+        s.model.as_mut().unwrap().primitives.push(crate::mesh::MeshPrimitive {
+            name:"face".into(), vertices, indices:vec![0,1,2], material_index:None, morph_targets:vec![]
+        });
+        let extra = crate::create_builtin_weapon_prop(BuiltinPropKind::Sword, head);
+        s.props.push(SavedProp::from(&extra));
+        request["view"]=json!({"yaw":180,"pitch":12});
+        let rev=s.history.revision();
+        let result=s.execute_rpc("review_attack", &request).unwrap();
+        let info=&result["visibility"];
+        assert_eq!(info["available"], true);
+        assert_eq!(info["visible_props"], 2);
+        assert_eq!(info["hit_frame"], 15);
+        let frames=info["samples"].as_array().unwrap();
+        assert!(frames.windows(2).all(|w|w[0]["frame"].as_u64()<w[1]["frame"].as_u64()));
+        assert!(frames.iter().any(|v|v["frame"]==15 && v["socket"].is_object() && v["weapon"].is_object()));
+        assert_eq!(r["peak_speed"],result["peak_speed"]);
+        s.props[1].visible=false;
+        assert_eq!(s.execute_rpc("review_attack",&request).unwrap()["visibility"]["visible_props"],1);
+        request.as_object_mut().unwrap().remove("prop");
+        request["bone"]=json!("head");
+        let region=s.execute_rpc("review_attack", &request).unwrap();
+        let first=&region["visibility"]["samples"][0];
+        assert!(first["socket"].is_object() && first["weapon"].is_null());
+        assert_eq!(s.history.revision(),rev);
     }
 
     #[test]
@@ -4635,6 +5100,20 @@ mod tests {
     }
 
     #[test]
+    fn auto_coverage_uses_the_planned_target_instead_of_a_larger_person() {
+        let (mut s, _) = signed_swing(true, "outer");
+        let mut plan = signed_plan("outer");
+        plan["target"] = json!({"distance":0.9, "height":[4.,4.1], "radius":0.03});
+        plan["strike"] = json!({"time":0.8,"window":0.12});
+        let request = json!({"base_clip":0,"seconds":0.5,"plan":plan});
+        let result = s.execute_rpc("refine_motion", &request).unwrap();
+        assert_eq!(result["hit_coverage"], json!([0.0]));
+        assert_eq!(result["report"]["strike"]["contact"]["any"],false);
+        assert_eq!(result["plan"]["target"], plan["target"]);
+        assert_eq!(result["plan"]["strike"], plan["strike"]);
+    }
+
+    #[test]
     fn refine_motion_keeps_the_requested_reverse_edge_in_the_plan_and_review() {
         let (mut s, _) = signed_swing(true, "inner");
         let mut plan = signed_plan("inner");
@@ -4801,6 +5280,191 @@ mod tests {
     }
 
     #[test]
+    fn a_swing_can_keep_its_radius_and_compare_the_same_beat_without_editing() {
+        let mut s = session();
+        steady(&mut s);
+        let mut p = json!({"base_clip":0,"plan":{
+            "name":"direct", "duration":1.0, "fps":30, "life":0, "heft":0, "overlap":0,
+            "hand":[[0,"start"],[0.3,0.44,0,0.1],[0.7,-0.20,0,0.4],[1,"start"]]
+        }});
+        s.execute_rpc("compose_motion", &p).unwrap();
+        p["plan"]["name"] = json!("swing");
+        p["plan"]["hand_arc"] = json!(true);
+        p["plan"]["fps"] = json!(60);
+        s.execute_rpc("compose_motion", &p).unwrap();
+        let (before, rev) = (s.stacks.clone(), s.history.revision());
+        let r = s.execute_rpc("review_motion", &json!({
+            "bone":"hand_r","relative_to":"spine_03","start_time":0.3,"end_time":0.7,"compare_clip":1
+        })).unwrap();
+        assert_eq!(r["samples"], 25);
+        assert_eq!(r["reference"]["clip_fps"], 30.0);
+        assert_eq!(r["current"]["clip_fps"], 60.0);
+        assert!(r["reference"]["limb"]["reach_dip"].as_f64().unwrap() > 0.15, "{r}");
+        assert!(r["current"]["limb"]["reach_dip"].as_f64().unwrap() < 0.01, "{r}");
+        assert!(r["delta"]["angle_at_peak_deg"].as_f64().unwrap() > 20., "{r}");
+        assert!(r["reference"]["notes"][0].as_str().unwrap().contains("hand_arc"));
+        assert!(r["capture_times"].as_array().unwrap().contains(&r["current"]["peak_s"]));
+        for take in ["current", "reference"] {
+            let prop = &r[take]["props"][0];
+            for key in ["tip_peak_s", "butt_peak_s"] {
+                assert!(prop[key].is_number() && r["capture_times"].as_array().unwrap().contains(&prop[key]));
+            }
+            let lag = prop["tip_peak_s"].as_f64().unwrap() - r[take]["peak_s"].as_f64().unwrap();
+            assert!((lag - prop["tip_minus_peak_s"].as_f64().unwrap()).abs() < 0.00016);
+        }
+        assert_eq!(s.stacks, before);
+        assert_eq!(s.active_stack, Some(2));
+        assert_eq!(s.history.revision(), rev);
+        p["plan"]["aim"] = json!("front");
+        assert!(s.execute_rpc("compose_motion", &p).unwrap_err().contains("hand_arc"));
+        assert_eq!(s.stacks, before);
+        assert_eq!(s.history.revision(), rev);
+    }
+
+    #[test]
+    fn generated_takes_restore_the_selected_clip_and_prior_edits_in_order() {
+        let mut s = session();
+        let first = s.stacks.clone();
+        s.execute_rpc("set_bone_pose", &json!({"bone":"head","time":0.6,"rotate_by_deg":[0,10,0]})).unwrap();
+        let edited = s.stacks.clone();
+        assert_ne!(edited, first);
+        s.execute_rpc("new_clip", &json!({"name":"standing","duration":1})).unwrap();
+        assert_eq!(s.stacks[0].fps(), 30.0);
+        assert_eq!(s.stacks[1].fps(), 60.0);
+        s.execute_rpc("make_gait", &json!({"base_clip":0,"plan":{"name":"walk"}})).unwrap();
+        assert_eq!(s.stacks[2].fps(), 60.0);
+        let walk = s.stacks.clone();
+        s.execute_rpc("compose_motion", &json!({"base_clip":1,"plan":{"name":"walk","duration":1.5}})).unwrap();
+        assert_eq!(s.stacks.len(), 3);
+        let replaced = s.stacks.clone();
+        assert_ne!(replaced, walk);
+        assert_eq!(s.undo().as_deref(), Some("MCP compose_motion"));
+        assert_eq!(s.stacks, walk);
+        assert_eq!(s.redo().as_deref(), Some("MCP compose_motion"));
+        assert_eq!(s.stacks, replaced);
+        s.undo().unwrap();
+        assert_eq!(s.undo().as_deref(), Some("MCP make_gait"));
+        assert_eq!(s.active_stack, Some(1));
+        assert_eq!(s.undo().as_deref(), Some("MCP new_clip"));
+        assert_eq!(s.stacks, edited);
+        assert_eq!(s.active_stack, Some(0));
+        s.undo().unwrap();
+        assert_eq!(s.stacks, first);
+        for _ in 0..4 {
+            s.redo().unwrap();
+        }
+        assert_eq!(s.stacks, replaced);
+    }
+
+    #[test]
+    fn review_distinguishes_body_translation_from_a_gesture_at_the_same_speed() {
+        let mut s = session();
+        s.play_time = 0.6;
+        s.sync_working_pose();
+        let pose = s.working_pose.clone();
+        let r = s.execute_rpc("review_motion", &json!({
+            "bone":"hand_r","relative_to":2,"start_time":0.2,"end_time":1.25,"fps":20
+        })).unwrap();
+        let q = &r["current"];
+        assert_eq!(r["relative_to"], "pelvis");
+        assert_eq!(r["samples"], 22);
+        assert!((q["path_m"].as_f64().unwrap() - 0.525).abs() < 1e-4);
+        assert!(q["relative_path_m"].as_f64().unwrap() < 1e-4);
+        assert_eq!(q["foot_motion"].as_array().unwrap().len(), 2);
+        for f in q["foot_motion"].as_array().unwrap() {
+            assert!((f["net_xz_m"].as_f64().unwrap() - 0.525).abs() < 1e-4);
+            assert_eq!(f["last_fast_s"], 1.25);
+        }
+        assert_eq!(s.play_time, 0.6);
+        assert_eq!(s.working_pose, pose);
+    }
+
+    #[test]
+    fn refining_a_take_respects_the_base_corrections_and_both_arc_settings() {
+        let mut s = session();
+        steady(&mut s);
+        let mut tf = s.model.as_ref().unwrap().skeleton.bones[2].rest_local;
+        tf.translation.y -= 0.05;
+        s.stacks[0].base.set_bone_key(2, 0., tf, 1e-4);
+        s.execute_rpc("set_auto_fix", &json!({"enabled":true})).unwrap();
+        assert!(s.stacks[0].auto_fix_layer_index().is_some());
+        s.stacks[0].auto_fix.expert_enabled = false;
+        let original = s.stacks.clone();
+        let input = json!({"base_clip":0, "seconds":0.5, "seed":17, "plan":{
+            "name":"sweep","duration":1.2, "hand_arc":true, "offhand_arc":true,
+            "hand":[[0,"start"],[0.35,0.4,0,0.1],[0.75,-0.1,0,0.37],[1.2,"end"]],
+            "offhand":[[0,"start"],[0.4,-0.28,0,0.28],[0.8,-0.15,-0.2,0.3],[1.2,"end"]]
+        }});
+        s.execute_rpc_in_mode("compose_motion", &input, true).unwrap();
+        assert_eq!(s.stacks[0], original[0]);
+        let generated = s.stacks.clone();
+        let saved_props = s.props.clone();
+        let result = s.execute_rpc_in_mode("refine_motion", &input, true).unwrap();
+        assert_eq!(result["plan"]["hand_arc"], true);
+        assert_eq!(result["plan"]["offhand_arc"], true);
+        assert_eq!(s.stacks.len(), 2);
+        let edited = s.stacks.clone();
+        assert_eq!(s.undo().as_deref(), Some("MCP refine_motion"));
+        assert_eq!(s.stacks, generated);
+        s.undo().unwrap();
+        assert_eq!(s.stacks, original);
+        s.redo().unwrap();
+        s.redo().unwrap();
+        assert_eq!(s.stacks, edited);
+        assert_eq!(s.props, saved_props);
+    }
+
+    #[test]
+    fn motion_review_covers_all_paws_and_uses_visible_keyed_prop_offsets() {
+        let mut s = session();
+        let skel = crate::limbs::tests::rig(crate::limbs::tests::HOUND);
+        let head = skel.find_bone_by_name("head").unwrap();
+        s.model.as_mut().unwrap().skeleton = skel;
+        s.stacks[0] = LayerStack::from_base(Clip::new_empty("rest", 1., 30.));
+        let mut prop = crate::create_builtin_weapon_prop(BuiltinPropKind::Sword, head);
+        for time in [0., 1.] {
+            let mut offset = Transform::IDENTITY;
+            offset.translation.x = time as f32;
+            prop.set_local(None, offset, Some((0, time)));
+        }
+        s.props.push(SavedProp::from(&prop));
+        prop.visible = false;
+        s.props.push(SavedProp::from(&prop));
+        prop.visible = true;
+        prop.tracks.clear();
+        s.props.push(SavedProp::from(&prop));
+        let r = s.execute_rpc("review_motion", &json!({"bone":"tail_02","end_time":0.51})).unwrap();
+        let take = &r["current"];
+        assert_eq!(take["feet"], 4);
+        assert_eq!(r["samples"], 17);
+        assert_eq!(r["capture_times"].as_array().unwrap().last(), Some(&json!(0.51)));
+        assert!(take["limb"].is_null());
+        assert!(take["peak_s"].is_null());
+        assert_eq!(take["longest_pause"]["seconds"], 0.51);
+        assert_eq!(take["props"].as_array().unwrap().len(), 2);
+        assert!((take["props"][0]["tip_path_m"].as_f64().unwrap() - 0.51).abs() < 1e-4);
+        assert_eq!(take["props"][1]["index"], 2);
+        assert_eq!(take["props"][1]["tip_path_m"], 0.0);
+    }
+
+    #[test]
+    fn motion_review_rejects_invalid_windows_instead_of_comparing_different_times() {
+        let mut s = session();
+        s.stacks.push(LayerStack::from_base(Clip::new_empty("short", 0.5, 60.)));
+        let rev = s.history.revision();
+        for bad in [
+            json!({}), json!({"bone":"missing"}), json!({"bone":"head","start_time":0.6,"end_time":0.5}),
+            json!({"bone":"head","end_time":2.1}), json!({"bone":"head","start_time":-0.1}),
+            json!({"bone":"head","compare_clip":1}), json!({"bone":"head","compare_clip":22}),
+            json!({"bone":"head","fps":"60"}), json!({"bone":"head","fps":0}),
+        ] {
+            assert!(s.execute_rpc("review_motion", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(s.history.revision(), rev);
+        assert_eq!(s.active_stack, Some(0));
+    }
+
+    #[test]
     fn an_empty_plan_stands_in_the_start_pose() {
         let mut s = session();
         steady(&mut s);
@@ -4844,6 +5508,37 @@ mod tests {
         // Turning right carries the left shoulder (world +X) forward.
         assert!(at(0.8, "upperarm_l").z > at(0.8, "upperarm_r").z + 0.1);
         assert!((at(2.0, "head") - at(0.0, "head")).length() < 0.01, "ends where it began");
+    }
+
+    #[test]
+    fn rear_toe_keeps_contact_through_lift_off_and_a_long_finish() {
+        for fps in [30, 60] {
+            let mut s = session();
+            steady(&mut s);
+            let plan = json!({
+                "duration": 1.8, "fps": fps, "life": 0, "overlap": 0, "body_limits": true,
+                "steps": [
+                    {"foot":"right","lift":0.3,"plant":0.7,"to":[0,0.68]},
+                    {"foot":"left","lift":1.0,"plant":1.3,"to":[0,0.2]}
+                ],
+                "weight": [[0,"start"],[0.4,0.3],[0.85,0.9],[1.8,0.9]],
+                "pelvis": [[0,"start"],[0.82,0,-0.05,0.08],[1.8,0,-0.05,0.08]]
+            });
+            s.execute_rpc("compose_motion", &json!({"plan":plan})).unwrap();
+            let skel = &s.model.as_ref().unwrap().skeleton;
+            let toe = |t: f64| {
+                let pose = s.current_stack().unwrap().evaluate(skel, t);
+                skel.compute_world_matrices(&pose)[skel.find_bone_by_name("ball_l").unwrap()].w_axis.truncate()
+            };
+            let start = toe(0.0);
+            assert!(toe(1.0).distance(start) < 0.003, "{fps} fps lift: {:?}", toe(1.0));
+            assert!(toe(1.15).y > start.y + 0.035);
+            let landed = start + Vec3::Z * 0.2;
+            for frame in 0..=fps / 5 {
+                let p = toe(1.8 - frame as f64 / fps as f64);
+                assert!(p.distance(landed) < 0.003, "{fps} fps finish: {p:?}");
+            }
+        }
     }
 
     #[test]
@@ -4892,6 +5587,16 @@ mod tests {
             s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "sword" })).unwrap();
             request["plan"]["fps"] = json!(fps);
             let result = s.execute_rpc("compose_motion", &request).unwrap();
+            let strike = &result["report"]["strike"];
+            assert!(strike["contact_when_planned"].is_boolean(), "{strike}");
+            assert!(strike["contact"]["any"].is_boolean());
+            assert!(strike["contact"]["samples"].as_u64().unwrap() > 0);
+            if strike["contact"]["fast"] == true {
+                assert_eq!(strike["contact"]["any"], true);
+            }
+            if strike["contact_when_planned"] == true {
+                assert_eq!(strike["gap_when_planned"].as_f64(), Some(0.0));
+            }
             let timing = &result["intent"]["timing"];
             let planned = &timing["plan_check"];
             assert_eq!(planned["windup_apex_s"], 0.5, "{timing}");
@@ -4904,6 +5609,17 @@ mod tests {
             }
             assert_eq!(timing["kinetic_chain"]["ordered"], true, "{timing}");
             assert!(result["report"]["edge_off_deg"].as_f64().unwrap() <= 30.0);
+            let roll = &result["report"]["wrist_roll"];
+            let dynamics = s.execute_rpc("analyze_dynamics", &json!({})).unwrap();
+            assert!(roll["peak_abs_deg"].is_number() && roll["span_deg"].is_number());
+            for w in dynamics["wrist_roll_warnings"].as_array().unwrap().iter().filter(|w| w["bone"] == "hand_r") {
+                let key = match w["kind"].as_str() {
+                    Some("excessive_roll") => "peak_abs_deg",
+                    Some("large_roll_span") => "span_deg",
+                    _ => continue,
+                };
+                assert!((roll[key].as_f64().unwrap() - w["deg"].as_f64().unwrap().abs()).abs() < 0.02, "{roll} {w}");
+            }
             for key in ["edge_off_deg", "cut_edge_used"] {
                 assert_eq!(result["report"][key], result["intent"]["numbers"][key], "{fps} {key}");
             }

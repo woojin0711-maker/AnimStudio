@@ -1295,7 +1295,10 @@ impl Hits {
                         "{time:.2}초: {joint} {what} 초당 {value:.0}도. 관절 하나로는 초당 {limit:.0}도까지입니다. 이 움직임을 {:.1}배 길게 잡거나 몸통부터 차례로 넘기세요.",
                         value / limit.max(1e-6)
                     ),
-                    "strength" => format!("{time:.2}초: {joint}에 {what} 힘 {value:.0}N·m가 걸립니다. 기준은 {limit:.0}N·m입니다. 갑자기 튀는 구간이니 더 천천히 가속하거나 무게를 줄이세요."),
+                    "strength" => {
+                        let (value, limit) = torque_readout(value, limit);
+                        format!("{time:.2}초: {joint}에 {what} 힘 {value}N·m가 걸립니다. 기준은 {limit}N·m입니다. 타격 앞뒤에서 손목이나 무기 끝이 갑자기 튀는지 확인하세요.")
+                    }
                     "bone" => format!("{time:.2}초: {joint} 뼈 길이가 {value:.0}% 달라집니다. 뼈는 늘지 않습니다."),
                     _ => format!("{time:.2}초: 몸 전체가 {what} {value:.1}g. 한계는 {limit:.1}g입니다."),
                 };
@@ -1309,11 +1312,29 @@ impl Hits {
     }
 }
 
-/// Holds `poses` (taken at `times`, evenly spaced) against the limits.
+// A tiny excess must not be reported as “240 exceeds 240”.
+fn torque_readout(value: f32, limit: f32) -> (String, String) {
+    for decimals in [0, 2, 4] {
+        let a = format!("{value:.decimals$}");
+        let b = format!("{limit:.decimals$}");
+        if a != b {
+            return (a, b);
+        }
+    }
+    (value.to_string(), limit.to_string())
+}
+
+/// Holds `poses` against the limits. Samples are one frame apart except
+/// that the very last key may be between frames, exactly at the clip end.
 pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim: &BodyLimits, weapon: Option<Weapon>) -> Result<BodyReport, String> {
     let body = Body::bind(skel, weapon, lim)?;
     let n = poses.len();
-    let dt = if n > 1 { ((times[n - 1] - times[0]) / (n - 1) as f64) as f32 } else { 0.0 };
+    if n != times.len() {
+        return Err("신체 검사에 쓰는 시각과 자세의 개수가 다릅니다.".into());
+    }
+    // A partial last interval must not change the forces or speeds
+    // measured earlier in the clip.
+    let dt = if n > 1 { (times[1] - times[0]) as f32 } else { 0.0 };
     let mut hits = Hits::default();
     let mut peaks = vec![Peak::default(); body.joints.len()];
     let mut reads: Vec<Vec<Reading>> = Vec::with_capacity(n);
@@ -1350,7 +1371,8 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
                     hits.add(if firm.1 { "range" } else { "rig" }, &j.name, twists[side], f, amount, l.twist[side] - lim.slack_deg);
                 }
             }
-            if f > 0 && dt > 0.0 {
+            if f > 0 && times[f] > times[f - 1] {
+                let dt = (times[f] - times[f - 1]) as f32;
                 let before = &reads[f - 1];
                 let twisting = body.twist(ji, before).zip(body.twist(ji, &r)).map_or(0.0, |(a, b)| ((b - a + 180.0).rem_euclid(360.0) - 180.0).abs());
                 for (k, (what, moved)) in [("꺾는 속도", before[ji].d.angle_between(r[ji].d).to_degrees()), ("비트는 속도", twisting)].into_iter().enumerate() {
@@ -1376,7 +1398,17 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
     // clips, so a faster clip is read over the same 1/30 second.
     let h = if dt > 0.0 { ((1.0 / dt / 30.0).round() as usize).max(1) } else { 1 };
     let step = dt * h as f32;
-    let smooth = |f: usize, k: usize| (places[f - h][k] + places[f][k] * 2.0 + places[f + h][k]) * 0.25;
+    let smooth = |f: usize, k: usize| {
+        let (a, b, c) = (places[f - h][k], places[f][k], places[f + h][k]);
+        if f + h == n - 1 {
+            let last = (times[f + h] - times[f]) as f32;
+            if last > 0.0 && last != step {
+                // Linear motion stays linear at an off-grid end key.
+                return (b + a.lerp(c, step / (step + last))) * 0.5;
+            }
+        }
+        (a + b * 2.0 + c) * 0.25
+    };
     let (mut push_peak, mut drive_peak) = (0.0_f32, 0.0_f32);
     let masses = body.points.len();
     for f in 2 * h..n.saturating_sub(2 * h) {
@@ -1451,7 +1483,10 @@ pub fn sample_stack(skel: &Skeleton, stack: &LayerStack, range: Option<(f64, f64
     let (dur, fps) = (stack.duration(), stack.fps() as f64);
     let (t0, t1) = range.map_or((0.0, dur), |(a, b)| (a.clamp(0.0, dur), b.clamp(0.0, dur)));
     let steps = (((t1 - t0) * fps).round() as usize).max(1);
-    let times: Vec<f64> = (0..=steps).map(|i| (t0 + i as f64 / fps).min(t1.max(t0))).collect();
+    // End on the same key as the composer, including a fractional frame.
+    let times: Vec<f64> = (0..=steps).map(|i| {
+        if i == steps { t1.max(t0) } else { (t0 + i as f64 / fps).min(t1.max(t0)) }
+    }).collect();
     let poses = times.iter().map(|&t| stack.evaluate(skel, t)).collect();
     (times, poses)
 }
@@ -1517,6 +1552,66 @@ mod tests {
 
     fn said(r: &BodyReport, joint: &str, what: &str) -> bool {
         r.findings.iter().any(|f| f.joint == joint && f.what == what)
+    }
+
+    #[test]
+    fn clip_and_range_end_on_the_last_key_even_between_frames() {
+        let skel = humanoid_skeleton();
+        let hand = skel.find_bone_by_name("hand_r").unwrap();
+        for fps in [30., 60., 120.] {
+            for samples in [10.26, 10.85] {
+                let end = samples / fps;
+                let mut clip = crate::clip::Clip::new_empty("fraction", end, fps as f32);
+                let mut pose = skel.rest_pose()[hand];
+                clip.set_bone_key(hand, 0., pose, 1e-6);
+                pose.translation.x += 0.2;
+                clip.set_bone_key(hand, end, pose, 1e-6);
+                let stack = LayerStack::from_base(clip);
+                for range in [None, Some((2.0 / fps, end)), Some((0., 7.225 / fps))] {
+                    let (first, last) = range.unwrap_or((0., end));
+                    let (times, poses) = sample_stack(&skel, &stack, range);
+                    assert_eq!(times[0], first);
+                    assert!((times[1] - first - 1. / fps).abs() < 1e-10);
+                    assert_eq!(times.last().copied(), Some(last));
+                    assert_eq!(poses.last().unwrap()[hand], stack.evaluate(&skel, last)[hand]);
+                    assert!(times.windows(2).all(|w| w[0] < w[1]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_end_does_not_change_earlier_joint_speed_or_load() {
+        let skel = humanoid_skeleton();
+        let hand = skel.find_bone_by_name("hand_r").unwrap();
+        let weapon = Some(Weapon { bone: hand, tip: Vec3::Y, butt: -Vec3::Y, edge: None, double_edged: false });
+        let mut poses = vec![skel.rest_pose(); 24];
+        poses[9] = turned(&skel, &[("lowerarm_r", Vec3::Y, 65.)]);
+        for fps in [30., 60., 120.] {
+            let read = |length: f64| {
+                let mut times: Vec<_> = (0..poses.len()).map(|f| f as f64 / fps).collect();
+                *times.last_mut().unwrap() = length / fps;
+                let report = check_body(&skel, &times, &poses, &BodyLimits::default(), weapon).unwrap();
+                (report.peaks["오른 팔꿈치"].speed, report.peaks["오른 어깨"].torque, report.counts)
+            };
+            let full = read(23.);
+            assert!(full.0[0] > 300. && full.1[0] > 1.);
+            assert_eq!(full, read(23.262));
+            assert_eq!(full, read(22.611));
+        }
+    }
+
+    #[test]
+    fn final_speed_uses_the_duration_of_the_actual_interval() {
+        let skel = humanoid_skeleton();
+        let poses = [skel.rest_pose(), skel.rest_pose(), turned(&skel, &[("lowerarm_l", Vec3::Y, -40.)])];
+        let speed = |end| check_body(&skel, &[0., 1./60., end], &poses, &BodyLimits::default(), None)
+            .unwrap().peaks["왼 팔꿈치"].speed[0];
+        assert!((speed(1.5/60.) - 2. * speed(2./60.)).abs() < 2.);
+        let (a, b) = torque_readout(240.1176, 240.);
+        assert_eq!(a, "240.12");
+        assert_eq!(b, "240.00");
+        assert!(check_body(&skel, &[0., 1.], &poses, &BodyLimits::default(), None).is_err());
     }
 
     #[test]

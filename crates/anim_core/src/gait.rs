@@ -371,7 +371,9 @@ pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], pla
         // The chest answers the hips: against them on two legs, with its own legs on four.
         let (want_yaw, want_roll) = match &fore {
             Some(f) => (f.yaw - rear.yaw, f.roll - rear.roll),
-            None => (-chest_yaw * stride_sign(tau) - rear.yaw, -1.3 * rear.roll),
+            // The left hip leads with the left foot (negative yaw), the
+            // right shoulder with the right arm. Remove the inherited turn.
+            None => (chest_yaw * rear.lead - rear.yaw, -1.3 * rear.roll),
         };
         let share = 1.0 / torso.len().max(1) as f32;
         for &b in &torso {
@@ -578,6 +580,26 @@ mod tests {
             add(&format!("hand_{s}"), Some(lower), [0.0, -0.26, 0.02]);
         }
         Skeleton { bones }
+    }
+
+    #[test]
+    fn a_bipeds_chest_opposes_the_hips_on_both_strides() {
+        let skel = man();
+        for heading in [0, 180] {
+            let (clip, _) = make_gait(&skel, &skel.rest_pose(), &json!({
+                "direction_deg": heading, "chest_yaw_deg": 8.0, "hip_yaw_deg": 4.0
+            }), 60.).unwrap();
+            for t in [0.0, 0.5] {
+                let world = skel.compute_world_matrices(&sample_pose(&skel, &clip, t));
+                let yaw = |name| {
+                    let f = world[skel.find_bone_by_name(name).unwrap()].transform_vector3(Vec3::Z);
+                    f.x.atan2(f.z).to_degrees()
+                };
+                let (hips, chest) = (yaw("pelvis"), yaw("spine_02"));
+                assert!(hips * chest < -1.0, "{heading}, {t}: {hips} {chest}");
+                assert!((chest + 2.0 * hips).abs() < 0.15);
+            }
+        }
     }
 
     #[test]
