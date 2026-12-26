@@ -30,6 +30,7 @@ pub enum Feature {
     Markers,
     StretchButtons,
     GenreScore,
+    SlashReview,
 }
 
 /// 일반 모드(핵심만 보임) / 전문가 모드(모든 기능, 숨김 목록을 따름).
@@ -61,6 +62,7 @@ impl Feature {
                 | Feature::FacialAudio
                 | Feature::StudioTab
                 | Feature::PropGrip
+                | Feature::SlashReview
         )
     }
 }
@@ -81,6 +83,7 @@ const GROUPS: &[(&str, &[(Feature, &str)])] = &[
             (Feature::BodyPicker, "포즈 탭: 부위 그림으로 고르기"),
             (Feature::FingerGrip, "포즈 탭: 손 모양"),
             (Feature::ChainPoser, "포즈 탭: 등·꼬리 굽히기"),
+            (Feature::SlashReview, "검수 탭: 검격 완성 조건"),
             (Feature::GenreScore, "검수 탭: 장르별 품질 진단"),
             (Feature::LiveConstraints, "고정 탭: 실시간 따라가기·고정"),
             (Feature::FacialAudio, "얼굴 탭 (표정·소리·입 모양)"),
@@ -119,10 +122,17 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
         for (f, label) in *items {
             let mut on = !hidden.contains(f);
             let lock = locked.filter(|(l, _)| l == f && on);
-            let label = if *f == Feature::Rooms { crate::lang::t("작업실 탭", "Room tabs") } else { *label };
+            let label = match *f {
+                Feature::Rooms => crate::lang::t("작업실 탭", "Room tabs"),
+                Feature::SlashReview => crate::lang::t("검수 탭: 검격 완성 조건", "Review: Slash requirements"),
+                _ => *label,
+            };
             let mut r = ui.add_enabled(lock.is_none(), egui::Checkbox::new(&mut on, label));
             if *f == Feature::Rooms {
                 r = r.on_hover_text(crate::lang::t("여러 작업을 오갈 때 쓰는 맨 위 작업실 탭 줄을 보이거나 숨깁니다.", "Show or hide the room tabs at the top of the window."));
+            }
+            if *f == Feature::SlashReview {
+                r = r.on_hover_text(crate::lang::t("검수 탭에서 검격 완성 조건을 정하고 검사하는 칸을 보이거나 숨깁니다.", "Show or hide slash checks in Review."));
             }
             if let Some((_, why)) = lock {
                 r.on_disabled_hover_text(why);
@@ -151,6 +161,15 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_checks_visible_in_both_modes_and_optional_in_expert() {
+        let f = Feature::SlashReview;
+        assert!(is_feature_shown(UiMode::Simple, &[], f));
+        assert!(is_feature_shown(UiMode::Expert, &[], f));
+        assert!(!is_feature_shown(UiMode::Expert, &[f], f));
+        assert!(GROUPS.iter().any(|(_, items)| items.iter().any(|(item, _)| *item == f)));
+    }
 
     #[test]
     fn initial_mode_rules() {

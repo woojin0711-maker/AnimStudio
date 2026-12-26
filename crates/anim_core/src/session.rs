@@ -1,3 +1,4 @@
+mod slash;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -799,7 +800,11 @@ impl AnimSession {
         let duration = clip.duration;
         let same = base.and_then(|b| (0..self.stacks.len()).find(|&i| i != b && self.stacks[i].base.name == clip.name));
         let idx = same.unwrap_or(self.stacks.len());
-        let new = LayerStack::from_base(clip);
+        let mut new = LayerStack::from_base(clip);
+        if matches!(method, "compose_motion" | "refine_motion") {
+            new.slash_intent = same.into_iter().chain(base)
+                .find_map(|i| self.stacks.get(i)?.slash_intent.clone());
+        }
         let (replaced, tail) = match same {
             Some(i) => (vec![(i, new)], Vec::new()),
             None => (Vec::new(), vec![new]),
@@ -962,7 +967,7 @@ impl AnimSession {
             .filter(|&i| self.stacks.get(i).is_some_and(|s| s.auto_fix.enabled))
             // These tools read the base pose and write a different clip. Never
             // refresh, remove or mute the base's own corrections in the process.
-            .filter(|_| !matches!(method, "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
+            .filter(|_| !matches!(method, "lock_slash" | "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
                 | "compose_motion" | "refine_motion" | "make_gait" | "new_clip"));
         // Only restore a layer this call actually hid. Bypass and solo can
         // already have disabled the correction before the RPC started.
@@ -1004,6 +1009,25 @@ impl AnimSession {
         if out.is_err() && method == "set_bone_pose" && self.play_time != previous_time {
             self.play_time = previous_time;
             self.sync_working_pose();
+        }
+        // A draft stays editable even if it cannot be finalized. Use the
+        // evaluated clip and the locked brief, never the new plan's target.
+        if matches!(method, "compose_motion" | "refine_motion")
+            && self.current_stack().is_some_and(|s| s.slash_intent.is_some())
+        {
+            if let Ok(result) = &mut out {
+                let mut gate = self.validate_slash("validate_slash", &json!({}))
+                    .unwrap_or_else(|e| json!({"status":"unverified","blocking_count":1,
+                        "issues":[{"code":"validation","severity":"UNVERIFIED","blocking":true,"message":e}]}));
+                // Solver hints describe the plan and can become stale on
+                // hand edits. Keep them in the draft response only.
+                if let Some(hints) = result["report"]["warnings"].as_array() {
+                    if let Some(issues) = gate["issues"].as_array_mut() {
+                        issues.extend(hints.iter().map(|m| json!({"code":"compose","severity":"P3","blocking":false,"message":m})));
+                    }
+                }
+                result["slash_validation"] = gate;
+            }
         }
         // A call that failed or changed nothing leaves no step for undo.
         let recorded = self.history.revision() != before && !matches!(method, "undo" | "redo");
@@ -2243,7 +2267,7 @@ impl AnimSession {
                     markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     let dur = stitched.duration;
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack { markers, auto_fix, ..LayerStack::from_base(stitched) };
+                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), ..LayerStack::from_base(stitched) };
                     }
                     self.sync_working_pose();
                     Ok(json!({ "applied": id, "stitched": true, "duration": dur, "retargeted": !same_skel }))
@@ -2812,6 +2836,8 @@ impl AnimSession {
                 crate::attack::preview(self, params, weapon, &solids)
             }
             "attack_profile" => crate::attack::profile(self, params),
+            "lock_slash" => self.lock_slash(params),
+            "validate_slash" | "finalize_slash" => self.validate_slash(method, params),
             "review_attack" => crate::attack::review(self, params),
             "review_intent" => {
                 let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
@@ -5576,6 +5602,32 @@ mod tests {
     }
 
     #[test]
+    fn rear_slash_rechecks_existing_clip_after_weapon_change() {
+        let example = include_str!("../../../docs/공격동작_제작_가이드.md")
+            .split("```json").find(|s| s.contains("\"slash_back\"")).unwrap();
+        let mut request: Value = serde_json::from_str(example.split("```").next().unwrap()).unwrap();
+        for fps in [30, 60] {
+            let mut s = session();
+            s.stacks[0].base.tracks.clear();
+            s.sync_working_pose();
+            s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+            request["plan"]["fps"] = json!(fps);
+            let result = s.execute_rpc("compose_motion",&request).unwrap();
+            assert!(result.get("slash_validation").is_none());
+            s.execute_rpc("lock_slash",&json!({"target":request["plan"]["target"]})).unwrap();
+            let v=s.execute_rpc("finalize_slash",&json!({})).unwrap();
+            let c=&v["contact"];
+            assert!(c["any"].is_boolean(),"{v}");
+            eprintln!("slash_back {fps}fps status={} speed={} edge={} blockers={} codes={:?}",v["status"],v["speed_mps"],c["edge_error_deg"],v["blocking_count"],
+                v["issues"].as_array().unwrap().iter().filter(|i|i["blocking"]==true).map(|i|&i["code"]).collect::<Vec<_>>());
+            s.props[0].visible=false;
+            let changed=s.execute_rpc("finalize_slash",&json!({})).unwrap();
+            assert_eq!(changed["status"],"unverified");
+            assert!(changed["speed_mps"].is_null());
+        }
+    }
+
+    #[test]
     fn front_slash_guide_plan_runs_at_both_frame_rates() {
         let guide = include_str!("../../../docs/공격동작_제작_가이드.md");
         let example = guide.split("```json").find(|s| s.contains("\"slash_front\"")).unwrap();
@@ -5586,7 +5638,26 @@ mod tests {
             s.sync_working_pose();
             s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "sword" })).unwrap();
             request["plan"]["fps"] = json!(fps);
+            let lock = json!({"target":request["plan"]["target"],"min_speed_mps":10.0});
+            assert_eq!(s.execute_rpc("finalize_slash",&json!({})).unwrap()["status"],"unverified");
+            s.execute_rpc("lock_slash",&lock).unwrap();
             let result = s.execute_rpc("compose_motion", &request).unwrap();
+            assert!(s.execute_rpc("lock_slash", &lock).is_err());
+            assert!(s.execute_rpc("finalize_slash",&json!({"min_speed_mps":0.1})).is_err());
+            let reviewed = s.execute_rpc("validate_slash",&json!({})).unwrap();
+            let verdict = s.execute_rpc("finalize_slash",&json!({})).unwrap();
+            let c = &verdict["contact"];
+            eprintln!("slash_front {fps}fps status={} speed={} edge={} blockers={}", verdict["status"],verdict["speed_mps"],c["edge_error_deg"],verdict["blocking_count"]);
+            assert_eq!(result["slash_validation"]["blocking_count"],verdict["blocking_count"]);
+            assert_eq!(verdict["status"],"blocked");
+            assert!(verdict["issues"].as_array().unwrap().iter().any(|i|i["code"]=="first_speed_m_s" && i["blocking"]==true));
+            assert_eq!(verdict["issues"],reviewed["issues"]);
+            assert!(verdict["contact"]["any"].is_boolean());
+            assert_eq!(verdict["min_speed_mps"],10.0);
+            assert_eq!(verdict["status"]=="finalized",verdict["blocking_count"]==0);
+            let saved=serde_json::to_string(s.current_stack().unwrap()).unwrap();
+            let restored: LayerStack=serde_json::from_str(&saved).unwrap();
+            assert_eq!(restored.slash_intent,s.current_stack().unwrap().slash_intent);
             let strike = &result["report"]["strike"];
             assert!(strike["contact_when_planned"].is_boolean(), "{strike}");
             assert!(strike["contact"]["any"].is_boolean());

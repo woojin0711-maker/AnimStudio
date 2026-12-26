@@ -572,11 +572,18 @@ fn measure(
                 double: x.double_edged,
             }
         };
+        // For final validation the first entry anywhere in the requested
+        // interval counts. Ordinary previews keep their marker-local window.
+        let (from, until) = if p["slash_full_contact"] == true {
+            (start as f64, (end as f64).min(duration))
+        } else {
+            (start.max(hit - 0.1) as f64, end.min(hit + 0.1) as f64)
+        };
         surface.contact(
             cap,
             hit as f64,
-            start.max(hit - 0.1) as f64,
-            end.min(hit + 0.1) as f64,
+            from,
+            until,
             (end as f64).min(duration),
             pose,
         )

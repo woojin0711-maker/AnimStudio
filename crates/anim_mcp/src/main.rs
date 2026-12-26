@@ -891,6 +891,24 @@ fn tool_definitions() -> Value {
             },"required":["plan"]}
         },
         {
+            "name": "lock_slash",
+            "description": "활성 클립에 한 번 베기의 목표와 최소 접촉 속도를 고정합니다. 같은 클립의 조건은 덮어쓸 수 없습니다. 합성 전 기준 클립 또는 기존 검격에서 호출하세요.",
+            "inputSchema":{"type":"object","required":["target"],"additionalProperties":false,"properties":{
+                "target":{"type":"object","required":["distance"],"description":"시작 골반 기준 거리 distance(m), 방향 angle(도), 높이 height(m 또는 두 값), 반경 radius(m)."},
+                "min_speed_mps":{"type":"number","minimum":0.1,"maximum":100,"default":10},
+                "cut_edge":{"type":"string","enum":["outer","inner"]},
+                "direction":{"type":"string","enum":["any","down","up","left","right"]}
+            }}
+        },
+        {
+            "name":"validate_slash","description":"잠근 의도와 현재 클립을 재검사합니다. issues의 blocking 항목을 먼저 해결하세요.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        },
+        {
+            "name":"finalize_slash","description":"현재 검격을 다시 검사합니다. status가 finalized일 때만 이번 검격이 완성입니다. 수정 뒤 다시 요청하세요.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        },
+        {
             "name": "review_attack",
             "description": "활성 클립의 한 타격을 읽습니다. follow_through는 타격이 지난 뒤 무기 끝이 이동한 거리와 거의 멎은 시간입니다. view에 yaw와 pitch를 주면 고정 시점에서 보이는 소품과 본 주변의 면적을 visibility로 알려 줍니다. 속도 대비, 최고속도 구간, 골반과 어깨와 손의 시차, 날 방향, 손목과 자루 회전, 지지 다리와 무기를 거두는 속도를 봅니다. findings는 시각과 수정 제안이며 정답 점수가 아닙니다. fastest_joint는 가장 빠른 관절 회전, prop_clearance는 무기 메시와 바닥의 간격입니다. 목표 target이 있으면 단단한 소품의 실제 표면이 처음 닿은 시점·위치와 속도가 surface_contact에 나옵니다. first_local은 소품 좌표, after_hit은 표시 50~350밀리초 뒤 그 점이 처음 닿은 곳에서 오른쪽·위·앞으로 이동한 거리(m)입니다. first_at_speed는 처음 닿은 점의 속도가 그 점의 구간 최고 속도의 절반 이상인지 표시합니다. extension_peak_frames는 무릎 속도의 봉우리입니다. recovery_support에서 지지한 다리가 계속 펴질 때 뒷발만 내려온 시점을 구분합니다. second_rise가 남으면 발을 물리는 steps의 roll과 plan.rise를 확인하세요. speed_fraction_at_hit은 표시한 순간의 속도를 최고 속도로 나눈 값입니다. delivery는 사람형의 손 속도와 골반 이동을 다리 길이에 맞춰 30fps 기준으로 보여 줍니다. settle은 타격 후 골반이 더 내려간 거리와 최저점까지 걸린 프레임입니다. 소품 번호(prop)나 끝 본(bone) 중 하나를 고릅니다. 생략하면 보이는 무기 또는 오른손입니다. 초 단위이며 연타는 구간별로 호출하세요. null은 측정하지 못한 항목입니다.",
             "inputSchema": {"type":"object","properties":{
@@ -1944,7 +1962,8 @@ impl Server {
             }
             let _ = std::fs::remove_file(p);
         }
-        let failed = done.is_err();
+        let failed = done.is_err() || (name == "finalize_slash"
+            && done.as_ref().is_ok_and(|v| v["status"] != "finalized"));
         let text = match done {
             Ok(Value::String(s)) | Err(s) => s,
             Ok(mut val) => {
@@ -2017,6 +2036,25 @@ mod tests {
         round_numbers(&mut v);
         assert_eq!(v.to_string(), r#"{"a":[0.3,0.0,3],"b":{"c":1.0},"world_rotation_quat":[[0.123457]]}"#);
         assert_eq!(["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+    }
+
+    #[test]
+    fn slash_tools_reject_an_unverified_completion() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+        server.session.stacks.push(anim_core::LayerStack::from_base(anim_core::Clip::new_empty("slash", 1.0, 60.0)));
+        server.session.active_stack = Some(0);
+        let mut call = |name: &str, args: Value| {
+            server.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap()["result"].clone()
+        };
+        let locked = call("lock_slash",json!({"target":{"distance":1.5}}));
+        assert_eq!(locked["isError"],false,"{locked}");
+        let checked = call("validate_slash",json!({}));
+        assert_eq!(checked["isError"],false,"{checked}");
+        let blocked = call("finalize_slash",json!({}));
+        assert_eq!(blocked["isError"],true);
+        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("unverified"));
     }
 
     #[test]
@@ -2971,10 +3009,11 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 116, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 119, "unexpected MCP tool count: {}", arr.len());
         let names: std::collections::BTreeSet<_> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names.len(), arr.len(), "duplicate MCP tool name");
         assert!(names.contains("preview_attack"));
+        for tool in ["lock_slash", "validate_slash", "finalize_slash"] { assert!(names.contains(tool)); }
         for t in arr {
             let name = t["name"].as_str().unwrap();
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {

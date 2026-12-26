@@ -642,3 +642,20 @@ animation_guide에 {"topic":"upper_body"}를 주면 제작 순서를 읽습니�
 ## 합성한 키에서 신체 한계 확인하기
 
 `check_body_limits {"show_rig":true}`로 전체를 읽고 `findings`에서 최초로 살펴볼 시각을 찾습니다. [신체 한계 검사](#신체 한계 검사)에서 끝 프레임이 소수인 예와 작은 초과량을 읽는 방법을 확인하세요.
+
+## 한 번 베기의 완성 판정
+
+합성 전 기준 클립이나 검사할 기존 클립에서 아래 도구를 순서대로 호출합니다. 기준 클립에 잠근 조건은 합성·다듬기 결과에 이어집니다. 같은 이름의 결과 클립에 이미 조건이 있으면 그 조건을 유지합니다.
+
+```json
+{"name":"lock_slash","arguments":{"target":{"distance":1.5,"angle":0,"height":[0.9,1.5]},"min_speed_mps":10,"direction":"any","cut_edge":"outer"}}
+```
+
+`direction`은 any, left, right, up, down 중에서 정합니다. `cut_edge`는 outer 또는 양날검의 inner입니다. 잠근 뒤 `compose_motion`과 `refine_motion`의 `slash_validation`에서 미충족 조건을 읽습니다. 합성 당시의 문자열 경고는 참고로 덧붙이며 수동 편집 후에는 현재 클립에서 다시 측정한 결과를 사용합니다.
+
+```json
+{"name":"validate_slash","arguments":{}}
+{"name":"finalize_slash","arguments":{}}
+```
+
+`validate_slash`의 passed는 검사 통과입니다. `finalize_slash`가 finalized를 반환할 때만 완성으로 보고합니다. blocked 또는 unverified이면 MCP의 isError도 true입니다. issues에서 blocking이 true인 항목을 확인하고 수정한 뒤 다시 호출합니다. 예를 들어 60fps에서 약 50프레임에 7.74m/s로 처음 닿으면 10m/s 조건을 만족하지 못합니다. 접촉점과 전후 속도를 함께 확인하세요.
