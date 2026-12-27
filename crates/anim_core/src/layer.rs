@@ -105,6 +105,14 @@ pub struct LayerStack {
     pub morph_tracks: BTreeMap<String, Vec<(f64, f32)>>,
     #[serde(default)]
     pub auto_fix: AutoFixConfig,
+    /// Only the brief is persisted. A verdict is valid for one evaluation only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash_intent: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_style: Option<serde_json::Value>,
+    /// The clip state is undoable. The record of previous lock decisions is not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_history: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +227,9 @@ impl LayerStack {
             constraints: Vec::new(),
             morph_tracks,
             auto_fix: AutoFixConfig::default(),
+            slash_intent: None,
+            motion_style: None,
+            lock_history: Vec::new(),
         }
     }
 

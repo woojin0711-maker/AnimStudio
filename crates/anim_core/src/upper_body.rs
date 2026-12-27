@@ -145,6 +145,7 @@ impl Calibration {
 
 pub(crate) struct Rig<'a> {
     s: &'a Skeleton,
+    metres: f32,
     rest: Vec<Mat4>,
     arms: [Option<LimbChain>; 2],
     spine: Vec<usize>,
@@ -181,6 +182,7 @@ impl<'a> Rig<'a> {
         });
         Ok(Self {
             s,
+            metres: crate::anatomy::metres_per_unit(s),
             rest,
             front,
             calibration,
@@ -363,7 +365,7 @@ impl<'a> Rig<'a> {
         let f = self.frame(&w, self.chest());
         let line = (pos(w[a.end]) - pos(w[a.upper])).normalize_or(f.front);
         let elbow_dir = (upper - line * upper.dot(line)).normalize_or_zero();
-        json!({"elbow_bend_deg":bend,"wrist_roll_deg":r.wrist,"forearm_roll_deg":r.total,"elbow_lateral_deg":r.lateral,"wrist_bend_deg":flex,"shoulder_twist_deg":r.internal,"clavicle_deg":lift,"clavicle_elevation_deg":lift,"clavicle_forward_deg":pro,"shoulder_elevation_deg":deg(-f.up,upper),"shoulder_abduction_deg":90.-deg(self.out(&w,k),upper),"elbow_direction":elbow_dir.to_array(),"torso_clearance_cm":self.torso(&w,(pos(w[a.lower])+pos(w[a.end]))*0.5)*100.})
+        json!({"elbow_bend_deg":bend,"wrist_roll_deg":r.wrist,"forearm_roll_deg":r.total,"elbow_lateral_deg":r.lateral,"wrist_bend_deg":flex,"shoulder_twist_deg":r.internal,"clavicle_deg":lift,"clavicle_elevation_deg":lift,"clavicle_forward_deg":pro,"shoulder_elevation_deg":deg(-f.up,upper),"shoulder_abduction_deg":90.-deg(self.out(&w,k),upper),"elbow_direction":elbow_dir.to_array(),"torso_clearance_cm":self.torso(&w,(pos(w[a.lower])+pos(w[a.end]))*0.5)*self.metres*100.})
     }
 
     // Reconstruct the elbow as a hinge after a shoulder displacement.
@@ -962,11 +964,19 @@ impl Rig<'_> {
             return (None, None, Vec3::ZERO);
         };
         let span = pos(w[r.end]).distance(pos(w[l.end]));
-        let prop = weapon.filter(|a| self.side(a.bone).is_some());
-        let b = prop.map_or(r.end, |a| a.bone);
-        let other = if b == r.end { l.end } else { r.end };
+        // Keep the shaft in socket space, even when it is attached below the hand.
+        let held = weapon.filter(|a| a.bone < w.len()).and_then(|a| {
+            if crate::anatomy::under(self.s, a.bone, r.end) {
+                Some((a, l.end))
+            } else if crate::anatomy::under(self.s, a.bone, l.end) {
+                Some((a, r.end))
+            } else {
+                None
+            }
+        });
+        let (b, other) = held.map_or((r.end, l.end), |(a, other)| (a.bone, other));
         let offset = rot(w[b]).inverse() * (pos(w[other]) - pos(w[b]));
-        let dist = prop.map(|a| {
+        let dist = held.map(|(a, _)| {
             let line = w[b].transform_vector3(a.tip - a.butt).normalize_or(Vec3::Y);
             let from = w[b].transform_point3(a.butt);
             let length = w[b].transform_vector3(a.tip - a.butt).length();
@@ -974,6 +984,107 @@ impl Rig<'_> {
             pos(w[other]).distance(from + line * along)
         });
         (Some(span), dist, offset)
+    }
+}
+
+pub(crate) const OFFHAND_LIMIT_CM: f32 = 20.;
+
+fn infer_grip(o: &Value, span: Option<f32>, shaft_gap: Option<f32>, unit: f32) -> bool {
+    // The wrist origin may sit outside the palm. Keep the close-hands cue
+    // only inside the same shaft corridor used by the two-hand validator.
+    let near = shaft_gap.is_some_and(|gap| {
+        gap * unit <= 0.08
+            || (gap * unit <= OFFHAND_LIMIT_CM / 100.
+                && span.is_some_and(|d| d * unit <= 0.35))
+    });
+    flag(o, "two_handed", near)
+}
+
+#[test]
+fn automatic_grip_needs_a_shaft_but_manual_grip_takes_priority() {
+    assert!(!infer_grip(&json!({}), Some(0.12), None, 1.));
+    assert!(!infer_grip(&json!({}), Some(0.36), Some(0.081), 1.));
+    assert!(!infer_grip(&json!({}), Some(0.32), Some(0.25), 1.));
+    assert!(infer_grip(&json!({}), Some(0.27), Some(0.15), 1.));
+    assert!(infer_grip(&json!({}), Some(35.), Some(20.), 0.01));
+    assert!(infer_grip(&json!({}), Some(48.), Some(8.), 0.01));
+    assert!(!infer_grip(&json!({"two_handed": false}), Some(0.20), Some(0.), 1.));
+    assert!(infer_grip(&json!({"two_handed": true}), None, None, 1.));
+}
+
+#[test]
+fn grip_summary_reports_centimetres_in_scaled_rigs() {
+    let mut s = crate::ik::tests::humanoid_skeleton();
+    for bone in &mut s.bones {
+        bone.rest_local.translation *= 100.;
+    }
+    let right = s.find_bone_by_name("hand_r").unwrap();
+    let expected = 136.0; // wrist x coordinates on this fixture are ±68 cm
+    let weapon = Weapon {
+        bone: right, tip: Vec3::Y * 100., butt: Vec3::ZERO, edge: None, double_edged: false,
+    };
+    let st = LayerStack::from_base(crate::Clip::new_empty("scaled", 1., 60.));
+    let report = analyze_upper_body(&s, &st, Some(weapon), &json!({"time":0.})).unwrap();
+    let clearance = report["pose_summary"]["right_arm"]["torso_clearance_cm"].as_f64().unwrap();
+    assert!((clearance - 46.8).abs() < 0.1, "{clearance}");
+    // The shaft points away from the off hand, so the butt is its nearest point.
+    for key in ["hand_span_cm", "offhand_shaft_cm"] {
+        let cm = report["pose_summary"][key].as_f64().unwrap() as f32;
+        assert!((cm - expected).abs() < 0.001, "{key} {cm} vs {expected}");
+    }
+}
+
+#[test]
+fn stationary_offhand_respects_the_initial_shaft_gap() {
+    let s = crate::ik::tests::humanoid_skeleton();
+    let right = s.find_bone_by_name("hand_r").unwrap();
+    let left = s.find_bone_by_name("hand_l").unwrap();
+    let w = s.compute_world_matrices(&s.rest_pose());
+    let weapon = Weapon { bone: right, butt: Vec3::ZERO, tip: Vec3::Y, edge: None, double_edged: false };
+    for gap in [0.12, 0.15] {
+        let mut clip = crate::Clip::new_empty("still", 1., 60.);
+        let mut key = s.bones[left].rest_local;
+        let target = w[right].transform_point3(Vec3::new(0., 0.2, gap));
+        key.translation = w[s.bones[left].parent.unwrap()].inverse().transform_point3(target);
+        clip.set_bone_key(left, 0., key, 1e-6);
+        let stack = LayerStack::from_base(clip);
+        for args in [json!({}), json!({"two_handed":true})] {
+            let v = analyze_upper_body(&s, &stack, Some(weapon), &args).unwrap();
+            assert_eq!(v["two_handed"], true);
+            assert!(!v["issues"].as_array().unwrap().iter().any(|x| x["kind"] == "two_hand_drift"));
+        }
+    }
+}
+
+#[test]
+fn single_pose_grip_matches_the_same_interval_on_either_hand_and_child_socket() {
+    for (hand, other) in [("hand_l", "hand_r"), ("hand_r", "hand_l")] {
+        let mut s = crate::ik::tests::humanoid_skeleton();
+        let main = s.find_bone_by_name(hand).unwrap();
+        let free = s.find_bone_by_name(other).unwrap();
+        let socket = s.bones.len();
+        s.bones.push(crate::Bone {
+            name: "grip_socket".into(), parent: Some(main),
+            rest_local: Transform::IDENTITY, inverse_bind: Mat4::IDENTITY,
+        });
+        let w = s.compute_world_matrices(&s.rest_pose());
+        let mut clip = crate::Clip::new_empty("grip", 1., 60.);
+        let mut key = s.bones[free].rest_local;
+        clip.set_bone_key(free, 0., key, 1e-6);
+        let target = w[main].transform_point3(Vec3::Y * 0.2);
+        key.translation = w[s.bones[free].parent.unwrap()].inverse().transform_point3(target);
+        clip.set_bone_key(free, 0.5, key, 1e-6);
+        let st = LayerStack::from_base(clip);
+        for bone in [main, socket] {
+            let weapon = Weapon { bone, tip: Vec3::Y, butt: Vec3::ZERO, edge: None, double_edged: false };
+            let read = |args| analyze_upper_body(&s, &st, Some(weapon), &args).unwrap();
+            assert_eq!(read(json!({"time":0.}))["two_handed"], false);
+            let at = read(json!({"time":0.5}));
+            let range = read(json!({"start_time":0.5,"end_time":0.5}));
+            assert_eq!(range["two_handed"], true, "{hand} {bone}");
+            assert_eq!(at, range, "{hand} {bone}");
+            assert_eq!(read(json!({"time":0.5,"two_handed":false}))["two_handed"], false);
+        }
     }
 }
 
@@ -988,25 +1099,20 @@ pub fn analyze_upper_body(
     let zero = st.evaluate(s, 0.);
     check(&zero)?;
     let w0 = s.compute_world_matrices(&zero);
-    let (span0, gap0, offset0) = rig.grip_distance(&w0, weapon);
-    let both = flag(
-        o,
-        "two_handed",
-        span0.is_some_and(|x| x <= 0.35) || gap0.is_some_and(|x| x <= 0.08),
-    );
     let baseline = [rig.metrics(&zero, 0), rig.metrics(&zero, 1)];
     // Preserve a small authored gap (the wrist origin is not the palm).
-    let ref_time = o["start_time"]
-        .as_f64()
-        .unwrap_or(0.)
-        .clamp(0., st.duration());
+    let ref_time = ts[0]; // times() always includes the requested pose or interval end.
     let (ref_span, ref_gap, offset0) = if ref_time == 0. {
-        (span0, gap0, offset0)
+        rig.grip_distance(&w0, weapon)
     } else {
         rig.grip_distance(&s.compute_world_matrices(&st.evaluate(s, ref_time)), weapon)
     };
-    let allowance = if ref_span.is_some_and(|d| d <= 0.45) {
-        ref_gap.unwrap_or(0.).min(0.08)
+    // A pair of close hands may be a gesture. Only a held shaft supplies a gap.
+    // Judge a requested interval at its own reference pose, in metres.
+    let unit = crate::anatomy::metres_per_unit(s);
+    let both = infer_grip(o, ref_span, ref_gap, unit);
+    let allowance = if ref_span.is_some_and(|d| d * unit <= 0.45) {
+        ref_gap.unwrap_or(0.).min(OFFHAND_LIMIT_CM / (100. * unit))
     } else {
         0.
     };
@@ -1203,7 +1309,7 @@ pub fn analyze_upper_body(
             )
         }
         let (span, gap, offset) = rig.grip_distance(&w, weapon);
-        let drift = (gap.unwrap_or(0.) - allowance).max(offset.distance(offset0)) * 100.;
+        let drift = (gap.unwrap_or(0.) - allowance).max(offset.distance(offset0)) * unit * 100.;
         if both && span.is_some() && drift > 2.5 {
             issue(
                 "P0",
@@ -1221,7 +1327,7 @@ pub fn analyze_upper_body(
                 .head
                 .last()
                 .map(|&b| deg(rig.frame(&w, b).front, rig.frame(&w0, b).front));
-            summary = json!({"time":t,"frame":frame,"spine":{"bones":local,"turn_deg":total.x,"lean_deg":total.y,"tilt_deg":total.z},"right_arm":arms[0],"left_arm":arms[1],"head_gaze_deviation_deg":gaze,"hand_span_cm":span.map(|x|x*100.),"offhand_shaft_cm":gap.map(|x|x*100.)});
+            summary = json!({"time":t,"frame":frame,"spine":{"bones":local,"turn_deg":total.x,"lean_deg":total.y,"tilt_deg":total.z},"right_arm":arms[0],"left_arm":arms[1],"head_gaze_deviation_deg":gaze,"hand_span_cm":span.map(|x|x*unit*100.),"offhand_shaft_cm":gap.map(|x|x*unit*100.)});
         }
         prev = Some((arms, t));
     }

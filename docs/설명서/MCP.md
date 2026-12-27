@@ -642,3 +642,64 @@ animation_guide에 {"topic":"upper_body"}를 주면 제작 순서를 읽습니�
 ## 합성한 키에서 신체 한계 확인하기
 
 `check_body_limits {"show_rig":true}`로 전체를 읽고 `findings`에서 최초로 살펴볼 시각을 찾습니다. [신체 한계 검사](#신체 한계 검사)에서 끝 프레임이 소수인 예와 작은 초과량을 읽는 방법을 확인하세요.
+
+## 한 번 베기의 완성 판정
+
+합성 전 기준 클립이나 검사할 기존 클립에서 아래 도구를 순서대로 호출합니다. 기준 클립에 잠근 조건은 합성·다듬기 결과에 이어집니다. 같은 이름의 결과 클립에 이미 조건이 있으면 그 조건을 유지합니다.
+
+```json
+{"name":"lock_slash","arguments":{"target":{"distance":1.5,"angle":0,"height":[0.9,1.5]},"min_speed_mps":10,"direction":"any","cut_edge":"outer"}}
+```
+
+`direction`은 any, left, right, up, down 중에서 정합니다. `cut_edge`는 outer 또는 양날검의 inner입니다. 잠근 뒤 `compose_motion`과 `refine_motion`의 `slash_validation`에서 상태와 차단 수를 확인하고 `motion_validation.issues`에서 미충족 조건을 읽습니다. 합성 당시의 문자열 경고는 참고로 덧붙이며 수동 편집 후에는 현재 클립에서 다시 측정한 결과를 사용합니다.
+
+```json
+{"name":"validate_slash","arguments":{}}
+{"name":"finalize_slash","arguments":{}}
+```
+
+`validate_slash`의 passed는 검사 통과입니다. `finalize_slash`가 finalized를 반환할 때만 완성으로 보고합니다. blocked 또는 unverified이면 MCP의 isError도 true입니다. issues에서 blocking이 true인 항목을 확인하고 수정한 뒤 다시 호출합니다. 예를 들어 60fps에서 약 50프레임에 7.74m/s로 처음 닿으면 10m/s 조건을 만족하지 못합니다. 접촉점과 전후 속도를 함께 확인하세요.
+
+`batch`에서 `finalize_slash`가 차단되거나 확인 불가이면 그 자리에서 멈춥니다. `quiet:true`여도 판정 결과와 중단 위치를 돌려줍니다. 예를 들어 완성 판정 다음에 저장을 넣으면 통과했을 때만 저장합니다. 앞에서 실행한 편집은 유지됩니다. 검사 결과와 관계없이 다음 작업을 계속하려면 `validate_slash`를 쓰세요.
+
+## 제작 전에 스타일 잠그기
+
+모델을 열기 전에도 목록과 수치 범위를 볼 수 있습니다. 각 목록의 행은 ID, 한글, 영어 순서입니다. AI는 역할과 행동을 먼저 고르고 조합한 범위가 실제 요청과 일치하는지 확인합니다. 여러 작업실에서는 각 호출에 같은 scene을 사용합니다.
+
+```json
+{"name":"list_motion_styles","arguments":{}}
+{"name":"preview_motion_style","arguments":{"action":"walk","preset":"noble","build":"tall","personality":"proud","emotion":"calm","weapon":"greatsword","state":"normal","required":["support_knee"]}}
+```
+
+모델과 무기를 준비한 뒤 기준 자세에서 새 클립을 만들고 잠급니다. 다음 예는 1.6초 두 걸음 시안입니다. 실제로는 미리보기의 gait_hint와 모델의 신장, 요구한 이동 속도를 보고 period와 speed를 정합니다. 스타일 잠금은 키나 생성 계획을 몰래 고치지 않습니다.
+
+```json
+{"name":"new_clip","arguments":{"name":"NobleBase","duration":1.6}}
+{"name":"lock_motion_style","arguments":{"action":"walk","preset":"noble","build":"tall","personality":"proud","emotion":"calm","weapon":"greatsword","state":"normal","required":["support_knee"],"loop_required":true,"ground_speed_mps":0.8,"overrides":{"support_knee":{"limit":[0,30],"weight":2}}}}
+{"name":"make_gait","arguments":{"plan":{"name":"NobleWalk","speed":0.8,"period":1.6}}}
+{"name":"validate_motion","arguments":{}}
+{"name":"finalize_motion","arguments":{}}
+```
+
+- 조합 축은 rig, build, preset, personality, emotion, weapon, action, state입니다. 미리보기의 rules를 확인합니다. overrides는 항목 ID별로 ideal, allowed, warning, limit의 [최소, 최대], weight(0.01~100), required를 지정합니다. 각 범위는 앞의 범위를 포함해야 합니다. 필수 항목 충돌은 오류입니다.
+- make_gait, compose_motion, refine_motion은 잠근 기준을 결과에 이어받고 motion_validation을 돌려줍니다. 같은 이름으로 이미 잠긴 시안을 교체하면 그 시안의 조건을 유지합니다. 검격에서는 slash_validation도 유지됩니다. 새 조건은 별도 시안으로 시작하세요.
+- 검격 예시는 lock_motion_style에 {"action":"slash","preset":"knight","power":"strong","weapon":"right","target":{"distance":2.8},"hit_window":[0.83,0.93],"cut_edge":"outer","min_score":80}을 보냅니다. light, normal, strong, full은 각각 8, 12, 16, 20m/s의 제작용 기준입니다. 기존 lock_slash 조건과 충돌하면 잠금에 실패합니다. 찌르기도 target이 필요합니다.
+- duration_s는 길이, travel_m과 travel_angle은 첫 골반 기준 이동 거리와 방향입니다. ground_speed_mps와 ground_angle은 제자리 보행에 더할 이동 속도와 방향입니다. 실제 루트 이동이 있다면 속도 0을 사용합니다. 피격에서 event_s는 충격 시각입니다. view에는 yaw와 pitch를 도 단위로 넣습니다. floor_y는 미터입니다.
+- 검사 결과에서 categories는 배점, checks는 근거, required는 필수 검사 수, coverage는 측정 수, style_results는 구간과 통계, issues는 기존 경고까지 포함한 목록입니다. genre_report는 장르 진단의 원래 값입니다. 모델의 품질 예측값은 합산하지 않습니다.
+- 미측정 필수 조건이 있으면 unverified, 위반은 blocked입니다. passed는 검사만 통과한 상태입니다. finalize_motion에서 finalized를 받은 경우에만 완성으로 보고합니다. 실패하면 MCP isError가 true이며 batch도 멈춥니다. 조건을 완화하지 말고 해당 프레임의 키를 고친 뒤 다시 검사합니다.
+
+## 특수 뼈대와 양손 파지 검사
+
+preview_motion_style에 {"rig":"winged","preset":"beast","action":"walk"}로 날개형 두발, {"rig":"multiped","preset":"beast","action":"walk"}로 다족형, {"rig":"flying","preset":"beast","action":"idle"}로 비행체의 적용 조건을 확인합니다. lock_motion_style 뒤 validate_motion의 measurements.detected_rig와 feet를 확인합니다. 실제 뼈대와 다른 유형을 잠그면 완성이 차단됩니다. 다족형에는 고정된 보행 주기를 제시하지 않습니다.
+
+무기 설정 two_hand는 양손 파지를 검사합니다. right, left, greatsword, none은 자동 양손 판정을 사용하지 않습니다. auto는 손에 든 무기 축에 보조 손이 가까운지 확인합니다. analyze_upper_body 단독 실행에서는 two_handed로 직접 지정합니다. 예를 들어 {"start_time":0.5,"end_time":1.0,"two_handed":true}로 60fps에서 30~60프레임의 파지를 확인합니다.
+
+## 잠금 이력과 차단 위치 읽기
+
+제자리 60fps 걷기는 lock_motion_style에 {"action":"walk","preset":"noble","ground_speed_mps":1.2}를 넣습니다. 몸이 1초에 1m 전진하면 속도를 생략하고 travel_m을 1, loop_required를 true로 지정할 수 있습니다. 제자리에서 속도를 생략하면 planted_slip_cm_30fps가 미측정입니다. planted_slip에는 접지 양 끝을 제외한 표본 수(samples), 1/30초당 이동 거리의 중앙값(median), 75백분위수(p75), 최대값(peak), 몸 이동 반영 여부(carries_travel)가 나옵니다. 단위는 cm입니다. 걷기와 옆걸음의 중앙값 한계는 1cm입니다. run의 한계는 max(1, 속도 × 100 ÷ 30 × 0.25)입니다. 속도는 제자리이면 ground_speed_mps를, 직접 이동이면 실측 수평 이동 거리(m)를 클립 길이(초)로 나눈 값을 씁니다. 예를 들어 ground_speed_mps가 3이면 2.5cm까지 통과합니다. 비사람형에 lock_slash를 호출하면 지원하지 않는 이유를 반환합니다.
+
+validate_motion과 finalize_motion의 `measurements.checked_props`는 따로 붙인 소품 번호입니다. `measurements.embedded_weapons`는 모델의 `weapon*`·`wpn_*` 본과 자식에 연결된 메시를 별도로 나열합니다. 본 이름(bone), 정점 수(vertex_count), 바닥 아래 프레임 수(below_floor_frames), 최소 여유(min_clearance_cm)와 해당 프레임(frame)을 확인하세요. 기본 바닥은 Y=0m이며 `floor_y`로 바꿉니다. 예를 들어 여유가 −8.27cm이면 `embedded_weapon_floor_cm`이 한계 5cm를 넘어 차단됩니다. 사람형 run에서 발볼 본이 있으면 이 본의 이동으로 미끄러짐을 잽니다.
+
+validate_motion과 finalize_motion은 lock_history에 잠금·해제·다시 실행·재잠금 순서와 조건을 반환합니다. MCP undo 뒤 필수 조건을 빼거나 범위를 넓히고 다시 잠그면 relaxed_after_mcp_undo가 true이고 relaxed_lock으로 차단합니다. 동작 또는 표적을 바꾼 경우에도 원래 기준을 보장할 수 없어 차단합니다. 원래 기준으로 복원하면 이력만 남습니다. 예를 들어 0번 클립의 잠금을 되돌린 뒤 make_gait에 base_clip을 0으로 주면 새 클립에도 기존 이력이 이어집니다. 합성 응답의 slash_validation은 status와 blocking_count만 제공합니다.
+
+측정한 소품 번호는 measurements.checked_props에서 확인합니다. 예를 들어 issues의 data에 prop_index가 1, frame이 30, time_s가 0.5라면 두 번째 소품의 30프레임을 확인하세요.

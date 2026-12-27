@@ -1,3 +1,6 @@
+mod slash;
+mod motion_gate;
+mod motion_samples;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -653,6 +656,9 @@ impl AnimSession {
         } else {
             let reverse = self.snapshot();
             self.restore(snap);
+            if let (Some(current), Some(previous)) = (self.current_stack_mut(), reverse.stack.as_ref()) {
+                current.retain_lock_history(previous, &label, undo, true);
+            }
             reverse
         };
         self.history.put_back(undo, label.clone(), reverse);
@@ -799,7 +805,25 @@ impl AnimSession {
         let duration = clip.duration;
         let same = base.and_then(|b| (0..self.stacks.len()).find(|&i| i != b && self.stacks[i].base.name == clip.name));
         let idx = same.unwrap_or(self.stacks.len());
-        let new = LayerStack::from_base(clip);
+        let mut new = LayerStack::from_base(clip);
+        if matches!(method, "compose_motion" | "refine_motion" | "make_gait") {
+            // Copy the pair atomically. A named replacement retains its own lock.
+            if let Some(source) = same.into_iter().chain(base).filter_map(|i| self.stacks.get(i))
+                .find(|st| st.motion_style.is_some() || st.slash_intent.is_some()) {
+                new.motion_style.clone_from(&source.motion_style);
+                new.slash_intent.clone_from(&source.slash_intent);
+            }
+            // Undo can leave the source unlocked with a binding audit trail.
+            // Keep both lineages when regenerating an existing named take.
+            if let Some(source) = base.and_then(|i| self.stacks.get(i)) {
+                new.lock_history.clone_from(&source.lock_history);
+            }
+            if let Some(target) = same.and_then(|i| self.stacks.get(i)) {
+                let shared = new.lock_history.iter().zip(&target.lock_history)
+                    .take_while(|(a, b)| a == b).count();
+                new.lock_history.extend_from_slice(&target.lock_history[shared..]);
+            }
+        }
         let (replaced, tail) = match same {
             Some(i) => (vec![(i, new)], Vec::new()),
             None => (Vec::new(), vec![new]),
@@ -962,7 +986,7 @@ impl AnimSession {
             .filter(|&i| self.stacks.get(i).is_some_and(|s| s.auto_fix.enabled))
             // These tools read the base pose and write a different clip. Never
             // refresh, remove or mute the base's own corrections in the process.
-            .filter(|_| !matches!(method, "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
+            .filter(|_| !matches!(method, "lock_slash" | "lock_motion_style" | "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
                 | "compose_motion" | "refine_motion" | "make_gait" | "new_clip"));
         // Only restore a layer this call actually hid. Bypass and solo can
         // already have disabled the correction before the RPC started.
@@ -1004,6 +1028,27 @@ impl AnimSession {
         if out.is_err() && method == "set_bone_pose" && self.play_time != previous_time {
             self.play_time = previous_time;
             self.sync_working_pose();
+        }
+        // A draft stays editable even if it cannot be finalized. Use the
+        // evaluated clip and the locked brief, never the new plan's target.
+        let slash = self.current_stack().is_some_and(|s| s.slash_intent.is_some());
+        if matches!(method, "compose_motion" | "refine_motion" | "make_gait")
+            && (slash || self.current_stack().is_some_and(|s| s.motion_style.is_some()))
+        {
+            if let Ok(result) = &mut out {
+                let mut gate = self.motion_verdict(false, &json!({}))
+                    .unwrap_or_else(|e| json!({"status":"unverified","blocking_count":1,
+                        "issues":[{"code":"validation","severity":"UNVERIFIED","blocking":true,"message":e}]}));
+                // Solver hints describe the plan and can become stale on
+                // hand edits. Keep them in the draft response only.
+                if let Some(hints) = result["report"]["warnings"].as_array() {
+                    if let Some(issues) = gate["issues"].as_array_mut() {
+                        issues.extend(hints.iter().map(|m| json!({"code":"compose","severity":"P3","blocking":false,"message":m})));
+                    }
+                }
+                if slash { result["slash_validation"] = json!({"status":gate["status"],"blocking_count":gate["blocking_count"]}); }
+                result["motion_validation"] = gate;
+            }
         }
         // A call that failed or changed nothing leaves no step for undo.
         let recorded = self.history.revision() != before && !matches!(method, "undo" | "redo");
@@ -1396,7 +1441,13 @@ impl AnimSession {
             }
             "analyze_upper_body" | "polish_upper_body" | "pose_upper_body" => {
                 let skel = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
-                let weapon = self.weapon()?;
+                let weapon = if method == "analyze_upper_body" {
+                    pick_weapon(skel, self.props.iter().map(|p| (p.socket_bone, p.visible)))
+                        .filter(|&i| self.props[i].visible)
+                        .map(|i| saved_prop_weapon(&self.props[i], Some(skel))).transpose()?
+                } else {
+                    self.weapon()?
+                };
                 let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
                 let limits = params["apply_limits"].as_bool().unwrap_or(self.ik_limits);
                 if method == "analyze_upper_body" {
@@ -2243,7 +2294,7 @@ impl AnimSession {
                     markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     let dur = stitched.duration;
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack { markers, auto_fix, ..LayerStack::from_base(stitched) };
+                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
                     }
                     self.sync_working_pose();
                     Ok(json!({ "applied": id, "stitched": true, "duration": dur, "retargeted": !same_skel }))
@@ -2812,6 +2863,17 @@ impl AnimSession {
                 crate::attack::preview(self, params, weapon, &solids)
             }
             "attack_profile" => crate::attack::profile(self, params),
+            "lock_slash" => self.lock_slash(params),
+            "list_motion_styles" => Ok(crate::motion_style::catalog()),
+            "preview_motion_style" => crate::motion_style::preview(params),
+            "lock_motion_style" => self.lock_motion_style(params),
+            "validate_motion" | "finalize_motion" => self.motion_verdict(method == "finalize_motion", params),
+            "validate_slash" | "finalize_slash" if self.current_stack().is_some_and(|s| s.slash_intent.is_some()) =>
+                self.motion_verdict(method == "finalize_slash", params),
+            "validate_slash" | "finalize_slash" => {
+                let result = self.validate_slash(method, params)?;
+                Ok(self.current_stack().unwrap().report_locks(result))
+            }
             "review_attack" => crate::attack::review(self, params),
             "review_intent" => {
                 let (model, st) = (self.model.as_ref().ok_or("로드된 모델이 없습니다.")?, self.current_stack().ok_or("활성 클립이 없습니다.")?);
@@ -3891,7 +3953,17 @@ impl AnimSession {
                     "quadruped" => MotionGenre::Quadruped,
                     other => return Err(format!("genre는 locomotion, idle_acting, hit_reaction, quadruped 중 하나입니다: {other}")),
                 };
-                let report = score_motion_genre(skel, st, genre);
+                // For a locked gait without a distance target, the footfall
+                // samples distinguish intentional travel from a drifting loop.
+                let inferred = st.motion_style.as_ref()
+                    .filter(|_| matches!(genre, MotionGenre::Locomotion | MotionGenre::Quadruped))
+                    .and_then(|v| serde_json::from_value::<crate::motion_style::Request>(v["request"].clone()).ok())
+                    .filter(|q| q.gait() && q.travel_m.is_none() && q.ground_speed_mps.unwrap_or_default() == 0.)
+                    .and_then(|q| self.motion_samples(&q, None).ok().map(|m| motion_gate::carries_travel(&q, &m)));
+                let report = match inferred {
+                    Some(moving) => crate::style_ai::score_motion_genre_with_travel(skel, st, genre, moving),
+                    None => score_motion_genre(skel, st, genre),
+                };
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             }
             "apply_style_transfer" => {
@@ -4132,6 +4204,345 @@ mod tests {
         s
     }
 
+
+    #[test]
+    fn embedded_weapon_checks_blended_vertices_against_the_requested_floor() {
+        let mut s = session();
+        let model = s.model.as_mut().unwrap();
+        let mut bone = model.skeleton.bones[1].clone();
+        bone.name = "Weapon_R".into();
+        bone.rest_local.translation.y = 0.5;
+        bone.inverse_bind = glam::Mat4::from_translation(-Vec3::Y * 0.5);
+        let index = model.skeleton.bones.len();
+        let rest = bone.rest_local;
+        model.skeleton.bones.push(bone);
+        let vertex = |y| crate::mesh::SkinnedVertex {
+            position: [0., y, 0.],
+            normal: [0., 1., 0.],
+            uv: [0.; 2],
+            joints: [index as u32, 1, 0, 0],
+            weights: [0.25, 0.75, 0., 0.],
+        };
+        model.primitives.push(crate::mesh::MeshPrimitive {
+            name: "cane".into(),
+            vertices: vec![vertex(0.03), vertex(1.8)],
+            indices: vec![],
+            material_index: None,
+            morph_targets: vec![],
+        });
+        let mut low = rest;
+        low.translation.y -= 0.36;
+        for (t, tf) in [(0., rest), (1., low), (2., rest)] {
+            s.stacks[0].base.set_bone_key(index, t, tf, 1e-6);
+        }
+        s.sync_working_pose();
+        s.execute_rpc(
+            "lock_motion_style",
+            &json!({"action":"idle","preset":"noble","floor_y":0.02}),
+        )
+        .unwrap();
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert_eq!(v["measurements"]["checked_props"], json!([]));
+        let issue = v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["code"] == "embedded_weapon_floor_cm")
+            .unwrap();
+        assert_eq!(issue["blocking"], true);
+        assert_eq!(issue["data"]["bone"], "Weapon_R");
+        assert_eq!(issue["data"]["frame"], 30);
+        assert!((issue["data"]["value"].as_f64().unwrap() - 8.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn running_uses_the_planted_ball_when_the_ankle_pivots() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        for foot in [18, 22] {
+            let bones = &s.model.as_ref().unwrap().skeleton.bones;
+            let rest = bones[foot].rest_local;
+            let ball = bones[foot + 1].rest_local.translation;
+            for i in 0..=60 {
+                let mut pose = rest;
+                pose.rotation = Quat::from_rotation_y(i as f32 * 0.2);
+                pose.translation += ball - pose.rotation * ball;
+                s.stacks[0]
+                    .base
+                    .set_bone_key(foot, i as f64 / 30., pose, 1e-6);
+            }
+        }
+        s.execute_rpc(
+            "lock_motion_style",
+            &json!({"action":"run","preset":"noble","ground_speed_mps":0.}),
+        )
+        .unwrap();
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert!(v["planted_slip"]["median"].as_f64().unwrap() < 0.001);
+    }
+
+    #[test]
+    fn gait_separates_planted_motion_from_dragging_on_two_and_four_legs() {
+        for animal in [false, true] {
+            let walks = [(0.7, true), (1.2, true), (0.5, false), (0.8, false)]
+                .into_iter()
+                .map(|(speed, moving)| ("walk", speed, moving));
+            let runs = [2., 3., 5.].into_iter()
+                .flat_map(|speed| [("run", speed, true), ("run", speed, false)]);
+            for (action, speed, moving) in walks.chain(runs) {
+                let mut s = session();
+                if animal {
+                    s.model.as_mut().unwrap().skeleton =
+                        crate::limbs::tests::rig(crate::limbs::tests::HOUND);
+                }
+                s.stacks[0] = LayerStack::from_base(Clip::new_empty("still", 1., 60.));
+                s.sync_working_pose();
+                if moving {
+                    let mut plan = json!({"name":action,"speed":speed});
+                    if action == "run" {
+                        plan["period"] = json!(if animal { 0.42 } else { 0.6 });
+                        plan["duty"] = json!(0.35);
+                        plan["step_height"] = json!(0.2);
+                        if animal {
+                            plan["pattern"] = json!("gallop");
+                        }
+                    }
+                    s.execute_rpc("make_gait", &json!({"plan":plan})).unwrap();
+                }
+                let req = json!({"action":action,"preset":if animal {"wolf"} else {"noble"},
+                    "rig":if animal {"quadruped"} else {"human"},"ground_speed_mps":speed});
+                s.execute_rpc("lock_motion_style", &req).unwrap();
+                let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+                let check = v["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["code"] == "planted_slip_cm_30fps")
+                    .unwrap();
+                assert_eq!(
+                    check["measured"], true,
+                    "{animal} {speed} {}",
+                    v["planted_slip"]
+                );
+                assert_eq!(
+                    check["passed"], moving,
+                    "{action} {animal} {speed} {}",
+                    v["planted_slip"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drift_remains_a_loop_error_for_in_place_gaits_and_idle() {
+        for axis in [Vec3::X, Vec3::Z] {
+            for action in ["walk", "run", "side_step", "idle"] {
+                let mut s = session();
+                let mut req = json!({"action":action,"preset":"noble","loop_required":true});
+                if action != "idle" {
+                    req["ground_speed_mps"] = json!(0.7);
+                }
+                let mut end = s.model.as_ref().unwrap().skeleton.bones[2].rest_local;
+                end.translation += axis * 0.1;
+                s.stacks[0].base.set_bone_key(2, 2., end, 1e-6);
+                s.execute_rpc("lock_motion_style", &req).unwrap();
+                let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+                let lp = v["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x["code"] == "max_pos_diff_m")
+                    .unwrap();
+                assert_eq!(lp["passed"], false);
+                assert!((lp["value"]["value"].as_f64().unwrap() - 0.1).abs() < 1e-5);
+                if action != "idle" {
+                    let metric = &v["genre_report"]["metrics"][1];
+                    assert_eq!(metric["name"], "루프 연속성");
+                    assert!((metric["score"].as_f64().unwrap() - 60.).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gait_copies_the_unlocked_source_history_and_rejects_relaxation() {
+        let mut s = session();
+        let mut q = json!({"action":"walk","preset":"noble","required":["support_knee"]});
+        s.execute_rpc("lock_motion_style", &q).unwrap();
+        s.execute_rpc("undo", &json!({})).unwrap();
+        let history = s.stacks[0].lock_history.clone();
+        s.execute_rpc(
+            "make_gait",
+            &json!({"base_clip":0,"plan":{"name":"new_walk","speed":0.7}}),
+        )
+        .unwrap();
+        assert_eq!(s.stacks[1].lock_history, history);
+        q["overrides"] = json!({"support_knee":{"limit":[0,180]}});
+        let lock = s.execute_rpc("lock_motion_style", &q).unwrap();
+        assert_eq!(lock["relaxed_after_mcp_undo"], true);
+        let v = s.execute_rpc("finalize_motion", &json!({})).unwrap();
+        assert!(v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["code"] == "relaxed_lock" && x["blocking"] == true));
+    }
+
+    #[test]
+    fn head_attachment_can_touch_the_head_without_penalty() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        for (bone, prop) in [("hand_r", "sword"), ("head", "shield")] {
+            s.execute_rpc("attach_prop", &json!({"bone":bone,"builtin":prop}))
+                .unwrap();
+        }
+        s.execute_rpc(
+            "lock_motion_style",
+            &json!({"action":"idle","preset":"knight"}),
+        )
+        .unwrap();
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert_eq!(v["measurements"]["checked_props"], json!([0, 1]));
+        assert!(!v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["code"] == "weapon_body_cm"));
+        // Some rigs have a chest capsule extending over the head socket.
+        let skel = &s.model.as_ref().unwrap().skeleton;
+        let chest = skel.find_bone_by_name("spine_03").unwrap();
+        s.colliders = Some(vec![BodyCollider {
+            bone_index: chest,
+            offset: Vec3::ZERO,
+            end_offset: Vec3::Y * 0.1,
+            radius: 0.3,
+            enabled: true,
+        }]);
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert!(!v["issues"].as_array().unwrap().iter().any(|x| x["code"] == "weapon_body_cm"));
+        s.colliders = None;
+        s.props[1].local_offset.translation.y -= 0.4;
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert!(v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["code"] == "weapon_body_cm" && x["data"]["prop_index"] == 1));
+    }
+
+    #[test]
+    fn motion_review_checks_the_second_prop_and_reports_the_peak_frame() {
+        let mut s = session();
+        for (hand, kind) in [("hand_r", "sword"), ("hand_l", "shield")] {
+            s.execute_rpc("attach_prop", &json!({"bone":hand,"builtin":kind})).unwrap();
+        }
+        s.execute_rpc("lock_motion_style", &json!({"action":"idle","preset":"knight"})).unwrap();
+        let mut low = s.props[1].local_offset;
+        low.translation.z -= 3.;
+        let rest = s.props[1].local_offset;
+        s.props[1].tracks.push(crate::motion_ops::PropTrack {clip:0, bone:None, keys:vec![(0.,rest),(1.,low),(2.,rest)]});
+        let v = s.execute_rpc("validate_motion",&json!({})).unwrap();
+        assert_eq!(v["measurements"]["checked_props"],json!([0,1]));
+        let peak = v["issues"].as_array().unwrap().iter().find(|x|x["code"]=="grip_cm").unwrap();
+        assert_eq!(peak["data"]["frame"],30);
+        assert_eq!(peak["data"]["prop_index"],1);
+        s.props[1].visible = false;
+        let v = s.execute_rpc("validate_motion",&json!({})).unwrap();
+        assert_eq!(v["measurements"]["checked_props"],json!([0]));
+        assert!(!v["issues"].as_array().unwrap().iter().any(|x|x["code"]=="grip_cm"));
+    }
+
+    #[test]
+    fn gait_checks_sliding_and_compensates_only_horizontal_body_travel() {
+        let mut s = session();
+        let lock = json!({"action":"walk","preset":"noble","travel_m":1.,"loop_required":true});
+        s.execute_rpc("lock_motion_style",&lock).unwrap();
+        let check = |s:&mut AnimSession, code:&str| {
+            let v=s.execute_rpc("validate_motion",&json!({})).unwrap();
+            v["checks"].as_array().unwrap().iter().find(|x|x["code"]==code).unwrap().clone()
+        };
+        assert_eq!(check(&mut s,"max_pos_diff_m")["passed"],true);
+        assert_eq!(check(&mut s,"travel_m")["passed"],true);
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        let genre = s.execute_rpc("score_genre", &json!({})).unwrap();
+        assert_eq!(genre["metrics"][1]["name"], "루프 연속성");
+        assert_eq!(genre["metrics"][1]["score"], 100.);
+        assert_eq!(v["genre_report"], genre);
+        let mut inferred = session();
+        inferred.execute_rpc("lock_motion_style", &json!({"action":"walk","preset":"noble","loop_required":true})).unwrap();
+        assert_eq!(inferred.execute_rpc("score_genre", &json!({})).unwrap(), genre);
+        assert_eq!(check(&mut s,"planted_slip_cm_30fps")["measured"],true);
+        s.stacks[0].base.tracks.clear();
+        assert_eq!(check(&mut s,"planted_slip_cm_30fps")["measured"],false);
+        let mut end=s.model.as_ref().unwrap().skeleton.bones[2].rest_local;
+        s.stacks[0].base.set_bone_key(2,0.,end,1e-6);
+        end.translation += Vec3::new(0.,0.05,1.);
+        s.stacks[0].base.set_bone_key(2,2.,end,1e-6);
+        assert_eq!(check(&mut s,"max_pos_diff_m")["passed"],false);
+    }
+
+    #[test]
+    fn undo_then_relaxation_is_audited_after_reopen_and_redo() {
+        let mut s=session();
+        let original=json!({"action":"walk","preset":"noble","required":["support_knee"]});
+        s.execute_rpc("lock_motion_style",&original).unwrap();
+        s.execute_rpc("undo",&json!({})).unwrap();
+        let mut weaker=original.clone();
+        weaker["overrides"]=json!({"support_knee":{"limit":[0,180]}});
+        let lock=s.execute_rpc("lock_motion_style",&weaker).unwrap();
+        assert_eq!(lock["relaxed_after_mcp_undo"], true);
+        s.execute_rpc("undo",&json!({})).unwrap();
+        s.execute_rpc("redo",&json!({})).unwrap();
+        s.stacks=serde_json::from_slice(&serde_json::to_vec(&s.stacks).unwrap()).unwrap();
+        let v=s.execute_rpc("finalize_motion",&json!({})).unwrap();
+        assert_eq!(v["lock_history"][1]["event"], "unlock");
+        assert_eq!(v["lock_history"][2]["event"], "relock");
+        assert!(v["issues"].as_array().unwrap().iter().any(|x|x["code"]=="relaxed_lock" && x["blocking"]==true));
+        s.execute_rpc("undo",&json!({})).unwrap();
+        assert_eq!(s.execute_rpc("lock_motion_style",&original).unwrap()["relaxed_after_mcp_undo"], false);
+    }
+
+    #[test]
+    fn motion_style_is_saved_undoable_and_rechecked_on_gait() {
+        let mut s = session();
+        let request = json!({"preset":"noble","action":"walk","required":["support_knee"]});
+        let old = s.stacks[0].clone();
+        assert_eq!(s.execute_rpc("finalize_motion", &json!({})).unwrap()["status"], "unverified");
+        s.execute_rpc("lock_motion_style",&request).unwrap();
+        assert!(s.execute_rpc("lock_motion_style",&request).is_err());
+        assert!(s.execute_rpc("lock_slash",&json!({"target":{"distance":2}})).is_err());
+        let locked = s.stacks[0].clone();
+        assert_eq!(locked.base,old.base);
+        s.undo();
+        assert_eq!(s.stacks[0].lock_history.last().unwrap()["event"],"unlock");
+        assert_eq!(s.stacks[0],LayerStack { lock_history:s.stacks[0].lock_history.clone(), ..old });
+        s.redo();
+        assert_eq!(s.stacks[0],LayerStack { lock_history:s.stacks[0].lock_history.clone(), ..locked.clone() });
+        let round:LayerStack=serde_json::from_str(&serde_json::to_string(&locked).unwrap()).unwrap();
+        assert_eq!(round.motion_style,locked.motion_style);
+        let made=s.execute_rpc("make_gait",&json!({"base_clip":0,"plan":{"name":"review_walk"}})).unwrap();
+        assert!(made["motion_validation"]["status"].is_string());
+        assert_eq!(s.current_stack().unwrap().motion_style,locked.motion_style);
+        assert!(s.execute_rpc("finalize_motion",&json!({"min_score":0})).is_err());
+        let backup=s.stacks.clone();
+        let v=s.execute_rpc("validate_motion",&json!({})).unwrap();
+        assert_eq!(s.stacks,backup);
+        assert_eq!(v["issues"],made["motion_validation"]["issues"]);
+        s.current_stack_mut().unwrap().motion_style.as_mut().unwrap()["rules"]["support_knee"]["limit"]=json!([0,180]);
+        assert_eq!(s.execute_rpc("finalize_motion",&json!({})).unwrap()["status"],"unverified");
+    }
+
+    #[test]
+    fn slash_style_cannot_lower_speed_or_skip_combined_review() {
+        let mut s=session();
+        s.execute_rpc("lock_slash",&json!({"target":{"distance":2.},"min_speed_mps":16.})).unwrap();
+        let q=json!({"action":"slash","preset":"knight","power":"strong"});
+        assert!(s.execute_rpc("lock_motion_style",&json!({"action":"slash","preset":"knight","min_speed_mps":8.})).is_err());
+        s.execute_rpc("lock_motion_style",&q).unwrap();
+        let v=s.execute_rpc("finalize_motion",&json!({})).unwrap();
+        assert_eq!(v["status"],"unverified");
+        assert_eq!(v,s.execute_rpc("finalize_slash",&json!({})).unwrap());
+    }
 
     #[test]
     fn preview_attack_runs_on_a_copy_and_matches_the_next_composition() {
@@ -5576,6 +5987,32 @@ mod tests {
     }
 
     #[test]
+    fn rear_slash_rechecks_existing_clip_after_weapon_change() {
+        let example = include_str!("../../../docs/공격동작_제작_가이드.md")
+            .split("```json").find(|s| s.contains("\"slash_back\"")).unwrap();
+        let mut request: Value = serde_json::from_str(example.split("```").next().unwrap()).unwrap();
+        for fps in [30, 60] {
+            let mut s = session();
+            s.stacks[0].base.tracks.clear();
+            s.sync_working_pose();
+            s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+            request["plan"]["fps"] = json!(fps);
+            let result = s.execute_rpc("compose_motion",&request).unwrap();
+            assert!(result.get("slash_validation").is_none());
+            s.execute_rpc("lock_slash",&json!({"target":request["plan"]["target"]})).unwrap();
+            let v=s.execute_rpc("finalize_slash",&json!({})).unwrap();
+            let c=&v["contact"];
+            assert!(c["any"].is_boolean(),"{v}");
+            eprintln!("slash_back {fps}fps status={} speed={} edge={} blockers={} codes={:?}",v["status"],v["speed_mps"],c["edge_error_deg"],v["blocking_count"],
+                v["issues"].as_array().unwrap().iter().filter(|i|i["blocking"]==true).map(|i|&i["code"]).collect::<Vec<_>>());
+            s.props[0].visible=false;
+            let changed=s.execute_rpc("finalize_slash",&json!({})).unwrap();
+            assert_eq!(changed["status"],"unverified");
+            assert!(changed["speed_mps"].is_null());
+        }
+    }
+
+    #[test]
     fn front_slash_guide_plan_runs_at_both_frame_rates() {
         let guide = include_str!("../../../docs/공격동작_제작_가이드.md");
         let example = guide.split("```json").find(|s| s.contains("\"slash_front\"")).unwrap();
@@ -5586,7 +6023,27 @@ mod tests {
             s.sync_working_pose();
             s.execute_rpc("attach_prop", &json!({ "bone": "hand_r", "builtin": "sword" })).unwrap();
             request["plan"]["fps"] = json!(fps);
+            let lock = json!({"target":request["plan"]["target"],"min_speed_mps":10.0});
+            assert_eq!(s.execute_rpc("finalize_slash",&json!({})).unwrap()["status"],"unverified");
+            s.execute_rpc("lock_slash",&lock).unwrap();
             let result = s.execute_rpc("compose_motion", &request).unwrap();
+            assert!(s.execute_rpc("lock_slash", &lock).is_err());
+            assert!(s.execute_rpc("finalize_slash",&json!({"min_speed_mps":0.1})).is_err());
+            let reviewed = s.execute_rpc("validate_slash",&json!({})).unwrap();
+            let verdict = s.execute_rpc("finalize_slash",&json!({})).unwrap();
+            let c = &verdict["contact"];
+            eprintln!("slash_front {fps}fps status={} speed={} edge={} blockers={}", verdict["status"],verdict["speed_mps"],c["edge_error_deg"],verdict["blocking_count"]);
+            assert_eq!(result["slash_validation"].as_object().unwrap().len(), 2);
+            assert_eq!(result["slash_validation"]["blocking_count"],verdict["blocking_count"]);
+            assert_eq!(verdict["status"],"blocked");
+            assert!(verdict["issues"].as_array().unwrap().iter().any(|i|i["code"]=="first_speed_m_s" && i["blocking"]==true));
+            assert_eq!(verdict["issues"],reviewed["issues"]);
+            assert!(verdict["contact"]["any"].is_boolean());
+            assert_eq!(verdict["min_speed_mps"],10.0);
+            assert_eq!(verdict["status"]=="finalized",verdict["blocking_count"]==0);
+            let saved=serde_json::to_string(s.current_stack().unwrap()).unwrap();
+            let restored: LayerStack=serde_json::from_str(&saved).unwrap();
+            assert_eq!(restored.slash_intent,s.current_stack().unwrap().slash_intent);
             let strike = &result["report"]["strike"];
             assert!(strike["contact_when_planned"].is_boolean(), "{strike}");
             assert!(strike["contact"]["any"].is_boolean());

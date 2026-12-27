@@ -1,0 +1,1066 @@
+//! Read evaluated transforms in the character's initial coordinate system.
+//! No baking, solving or mutation of the source. Lengths are converted once.
+use super::*;
+use crate::{
+    ik::BodyPartGroup as Part,
+    motion_ops::{bone_for_role, PropTrack},
+    motion_style::Request,
+    physics::{CollisionSolver, SelfCollisionConfig},
+    pose_tools::compute_com_and_support,
+};
+use glam::Mat4;
+
+#[derive(Default)]
+pub(super) struct Samples {
+    pub rows: BTreeMap<&'static str, Vec<(usize, f32)>>,
+    pub duration: f32,
+    pub fps: f32,
+    pub steps: Vec<usize>,
+    pub limbs: usize,
+    pub animal: bool,
+    pub rig: &'static str,
+    pub visibility: Value,
+    pub weapon: Option<&'static str>,
+    pub prop_indices: Vec<usize>,
+    pub embedded_weapons: Vec<Value>,
+    pub collision: Option<(usize, String, String)>,
+    pub height: f32,
+}
+impl Samples {
+    pub fn push(&mut self, id: &'static str, i: usize, v: f32) {
+        if v.is_finite() {
+            self.rows.entry(id).or_default().push((i, v));
+        }
+    }
+    pub fn max(&self, id: &str) -> Option<f32> {
+        self.rows.get(id)?.iter().map(|x| x.1).reduce(f32::max)
+    }
+    pub fn mean(&self, id: &str) -> Option<f32> {
+        let v = self.rows.get(id)?;
+        Some(v.iter().map(|x| x.1).sum::<f32>() / v.len() as f32)
+    }
+}
+fn flat(p: Vec3) -> Vec3 {
+    p.with_y(0.)
+}
+fn angle(a: Vec3, b: Vec3) -> f32 {
+    a.angle_between(b).to_degrees()
+}
+fn bend(a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    angle(b - a, c - b)
+}
+fn span(v: &[f32]) -> f32 {
+    v.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+        - v.iter().copied().fold(f32::INFINITY, f32::min)
+}
+fn rot(m: Mat4) -> Quat {
+    m.to_scale_rotation_translation().1
+}
+fn pos(m: Mat4) -> Vec3 {
+    m.w_axis.truncate()
+}
+fn wrap(v: f32) -> f32 {
+    (v + 180.).rem_euclid(360.) - 180.
+}
+fn left(p: Part) -> bool {
+    matches!(p, Part::LeftLeg | Part::LeftArm)
+}
+fn pct(v: usize, n: usize) -> f32 {
+    100. * v as f32 / n.max(1) as f32
+}
+
+// This reading is confined to review. Do not change IK, retargeting or authored keys.
+pub(super) struct ReviewRig {
+    pub kind: &'static str,
+    hub: Option<usize>,
+    feet: Vec<crate::limbs::Limb>,
+    compact: bool,
+}
+pub(super) fn review_rig(s: &crate::skeleton::Skeleton) -> ReviewRig {
+    use crate::ik::{detect_side_from_tokens, has_any_token, tokenize_bone_name, BoneSide};
+    let body = read_body(s);
+    let mut feet: Vec<_> = body.feet().cloned().collect();
+    let names: Vec<_> = s
+        .bones
+        .iter()
+        .map(|b| tokenize_bone_name(&b.name))
+        .collect();
+    let has = |i: usize, keys: &[&str]| has_any_token(&names[i], keys);
+    let side = |i: usize| detect_side_from_tokens(&names[i]);
+    let machine = (0..names.len()).find(|&i| {
+        has(i, &["body", "chassis", "fuselage"])
+            && s.bones[i]
+                .parent
+                .is_none_or(|p| s.bones[p].parent.is_none() || has(p, &["root", "armature"]))
+    });
+    let hub = machine.or(body.hub);
+    let mut compact = false;
+    // Some mechanical legs consist of two bones branching from the chassis.
+    // The generic limb reader can pair two branches across the chassis.
+    if let Some(h) = machine.filter(|_| feet.len() < 4) {
+        let mut legs = vec![];
+        for (i, b) in s.bones.iter().enumerate() {
+            if b.parent != Some(h) || !has(i, &["leg"]) {
+                continue;
+            }
+            let part = match side(i) {
+                Some(BoneSide::Left) => Part::LeftLeg,
+                Some(BoneSide::Right) => Part::RightLeg,
+                None => continue,
+            };
+            let Some(j) = s
+                .bones
+                .iter()
+                .enumerate()
+                .position(|(j, c)| c.parent == Some(i) && has(j, &["leg", "foot"]))
+            else {
+                continue;
+            };
+            if s.bones.iter().any(|c| c.parent == Some(j)) {
+                continue;
+            }
+            legs.push(crate::limbs::Limb {
+                part,
+                carrier: None,
+                joints: vec![h, i, j],
+                tip: None,
+                stands: true,
+                folds: vec![],
+            });
+        }
+        if legs.len() >= 4 && legs.iter().filter(|l| left(l.part)).count() * 2 == legs.len() {
+            feet = legs;
+            compact = true;
+        }
+    }
+    let wings = [BoneSide::Left, BoneSide::Right]
+        .into_iter()
+        .all(|k| (0..names.len()).any(|i| has(i, &["wing"]) && side(i) == Some(k)));
+    let fingers = body.parts.contains(&Part::Fingers);
+    let propulsion = (0..names.len()).any(|i| has(i, &["prop", "propeller", "rotor", "thruster"]));
+    let kind = if feet.len() > 4 && !fingers {
+        "multiped"
+    } else if body.four_legged || compact {
+        "quadruped"
+    } else if wings && !fingers && feet.len() == 2 {
+        "winged"
+    } else if machine.is_some() && propulsion && feet.is_empty() && !fingers {
+        "flying"
+    } else {
+        "human"
+    };
+    ReviewRig {
+        kind,
+        hub: if kind == "human" { body.hub } else { hub },
+        feet,
+        compact,
+    }
+}
+
+// A named socket alone is not a weapon. Track only actual skinned geometry,
+// including descendants, using every influence for blended vertices.
+struct EmbeddedWeapon<'a> {
+    bone: usize,
+    vertices: Vec<&'a crate::mesh::SkinnedVertex>,
+    minimum: f32,
+    frame: usize,
+    below: usize,
+}
+
+impl EmbeddedWeapon<'_> {
+    fn sample(
+        &mut self,
+        skin: &[Mat4],
+        unit: f32,
+        floor: f32,
+        frame: usize,
+    ) -> Result<f32, String> {
+        let mut y = f32::INFINITY;
+        for v in &self.vertices {
+            let point = Vec3::from(v.position);
+            let mut height = 0.;
+            for k in 0..4 {
+                if v.weights[k] > 0. {
+                    let matrix = skin
+                        .get(v.joints[k] as usize)
+                        .ok_or("내장 무기의 본 연결을 확인하세요.")?;
+                    height += matrix.transform_point3(point).y * v.weights[k];
+                }
+            }
+            if !height.is_finite() {
+                return Err("내장 무기의 정점 위치를 계산할 수 없습니다.".into());
+            }
+            y = y.min(height);
+        }
+        let clearance = (y * unit - floor) * 100.;
+        if clearance < self.minimum {
+            self.minimum = clearance;
+            self.frame = frame;
+        }
+        self.below += usize::from(clearance < 0.);
+        Ok(clearance)
+    }
+}
+
+fn embedded_weapons(model: &Model) -> Vec<EmbeddedWeapon<'_>> {
+    let bones = &model.skeleton.bones;
+    let mut owner = vec![None; bones.len()];
+    for (i, bone) in bones.iter().enumerate() {
+        let name = bone.name.rsplit([':', '|']).next().unwrap_or_default();
+        let parent = bone.parent.and_then(|p| owner[p]);
+        let name = name.to_ascii_lowercase();
+        owner[i] = parent
+            .or_else(|| (name.starts_with("weapon") || name.starts_with("wpn_")).then_some(i));
+    }
+    if owner.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    let mut groups = BTreeMap::new();
+    for v in model.primitives.iter().flat_map(|p| &p.vertices) {
+        let bone = (0..4)
+            .filter(|&k| v.weights[k] > 0.)
+            .filter_map(|k| {
+                Some((
+                    owner.get(v.joints[k] as usize).copied().flatten()?,
+                    v.weights[k],
+                ))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(bone, _)| bone);
+        if let Some(bone) = bone {
+            groups
+                .entry(bone)
+                .or_insert_with(|| EmbeddedWeapon {
+                    bone,
+                    vertices: Vec::new(),
+                    minimum: f32::INFINITY,
+                    frame: 0,
+                    below: 0,
+                })
+                .vertices
+                .push(v);
+        }
+    }
+    groups.into_values().collect()
+}
+
+impl AnimSession {
+    pub(super) fn motion_samples(
+        &self,
+        q: &Request,
+        impact: Option<f32>,
+    ) -> Result<Samples, String> {
+        let model = self.model.as_ref().ok_or("모델 없음 / No model")?;
+        let s = &model.skeleton;
+        let st = self.current_stack().ok_or("클립 없음 / No clip")?;
+        let body = read_body(s);
+        let rig = review_rig(s);
+        let hub = rig
+            .hub
+            .ok_or("골반이나 몸체 중심을 찾지 못했습니다. / No body hub.")?;
+        let feet = &rig.feet;
+        let arms: Vec<_> = body
+            .limbs
+            .iter()
+            .filter(|l| {
+                rig.kind == "human" && !l.stands && matches!(l.part, Part::LeftArm | Part::RightArm)
+            })
+            .collect();
+        let head = body.head(s).or_else(|| bone_for_role(s, "Head"));
+        let chest = bone_for_role(s, "Chest").or_else(|| bone_for_role(s, "Spine"));
+        let rest = s.rest_pose();
+        let bind = s.compute_world_matrices(&rest);
+        let unit = crate::anatomy::metres_per_unit(s);
+        let (lo, hi) = model.compute_bounds();
+        let floor = q
+            .floor_y
+            .unwrap_or(if lo.y.is_finite() { lo.y * unit } else { 0. });
+        let height = ((hi.y - lo.y) * unit).max(0.);
+        let h = if height > 0.1 {
+            height
+        } else {
+            head.map(|b| (pos(bind[b]).y * unit - floor) * 1.08)
+                .filter(|x| *x > 0.1)
+                .ok_or("신장 측정 불가 / Missing stature")?
+        };
+        let standing = pos(bind[hub]).y * unit - floor;
+        let fps = st.fps();
+        let n = (st.duration() * fps as f64).round() as usize;
+        let times: Vec<_> = (0..=n)
+            .map(|i| {
+                if i == n {
+                    st.duration()
+                } else {
+                    i as f64 / fps as f64
+                }
+            })
+            .collect();
+        let mut out = Samples {
+            duration: st.duration() as f32,
+            fps,
+            animal: rig.kind != "human",
+            rig: rig.kind,
+            limbs: feet.len(),
+            height: h,
+            ..Default::default()
+        };
+        let f0 = character_forward(s, &rest);
+        let fw = character_forward(s, &st.evaluate(s, 0.));
+        let right = fw.cross(Vec3::Y);
+        let axis = |p: Vec3| p.dot(right).atan2(p.dot(fw)).to_degrees();
+        let colliders = self
+            .colliders
+            .as_ref()
+            .filter(|v| v.iter().any(|c| c.enabled))
+            .cloned()
+            .unwrap_or_else(|| auto_generate_colliders(s, &model.bone_local_skin()));
+        let cfg = SelfCollisionConfig {
+            margin: 0.,
+            ..Default::default()
+        };
+        let solver = CollisionSolver::new(s, &[], &colliders, &cfg, s.bones.len());
+        let hulls = model.compute_bone_local_hulls();
+        let mut embedded = embedded_weapons(model);
+        let weapon_unit = if embedded.is_empty() { 1. } else { crate::anatomy::physical_metres_per_unit(s) };
+        let mut skin = Vec::new();
+        let soles: Vec<_> = feet
+            .iter()
+            .map(|l| crate::pose_tools::solid_subtree(s, l.end()))
+            .collect();
+        let index = self.active_stack.unwrap();
+        // Retain one primary weapon for strike direction and visibility. Every
+        // visible prop has its own track and grip baseline for safety checks.
+        let hand = |bone| arms.iter().find(|l| crate::anatomy::under(s, bone, l.end()));
+        let mut equipment = Vec::new();
+        for (id, pr) in self.props.iter().enumerate().filter(|(_, p)| p.visible) {
+            if pr.socket_bone >= s.bones.len() {
+                return Err(format!("소품 {id}의 부착 본을 찾지 못했습니다."));
+            }
+            let track = pr.tracks.iter().find(|t| t.clip == index && t.bone.is_none());
+            let mut copy = pr.clone();
+            copy.local_offset = Transform::IDENTITY;
+            let raw = saved_prop_weapon(&copy, None)?;
+            // A worn prop can overlap its attachment region. Held props must
+            // still be tested against every body capsule.
+            let worn_on = hand(pr.socket_bone).is_none().then_some(body.parts[pr.socket_bone]);
+            equipment.push((id, pr, track, raw, None, worn_on));
+            out.prop_indices.push(id);
+        }
+        let prop_idx = equipment.iter().filter_map(|(id, pr, ..)| {
+            let arm = hand(pr.socket_bone)?;
+            let is_left = left(arm.part);
+            Some((*id, is_left))
+        }).min_by_key(|&(_, is_left)| is_left != (q.weapon() == "left")).map(|x| x.0)
+            .or_else(|| out.prop_indices.first().copied());
+        let prop = prop_idx.map(|i| &self.props[i]);
+        let held = prop.and_then(|p| hand(p.socket_bone));
+        out.weapon = held.map(|l| if left(l.part) { "left" } else { "right" });
+        let fingers: Vec<Vec<_>> = arms
+            .iter()
+            .map(|l| {
+                (0..s.bones.len())
+                    .filter(|&b| {
+                        body.parts[b] == Part::Fingers && crate::anatomy::under(s, b, l.end())
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut leg_motion = vec![0f32; feet.len()];
+        let mut shoulder_heights = Vec::new();
+        let mut swings = vec![Vec::new(); arms.len()];
+        let mut head_path = Vec::new();
+        let mut gaze_base = None;
+        let mut gaze_changes = 0;
+        let mut hips = Vec::new();
+        let mut yaw = Vec::new();
+        let mut step_points = Vec::new();
+        let mut support = vec![0usize; feet.len()];
+        let mut prev = vec![false; feet.len()];
+        let mut first = prev.clone();
+        let mut last_feet = vec![Vec3::ZERO; feet.len()];
+        // A velocity spans two samples. Only emit it when both endpoints are
+        // interior to the same foot's contact, never across lift or touchdown.
+        let mut pending_slide = vec![None; feet.len()];
+        let mut stance_frames = vec![0usize; feet.len()];
+        let mut launches = vec![None; feet.len()];
+        let mut arm_start = None;
+        let mut free_hand0 = None;
+        let mut first_pose = None;
+        let speed = q.ground_speed_mps.unwrap_or(0.);
+        let heading = q.ground_angle.unwrap_or(0.).to_radians();
+        let travel = (fw * heading.cos() + right * heading.sin()) * speed;
+        let mut last_motion = None;
+        let mut prior_hips = None;
+
+        let mut speed_peak = (0., 1usize);
+        let mut last_point = None;
+        let mut strike_path = Vec::new();
+        let mut joint_peak = 0f32;
+        let mut moved_bones = vec![false; s.bones.len()];
+        let mut depth = 0.;
+        let mut last_turn = 0.;
+        let limbs = if rig.compact { feet } else { &body.limbs };
+        let mut rig_pairs: Vec<_> = limbs
+            .iter()
+            .flat_map(|l| l.joints.windows(2))
+            .filter_map(|p| {
+                let len = pos(bind[p[0]]).distance(pos(bind[p[1]]));
+                (len * unit > 0.02).then_some((p[0], p[1], len))
+            })
+            .collect();
+        if rig.kind == "flying" {
+            rig_pairs.extend(s.bones.iter().enumerate().filter_map(|(j, b)| {
+                let parent = b.parent?;
+                if j == hub || !crate::anatomy::under(s, j, hub) {
+                    return None;
+                }
+                let len = pos(bind[parent]).distance(pos(bind[j]));
+                (len * unit > 0.02).then_some((parent, j, len))
+            }));
+        }
+        let pair = feet
+            .iter()
+            .position(|l| left(l.part))
+            .zip(feet.iter().position(|l| !left(l.part)));
+        for (i, &t) in times.iter().enumerate() {
+            let pose = st.evaluate(s, t);
+            let w = s.compute_world_matrices(&pose);
+            if w.iter()
+                .any(|x| !x.is_finite() || x.determinant().abs() < 1e-18)
+            {
+                return Err("유효하지 않은 본 변환 / Invalid bone transform".into());
+            }
+            let p = |b: usize| pos(w[b]) * unit;
+            let delta = |b: usize| rot(w[b]) * rot(bind[b]).inverse();
+            if !embedded.is_empty() {
+                skin.clear();
+                skin.extend(w.iter().zip(&s.bones).map(|(world, bone)| *world * bone.inverse_bind));
+                for weapon in &mut embedded {
+                    let clearance = weapon.sample(&skin, weapon_unit, q.floor_y.unwrap_or(0.), i)?;
+                    out.push("embedded_weapon_floor", i, (-clearance).max(0.));
+                }
+            }
+            let hip = p(hub);
+            hips.push(hip);
+
+            if let Some(prev_hip) = prior_hips {
+                let v = hip.distance(prev_hip) * fps;
+                out.push("hip_speed", i, v);
+            }
+            prior_hips = Some(hip);
+            let active_bone = chest.unwrap_or(hub);
+            let current = rot(w[active_bone]);
+            if let Some(prev) = last_motion {
+                out.push(
+                    "torso_speed",
+                    i,
+                    current.angle_between(prev).to_degrees() * fps,
+                );
+            }
+            last_motion = Some(current);
+            let start = first_pose.get_or_insert_with(|| pose.clone());
+            for &(a, b, len) in &rig_pairs {
+                let ratio = pos(w[a]).distance(pos(w[b])) / len;
+                out.push("stretch", i, (ratio - 1.).abs() * 100.);
+                for j in [a, b] {
+                    let excursion = start[j]
+                        .rotation
+                        .angle_between(pose[j].rotation)
+                        .to_degrees();
+                    joint_peak = joint_peak.max(excursion);
+                    moved_bones[j] |= excursion >= 3.;
+                }
+            }
+            if let Some((d, b, c)) = solver.review_depth(&w) {
+                if d > depth {
+                    depth = d;
+                    out.collision = Some((i, s.bones[b].name.clone(), s.bones[c].name.clone()));
+                }
+                out.push("penetration", i, d * unit * 100.);
+            }
+            if standing > 0.01 {
+                out.push("pelvis_height", i, 100. * (hip.y - floor) / standing);
+            }
+            if let Some(b) = head {
+                let f = delta(b) * f0;
+                let up = delta(b) * Vec3::Y;
+                head_path.push(p(b).y);
+                let reference = *gaze_base.get_or_insert(f);
+                if angle(reference, f) > 20. {
+                    gaze_changes += 1;
+                    gaze_base = Some(f);
+                }
+                if let Some(c) = chest {
+                    out.push("head_chest", i, angle(f, delta(c) * f0));
+                }
+                out.push("head_down", i, (-f.y).clamp(-1., 1.).asin().to_degrees());
+                out.push("head_tilt", i, up.dot(right).atan2(up.y).to_degrees().abs());
+                out.push("gaze_sample", i, if f.dot(fw) > 0.94 { 100. } else { 0. });
+            }
+            if let Some(b) = chest {
+                let up = delta(b) * Vec3::Y;
+                out.push("lean", i, up.dot(fw).atan2(up.y).to_degrees());
+                out.push(
+                    "chest_tilt",
+                    i,
+                    up.dot(right).atan2(up.y).to_degrees().abs(),
+                );
+                let turn = axis(delta(b) * f0);
+                last_turn += wrap(turn - last_turn);
+                yaw.push(last_turn);
+            }
+            if q.action == "idle" || q.action == "guard" {
+                out.push(
+                    "balanced",
+                    i,
+                    if compute_com_and_support(s, &w).is_balanced {
+                        100.
+                    } else {
+                        0.
+                    },
+                );
+            }
+            let mut opened = vec![];
+            let mut shoulders = vec![];
+            if !arms.is_empty() {
+                let protected = arms.iter().any(|l| {
+                    let reach = p(l.end()) - hip;
+                    reach.dot(fw) > 0.04 * h && reach.y >= 0.04 * h && reach.y <= 0.58 * h
+                });
+                out.push("guard", i, if protected { 100. } else { 0. });
+            }
+            for (k, l) in arms.iter().enumerate() {
+                let (a, b, c) = (l.joints[0], l.joints[1], l.end());
+                shoulders.push(p(a));
+                if equipment.iter().any(|(_, pr, ..)| crate::anatomy::under(s, pr.socket_bone, c)) || q.weapon() == "two_hand" {
+                    continue;
+                }
+                let upper = p(b) - p(a);
+                let spread = upper.dot(right).abs().atan2(-upper.y).to_degrees();
+                opened.push(spread);
+                out.push("arm_open", i, spread);
+                out.push("elbow", i, bend(p(a), p(b), p(c)));
+                let wrist = delta(b).angle_between(delta(c)).to_degrees();
+                out.push("wrist", i, wrist);
+                swings[k].push(upper.dot(fw).atan2(-upper.y).to_degrees());
+                if !fingers[k].is_empty() {
+                    let sum: f32 = fingers[k]
+                        .iter()
+                        .map(|&x| {
+                            pose[x]
+                                .rotation
+                                .angle_between(rest[x].rotation)
+                                .to_degrees()
+                                .min(90.)
+                                / 90.
+                        })
+                        .sum();
+                    out.push("fist", i, 100. * sum / fingers[k].len() as f32);
+                }
+            }
+            if shoulders.len() == 2 {
+                shoulder_heights.push((shoulders[0].y + shoulders[1].y) * 0.5);
+                out.push(
+                    "shoulder_diff",
+                    i,
+                    (shoulders[0].y - shoulders[1].y).abs() * 100. / h,
+                );
+            }
+            for l in &arms {
+                if let Some(b) = l.carrier {
+                    let a = l.joints[0];
+                    let v = p(a) - p(b);
+                    let r = pos(bind[a]) - pos(bind[b]);
+                    if r.length() > 1e-6 {
+                        out.push(
+                            "shoulder_lift",
+                            i,
+                            (v.y.atan2(flat(v).length()) - r.y.atan2(flat(r).length()))
+                                .to_degrees(),
+                        );
+                    }
+                }
+            }
+            if opened.len() == 2 {
+                out.push("arm_asym", i, (opened[0] - opened[1]).abs());
+            }
+            if let Some((a, b)) = pair {
+                let width = pos(bind[feet[a].joints[usize::from(rig.compact)]])
+                    .distance(pos(bind[feet[b].joints[usize::from(rig.compact)]]))
+                    * unit;
+                let distance = (p(feet[b].end()) - p(feet[a].end())).dot(right);
+                if width > 0.001 {
+                    out.push("width", i, 100. * distance / width);
+                }
+            }
+            if rig.kind == "flying" {
+                // A craft has no sole. Check its hull against the floor instead.
+                if let Some(y) = hulls
+                    .iter()
+                    .enumerate()
+                    .take(w.len())
+                    .flat_map(|(j, hull)| hull.iter().map(move |v| (j, v)))
+                    .map(|(j, &v)| w[j].transform_point3(v).y * unit - floor)
+                    .reduce(f32::min)
+                {
+                    out.push("floor", i, (-y * 100.).max(0.));
+                }
+            }
+            let mut planted = 0;
+            for (k, l) in feet.iter().enumerate() {
+                let (a, b, c) = (p(l.joints[0]), p(l.joints[1]), p(l.end()));
+                for &j in &l.joints {
+                    leg_motion[k] = leg_motion[k].max(
+                        start[j]
+                            .rotation
+                            .angle_between(pose[j].rotation)
+                            .to_degrees(),
+                    );
+                }
+                let toe = l.tip.map(|j| p(j));
+                // A runner rolls the heel up around the planted ball of the foot.
+                // Track that same point at both ends of the velocity interval.
+                let contact = if q.action == "run" && !out.animal { toe.unwrap_or(c) } else { c };
+                let y = soles[k]
+                    .iter()
+                    .flat_map(|&j| hulls.get(j).into_iter().flatten().map(move |v| (j, v)))
+                    .map(|(j, &v)| w[j].transform_point3(v).y * unit - floor)
+                    .reduce(f32::min)
+                    .unwrap_or_else(|| c.y - pos(bind[l.end()]).y * unit + lo.y * unit - floor);
+                out.push("floor", i, (-y * 100.).max(0.));
+                out.push("lift", i, 100. * y / h);
+                let stance = y <= if prev[k] { 0.024 * h } else { 0.016 * h };
+                let knee = bend(a, b, c);
+                if stance {
+                    planted += 1;
+                    support[k] += 1;
+                    out.push("support_knee", i, knee);
+                    if let Some(v) = toe {
+                        let d = flat(v - c);
+                        if d.length() > 0.0001 {
+                            out.push("toe_out", i, axis(d) * if left(l.part) { -1. } else { 1. });
+                        }
+                    }
+                    if i > 0 && !prev[k] {
+                        out.steps.push(i);
+                        step_points.push((i, k));
+                        if let Some((f, v)) = launches[k].take() {
+                            out.push("swing_knee", f, v);
+                        }
+                    }
+                    if let Some((frame, slip)) = pending_slide[k].take() {
+                        out.push("slide", frame, slip);
+                    }
+                    if prev[k] {
+                        let dt = (t - times[i - 1]) as f32;
+                        if dt > 0. {
+                            let slip = (flat(contact - last_feet[k]) / dt + travel).length() * 100. / 30.;
+                            if !q.gait() {
+                                out.push("slide", i, slip);
+                            } else if stance_frames[k] >= 2 {
+                                pending_slide[k] = Some((i, slip));
+                            }
+                        }
+                    }
+                } else if launches[k].is_none_or(|(_, v)| knee > v) {
+                    launches[k] = Some((i, knee));
+                }
+                if let Some(v) = (c - a).try_normalize() {
+                    let off = (b - a).reject_from_normalized(v).dot(right)
+                        * if left(l.part) { -1. } else { 1. };
+                    out.push("knee_out", i, off.max(0.) * 100. / h);
+                }
+                if i == 0 {
+                    first[k] = stance;
+                }
+                if stance {
+                    stance_frames[k] += 1;
+                } else {
+                    pending_slide[k] = None;
+                    stance_frames[k] = 0;
+                }
+                last_feet[k] = contact;
+                prev[k] = stance;
+            }
+            out.push("grounded", i, if planted > 0 { 100. } else { 0. });
+            out.push("double_support", i, if planted >= 2 { 100. } else { 0. });
+            if planted == 0 && !feet.is_empty() {
+                out.push("flight", i, 1.);
+            }
+            if feet.len() >= 2 {
+                let stride = feet
+                    .iter()
+                    .map(|l| flat(p(l.end()) - hip))
+                    .collect::<Vec<_>>();
+                if let Some((a, b)) = pair {
+                    out.push("stride", i, (stride[b] - stride[a]).length() * 100. / h);
+                }
+            }
+            let mut point = arms.first().map(|l| p(l.end())).unwrap_or(hip);
+            for (id, pr, track, raw, socket0, worn_on) in &mut equipment {
+                let primary = Some(*id) == prop_idx;
+                let local = track
+                    .and_then(|tr| PropTrack::sample_keys(&tr.keys, t))
+                    .unwrap_or(pr.local_offset)
+                    .to_mat4();
+                let m = w[pr.socket_bone] * local;
+                let off = local.transform_point3(pr.grip_local_pos);
+                out.push(
+                    "grip",
+                    i,
+                    off.distance(*socket0.get_or_insert(off)) * unit * 100.,
+                );
+                if let Some(other) = arms
+                    .iter()
+                    .find(|l| primary && held.is_some_and(|a| a.end() != l.end()))
+                {
+                    let v = m.inverse().transform_point3(pos(w[other.end()]));
+                    let saved = *free_hand0.get_or_insert(v);
+                    out.push(
+                        "secondary_grip",
+                        i,
+                        m.transform_vector3(v - saved).length() * unit * 100.,
+                    );
+                }
+                {
+                    let x = raw;
+                    let tip = m.transform_point3(x.tip) * unit;
+                    let butt = m.transform_point3(x.butt) * unit;
+                    if q.weapon() == "two_hand" {
+                        if let Some(other) = arms
+                            .iter()
+                            .find(|l| primary && held.is_some_and(|a| a.end() != l.end()))
+                        {
+                            let v = tip - butt;
+                            let ratio =
+                                (p(other.end()) - butt).dot(v) / v.length_squared().max(1e-10);
+                            let grip = butt + v * ratio.clamp(0., 0.45);
+                            out.push(
+                                "secondary_distance",
+                                i,
+                                p(other.end()).distance(grip) * 100.,
+                            );
+                        }
+                    }
+                    out.push(
+                        "weapon_floor",
+                        i,
+                        ((floor - tip.y.min(butt.y)) * 100.).max(0.),
+                    );
+                    // A shield's diameter is not a blade. On a worn shield test
+                    // its mount against other body parts, not an arbitrary rim.
+                    let mut points = [Vec3::ZERO; 9];
+                    let count = if worn_on.is_some() && matches!(pr.source,
+                        crate::motion_ops::PropSource::Builtin(crate::motion_ops::BuiltinPropKind::Shield)) {
+                        points[0] = pos(m) * unit;
+                        1
+                    } else {
+                        for (k, pt) in points.iter_mut().enumerate() {
+                            *pt = butt.lerp(tip, (k + 4) as f32 / 12.);
+                        }
+                        points.len()
+                    };
+                    let mut penetration = 0f32;
+                    for col in colliders.iter().filter(|c| {
+                        c.enabled
+                            && c.bone_index < w.len()
+                            && *worn_on != Some(body.parts[c.bone_index])
+                            && matches!(
+                                body.parts[c.bone_index],
+                                Part::Torso | Part::Head | Part::LeftLeg | Part::RightLeg
+                            )
+                    }) {
+                        let depth = |wm: Mat4, pt: Vec3| {
+                            let start = wm.transform_point3(col.offset) * unit;
+                            let end = wm.transform_point3(col.end_offset) * unit;
+                            let d = end - start;
+                            let c = start
+                                + d * ((pt - start).dot(d) / d.length_squared().max(1e-10))
+                                    .clamp(0., 1.);
+                            col.radius * unit - pt.distance(c)
+                        };
+                        // Adjacent capsules can cover the socket itself (e.g. a
+                        // high chest capsule at the neck). Allow only that much
+                        // overlap from the bind pose, never a keyed offset.
+                        let allowance = if worn_on.is_some() {
+                            depth(bind[col.bone_index], pos(bind[pr.socket_bone]) * unit).max(0.)
+                        } else {
+                            0.
+                        };
+                        for &pt in &points[..count] {
+                            penetration = penetration.max(depth(w[col.bone_index], pt) - allowance);
+                        }
+                    }
+                    out.push("weapon_body", i, penetration * 100.);
+                    if primary { point = tip; }
+                }
+            }
+            let initial = *arm_start.get_or_insert(point - hip);
+            out.push("gesture", i, ((point - hip) - initial).length() * 100. / h);
+            if let Some(last) = last_point {
+                let v = point.distance(last) * fps;
+                if v > speed_peak.0 {
+                    speed_peak = (v, i)
+                }
+                strike_path.push(v);
+            }
+            last_point = Some(point);
+        }
+
+        out.embedded_weapons = embedded.iter().map(|v| json!({
+            "bone":s.bones[v.bone].name, "vertex_count":v.vertices.len(),
+            "min_clearance_cm":v.minimum, "frame":v.frame, "below_floor_frames":v.below
+        })).collect();
+        for (k, item) in launches.into_iter().enumerate() {
+            if let Some((i, v)) = item {
+                out.push("swing_knee", i, v);
+            }
+            if first[k] && !prev[k] && q.loop_required == Some(true) {
+                out.steps.push(0);
+                step_points.push((0, k));
+            }
+        }
+        out.steps.sort_unstable();
+        if !head_path.is_empty() {
+            out.push("head_bob", 0, span(&head_path) * 100. / h);
+            out.push(
+                "gaze_changes",
+                0,
+                gaze_changes as f32 / st.duration() as f32,
+            );
+        }
+        if let Some(r) = out.mean("double_support") {
+            out.rows.remove("double_support");
+            out.push("double_support", 0, r);
+        }
+        if let Some(event) = q.event_s {
+            let from = (event * fps).round() as usize;
+            let response = (1..=n).find(|&i| {
+                out.rows["hip_speed"][i - 1].1 > 0.18 || out.rows["torso_speed"][i - 1].1 > 55.
+            });
+            if let Some(f) = response {
+                out.push("response_s", f, (f as f32 - from as f32) / fps);
+            }
+        }
+        if !leg_motion.is_empty() {
+            out.push(
+                "leg_participation",
+                0,
+                pct(
+                    leg_motion.iter().filter(|&&x| x >= 3.).count(),
+                    leg_motion.len(),
+                ),
+            );
+        }
+        if !shoulder_heights.is_empty() {
+            out.push("shoulder_bob", 0, 50. * span(&shoulder_heights) / h);
+        }
+        out.push("joint_motion", 0, joint_peak);
+        let main = (0..s.bones.len())
+            .filter(|&j| {
+                if rig.kind == "flying" || rig.compact {
+                    rig_pairs.iter().any(|&(a, b, _)| j == a || j == b)
+                } else {
+                    body.limb_of(j).is_some_and(|l| l.joints.contains(&j))
+                }
+            })
+            .collect::<Vec<_>>();
+        if !main.is_empty() {
+            out.push(
+                "participation",
+                0,
+                pct(main.iter().filter(|&&j| moved_bones[j]).count(), main.len()),
+            );
+        }
+        let offset = flat(hips[n] - hips[0]);
+        out.push("travel", n, offset.length());
+        if offset.length() > 0.001 {
+            out.push("travel_angle", n, axis(offset));
+        }
+        let vertical = hips.iter().map(|v| v.y).collect::<Vec<_>>();
+        out.push("bounce", 0, 100. * span(&vertical) / h);
+        out.push("drop", n, 100. * (hips[0].y - hips[n].y) / h);
+        out.push(
+            "sway",
+            0,
+            100. * span(
+                &hips
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (*p - offset * i as f32 / n as f32).dot(right))
+                    .collect::<Vec<_>>(),
+            ) / h,
+        );
+        if !yaw.is_empty() {
+            out.push("torso_turn", 0, span(&yaw) / 2.);
+        }
+        for swing in swings {
+            if !swing.is_empty() {
+                out.push("arm_swing", 0, span(&swing) / 2.);
+            }
+        }
+        if let Some(v) = out.mean("gaze_sample") {
+            out.push("gaze", 0, v);
+        }
+        if let Some((a, b)) = pair {
+            out.push(
+                "support_diff",
+                0,
+                pct(support[a].abs_diff(support[b]), n + 1),
+            );
+        }
+        if !feet.is_empty() {
+            out.push(
+                "cadence",
+                0,
+                out.steps.len() as f32 * 60. / st.duration() as f32,
+            );
+        }
+        if let Some(rows) = out.rows.get("stride") {
+            let strides = step_points
+                .iter()
+                .filter_map(|(i, _)| rows.get(*i).copied())
+                .collect::<Vec<_>>();
+            for (i, v) in strides {
+                out.push("step_length", i, v);
+            }
+        }
+        let mut intervals = out
+            .steps
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as f32)
+            .collect::<Vec<_>>();
+        if q.loop_required == Some(true) && out.steps.len() >= 2 {
+            intervals.push((n + out.steps[0] - out.steps.last().unwrap()) as f32);
+        }
+        if intervals.len() >= 2 {
+            let mean = intervals.iter().sum::<f32>() / intervals.len() as f32;
+            if mean > 0. {
+                out.push(
+                    "rhythm_cv",
+                    0,
+                    100. * (intervals.iter().map(|x| (x - mean).powi(2)).sum::<f32>()
+                        / intervals.len() as f32)
+                        .sqrt()
+                        / mean,
+                );
+            }
+        }
+        let focus = impact
+            .map_or(speed_peak.1, |t| (t * fps).round() as usize)
+            .clamp(1, n - 1);
+        let bone = prop
+            .map(|p| p.socket_bone)
+            .or_else(|| {
+                if q.gait() {
+                    feet.first().map(|l| l.end())
+                } else {
+                    arms.first().map(|l| l.end())
+                }
+            })
+            .or(head)
+            .unwrap_or(hub);
+        let view = crate::attack::view::View::parse(&q.view.clone().unwrap_or_else(|| json!({})))?;
+        out.visibility = view.check(self, index, bone, prop_idx, &times, [0, focus, n]);
+        let role = if prop_idx.is_some() {
+            "weapon"
+        } else {
+            "socket"
+        };
+        for row in out.visibility["samples"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            if let Some(v) = row[role]["visible_fraction"].as_f64() {
+                out.push(
+                    "visible",
+                    row["frame"].as_u64().unwrap_or_default() as usize,
+                    v as f32 * 100.,
+                );
+            }
+        }
+        if speed_peak.0 > 0.001 {
+            out.push("peak_time", speed_peak.1, speed_peak.1 as f32 / fps);
+            out.push("peak_speed", speed_peak.1, speed_peak.0);
+            let early = strike_path
+                .iter()
+                .take(speed_peak.1)
+                .take_while(|v| **v < 0.15 * speed_peak.0)
+                .count();
+            out.push("accel_pct", speed_peak.1, pct(speed_peak.1 - early, n));
+            let stop = strike_path
+                .iter()
+                .skip(speed_peak.1)
+                .take_while(|v| **v > 0.15 * speed_peak.0)
+                .count();
+            out.push("decel_pct", speed_peak.1, pct(stop, n));
+        }
+        Ok(out)
+    }
+}
+#[cfg(test)]
+mod rig_tests {
+    use super::*;
+    use crate::skeleton::{Bone, Skeleton};
+    fn sample(nodes: &[(&str, usize)]) -> Skeleton {
+        let mut s = Skeleton::default();
+        for &(name, parent) in nodes {
+            let i = s.bones.len();
+            s.bones.push(Bone {
+                name: name.into(),
+                parent: (i > 0).then_some(parent),
+                rest_local: Transform {
+                    translation: Vec3::new(if name.contains("_l") { 1. } else { -1. }, -0.2, 0.),
+                    ..Transform::IDENTITY
+                },
+                inverse_bind: Mat4::IDENTITY,
+            });
+        }
+        s
+    }
+    #[test]
+    fn wrapped_chassis_distinguishes_thrusters_and_short_legs() {
+        let mut base = vec![("Armature", 0), ("root", 0), ("body", 1)];
+        assert_ne!(review_rig(&sample(&base)).kind, "flying");
+        base.extend([("prop_l", 2), ("prop_r", 2)]);
+        let r = review_rig(&sample(&base));
+        assert_eq!((r.kind, r.hub, r.feet.len()), ("flying", Some(2), 0));
+        base.truncate(3);
+        for (name, tip) in [
+            ("leg_front_l_01", "leg_front_l_02"),
+            ("leg_front_r_01", "leg_front_r_02"),
+            ("leg_back_l_01", "leg_back_l_02"),
+            ("leg_back_r_01", "leg_back_r_02"),
+        ] {
+            let top = base.len();
+            base.extend([(name, 2), (tip, top)]);
+        }
+        let r = review_rig(&sample(&base));
+        assert_eq!((r.kind, r.hub, r.feet.len()), ("quadruped", Some(2), 4));
+        assert_eq!(
+            r.feet.iter().map(|l| l.end()).collect::<Vec<_>>(),
+            [4, 6, 8, 10]
+        );
+    }
+    #[test]
+    fn a_human_is_not_an_animal_on_request() {
+        let s = crate::ik::tests::humanoid_skeleton();
+        assert_eq!(review_rig(&s).kind, "human");
+    }
+    #[test]
+    fn special_styles_keep_incompatible_requirements_out() {
+        use crate::motion_style::resolve;
+        for (rig, action) in [("winged", "walk"), ("multiped", "run"), ("flying", "idle")] {
+            let req = json!({"action":action,"preset":"beast","rig":rig});
+            let style = resolve(&req).unwrap();
+            assert!(style.request.animal());
+            assert!(!style.rules.contains_key("support_knee"));
+            let mut bad = req.clone();
+            bad["required"] = json!(["support_knee"]);
+            assert!(resolve(&bad).is_err());
+        }
+        assert!(resolve(&json!({"action":"walk","preset":"beast","rig":"flying"})).is_err());
+        assert!(resolve(&json!({"action":"idle","preset":"wolf","rig":"multiped"})).is_err());
+    }
+}

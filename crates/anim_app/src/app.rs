@@ -49,6 +49,10 @@ use crate::features::{UiMode, resolve_initial_mode, is_feature_shown, feature_ch
 use crate::renderer::prop_skins;
 #[path = "prop_gizmo.rs"]
 mod prop_gizmo;
+#[path = "slash_review.rs"]
+mod slash_review;
+#[path = "motion_review_ui.rs"]
+mod motion_review_ui;
 use crate::gizmo::{
     apply_gizmo_delta_to_pose, draw_and_interact_gizmo, draw_control_points,
     draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSettings, GizmoSpace,
@@ -525,6 +529,8 @@ struct TreeClicks {
 
 /// What the review tab draws over the viewport and what it last read from the clip.
 struct ReviewState {
+    slash: slash_review::SlashReview,
+    motion: motion_review_ui::MotionPanel,
     /// A stand-in enemy is drawn, and the attack is judged against it.
     target_on: bool,
     /// Metres from where the character starts.
@@ -550,6 +556,8 @@ struct ReviewState {
 impl Default for ReviewState {
     fn default() -> Self {
         Self {
+            slash: Default::default(),
+            motion: Default::default(),
             target_on: false,
             distance: 1.5,
             angle: 0.0,
@@ -4046,7 +4054,7 @@ impl AnimApp {
                     // What came after the drop point is cut away, and its markers with it.
                     markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack { markers, auto_fix, ..LayerStack::from_base(stitched) };
+                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
                     }
                     self.reset_clip_view();
                     self.sync_working_pose();
@@ -5031,6 +5039,7 @@ impl AnimApp {
 
     /// After the active clip was replaced or switched: key selection and ranges of the old one go.
     fn reset_clip_view(&mut self) {
+        self.review.motion = Default::default();
         self.selected_keys.clear();
         let dur = self.current_stack().map(|s| s.duration()).unwrap_or(2.0);
         self.work_start = 0.0;
@@ -5157,6 +5166,8 @@ impl AnimApp {
         self.review.compare = None;
         self.review.intent = None;
         self.review.score = None;
+        self.review.slash = Default::default();
+        self.review.motion = Default::default();
         self.review.read_from.clear();
     }
 
@@ -5645,6 +5656,10 @@ impl AnimApp {
 
     /// Undoes (or redoes) one step and returns its name.
     fn step_history(&mut self, undo: bool) -> Option<String> {
+        self.step_history_from(undo, false)
+    }
+
+    fn step_history_from(&mut self, undo: bool, mcp: bool) -> Option<String> {
         // First, or a change of this very frame would be lost instead of undone.
         self.track_side_edits();
         self.abandon_clip_edits(self.active_stack);
@@ -5680,6 +5695,11 @@ impl AnimApp {
             }
         }
         let reverse = self.apply_step(step);
+        if let UndoStep::Clips { at, remove: 1, ref insert, .. } = reverse {
+            if let ([previous], Some(current)) = (insert.as_slice(), self.stacks.get_mut(at)) {
+                current.retain_lock_history(previous, &label, undo, mcp);
+            }
+        }
         self.history.put_back(undo, label.clone(), EditorStep::Project(reverse));
         self.side_seen = Some(self.side());
         self.edit_run = None;
@@ -5906,18 +5926,7 @@ impl AnimApp {
 
     /// The review tab: the same reading of an attack the MCP tools give, an enemy to judge it
     /// against, notes for the AI, and a second clip to compare with.
-    fn draw_review_panel(&mut self, ui: &mut egui::Ui) {
-        let (green, orange, red) = (
-            egui::Color32::from_rgb(120, 220, 140),
-            egui::Color32::from_rgb(255, 170, 70),
-            egui::Color32::from_rgb(255, 110, 110),
-        );
-        let has_clip = self.model.is_some() && self.active_stack.is_some();
-        let fps = self.clip_fps();
-        ui.heading(t("검수", "Review"));
-        ui.small("만든 공격 동작이 뜻대로 읽히는지 봅니다. AI가 MCP로 받는 판정과 같습니다.");
-
-        ui.separator();
+    fn draw_slash_target(&mut self, ui: &mut egui::Ui) {
         ui.strong(t("적이 서 있는 곳", "Where the Enemy Stands"));
         let r = &mut self.review;
         ui.checkbox(&mut r.target_on, t("적 기둥 보이기", "Show the Enemy Post"))
@@ -5936,7 +5945,27 @@ impl AnimApp {
         ui.checkbox(&mut r.butt, t("자루 끝으로 치는 동작", "Strikes with the Butt End"))
             .on_hover_text("창 자루나 개머리판으로 치는 동작이면 켜세요. 궤적과 판정이 무기의 반대쪽 끝을 봅니다.");
 
+    }
+
+    fn draw_review_panel(&mut self, ui: &mut egui::Ui) {
+        let (green, orange, red) = (
+            egui::Color32::from_rgb(120, 220, 140),
+            egui::Color32::from_rgb(255, 170, 70),
+            egui::Color32::from_rgb(255, 110, 110),
+        );
+        let has_clip = self.model.is_some() && self.active_stack.is_some();
+        let fps = self.clip_fps();
+        ui.heading(t("검수", "Review"));
+        ui.small("만든 공격 동작이 뜻대로 읽히는지 봅니다. AI가 MCP로 받는 판정과 같습니다.");
+
         ui.separator();
+        self.draw_slash_target(ui);
+        ui.separator();
+        self.motion_review_panel(ui);
+        if self.shown(Feature::SlashReview) {
+            self.draw_slash_review(ui, has_clip);
+            ui.separator();
+        }
         if self.shown(Feature::GenreScore) {
             ui.collapsing(t("장르별 동작 품질 진단", "All-Genre Quality Score"), |ui| {
                 ui.horizontal(|ui| {
@@ -6173,7 +6202,7 @@ impl AnimApp {
             ik_limits: self.kinematics.apply_limits,
             history: EditHistory::new(1),
             pose_library: std::mem::take(&mut self.pose_library),
-            colliders: None,
+            colliders: Some(self.physics_ui.colliders.clone()),
             props: self.saved_props(),
             bone_edits: std::mem::take(&mut self.bone_edits),
             main_joint_overrides: std::mem::take(&mut self.main_joint_overrides),
@@ -6272,7 +6301,7 @@ impl AnimApp {
             // Use the app history, which also records viewport and panel edits.
             let undo = req.method == "undo";
             self.stop_playing();
-            match self.step_history(undo) {
+            match self.step_history_from(undo, true) {
                 Some(label) => RpcResponse {
                     id: req_id,
                     ok: true,
@@ -6299,7 +6328,8 @@ impl AnimApp {
                     | "score_genre"
                     | "check_body_limits"
                     | "analyze_upper_body"
-                    | "review_intent"
+                    | "list_motion_styles" | "preview_motion_style" | "validate_motion" | "finalize_motion"
+                    | "review_intent" | "validate_slash" | "finalize_slash"
                     | "attack_profile" | "preview_attack" | "review_attack" | "review_motion"
                     | "read_pose_as_plan"
                     | "list_markers"
@@ -13700,7 +13730,17 @@ mod tests {
         cc.wgpu_render_state = Some(shared_test_render_state());
         let mut frame = eframe::Frame::_new_kittest();
         frame.wgpu_render_state = cc.wgpu_render_state.clone();
+        // Start the review and viewport fixtures without the user's persisted shortcuts,
+        // gizmo axes or autosaves. Keep explicit paths set by persistence tests.
+        let scratch = TEST_PREFS_PATH.with_borrow(|p| p.is_none()).then(|| bundle_directory().unwrap());
+        if let Some(dir) = &scratch {
+            TEST_PREFS_PATH.set(Some(dir.join("ui_prefs.json")));
+        }
         let mut app = AnimApp::new(&cc, None, None, None);
+        if let Some(dir) = scratch {
+            TEST_PREFS_PATH.set(None);
+            std::fs::remove_dir(dir).unwrap();
+        }
         app.change_mode(UiMode::Expert);
         ctx.set_zoom_factor(1.0);
         app.prefs.show_aux_bones = true;
@@ -13736,6 +13776,37 @@ mod tests {
         app.select_single_bone(Some(0));
         app.auto_key = true;
         app
+    }
+
+    #[test]
+    fn slash_lock_in_review_is_one_undo_step_and_reading_does_not_change_it() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        let before = app.stacks[0].clone();
+        app.review.target_on = true;
+        let req = RpcRequest {
+            scene: None, id: 0, method: "lock_slash".into(),
+            params: serde_json::json!({
+                "target": app.review.target_json(), "min_speed_mps": 10.0,
+                "cut_edge": "outer", "direction": "down"
+            }),
+        };
+        let reply = app.editor_rpc(&req, None);
+        assert!(reply.ok, "{:?}", reply.error);
+        let locked = app.stacks[0].clone();
+        assert!(locked.slash_intent.is_some());
+        let revision = app.history.revision();
+        // A one-bone fixture without a sword cannot be finalized.
+        let read = app.read_rpc("finalize_slash", &serde_json::json!({}));
+        assert!(!read.is_ok_and(|v| v["status"] == "finalized"));
+        assert_eq!(app.history.revision(), revision);
+        assert_eq!(app.stacks[0], locked);
+        app.step_history(true).unwrap();
+        assert_eq!(app.stacks[0].lock_history.last().unwrap()["mcp"], false);
+        assert_eq!(app.stacks[0], LayerStack { lock_history:app.stacks[0].lock_history.clone(), ..before });
+        assert!(!app.history.can_undo());
+        app.step_history(false).unwrap();
+        assert_eq!(app.stacks[0], LayerStack { lock_history:app.stacks[0].lock_history.clone(), ..locked });
     }
 
     #[test]
@@ -16070,6 +16141,13 @@ impl AnimApp {
     }
 
     fn simple_review(&mut self, ui: &mut egui::Ui, idx: usize) {
+        self.motion_review_panel(ui);
+        if self.shown(Feature::SlashReview) {
+            egui::CollapsingHeader::new(t("검격 검사", "Check slash")).show(ui, |ui| {
+                self.draw_slash_target(ui);
+                self.draw_slash_review(ui, self.model.is_some());
+            }).header_response.on_hover_text(t("검이 목표에 닿는 방향과 속도를 확인하고 완성 여부를 판정합니다.", "Check contact direction and speed before finalizing a slash."));
+        }
         use simple::button;
         if button(
             ui,

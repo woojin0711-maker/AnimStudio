@@ -612,15 +612,42 @@ pub fn retime_clip_segments(clip: &mut Clip, segments: &[RetimeSegment]) {
 
 /// How far the first and the last pose of what plays (every layer together) are apart.
 pub fn check_loop_continuity(skeleton: &Skeleton, stack: &LayerStack) -> LoopReport {
+    loop_report(skeleton, stack, Vec3::ZERO)
+}
+
+pub(crate) fn travel_loop(skeleton: &Skeleton, stack: &LayerStack) -> LoopReport {
+    loop_report(skeleton, stack, body_travel(skeleton, stack))
+}
+
+fn loop_report(skeleton: &Skeleton, stack: &LayerStack, travel: Vec3) -> LoopReport {
     let p0 = stack.evaluate(skeleton, 0.0);
     let p1 = stack.evaluate(skeleton, stack.duration());
     let world = skeleton.compute_world_matrices(&p0);
+    let unit = crate::anatomy::physical_metres_per_unit(skeleton);
+    // Only the pelvis or an ancestor can carry root motion. Compare in world axes
+    // so a rotated or scaled armature cannot turn vertical error into travel.
+    let displacement = |i: usize| {
+        let d = p1[i].translation - p0[i].translation;
+        skeleton.bones[i].parent.map_or(d, |p| world[p].transform_vector3(d))
+    };
+    let mut carrier = None;
+    let mut best = 0.;
+    if travel.length_squared() > 1e-12 {
+        let mut current = find_pelvis_or_root_bone(skeleton);
+        while let Some(i) = current {
+            let along = displacement(i).dot(travel);
+            if along > best {
+                carrier = Some(i);
+                best = along;
+            }
+            current = skeleton.bones[i].parent;
+        }
+    }
     let mut out = LoopReport { max_pos_diff_m: 0.0, max_rot_diff_deg: 0.0, worst_bone: None };
     let mut worst = 0.0;
     for (i, bone) in skeleton.bones.iter().enumerate() {
-        // An FBX can keep its bones in cm under a scaled root.
-        let metres = bone.parent.map_or(1.0, |p| world[p].x_axis.truncate().length());
-        let pd = (p0[i].translation - p1[i].translation).length() * metres;
+        let drift = if carrier == Some(i) { travel } else { Vec3::ZERO };
+        let pd = (displacement(i) - drift).length() * unit;
         let dot = p0[i].rotation.normalize().dot(p1[i].rotation.normalize()).abs().clamp(0.0, 1.0);
         let rd = (2.0 * dot.acos()).to_degrees();
         out.max_pos_diff_m = out.max_pos_diff_m.max(pd);
@@ -1233,6 +1260,32 @@ mod tests {
         st.add_layer("pin", LayerMode::Override);
         st.layers[1].clip.set_bone_key_channels(pelvis, 0.0, Some(rest), None, None, 1e-5);
         assert!(travel_clip(&skel, &mut st).unwrap_err().contains("pin"));
+    }
+
+    #[test]
+    fn loop_error_uses_metres_for_giants_and_centimetres_for_raw_rigs() {
+        for (factor, units) in [
+            (2.5, 1.),
+            (40., 100.),
+            (100., 100.),
+            (190., 100.),
+            (250., 100.),
+        ] {
+            let mut s = crate::ik::tests::humanoid_skeleton();
+            for b in &mut s.bones {
+                b.rest_local.translation *= factor;
+            }
+            let mut clip = crate::Clip::new_empty("drift", 1., 60.);
+            let mut tf = s.bones[2].rest_local;
+            clip.set_bone_key(2, 0., tf, 1e-6);
+            tf.translation.x += 0.02 * units;
+            clip.set_bone_key(2, 1., tf, 1e-6);
+            let err = check_loop_continuity(&s, &LayerStack::from_base(clip)).max_pos_diff_m;
+            assert!((err - 0.02).abs() < 1e-5, "scale {factor}: {err}");
+            if units == 100. {
+                assert_eq!(crate::anatomy::metres_per_unit(&s), 0.01);
+            }
+        }
     }
 
     #[test]
