@@ -265,7 +265,7 @@ mod tests {
                 parent = bones.len() - 1;
             }
         }
-        Skeleton { bones }
+        Skeleton { fbx_frames: false, bones }
     }
 
     #[test]
@@ -350,6 +350,7 @@ mod tests {
     #[test]
     fn blend_pose_asset_interpolates_smoothly() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![Bone { name: "pelvis".into(), parent: None, rest_local: Transform::IDENTITY, inverse_bind: Mat4::IDENTITY }],
         };
         let mut map = std::collections::BTreeMap::new();

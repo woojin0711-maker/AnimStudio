@@ -2339,6 +2339,7 @@ mod tests {
             inverse_bind: glam::Mat4::IDENTITY,
         };
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 bone("Hips", None, 1.0, 0.0),            // 0
                 bone("Spine", Some(0), 0.2, 0.0),        // 1
@@ -2566,6 +2567,7 @@ mod tests {
             inverse_bind: glam::Mat4::IDENTITY,
         };
         let mut skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 bone("pelvis", None, 0.0, 1.0),
                 bone("spine_01", Some(0), 0.0, 0.2),
@@ -2734,6 +2736,7 @@ mod tests {
         };
         // An apron whose hem hangs below the floor, in front of a leg that kicks past its edge.
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 bone("pelvis", None, [0.0, 0.5, 0.0]),
                 bone("leg_l", Some(0), [0.15, 0.0, 0.0]),
@@ -2909,7 +2912,7 @@ mod tests {
         let mut server = Server::default();
         server.session.model = Some(anim_core::Model {
             name: "test".into(),
-            skeleton: anim_core::Skeleton { bones: vec![] },
+            skeleton: anim_core::Skeleton { fbx_frames: false, bones: vec![] },
             primitives: vec![],
             materials: vec![],
             clips: vec![],
@@ -2972,7 +2975,7 @@ mod tests {
             let room = server.parked.entry(name.to_owned()).or_default();
             room.model = Some(anim_core::Model {
                 name: name.into(),
-                skeleton: anim_core::Skeleton { bones: vec![] },
+                skeleton: anim_core::Skeleton { fbx_frames: false, bones: vec![] },
                 primitives: vec![],
                 materials: vec![],
                 clips: vec![],
@@ -3019,7 +3022,7 @@ mod tests {
         let room = server.parked.entry("unsaved".to_owned()).or_default();
         room.model = Some(anim_core::Model {
             name: "unsaved".into(),
-            skeleton: anim_core::Skeleton { bones: vec![] },
+            skeleton: anim_core::Skeleton { fbx_frames: false, bones: vec![] },
             primitives: vec![],
             materials: vec![],
             clips: vec![],

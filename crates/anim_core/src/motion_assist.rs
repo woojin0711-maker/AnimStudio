@@ -329,6 +329,7 @@ mod tests {
 
     fn chain_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "pelvis".into(),

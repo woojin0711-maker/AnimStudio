@@ -17,6 +17,7 @@ fn scratch(test: &str) -> PathBuf {
 /// `(name, parent, x, y, z)` in parent space, identity rotations.
 fn skeleton(rows: &[(&str, Option<usize>, f32, f32, f32)]) -> Skeleton {
     let mut skel = Skeleton {
+        fbx_frames: false,
         bones: rows
             .iter()
             .map(|&(name, parent, x, y, z)| Bone {

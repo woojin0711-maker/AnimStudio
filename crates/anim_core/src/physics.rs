@@ -2408,6 +2408,7 @@ mod tests {
 
     fn make_chain_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "pelvis".into(),
@@ -2439,6 +2440,7 @@ mod tests {
 
     fn make_humanoid_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "pelvis".into(),
@@ -2685,6 +2687,7 @@ mod tests {
         // One horizontal bone pointing +X, its child marks the tip. Same settings, two lengths.
         let droop_deg = |len: f32| {
             let skel = Skeleton {
+                fbx_frames: false,
                 bones: vec![
                     Bone {
                         name: "root".into(),
@@ -2741,6 +2744,7 @@ mod tests {
                 inverse_bind: Mat4::IDENTITY,
             };
             let skel = Skeleton {
+                fbx_frames: false,
                 bones: vec![
                     bone("pelvis", None, Vec3::new(0.0, 1.5, 0.0)),
                     bone("tail_01", Some(0), Vec3::ZERO),
@@ -2803,6 +2807,7 @@ mod tests {
         };
         let down = axis.inverse() * Vec3::new(0.0, -0.2, 0.0);
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 bone("pelvis", None, Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY),
                 bone("leg", Some(0), Vec3::new(0.2, 0.0, -0.2), Quat::IDENTITY),
@@ -3414,6 +3419,7 @@ mod tests {
             inverse_bind: Mat4::IDENTITY,
         };
         let mut skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 bone("chest", None, 0.0),
                 bone("arm", Some(0), 0.2),

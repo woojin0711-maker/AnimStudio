@@ -74,6 +74,7 @@ impl RigDraft {
     /// The left/right partner of joint `i`, by name (`_l`/`_r`, `Left`/`Right`, ...).
     pub fn mirror_of(&self, i: usize) -> Option<usize> {
         let names = Skeleton {
+            fbx_frames: false,
             bones: self
                 .joints
                 .iter()
@@ -261,7 +262,7 @@ fn build_skeleton(draft: &RigDraft, tails: &[Vec3]) -> Skeleton {
             }
         })
         .collect();
-    Skeleton { bones }
+    Skeleton { fbx_frames: false, bones }
 }
 
 /// Replaces the model's skeleton with `draft` and binds every vertex with automatic weights.
@@ -955,6 +956,7 @@ mod tests {
         let mut m = Model {
             name: "mesh".into(),
             skeleton: Skeleton {
+                fbx_frames: false,
                 bones: vec![Bone {
                     name: "mesh".into(),
                     parent: None,

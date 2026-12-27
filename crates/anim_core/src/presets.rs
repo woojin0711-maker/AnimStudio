@@ -827,6 +827,7 @@ mod tests {
         let head_w = spine_w * head_local.to_mat4();
 
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "root".to_string(),

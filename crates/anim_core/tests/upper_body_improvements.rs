@@ -47,7 +47,7 @@ fn scene() -> AnimSession {
     let mut s = AnimSession {
         model: Some(Model {
             name: "fixture".into(),
-            skeleton: Skeleton { bones },
+            skeleton: Skeleton { fbx_frames: false, bones },
             primitives: vec![],
             materials: vec![],
             clips: vec![],

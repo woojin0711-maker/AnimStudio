@@ -1215,6 +1215,7 @@ mod tests {
 
     fn chain(names: &[(&str, Option<usize>, Vec3)]) -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: names
                 .iter()
                 .map(|&(n, p, t)| Bone {
@@ -1363,6 +1364,7 @@ mod tests {
 
     fn leg_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "pelvis".into(),
@@ -1469,6 +1471,7 @@ mod tests {
     /// FBX-like root (-90 deg X), rolled spine (+90 deg Z), and 180-deg flipped right arm
     fn rolled_arms() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "Armature".into(),
@@ -1613,6 +1616,7 @@ mod tests {
     #[test]
     fn floor_collision_clamps_limb_and_lifts_prone_body() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "pelvis".into(),
@@ -1667,6 +1671,7 @@ mod tests {
             inverse_bind: Mat4::IDENTITY,
         };
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![bone("root", None, 0.0), bone("pelvis", Some(0), 1.0), bone("foot_l", Some(1), -0.9)],
         };
         let foot_y = |floor: f32| {
@@ -1680,6 +1685,7 @@ mod tests {
     #[test]
     fn filter_top_and_leaf_selected_bones_hierarchy() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "root".into(),
@@ -1723,6 +1729,7 @@ mod tests {
         // Rest standing biped facing +Z:
         // pelvis(0) at y=0.99 -> thighs at y=0.99 -> calves at y=0.54 -> feet at y=0.09 -> toes at (x, 0.04, 0.14)
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "pelvis".into(),

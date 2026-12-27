@@ -111,7 +111,7 @@ pub fn load_gltf(path: &Path) -> Result<Model, LoadError> {
         });
     }
 
-    let skeleton = Skeleton { bones };
+    let skeleton = Skeleton { fbx_frames: false, bones };
 
     // Decode textures & materials
     let decoded_images: Vec<Option<TextureData>> = images.iter().map(decode_gltf_image).collect();

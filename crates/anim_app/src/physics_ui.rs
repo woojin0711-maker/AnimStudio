@@ -1019,6 +1019,7 @@ mod tests {
             inverse_bind: Mat4::IDENTITY,
         };
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![bone("mixamorig:LeftForeArmTwistHelper_02_long_name"), bone("b")],
         };
         let mut state = PhysicsUiState {
@@ -1047,6 +1048,7 @@ mod tests {
             inverse_bind: Mat4::IDENTITY,
         };
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 bone("hand_l", 0.5, Quat::IDENTITY),
                 bone("hand_r", -0.5, Quat::from_rotation_z(2.0)),

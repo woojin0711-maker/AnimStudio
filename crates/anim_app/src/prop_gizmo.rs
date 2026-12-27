@@ -291,6 +291,7 @@ impl AnimApp {
         // projection composes local rotations, so the bridge needs this basis too.
         let parent_pose = Transform { rotation: parent_rotation, ..Transform::IDENTITY };
         let bridge = Skeleton {
+            fbx_frames: false,
             bones: [None, Some(0)]
                 .map(|parent| Bone {
                     name: String::new(),

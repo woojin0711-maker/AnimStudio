@@ -13829,6 +13829,7 @@ mod tests {
     pub(super) fn regression_app() -> AnimApp {
         let (_, _, mut app) = viewport_fixture();
         let skeleton = anim_core::Skeleton {
+            fbx_frames: false,
             bones: vec![anim_core::Bone {
                 name: "root".into(),
                 parent: None,
@@ -13891,6 +13892,7 @@ mod tests {
         let mut app = regression_app();
         let draft = quadruped_template(-Vec3::ONE, Vec3::ONE);
         let skeleton = anim_core::Skeleton {
+            fbx_frames: false,
             bones: draft.joints.iter().map(|j| anim_core::Bone {
                 name: j.name.clone(), parent: j.parent,
                 rest_local: Transform::new(j.pos - j.parent.map_or(Vec3::ZERO, |p| draft.joints[p].pos),
@@ -15226,7 +15228,7 @@ mod tests {
                 Vec3::new(1.0, 0.99999994, 1.0),
             ),
         };
-        let skeleton = anim_core::Skeleton { bones: vec![bone("lowerarm_r", 0.0), bone("lowerarm_l", 0.3)] };
+        let skeleton = anim_core::Skeleton { fbx_frames: false, bones: vec![bone("lowerarm_r", 0.0), bone("lowerarm_l", 0.3)] };
         app.working_pose = skeleton.rest_pose();
         app.model = Some(Model {
             name: "test".into(), skeleton, primitives: vec![], materials: vec![], clips: vec![],
@@ -15348,6 +15350,7 @@ mod tests {
     fn gizmo_world_scale_uses_each_quadruped_paw_basis_and_respects_pins() {
         let draft = quadruped_template(-Vec3::ONE, Vec3::ONE);
         let skel = anim_core::Skeleton {
+            fbx_frames: false,
             bones: draft.joints.iter().map(|j| anim_core::Bone {
                 name: j.name.clone(),
                 parent: j.parent,
@@ -15394,7 +15397,7 @@ mod tests {
             name: name.into(), parent: None, inverse_bind: Mat4::IDENTITY,
             rest_local: Transform::new(Vec3::X * x, glam::Quat::IDENTITY, Vec3::ONE),
         };
-        let skeleton = anim_core::Skeleton { bones: vec![bone("hand_r", 0.0), bone("hand_l", 0.3)] };
+        let skeleton = anim_core::Skeleton { fbx_frames: false, bones: vec![bone("hand_r", 0.0), bone("hand_l", 0.3)] };
         app.working_pose = skeleton.rest_pose();
         app.model = Some(Model {
             name: "test".into(), skeleton, primitives: vec![], materials: vec![], clips: vec![],
@@ -16586,6 +16589,7 @@ mod simple_mode_tests {
 
     fn animated() -> (anim_core::Skeleton, LayerStack) {
         let sk = anim_core::Skeleton {
+            fbx_frames: false,
             bones: vec![anim_core::Bone {
                 name: "root".into(),
                 parent: None,

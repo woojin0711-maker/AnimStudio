@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::audio::thin_morph_keys;
 use crate::clip::{Clip, Track};
@@ -33,6 +33,25 @@ fn ufbx_tf_to_transform(tf: ufbx::Transform) -> Transform {
         ),
         Vec3::new(tf.scale.x as f32, tf.scale.y as f32, tf.scale.z as f32),
     )
+}
+
+// Only undo a basis change written by AnimStudio. ufbx already turned the world
+// (including the top node's translation), but leaves the bone frames in file axes.
+fn converted_locals(scene: &ufbx::Scene) -> bool {
+    scene.settings.props.find_prop(super::fbx_exporter::LOCAL_BASIS).is_some_and(|p| p.value_int == 1)
+}
+
+fn restore_local(mut tf: Transform, top: bool) -> Transform {
+    let q = tf.rotation;
+    tf.rotation = if top {
+        (q * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)).normalize()
+    } else {
+        let v = tf.translation;
+        tf.translation = Vec3::new(v.x, v.z, -v.y);
+        Quat::from_xyzw(q.x, q.z, -q.y, q.w)
+    };
+    tf.scale = Vec3::new(tf.scale.x, tf.scale.z, tf.scale.y);
+    tf
 }
 
 fn default_fbx_opts<'a>() -> ufbx::LoadOpts<'a> {
@@ -107,6 +126,7 @@ pub(crate) fn read_fbx(path: &Path, as_saved: bool) -> Result<Model, LoadError> 
     // Record world-space inverse bind matrices from skin clusters:
     // `cluster.geometry_to_bone` maps mesh-local -> bone-local, so unifying mesh vertices
     // into bind-world space via `geom_to_world` gives `ibm = geometry_to_bone * geom_to_world.inverse()`.
+    let local_z = converted_locals(&scene);
     let mut cluster_ibms: HashMap<usize, Mat4> = HashMap::new();
     for node in &scene.nodes {
         let Some(mesh) = node.mesh.as_ref() else {
@@ -123,7 +143,12 @@ pub(crate) fn read_fbx(path: &Path, as_saved: bool) -> Result<Model, LoadError> 
                 if let Some(bnode) = cluster.bone_node.as_ref() {
                     if let Some(&bidx) = id_to_bone.get(&bnode.element.element_id) {
                         cluster_ibms.entry(bidx).or_insert_with(|| {
-                            ufbx_mat_to_glam(cluster.geometry_to_bone) * geom_world_inv
+                            let ibm = ufbx_mat_to_glam(cluster.geometry_to_bone) * geom_world_inv;
+                            if local_z {
+                                Mat4::from_cols(Vec4::X, -Vec4::Z, Vec4::Y, Vec4::W) * ibm
+                            } else {
+                                ibm
+                            }
                         });
                     }
                 }
@@ -147,6 +172,7 @@ pub(crate) fn read_fbx(path: &Path, as_saved: bool) -> Result<Model, LoadError> 
             ufbx_tf_to_transform(node.local_transform)
         };
 
+        let rest_local = if local_z { restore_local(rest_local, parent_bone.is_none()) } else { rest_local };
         let world = match parent_bone {
             Some(pb) if pb < i => rest_world[pb] * rest_local.to_mat4(),
             _ => rest_local.to_mat4(),
@@ -166,7 +192,7 @@ pub(crate) fn read_fbx(path: &Path, as_saved: bool) -> Result<Model, LoadError> 
         });
     }
 
-    let mut skeleton = Skeleton { bones };
+    let mut skeleton = Skeleton { bones, fbx_frames: !local_z };
     if !as_saved {
         skeleton.rest_as_bound(&cluster_ibms);
     }
@@ -295,6 +321,7 @@ pub(crate) fn read_fbx(path: &Path, as_saved: bool) -> Result<Model, LoadError> 
 
     let clips = extract_fbx_clips(
         &scene,
+        local_z,
         &|node| id_to_bone.get(&node.element.element_id).copied(),
         &|bidx| skeleton.bones[bidx].parent.is_none(),
     );
@@ -328,15 +355,67 @@ pub fn load_fbx_clips(path: &Path, skeleton: &Skeleton) -> Result<Vec<Clip>, Loa
     let scene = ufbx::load_file(&path_str, opts)
         .map_err(|e| LoadError::Fbx(format!("{e:?}")))?;
 
-    Ok(extract_fbx_clips(
+    // The same file can be applied to its source GLB or directly to the
+    // engine skeleton. Only the former needs the local change undone.
+    let local_z = converted_locals(&scene) && !skeleton.fbx_frames && !skeleton.bones.iter()
+        .find(|b| b.name.eq_ignore_ascii_case("root"))
+        .and_then(|b| b.parent)
+        .is_some_and(|p| {
+            let wrap = skeleton.compute_world_matrices(&skeleton.rest_pose())[p];
+            super::fbx_exporter::z_up_armature(wrap.as_dmat4())
+        });
+    let mut clips = extract_fbx_clips(
         &scene,
+        local_z,
         &|node| skeleton.find_bone_by_name(&node.element.name),
         &|bidx| skeleton.bones[bidx].parent.is_none(),
-    ))
+    );
+    if local_z {
+        restore_target_frames(&scene, skeleton, &mut clips);
+    }
+    Ok(clips)
+}
+
+// Only for a clip applied to an existing Y-up skeleton. Model loading must
+// keep the baked lengths and top transform because it has no omitted parent.
+fn restore_target_frames(scene: &ufbx::Scene, skeleton: &Skeleton, clips: &mut [Clip]) {
+    let (own, size) = super::fbx_exporter::rest_sizes(&skeleton.bones);
+    let world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let mut above = HashMap::new();
+    for node in &scene.root_node.children {
+        let Some(b) = skeleton.find_bone_by_name(&node.element.name) else { continue };
+        let Some(p) = skeleton.bones[b].parent else { continue };
+        let wrap = world[p].as_dmat4();
+        if wrap.determinant().abs() > 1e-15 {
+            let (_, rotation, _) = wrap.to_scale_rotation_translation();
+            above.insert(b, (wrap.inverse(), rotation.inverse().as_quat()));
+        }
+    }
+    for track in clips.iter_mut().flat_map(|c| &mut c.tracks) {
+        let b = track.bone_index;
+        if let Some(&(inv, rotation)) = above.get(&b) {
+            for (_, v) in &mut track.translations {
+                *v = inv.transform_point3(v.as_dvec3()).as_vec3();
+            }
+            for (_, q) in &mut track.rotations {
+                *q = (rotation * *q).normalize();
+            }
+        } else if let Some(p) = skeleton.bones[b].parent {
+            if size[p].is_finite() && size[p] > 0.0 {
+                for (_, v) in &mut track.translations {
+                    *v = (v.as_dvec3() / size[p]).as_vec3();
+                }
+            }
+        }
+        for (_, scale) in &mut track.scales {
+            *scale *= own[b] as f32;
+        }
+    }
 }
 
 fn extract_fbx_clips(
     scene: &ufbx::Scene,
+    local_z: bool,
     map_node_to_bone: &dyn Fn(&ufbx::Node) -> Option<usize>,
     is_skeleton_root: &dyn Fn(usize) -> bool,
 ) -> Vec<Clip> {
@@ -398,7 +477,10 @@ fn extract_fbx_clips(
                 // ufbx bakes the axis conversion into the file's top node. A clip file without the
                 // model's armature node puts it on a bone whose skeleton parent already carries it,
                 // so take it back out or the body is rotated twice and lies down.
-                if node.parent.as_ref().is_some_and(|p| p.is_root) && !is_skeleton_root(bidx) {
+                let top = node.parent.as_ref().is_some_and(|p| p.is_root);
+                if local_z {
+                    tf = restore_local(tf, top);
+                } else if top && !is_skeleton_root(bidx) {
                     let q = node.adjust_pre_rotation;
                     let inv = Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32).inverse();
                     tf.rotation = (inv * tf.rotation).normalize();

@@ -1703,6 +1703,7 @@ mod tests {
 
     fn one_bone() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![Bone {
                 name: "root".into(),
                 parent: None,
@@ -1982,6 +1983,7 @@ mod tests {
 
         // Also test via Track sampling
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![Bone {
                 name: "root".into(),
                 parent: None,

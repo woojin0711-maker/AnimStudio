@@ -657,7 +657,7 @@ mod tests {
             let lower = add(&format!("lowerarm_{s}"), Some(upper), [0.0, -0.28, 0.0]);
             add(&format!("hand_{s}"), Some(lower), [0.0, -0.26, 0.02]);
         }
-        Skeleton { bones }
+        Skeleton { fbx_frames: false, bones }
     }
 
     #[test]
@@ -783,7 +783,7 @@ mod tests {
         let at = |k: usize| skel.compute_world_matrices(&sample_pose(&skel, &clip, k as f64 / 30.0))[foot].w_axis.truncate();
         // Going to the body's right (-X), a planted foot goes left under the body.
         assert!(at(6).x > at(2).x + 0.05 && (at(6).z - at(2).z).abs() < 0.01);
-        let legless = Skeleton { bones: skel.bones.iter().take(2).cloned().collect() };
+        let legless = Skeleton { fbx_frames: false, bones: skel.bones.iter().take(2).cloned().collect() };
         assert!(make_gait(&legless, &legless.rest_pose(), &json!({}), 30.0).is_err());
     }
 }

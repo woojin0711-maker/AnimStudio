@@ -1004,6 +1004,7 @@ mod tests {
 
     fn three_bone_chain() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "spine_01".into(),

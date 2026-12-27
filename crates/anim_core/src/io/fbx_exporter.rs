@@ -22,6 +22,8 @@ pub enum FbxPreset {
 /// FBX counts time in these per second.
 const TICKS: f64 = 46_186_158_000.0;
 const APP: &str = "AnimStudio";
+// ufbx converts only the scene axes. Older files and rigs already in FBX axes need no local undo.
+pub(super) const LOCAL_BASIS: &str = "AnimStudioLocalYToZ";
 
 pub fn export_fbx(
     path: &Path,
@@ -37,7 +39,7 @@ pub fn export_fbx(
 
     // One rate for the whole file: the finest, so no clip is thinned out.
     let fps = stacks.iter().map(|s| s.fps()).fold(0.0_f32, f32::max);
-    let top = scene.into_file(preset, if fps >= 1.0 { fps as f64 } else { 60.0 }, takes);
+    let top = scene.into_file(preset, rig.basis != DQuat::IDENTITY, if fps >= 1.0 { fps as f64 } else { 60.0 }, takes);
     let bytes = file_bytes(&top)
         .ok_or_else(|| LoadError::Fbx("파일이 4GB를 넘어 FBX로 쓸 수 없습니다. 클립을 나눠 내보내세요.".to_string()))?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -82,22 +84,47 @@ fn unreal_wrapper_bones(model: &Model, stacks: &[LayerStack]) -> Vec<usize> {
     out
 }
 
+// ufbx leaves Z-up locals below an armature that maps +Z to world +Y.
+// Keep these frames both on export and when applying a clip to that skeleton.
+pub(super) fn z_up_armature(wrap: DMat4) -> bool {
+    wrap.transform_vector3(DVec3::Z).normalize_or_zero().distance(DVec3::Y) < 1e-5
+}
+
 /// How the model's bones (metres, Y up) lie in the file.
 ///
-/// Only what has no parent in the file is turned and every length is scaled, so each bone keeps its own axes. A size
-/// the bones have at rest (Blender's armatures stand at 100 or 0.01) goes into the lengths below it: engines want
-/// bones of size 1.
+/// Change both the scene and the bone frames. Fold uniform rest scale (e.g. Blender's 100 or 0.01)
+/// into descendant lengths so the engine gets unit bones.
 struct Rig {
     /// Units in a metre.
     unit: f64,
     /// From Y up to the file's up.
     turn: DQuat,
+    /// From the model's bone-local axes to the file's, independent of the scene turn.
+    basis: DQuat,
     /// Goes in front of the top bones: the turn and the bones that are left out.
     above: DMat4,
     left_out: Vec<usize>,
     /// The even size of each bone at rest, on its own and with its parents'.
     own_size: Vec<f64>,
     size: Vec<f64>,
+}
+
+// The exporter folds uniform rest scales into bone lengths. Reapplying a
+// converted clip to its source rig must undo the same factors.
+pub(super) fn rest_sizes(bones: &[crate::skeleton::Bone]) -> (Vec<f64>, Vec<f64>) {
+    let own_size: Vec<f64> = bones
+        .iter()
+        .map(|b| {
+            let s = b.rest_local.scale.as_dvec3();
+            let even = s.x > 0.0 && (s - DVec3::splat(s.x)).abs().max_element() < 1e-3 * s.x;
+            if even { s.x } else { 1.0 }
+        })
+        .collect();
+    let mut size: Vec<f64> = Vec::with_capacity(bones.len());
+    for (b, own) in bones.iter().zip(&own_size) {
+        size.push(own * b.parent.map_or(1.0, |p| size[p]));
+    }
+    (own_size, size)
 }
 
 impl Rig {
@@ -109,22 +136,12 @@ impl Rig {
             FbxPreset::Unity => (1.0, DQuat::IDENTITY, Vec::new()),
         };
         let bones = &model.skeleton.bones;
-        let own_size: Vec<f64> = bones
-            .iter()
-            .map(|b| {
-                let s = b.rest_local.scale.as_dvec3();
-                let even = s.x > 0.0 && (s - DVec3::splat(s.x)).abs().max_element() < 1e-3 * s.x;
-                if even { s.x } else { 1.0 }
-            })
-            .collect();
-        let mut size: Vec<f64> = Vec::with_capacity(bones.len());
-        for (b, own) in bones.iter().zip(&own_size) {
-            size.push(own * b.parent.map_or(1.0, |p| size[p]));
-        }
+        let (own_size, size) = rest_sizes(bones);
         let wrap = left_out.first().map_or(DMat4::IDENTITY, |&top| {
             model.skeleton.compute_world_matrices(&model.skeleton.rest_pose())[top].as_dmat4()
         });
-        Self { unit, turn, above: DMat4::from_quat(turn) * wrap, left_out, own_size, size }
+        let basis = if model.skeleton.fbx_frames || z_up_armature(wrap) { DQuat::IDENTITY } else { turn };
+        Self { unit, turn, basis, above: DMat4::from_quat(turn) * wrap, left_out, own_size, size }
     }
 
     fn parent(&self, model: &Model, bone: usize) -> Option<usize> {
@@ -135,13 +152,17 @@ impl Rig {
     fn local(&self, model: &Model, bone: usize, tf: Transform) -> (DVec3, DQuat, DVec3) {
         let (at, turn) = (tf.translation.as_dvec3(), tf.rotation.as_dquat().normalize());
         let scale = tf.scale.as_dvec3() / self.own_size[bone];
-        match self.parent(model, bone) {
-            Some(p) => (at * self.size[p] * self.unit, turn, scale),
+        // Parent frame on the left, inverse bone frame on the right. The top
+        // already includes the scene turn and any omitted armature in "above".
+        let (at, rotation) = match self.parent(model, bone) {
+            Some(p) => (self.basis * at * self.size[p], self.basis * turn),
             None => {
                 let (_, above, _) = self.above.to_scale_rotation_translation();
-                (self.above.transform_point3(at) * self.unit, (above * turn).normalize(), scale)
+                (self.above.transform_point3(at), above * turn)
             }
-        }
+        };
+        let scale = if self.basis == DQuat::IDENTITY { scale } else { DVec3::new(scale.x, scale.z, scale.y) };
+        (at * self.unit, (rotation * self.basis.inverse()).normalize(), scale)
     }
 
     fn world_at_rest(&self, model: &Model) -> Vec<DMat4> {
@@ -157,7 +178,8 @@ impl Rig {
     /// Where `bone` stood when the skin was bound to it.
     fn world_at_bind(&self, model: &Model, bone: usize) -> DMat4 {
         let bind = model.skeleton.bones[bone].inverse_bind.as_dmat4().inverse();
-        let axes = DMat3::from_quat(self.turn) * DMat3::from_mat4(bind) * (1.0 / self.size[bone]);
+        let axes = DMat3::from_quat(self.turn) * DMat3::from_mat4(bind)
+            * DMat3::from_quat(self.basis.inverse()) * (1.0 / self.size[bone]);
         let mut out = DMat4::from_mat3(axes);
         out.w_axis = (self.turn * bind.w_axis.truncate() * self.unit).extend(1.0);
         out
@@ -210,7 +232,7 @@ impl Scene {
         self.links.push(Node::new("C").str("OP").i64(child).i64(parent).str(prop));
     }
 
-    fn into_file(self, preset: FbxPreset, fps: f64, takes: Vec<Take>) -> Vec<Node> {
+    fn into_file(self, preset: FbxPreset, local_z: bool, fps: f64, takes: Vec<Take>) -> Vec<Node> {
         let mut counts: BTreeMap<&str, i32> = BTreeMap::from([("GlobalSettings", 1)]);
         for o in &self.objects {
             *counts.entry(o.name).or_default() += 1;
@@ -250,7 +272,7 @@ impl Scene {
             Node::new("FileId").bytes(&FILE_ID),
             Node::new("CreationTime").str(CREATION_TIME),
             Node::new("Creator").str(APP),
-            settings(preset, fps, takes.iter().map(|t| t.end).max().unwrap_or(TICKS as i64)),
+            settings(preset, local_z, fps, takes.iter().map(|t| t.end).max().unwrap_or(TICKS as i64)),
             Node::new("Documents").with(Node::new("Count").i32(1)).with(document),
             Node::new("References"),
             definitions,
@@ -328,7 +350,7 @@ fn header() -> Node {
         .with(info)
 }
 
-fn settings(preset: FbxPreset, fps: f64, end: i64) -> Node {
+fn settings(preset: FbxPreset, local_z: bool, fps: f64, end: i64) -> Node {
     // Unreal's own exports: Z up, looking along -Y, in centimetres. Unity: Y up, looking along Z, in metres.
     let (up, front, front_sign, unit) = match preset {
         FbxPreset::Unreal => (2, 1, -1, 1.0),
@@ -337,7 +359,7 @@ fn settings(preset: FbxPreset, fps: f64, end: i64) -> Node {
     let modes = [(120.0, 1), (100.0, 2), (60.0, 3), (50.0, 4), (48.0, 5), (30.0, 6), (25.0, 10), (24.0, 11)];
     let mode = modes.iter().find(|(rate, _)| (rate - fps).abs() < 1e-3).map_or(14, |m| m.1);
     let number = |name: &str, v: f64| prop(name, "double", "Number", "").f64(v);
-    Node::new("GlobalSettings").with(Node::new("Version").i32(1000)).with(props(vec![
+    let mut fields = vec![
         prop_int("UpAxis", up),
         prop_int("UpAxisSign", 1),
         prop_int("FrontAxis", front),
@@ -354,7 +376,11 @@ fn settings(preset: FbxPreset, fps: f64, end: i64) -> Node {
         prop_time("TimeSpanStart", 0),
         prop_time("TimeSpanStop", end),
         number("CustomFrameRate", fps),
-    ]))
+    ];
+    if local_z {
+        fields.push(prop_int(LOCAL_BASIS, 1));
+    }
+    Node::new("GlobalSettings").with(Node::new("Version").i32(1000)).with(props(fields))
 }
 
 fn model_node(id: i64, name: &str, kind: &str, (t, r, s): (DVec3, DQuat, DVec3)) -> Node {
@@ -863,6 +889,176 @@ pub(crate) mod tests {
     use super::*;
     use crate::io::load_model;
     use std::path::Path;
+
+    #[test]
+    fn unreal_changes_bone_frames_and_restores_them_on_import() {
+        use crate::clip::{sample_pose, Clip};
+        use glam::{Quat, Vec3};
+
+        let mut model = talking_body(1.0);
+        let bones = &mut model.skeleton.bones;
+        bones[0].rest_local.rotation = Quat::IDENTITY;
+        bones[1].rest_local.rotation = Quat::from_rotation_y(0.4);
+        bones[2].rest_local.translation = Vec3::new(0.0, 0.0, -0.37129);
+        bones[2].rest_local.rotation = Quat::from_rotation_z(0.3);
+        let world = model.skeleton.compute_world_matrices(&model.skeleton.rest_pose());
+        for (bone, w) in model.skeleton.bones.iter_mut().zip(world) {
+            bone.inverse_bind = w.inverse();
+        }
+        let mut clip = Clip::new_empty("Walk_Left", 1.0, 60.0);
+        for b in [1, 2] {
+            let mut tf = model.skeleton.bones[b].rest_local;
+            clip.set_bone_key(b, 0.0, tf, 1e-4);
+            tf.translation = Vec3::new(0.1, 0.2, -0.3);
+            tf.rotation = Quat::from_rotation_y(0.6);
+            tf.scale = Vec3::new(1.1, 1.2, 1.3);
+            clip.set_bone_key(b, 1.0, tf, 1e-4);
+        }
+        let path = std::env::temp_dir().join(format!("animstudio_local_z_{}.fbx", std::process::id()));
+        let stack = LayerStack::from_base(clip.clone());
+        export_fbx(&path, &model, std::slice::from_ref(&stack), FbxPreset::Unreal).unwrap();
+        let raw = ufbx::load_file(path.to_str().unwrap(), ufbx::LoadOpts::default()).unwrap();
+        let back = load_model(&path).unwrap();
+        let motion = crate::io::load_clips_for_skeleton(&path, &model.skeleton).unwrap();
+        let native = talking_body(1.0);
+        let on_native = crate::io::load_clips_for_skeleton(&path, &native.skeleton).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        let native_pose = sample_pose(&native.skeleton, &on_native[0], 1.0);
+        assert!(native_pose[2].translation.abs_diff_eq(Vec3::new(0.1, 0.3, 0.2), 1e-5));
+        let take = &raw.anim_stacks[0];
+        assert_eq!(take.element.name.as_ref(), "Walk_Left");
+        assert_eq!(take.layers[0].element.name.as_ref(), "Walk_Left");
+        let pelvis = ufbx::find_node(&raw, "pelvis").unwrap();
+        let rest = pelvis.local_transform;
+        assert!((rest.translation.y - 37.129).abs() < 1e-4);
+        assert!((rest.rotation.y + 0.15_f64.sin()).abs() < 1e-6);
+        for name in ["root", "pelvis"] {
+            let node = ufbx::find_node(&raw, name).unwrap();
+            let tf = node.evaluate_transform(&take.anim, 1.0);
+            assert!((tf.translation.y - 30.0).abs() < 1e-4 && (tf.translation.z - 20.0).abs() < 1e-4);
+            assert!((tf.rotation.z - 0.3_f64.sin()).abs() < 1e-6);
+            assert!((tf.scale.y - 1.3).abs() < 1e-6 && (tf.scale.z - 1.2).abs() < 1e-6);
+        }
+        for (skel, c) in [(&back.skeleton, &back.clips[0]), (&model.skeleton, &motion[0])] {
+            for f in 0..=60 {
+                let t = f as f64 / 60.0;
+                let expected = sample_pose(&model.skeleton, &clip, t);
+                let got = sample_pose(skel, c, t);
+                for b in [1, 2] {
+                    let j = skel.find_bone_by_name(&model.skeleton.bones[b].name).unwrap();
+                    assert!(expected[b].to_mat4().abs_diff_eq(got[j].to_mat4(), 1e-5));
+                }
+            }
+        }
+        let again = LayerStack::from_base(back.clips[0].clone());
+        for (a, b) in corners(&model, &stack, 1.0).iter().zip(corners(&back, &again, 1.0)) {
+            assert!(a.distance(b) < 1e-5);
+        }
+    }
+
+    fn check_native_reexport(case: &str, hips: bool, keyed: bool) {
+        let mut src = talking_body(1.0);
+        src.skeleton.fbx_frames = true;
+        if hips {
+            src.skeleton.bones[0].name = "Hips".into();
+            src.skeleton.bones[1].name = "Spine".into();
+        }
+        let mut motion = turning_clip(&src);
+        if keyed {
+            let mut tf = src.skeleton.bones[0].rest_local;
+            motion.base.set_bone_key(0, 0.0, tf, 1e-5);
+            tf.translation.x += 0.45;
+            motion.base.set_bone_key(0, 1.0, tf, 1e-5);
+        }
+        let path = std::env::temp_dir().join(format!("native_{case}_{}.fbx", std::process::id()));
+        let read = || ufbx::load_file(path.to_str().unwrap(), ufbx::LoadOpts::default()).unwrap();
+        export_fbx(&path, &src, &[motion], FbxPreset::Unreal).unwrap();
+        let original = read();
+        let model = load_model(&path).unwrap();
+        assert!(model.skeleton.fbx_frames);
+        let stack = LayerStack::from_base(model.clips[0].clone());
+        export_fbx(&path, &model, &[stack], FbxPreset::Unreal).unwrap();
+        let again = read();
+        std::fs::remove_file(path).unwrap();
+        assert!(again.settings.props.find_prop(LOCAL_BASIS).is_none());
+        assert_eq!(again.nodes.len(), original.nodes.len());
+        let top = if hips { "Hips" } else if keyed { "Armature" } else { "root" };
+        assert!(ufbx::find_node(&again, top).unwrap().parent.as_ref().unwrap().is_root);
+        for a in original.nodes.iter().filter(|n| n.bone.is_some()) {
+            let b = ufbx::find_node(&again, &a.element.name).unwrap();
+            let matrix = super::super::fbx_loader::ufbx_mat_to_glam;
+            assert!(matrix(a.node_to_parent).abs_diff_eq(matrix(b.node_to_parent), 0.0001));
+            for t in [0.0, 0.5, 1.0] {
+                let x = a.evaluate_transform(&original.anim_stacks[0].anim, t);
+                let y = b.evaluate_transform(&again.anim_stacks[0].anim, t);
+                let pos = |v: ufbx::Vec3| DVec3::new(v.x, v.y, v.z);
+                let rot = |q: ufbx::Quat| DQuat::from_xyzw(q.x, q.y, q.z, q.w).normalize();
+                assert!(pos(x.translation).distance(pos(y.translation)) < 0.001);
+                assert!(rot(x.rotation).angle_between(rot(y.rotation)) < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn native_fbx_root_at_top() {
+        check_native_reexport("top", false, false);
+    }
+
+    #[test]
+    fn native_fbx_without_named_root() {
+        check_native_reexport("hips", true, false);
+    }
+
+    #[test]
+    fn native_fbx_animated_armature() {
+        check_native_reexport("keyed", false, true);
+    }
+
+    #[test]
+    fn converted_motion_restores_omitted_parent_and_root_travel() {
+        use crate::clip::{sample_pose, Clip};
+        use glam::{Quat, Vec3};
+        let old: crate::skeleton::Skeleton = serde_json::from_str(r#"{"bones":[]}"#).unwrap();
+        assert!(!old.fbx_frames);
+        let mut model = talking_body(1.0);
+        let sk = &mut model.skeleton;
+        sk.bones[0].rest_local = Transform::new(
+            Vec3::new(0.3, 0.2, 0.1), Quat::from_rotation_y(std::f32::consts::PI), Vec3::splat(0.01),
+        );
+        sk.bones[1].rest_local = Transform::IDENTITY;
+        for b in &mut sk.bones[2..] {
+            b.rest_local.translation *= 100.0;
+        }
+        let world = sk.compute_world_matrices(&sk.rest_pose());
+        for (b, w) in sk.bones.iter_mut().zip(world) {
+            b.inverse_bind = w.inverse();
+        }
+        let mut clip = Clip::new_empty("Travel", 1.0, 60.0);
+        clip.set_bone_key(1, 0.0, Transform::IDENTITY, 1e-5);
+        let end = Transform::new(Vec3::new(90.0, 0.0, 120.0), Quat::from_rotation_y(0.7), Vec3::ONE);
+        clip.set_bone_key(1, 1.0, end, 1e-5);
+        let path = std::env::temp_dir().join(format!("wrapped_motion_{}.fbx", std::process::id()));
+        export_fbx(&path, &model, &[LayerStack::from_base(clip.clone())], FbxPreset::Unreal).unwrap();
+        let sk = &model.skeleton;
+        let motion = crate::io::load_clips_for_skeleton(&path, sk).unwrap();
+        let loaded = load_model(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!loaded.skeleton.fbx_frames);
+        for f in 0..=60 {
+            let t = f as f64 / 60.0;
+            let expected = sk.compute_world_matrices(&sample_pose(sk, &clip, t));
+            for (target, c) in [(sk, &motion[0]), (&loaded.skeleton, &loaded.clips[0])] {
+                let got = target.compute_world_matrices(&sample_pose(target, c, t));
+                for (i, b) in sk.bones.iter().enumerate().skip(1) {
+                    let w = got[target.find_bone_by_name(&b.name).unwrap()];
+                    assert!(expected[i].w_axis.distance(w.w_axis) < 0.0001, "{} at {t}", b.name);
+                    let rot = |m: glam::Mat4| m.to_scale_rotation_translation().1.as_dquat().normalize();
+                    assert!(rot(expected[i]).angle_between(rot(w)).to_degrees() < 0.01);
+                }
+            }
+        }
+    }
 
     #[test]
     fn fbx_export_roundtrip() {

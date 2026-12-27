@@ -1198,6 +1198,7 @@ mod tests {
         trim_clip(&mut swapped, 0.75, 0.25);
         assert!((swapped.duration - 0.5).abs() < 1e-5, "S > E trims the same span, not 0.05 s");
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![Bone {
                 name: "root".into(),
                 parent: None,
@@ -1291,6 +1292,7 @@ mod tests {
     #[test]
     fn loop_continuity_detects_mismatch_and_zero_on_loop() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![Bone {
                 name: "root".into(),
                 parent: None,
@@ -1312,6 +1314,7 @@ mod tests {
     #[test]
     fn make_seamless_loop_closes_gap_to_zero() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![Bone {
                 name: "pelvis".into(),
                 parent: None,
@@ -1369,6 +1372,7 @@ mod tests {
     fn make_in_place_locks_world_xz_under_rotated_fbx_root() {
         // Armature rotated -90 deg X so Hips local Y is world +Z and local Z is world +Y
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "Armature".into(),
@@ -1478,6 +1482,7 @@ mod tests {
     #[test]
     fn trim_inside_a_smooth_motion_keeps_its_speed_at_the_cut() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![Bone {
                 name: "root".into(),
                 parent: None,
@@ -1513,6 +1518,7 @@ mod tests {
     #[test]
     fn trim_keeps_smooth_value_at_the_cut() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![Bone {
                 name: "root".into(),
                 parent: None,
@@ -1539,6 +1545,7 @@ mod tests {
             inverse_bind: Mat4::IDENTITY,
         };
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 bone("root", None, Vec3::ZERO),
                 bone("pelvis", Some(0), Vec3::new(0.0, 1.0, 0.0)),
@@ -1570,6 +1577,7 @@ mod tests {
 
         // A file's wrapper above `root` is left alone, whatever its own scale and place.
         let mut wrapped = Skeleton {
+            fbx_frames: false,
             bones: vec![bone("Armature", None, Vec3::X), bone("root", Some(0), Vec3::ZERO), bone("pelvis", Some(1), Vec3::Y)],
         };
         wrapped.bones[0].rest_local.scale = Vec3::splat(0.5);
@@ -1582,6 +1590,7 @@ mod tests {
         assert!(end[2].transform_point3(Vec3::ZERO).distance(Vec3::new(3.0, 0.5, 0.0)) < 1e-4, "{end:?}");
 
         let no_root = Skeleton {
+            fbx_frames: false,
             bones: vec![bone("Hips", None, Vec3::ZERO)],
         };
         assert!(extract_root_motion(&no_root, &mut Clip::new_empty("x", 1.0, 30.0)).is_err());
@@ -1624,6 +1633,7 @@ mod insert_range_tests {
         st.markers = vec![crate::layer::Marker { time: 1.8, name: "m".into(), end_time: None }];
         st.morph_tracks.insert("jawOpen".into(), vec![(0.0, 0.0), (0.8, 1.0), (2.0, 0.0)]);
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![crate::skeleton::Bone {
                 name: "root".into(),
                 parent: None,

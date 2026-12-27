@@ -277,6 +277,7 @@ mod tests {
 
     fn arm_with_twist_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "lowerarm_l".into(),
@@ -327,7 +328,7 @@ mod tests {
         let mut bones = vec![at("lowerarm_r", None, 0.0, Quat::IDENTITY)];
         bones.extend(helpers.iter().map(|(name, t, q)| at(name, Some(0), 0.3 * t, *q)));
         bones.push(at("hand_r", Some(0), 0.3, hand));
-        Skeleton { bones }
+        Skeleton { fbx_frames: false, bones }
     }
 
     #[test]

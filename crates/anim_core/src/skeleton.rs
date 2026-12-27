@@ -68,6 +68,9 @@ pub struct Bone {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Skeleton {
+    /// Local axes are still in the source FBX frames, even if its scene was turned to Y-up.
+    #[serde(default)]
+    pub fbx_frames: bool,
     pub bones: Vec<Bone>,
 }
 
@@ -166,6 +169,7 @@ mod tests {
             inverse_bind: Mat4::IDENTITY,
         };
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![bone("root", None, Vec3::ZERO), bone("hip", Some(0), Vec3::Y), bone("hand", Some(1), Vec3::X), bone("sword", Some(2), Vec3::Z)],
         };
         let bound = skel.compute_world_matrices(&skel.rest_pose());
@@ -203,6 +207,7 @@ mod tests {
         let leaf_w = child_w * leaf_local.to_mat4();
 
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "root".into(),

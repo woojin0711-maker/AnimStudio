@@ -782,6 +782,7 @@ mod tests {
 
     fn test_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "root".into(),

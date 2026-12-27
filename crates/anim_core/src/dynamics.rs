@@ -520,6 +520,7 @@ mod tests {
         };
         // UE5's order: `twist_01` is the one next to the hand.
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 at("pelvis", None, 0.0),
                 at("lowerarm_l", Some(0), 0.2),
@@ -595,6 +596,7 @@ mod tests {
             inverse_bind: Mat4::IDENTITY,
         };
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 bone("pelvis", None, 0.0, 1.0),
                 bone("spine_01", Some(0), 0.0, 0.2),

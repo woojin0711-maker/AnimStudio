@@ -1177,6 +1177,7 @@ impl RigidMeshBuilder {
 
 pub(crate) fn rigid_prop_skeleton() -> Skeleton {
     Skeleton {
+        fbx_frames: false,
         bones: vec![Bone {
             name: "prop_root".to_string(),
             parent: None,
@@ -2207,6 +2208,7 @@ mod tests {
     /// Mixamo-like T-pose source skeleton (arms horizontal along +X / -X).
     fn make_tpose_mixamo_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone(
                     "mixamorig:Hips",
@@ -2255,6 +2257,7 @@ mod tests {
     /// UE-like A-pose target skeleton (arms angled 45 deg down, taller pelvis at y = 1.2).
     fn make_apose_ue_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone(
                     "pelvis",
@@ -2450,6 +2453,7 @@ mod tests {
     #[test]
     fn retarget_puts_a_heeled_source_down_flat_when_asked() {
         let rig = |names: [&str; 4]| Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone(names[0], None, Transform::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE)),
                 make_bone(names[1], Some(0), Transform::IDENTITY),
@@ -2587,6 +2591,7 @@ mod tests {
     #[test]
     fn auto_foot_lock_detects_plant_and_removes_foot_slide() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone(
                     "pelvis",
@@ -2644,6 +2649,7 @@ mod tests {
     fn foot_lock_holds_the_ball_of_a_rolling_foot() {
         let at = |x, y, z| Transform::new(Vec3::new(x, y, z), Quat::IDENTITY, Vec3::ONE);
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone("pelvis", None, at(0.0, 0.9, 0.0)),
                 make_bone("thigh_l", Some(0), at(0.1, -0.05, 0.02)),
@@ -2682,6 +2688,7 @@ mod tests {
     #[test]
     fn crossfade_stitch_aligns_root_and_blends_continuously() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone(
                     "pelvis",

@@ -1656,6 +1656,7 @@ pub(crate) mod tests {
         let b1 = Transform::new(Vec3::new(0.3, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE);
         let b2 = Transform::new(Vec3::new(0.3, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE);
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 Bone {
                     name: "upperarm_l".into(),
@@ -1692,6 +1693,7 @@ pub(crate) mod tests {
             };
             let rest = Quat::from_rotation_y(turn);
             let skel = Skeleton {
+                fbx_frames: false,
                 bones: vec![bone("thigh_l", None, 1.0, Quat::IDENTITY), bone("calf_l", Some(0), -0.45, rest), bone("foot_l", Some(1), -0.45, Quat::IDENTITY)],
             };
             let mut pose = skel.rest_pose();
@@ -1805,6 +1807,7 @@ pub(crate) mod tests {
         let rot_l_arm = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
         let rot_r_arm = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone("Armature", None, Vec3::ZERO),                               // 0
                 make_bone("root", Some(0), Vec3::ZERO),                                // 1
@@ -1841,6 +1844,7 @@ pub(crate) mod tests {
     #[test]
     fn pelvis_translates_in_ik_mode_even_with_zero_length_armature_root() {
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone("Armature", None, Vec3::ZERO),
                 make_bone("root", Some(0), Vec3::ZERO),
@@ -2169,6 +2173,7 @@ pub(crate) mod tests {
     fn fabrik_bends_a_straight_chain_toward_a_target_on_its_own_line() {
         // Straight vertical spine/neck-like chain; target pulled toward the root along the same line.
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone("chain_a", None, Vec3::new(0.0, 1.0, 0.0)),
                 make_bone("chain_b", Some(0), Vec3::new(0.0, 0.15, 0.0)),
@@ -2190,6 +2195,7 @@ pub(crate) mod tests {
     fn fabrik_leaves_zero_length_bones_unrotated() {
         // A helper bone sitting exactly on its child has no direction; it must not swing to +Y.
         let skel = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone("upperarm_l", None, Vec3::new(0.0, 1.5, 0.0)),
                 make_bone("helper_l", Some(0), Vec3::new(0.3, 0.0, 0.0)),
@@ -2207,6 +2213,7 @@ pub(crate) mod tests {
 
     fn straight_leg_skeleton() -> Skeleton {
         Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone("pelvis", None, Vec3::new(0.0, 0.95, 0.0)),        // 0
                 make_bone("thigh_l", Some(0), Vec3::new(0.1, -0.05, 0.0)),   // 1
@@ -2266,6 +2273,7 @@ pub(crate) mod tests {
     #[test]
     fn limb_ik_keeps_every_joint_on_its_own_hinge() {
         let arm = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone("upperarm_l", None, Vec3::new(0.2, 1.4, 0.0)),
                 make_bone("lowerarm_l", Some(0), Vec3::new(0.2, -0.2, -0.05)),
@@ -2273,6 +2281,7 @@ pub(crate) mod tests {
             ],
         };
         let dog_leg = Skeleton {
+            fbx_frames: false,
             bones: vec![
                 make_bone("leg_back_l_01", None, Vec3::new(0.1, 0.57, -0.4)),
                 make_bone("leg_back_l_02", Some(0), Vec3::new(0.0, -0.2, 0.12)),

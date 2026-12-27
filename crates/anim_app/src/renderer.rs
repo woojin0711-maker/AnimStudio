@@ -1879,7 +1879,7 @@ mod tests {
         };
         let model = Model {
             name: "chain".into(),
-            skeleton: anim_core::Skeleton { bones: vec![bone("root", None), bone("twist", Some(0)), bone("hand", Some(1))] },
+            skeleton: anim_core::Skeleton { fbx_frames: false, bones: vec![bone("root", None), bone("twist", Some(0)), bone("hand", Some(1))] },
             primitives: Vec::new(),
             materials: Vec::new(),
             clips: Vec::new(),
@@ -1901,7 +1901,7 @@ mod tests {
 fn gui_43_wireframe_uses_morph() {
     let mut model = Model {
         name: "face".into(),
-        skeleton: anim_core::Skeleton { bones: vec![] },
+        skeleton: anim_core::Skeleton { fbx_frames: false, bones: vec![] },
         materials: vec![],
         clips: vec![],
         primitives: vec![],

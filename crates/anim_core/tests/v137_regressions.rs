@@ -3,6 +3,7 @@ use glam::{Mat4, Vec3};
 
 fn rig() -> (Skeleton, LayerStack) {
     let sk = Skeleton {
+        fbx_frames: false,
         bones: vec![Bone {
             name: "root".into(),
             parent: None,
@@ -78,7 +79,7 @@ fn gui_12_arc_key_inverts_additive_at_actual_time() {
 }
 #[test]
 fn gui_17_two_ik_effectors_move() {
-    let mut sk = Skeleton { bones: vec![] };
+    let mut sk = Skeleton { fbx_frames: false, bones: vec![] };
     for side in ["l", "r"] {
         for (i, name) in ["upperarm", "lowerarm", "hand"].iter().enumerate() {
             sk.bones.push(Bone {

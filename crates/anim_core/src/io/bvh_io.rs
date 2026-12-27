@@ -221,7 +221,7 @@ pub fn load_bvh(path: &Path) -> Result<Model, LoadError> {
         }
     }
 
-    let mut skel = Skeleton { bones };
+    let mut skel = Skeleton { fbx_frames: false, bones };
     let rest_world = skel.compute_world_matrices(&skel.rest_pose());
     for (b, w) in skel.bones.iter_mut().zip(&rest_world) {
         b.inverse_bind = w.inverse();
