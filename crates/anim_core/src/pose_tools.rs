@@ -121,7 +121,7 @@ impl PinResult {
 
 /// The frames from `t0` to `t1` with both ends, and every key `bones` have on the way: a key left out would keep its
 /// old pose between the new ones.
-fn bake_times(stack: &LayerStack, bones: &[usize], t0: f64, t1: f64) -> Vec<f64> {
+pub(crate) fn bake_times(stack: &LayerStack, bones: &[usize], t0: f64, t1: f64) -> Vec<f64> {
     let fps = stack.fps().max(1.0) as f64;
     let frames = (t0 * fps).ceil() as i64..=(t1 * fps).floor() as i64;
     let keys = bones.iter().flat_map(|&b| stack.active_clip().bone_key_times(b)).filter(|t| (t0..=t1).contains(t));

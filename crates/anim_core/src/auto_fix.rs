@@ -78,7 +78,10 @@ impl AutoFixReport {
     }
 
     pub fn summary_ko(&self) -> String {
-        let items = self.items_ko();
+        let mut items = self.items_ko();
+        if !self.skipped.is_empty() {
+            items.push(format!("보정 건너뜀 {}곳", self.skipped.len()));
+        }
         if items.is_empty() {
             "고칠 문제 없음".to_string()
         } else {
@@ -127,7 +130,7 @@ fn slide(skel: &Skeleton, stack: &LayerStack, plant: &DetectedFootPlant) -> f32 
 }
 
 /// Pins the feet that stand but slide more than 5 mm. Returns how many standing spans it held.
-fn pin_sliding_feet(skel: &Skeleton, work: &mut LayerStack, hulls: Option<&[Vec<glam::Vec3>]>, floor_y: f32) -> usize {
+fn pin_sliding_feet(skel: &Skeleton, work: &mut LayerStack, hulls: Option<&[Vec<glam::Vec3>]>, floor_y: f32, skipped: &mut Vec<String>) -> usize {
     let mut cfg = AutoFootLockConfig::for_size(char_scale(skel));
     cfg.floor_y = floor_y;
     let plants: Vec<DetectedFootPlant> = detect_foot_plants(skel, work, hulls, &cfg)
@@ -137,7 +140,36 @@ fn pin_sliding_feet(skel: &Skeleton, work: &mut LayerStack, hulls: Option<&[Vec<
     if plants.is_empty() {
         return 0;
     }
-    bake_detected_foot_plants(skel, work, &plants, cfg.blend_time, true).map_or(0, |_| plants.len())
+    pin_reachable(skel, work, &plants, cfg.blend_time, skipped)
+}
+
+// Keep explicit user foot locking atomic. Automatic correction may skip spans,
+// but must solve every retained span together against the same original pose.
+fn pin_reachable(skel: &Skeleton, work: &mut LayerStack, plants: &[DetectedFootPlant], blend: f64, skipped: &mut Vec<String>) -> usize {
+    let solve = |batch: &[DetectedFootPlant]| {
+        let mut next = work.clone();
+        bake_detected_foot_plants(skel, &mut next, batch, blend, true).map(|_| next)
+    };
+    if let Ok(next) = solve(plants) {
+        *work = next;
+        return plants.len();
+    }
+    let mut kept = Vec::new();
+    let mut best = None;
+    for plant in plants {
+        kept.push(plant.clone());
+        match solve(&kept) {
+            Ok(next) => best = Some(next),
+            Err(reason) => {
+                kept.pop();
+                let msg = format!("{} {:.3}~{:.3}초 발 고정을 건너뛰었습니다. {reason}",
+                    plant.bone_name, plant.start_time, plant.end_time);
+                if !skipped.contains(&msg) { skipped.push(msg); }
+            }
+        }
+    }
+    if let Some(next) = best { *work = next; }
+    kept.len()
 }
 
 /// Recomputes the `자동 보정` layer of `stack` from everything under it. Always starts from the stack
@@ -200,7 +232,7 @@ pub fn refresh_auto_fix(
     let has_feet = read_body(skel).feet().next().is_some();
     if cfg.fix_foot_slide {
         if has_feet {
-            report.foot_plants_fixed = pin_sliding_feet(skel, &mut work, hulls, cfg.floor_y);
+            report.foot_plants_fixed = pin_sliding_feet(skel, &mut work, hulls, cfg.floor_y, &mut report.skipped);
         } else {
             report.skipped.push("발을 찾지 못해 발 미끄러짐 보정을 건너뛰었습니다.".to_string());
         }
@@ -223,7 +255,7 @@ pub fn refresh_auto_fix(
                     // Pushing a leg out of the body can drag its foot again.
                     if cfg.fix_foot_slide && has_feet {
                         work = flatten(&work, &times, &sample(skel, &work, &times));
-                        report.foot_plants_fixed += pin_sliding_feet(skel, &mut work, hulls, cfg.floor_y);
+                        report.foot_plants_fixed += pin_sliding_feet(skel, &mut work, hulls, cfg.floor_y, &mut report.skipped);
                     }
                 }
                 Err(e) => report.skipped.push(format!("몸 뚫림 보정을 건너뛰었습니다: {e}")),
@@ -270,6 +302,25 @@ mod tests {
     use super::*;
     use crate::ik::tests::humanoid_skeleton;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn failed_plant_does_not_discard_a_reachable_span() {
+        let (skel, mut stack) = sinking_slide();
+        let mut tf = skel.bones[2].rest_local;
+        tf.translation.z = 4.;
+        stack.base.set_bone_key(2,0.75,tf,1e-5);
+        let make = |start_time,end_time| DetectedFootPlant {
+            bone_index:18,bone_name:"foot_l".into(),start_time,end_time,enabled:true
+        };
+        let plants = [make(0.6,0.9), make(0.,0.3)];
+        let mut report = AutoFixReport::default();
+        stack.base.set_bone_key(2,0.4,skel.bones[2].rest_local,1e-5);
+        assert_eq!(pin_reachable(&skel,&mut stack,&plants,0.,&mut report.skipped),1);
+        assert_eq!(report.skipped.len(),1);
+        assert!(report.skipped[0].contains("foot_l 0.600~0.900"));
+        assert!(report.summary_ko().contains("건너뜀"));
+        assert!(slide(&skel,&stack,&plants[1]) < 0.001);
+    }
 
     #[test]
     fn overlap_requires_explicit_opt_in() {

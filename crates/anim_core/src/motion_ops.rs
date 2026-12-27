@@ -1,3 +1,5 @@
+mod plant;
+use plant::plant_pair;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -1913,6 +1915,9 @@ pub fn bake_detected_foot_plants(
     let body = read_body(skeleton);
     let at = |world: &[Mat4], b: usize| world[b].w_axis.truncate();
     let mut total = PinResult::default();
+    let mut goals = Vec::new();
+    let paired = body.hub.is_some() && !body.four_legged && body.feet().count() == 2
+        && body.feet().all(|l| l.joints.len() == 3);
     for plant in plants.iter().filter(|p| p.enabled) {
         let foot = plant.bone_index;
         let limb = body.limb_ending_at(foot).ok_or_else(|| "발이 아닌 본입니다.".to_string())?;
@@ -1927,11 +1932,18 @@ pub fn bake_detected_foot_plants(
         let spot = at(&worlds[worlds.len() / 2], sole);
         // It eases in and out around the step, in the air. Only at the ends of the clip is there no room for that.
         let range = ((plant.start_time - blend_time).max(0.0), (plant.end_time + blend_time).min(stack.duration()));
+        if paired && limb.stands {
+            goals.push((plant, sole, spot));
+            continue;
+        }
         let done = bake_limb_goal(skeleton, stack, &limb.joints, range, blend_time, apply_limits, |world| {
             (spot + at(world, foot) - at(world, sole), Some(world[foot].to_scale_rotation_translation().1))
         });
         total.frames += done.frames;
         total.miss = total.miss.max(done.miss);
+    }
+    if !goals.is_empty() {
+        return plant_pair(skeleton, stack, &body, &goals, blend_time.max(0.), apply_limits);
     }
     Ok(total)
 }

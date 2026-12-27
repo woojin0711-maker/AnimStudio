@@ -711,3 +711,9 @@ validate_motion과 finalize_motion은 lock_history에 잠금·해제·다시 실
 두 구간을 모두 생략하면 보조 손이 자루에서 20cm 이내인 연속 구간마다 새로 기준을 잡고 손이 미끄러지는지 봅니다. 양손 검격·찌르기·방어에서는 한 번에 0.1초 이상(60fps에서 6프레임, 30fps에서 3프레임) 연속으로 잡아야 합니다. 0.1초보다 짧은 클립은 처음부터 끝까지 잡아야 합니다. 이동·피격·경직·사망 등에서는 한 손으로만 들거나 손을 떼고 다른 자리에서 다시 잡아도 됩니다. 이때도 `grip_window`를 지정하면 그 안에서는 두 손으로 잡아야 합니다. 손을 억지로 붙여 어깨와 손목이 꼬이지 않도록 구간과 손 위치를 먼저 확인하세요.
 
 검격 전용 `lock_slash`에도 `{"target":{"distance":2},"weapon":"two_hand","grip_window":[0.4,0.6]}`을 사용할 수 있습니다. `validate_motion`에서 `secondary_distance_cm`(자루까지 거리)과 `secondary_grip_cm`(잡은 자리에서 이동한 거리)을 확인합니다. MCP로 되돌린 뒤 필수 구간을 줄이거나 지우면 `relaxed_after_mcp_undo`가 켜지고 완성이 차단됩니다.
+
+## 걸음 검수 예시
+
+1. `lock_motion_style`에 `{"action":"walk","preset":"knight","arm_posture":"relaxed","ground_speed_mps":0.75}`를 넣습니다. `arm_posture`는 `preserve`(기본, 기존 자세), `relaxed`(빈손 내리기), `threat`(위협 자세 허용) 중 하나입니다.
+2. `make_gait`에 `{"plan":{"period":1.0,"speed":0.75,"arm_posture":"relaxed"}}`를 넣습니다. 보행 잠금에서 팔 자세를 직접 지정한 경우에만 그 값을 따릅니다. 잠글 때 생략했거나 대기 동작을 잠갔다면 걸음을 만들 때 자유롭게 지정할 수 있습니다. 아래팔에 방패를 단 쪽은 빈손 높이를 재지 않습니다. 생성은 `undo`로 되돌릴 수 있습니다.
+3. `validate_motion`에서 `surface_overlaps`의 부위 쌍·최대 깊이·프레임, `knees.left`와 `knees.right`의 최소 굴곡·최대 도달률과 `events`, `free_arm_raised_pct`의 왼손·오른손 비율을 확인하세요. 예를 들어 60프레임/초에서 28→30프레임에 무릎이 25도에서 1도로 펴졌다면 초당 720도로 차단됩니다. 측정하지 못한 손의 비율과 측정할 수 없는 표면의 `surface_overlaps`는 `null`입니다. 표면 검사에서 겹침을 찾지 못하면 빈 배열입니다.

@@ -335,6 +335,59 @@ impl Evaluation {
     }
 }
 
+// Interpolate the same 33, 67 and 100 ms history at any sampling rate.
+// A loop stores its seam twice, so its period is len - 1.
+fn knee_events(samples: &[(f32, f32)], fps: f32, looping: bool) -> Vec<Value> {
+    let mut events = vec![];
+    if samples.len() < 2 { return events; }
+    let period = (samples.len() - 1) as f32;
+    let angle = |mut f: f32| {
+        if f < -1e-4 {
+            if !looping || -f > period { return None; }
+            f += period;
+        }
+        let i = f.max(0.).floor() as usize;
+        let a = samples.get(i)?.0;
+        Some(a + (samples.get(i+1).map_or(a, |x| x.0) - a) * f.fract())
+    };
+    for (i, &(bend, reach)) in samples.iter().enumerate() {
+        if bend > 3. { continue; }
+        let mut fastest = 0.;
+        let mut start = i as f32;
+        let mut end = start;
+        let mut from = bend;
+        let lag = fps / 30.;
+        for offset in 0..=lag.ceil() as usize {
+            let delay = (offset as f32).min(lag);
+            if delay > 0. && fastest >= 500. { break; }
+            let stop = i as f32 - delay;
+            let Some(last) = angle(stop) else { continue };
+            for n in 1..=3 {
+                let dt = n as f32 / 30.;
+                let f = stop - dt * fps;
+                if let Some(first) = angle(f) {
+                    let speed = (first - last) / dt;
+                    if speed > fastest {
+                        fastest = speed;
+                        start = f;
+                        end = stop;
+                        from = first;
+                    }
+                }
+            }
+        }
+        let sustained = bend < 3. && (1..=lag.ceil() as usize).all(|n|
+            angle(i as f32 - (n as f32).min(lag)).is_some_and(|x| x < 3.));
+        if fastest >= 500. || sustained {
+            let wrap = |x: f32| if x < 0. { x + period } else { x };
+            events.push(json!({"frame":i,"start_frame":wrap(start),"extension_end_frame":wrap(end),
+                "start_deg":from,"bend_deg":bend,"speed_deg_s":fastest,"reach_ratio":reach,
+                "rapid":fastest>=500.,"sustained":sustained}));
+        }
+    }
+    events
+}
+
 fn matching_slash(q: &Request, existing: Option<&Value>) -> Result<Option<Value>, String> {
     let mut slash = existing.cloned();
     if q.action == "slash" {
@@ -460,7 +513,8 @@ fn weaker(old: &Value, new: &Value) -> bool {
     let (a,b) = (&old["request"], &new["request"]);
     if a.is_null() || a == b { return false; }
     let (Ok(before), Ok(after)) = (style::resolve(a), style::resolve(b)) else { return true };
-    if lower(a,b,"min_score") || lower(a,b,"min_speed_mps")
+    if (before.request.arm_posture == style::ArmPosture::Relaxed && before.request.arm_posture != after.request.arm_posture)
+        || lower(a,b,"min_score") || lower(a,b,"min_speed_mps")
         || (a["loop_required"] == true && b["loop_required"] != true)
         || ["action","rig","duration_s","travel_m","travel_angle","event_s","ground_speed_mps",
             "ground_angle","floor_y","target","view"].iter().any(|&k| !a[k].is_null() && a[k] != b[k])
@@ -490,7 +544,13 @@ impl AnimSession {
             return Err("이미 잠긴 스타일입니다. / Already locked.".into());
         }
         let slash = matching_slash(q, st.slash_intent.as_ref())?;
-        let saved = serde_json::to_value(b).map_err(|e| e.to_string())?;
+        let mut saved = serde_json::to_value(b).map_err(|e| e.to_string())?;
+        // An omitted posture resolves to preserve but does not constrain the next draft.
+        if input.get("arm_posture").is_none() {
+            if let Some(request) = saved["request"].as_object_mut() {
+                request.remove("arm_posture");
+            }
+        }
         self.record_history("MCP lock_motion_style");
         let st = self.current_stack_mut().unwrap();
         st.motion_style = Some(saved.clone());
@@ -574,9 +634,8 @@ impl AnimSession {
                 Err(err) => return Ok(unable(&err)),
             }
         }
-        let c = &base["contact"];
-        let impact = c["first_s"].as_f64().map(|v| v as f32);
-        let mut m = match self.motion_samples(q, impact) {
+        let impact = base["contact"]["first_s"].as_f64().map(|v| v as f32);
+        let mut m = match self.motion_samples(q, impact, true) {
             Ok(m) => m,
             Err(err) => {
                 base["status"] = json!("unverified");
@@ -595,10 +654,49 @@ impl AnimSession {
             issues: base["issues"].as_array().cloned().unwrap_or_default(),
             ..Default::default()
         };
+        if q.gait() {
+            if !m.animal && m.surface.is_none() {
+                e.issues.push(issue("surface_unmeasured", "P2", "표면 겹침 미측정. 팔다리와 연결된 메시를 확인하세요.", Value::Null));
+            }
+            for hit in m.surface.iter().flatten() {
+                e.issues.push(issue("mesh_overlap", "P2",
+                    &format!("{}·{} 표면이 {:.2}cm 겹칩니다. 두 부위의 움직임을 확인하세요.",
+                        hit["parts_ko"][0].as_str().unwrap_or_default(), hit["parts_ko"][1].as_str().unwrap_or_default(), hit["depth_cm"].as_f64().unwrap_or_default()), hit.clone()));
+            }
+            base["surface_overlaps"] = json!(m.surface);
+            let mut arms = json!({"intent":q.arm_posture});
+            for (side, key, label) in [("left","raised_left","왼손"),("right","raised_right","오른손")] {
+                let pct = m.mean(key);
+                arms[side] = json!(pct);
+                if q.arm_posture == style::ArmPosture::Relaxed && pct.is_some_and(|x| x > 60.) {
+                    e.issues.push(issue("arm_posture", "P2", &format!("{label}을 높이 든 시간이 60%를 넘습니다. 팔을 편하게 내려 보세요."),
+                        json!({"side":side,"raised_pct":pct,"limit":60.})));
+                }
+            }
+            base["free_arm_raised_pct"] = arms;
+            for (j, side) in ["left","right"].iter().enumerate() {
+                let events = knee_events(&m.knees[j], fps, q.loop_required == Some(true) || self.current_stack().unwrap().base.looping);
+                let name = if j == 0 { "왼쪽" } else { "오른쪽" };
+                if let Some(peak) = events.iter().rev().max_by_key(|v| (v["rapid"] == true, (v["speed_deg_s"].as_f64().unwrap_or_default()*100.) as i64)) {
+                    let mut data = peak.clone();
+                    data["side"] = json!(side);
+                    let rapid = data["rapid"] == true;
+                    e.issues.push(issue(if rapid {"knee_pop"} else {"knee_lock"}, if rapid {"P1"} else {"P2"},
+                        &format!("{name} 무릎이 {:.1}도까지 펴져 잠깁니다(초당 {:.0}도). 발 고정 위치와 골반 높이를 확인하세요.",
+                            data["bend_deg"].as_f64().unwrap_or_default(), data["speed_deg_s"].as_f64().unwrap_or_default()), data));
+                }
+                if !m.knees[j].is_empty() {
+                    base["knees"][*side] = json!({"events":events,
+                        "min_bend_deg":m.knees[j].iter().map(|p|p.0).reduce(f32::min),
+                        "max_reach_ratio":m.knees[j].iter().map(|p|p.1).reduce(f32::max)});
+                }
+            }
+        }
         if m.max("secondary_grip").is_some_and(|x| x > crate::upper_body::GRIP_DRIFT_CM) {
             e.issues.push(issue("two_hand_drift", "P0", "보조 손이 잡은 자리에서 미끄러집니다.",
                 json!({"value":m.max("secondary_grip"),"limit":crate::upper_body::GRIP_DRIFT_CM})));
         }
+        let c = &base["contact"];
         let dy = &base["dynamics"];
         if !m.animal {
             e.source("body", "joint_limits", |x| {
@@ -1225,6 +1323,31 @@ impl AnimSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn knee_history_uses_seconds_and_wraps_only_loops() {
+        for fps in [30.,60.,120.] {
+            let n = fps as usize;
+            let span = n / 30;
+            let flat = vec![(2.,1.);span+1];
+            assert!(knee_events(&flat[..span],fps,false).is_empty());
+            let locks = knee_events(&flat,fps,false);
+            assert_eq!(locks.len(),1);
+            assert_eq!(locks[0]["frame"],span);
+            assert_eq!(locks[0]["sustained"],true);
+            let mut samples = vec![(45., 0.9); n+1];
+            samples[0] = (2.,0.999);
+            samples[n] = (2.,0.999);
+            let events = knee_events(&samples, fps, true);
+            assert_eq!(events[0]["frame"],0);
+            assert_eq!(events[0]["rapid"],true);
+            assert!((events[0]["speed_deg_s"].as_f64().unwrap() - 1290.).abs() < 0.1);
+            assert!(knee_events(&samples,fps,false).iter().all(|v|v["frame"]!=0));
+            assert!(knee_events(&[(80.,0.7),(14.,0.99)],fps,false).is_empty());
+        }
+        assert_eq!(knee_events(&[(55.,0.85),(10.,0.99),(1.,1.)],30.,false)[0]["rapid"],true);
+        assert_eq!(knee_events(&[(2.,1.),(2.,1.)],30.,false)[0]["sustained"],true);
+    }
+
     #[test]
     fn slash_constraints_agree_on_reopen_and_preserve_decimal_speeds() {
         let old = slash::brief(&json!({"target":{"distance":1.8},"min_speed_mps":12.35})).unwrap();

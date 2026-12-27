@@ -23,6 +23,8 @@ pub(super) struct Samples {
     pub weapon: Option<&'static str>,
     pub prop_indices: Vec<usize>,
     pub offhand_observed: bool,
+    pub surface: Option<Vec<Value>>,
+    pub knees: [Vec<(f32, f32)>; 2],
     pub embedded_weapons: Vec<Value>,
     pub collision: Option<(usize, String, String)>,
     pub height: f32,
@@ -267,6 +269,10 @@ fn shaft(model: &Model, weapons: &[EmbeddedWeapon<'_>]) -> Option<Weapon> {
     })
 }
 
+pub(super) fn weapon_bones(model: &Model) -> Vec<usize> {
+    embedded_weapons(model).iter().map(|w|w.bone).collect()
+}
+
 pub(super) fn embedded_grip(model: &Model) -> Option<Weapon> {
     shaft(model, &embedded_weapons(model))
 }
@@ -276,6 +282,7 @@ impl AnimSession {
         &self,
         q: &Request,
         impact: Option<f32>,
+        review_surface: bool,
     ) -> Result<Samples, String> {
         let model = self.model.as_ref().ok_or("모델 없음 / No model")?;
         let s = &model.skeleton;
@@ -355,6 +362,9 @@ impl AnimSession {
             .map(|l| crate::pose_tools::solid_subtree(s, l.end()))
             .collect();
         let index = self.active_stack.unwrap();
+        let mut surface = if review_surface && q.gait() && !out.animal && !model.primitives.is_empty() {
+            Some(surface::Review::new(model, &self.props, index, hub, &bind)?)
+        } else { None };
         // Retain one primary weapon for strike direction and visibility. Every
         // visible prop has its own track and grip baseline for safety checks.
         let hand = |bone| arms.iter().find(|l| crate::anatomy::under(s, bone, l.end()));
@@ -472,6 +482,9 @@ impl AnimSession {
                     out.push("embedded_weapon_floor", i, (-clearance).max(0.));
                 }
             }
+            if let Some(review) = &mut surface {
+                review.sample(model, &w, hub, Some(i), t)?;
+            }
             let hip = p(hub);
             hips.push(hip);
 
@@ -566,6 +579,13 @@ impl AnimSession {
                 shoulders.push(p(a));
                 if equipment.iter().any(|(_, pr, ..)| crate::anatomy::under(s, pr.socket_bone, c)) || q.weapon() == "two_hand" {
                     continue;
+                }
+                if q.gait() && !equipment.iter().any(|(_, pr, ..)| crate::anatomy::under(s, pr.socket_bone, a))
+                    && !embedded.iter().any(|x| crate::anatomy::under(s, x.bone, a))
+                    && !matches!((q.weapon(), left(l.part)), ("left", true) | ("right" | "greatsword", false))
+                {
+                    let raised = p(c).y - hip.y > h * 0.05 && bend(p(a), p(b), p(c)) > 45.;
+                    out.push(if left(l.part) { "raised_left" } else { "raised_right" }, i, if raised { 100. } else { 0. });
                 }
                 let upper = p(b) - p(a);
                 let spread = upper.dot(right).abs().atan2(-upper.y).to_degrees();
@@ -663,6 +683,10 @@ impl AnimSession {
                 out.push("lift", i, 100. * y / h);
                 let stance = y <= if prev[k] { 0.024 * h } else { 0.016 * h };
                 let knee = bend(a, b, c);
+                if q.gait() && !out.animal && l.joints.len() == 3 {
+                    let reach = a.distance(c) / (a.distance(b) + b.distance(c)).max(1e-6);
+                    out.knees[usize::from(!left(l.part))].push((knee, reach));
+                }
                 if stance {
                     planted += 1;
                     support[k] += 1;
@@ -843,6 +867,7 @@ impl AnimSession {
                 step_points.push((0, k));
             }
         }
+        if let Some(review) = surface.filter(|r| r.mapped()) { out.surface = Some(review.finish()); }
         out.offhand_observed = !grips.is_empty();
         let drift = crate::upper_body::grip_drifts(&grips, window.is_some(), fps);
         if drift.is_empty() && matches!(q.action.as_str(), "slash" | "thrust" | "guard") {

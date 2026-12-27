@@ -58,7 +58,9 @@ fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
         return GuiForward::Appeared;
     }
     // An export of many clips can take long, and the window finishes it whether or not anyone waits.
-    let patience = if req.method.starts_with("export_") || req.method == "batch_export" { 600 } else { 30 };
+    let patience = if req.method.starts_with("export_") || req.method == "batch_export" { 600 }
+        else if matches!(req.method.as_str(), "validate_motion" | "finalize_motion" | "make_gait" | "compose_motion" | "refine_motion") { 120 }
+        else { 30 };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(patience)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let failed = |why: &str| {
@@ -202,7 +204,7 @@ fn style_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["action","preset"],"properties":{
         "action":options(ACTIONS),"preset":options(&presets()),"rig":options(RIGS),"build":options(BUILDS),
         "personality":options(TRAITS),"emotion":options(EMOTIONS),"state":options(STATES),
-        "weapon":options(WEAPONS),"power":options(STRENGTHS),
+        "weapon":options(WEAPONS),"arm_posture":options(ARM_POSTURES),"power":options(STRENGTHS),
         "required":{"type":"array","items":{"type":"string"},"description":"미측정 또는 limit 위반 시 차단할 규칙 ID. preview_motion_style의 rules 참조."},
         "overrides":{"type":"object","description":"규칙 ID별 ideal, allowed, warning, limit [최소,최대], weight, required. 범위는 안쪽부터 서로 포함해야 합니다."},
         "loop_required":{"type":"boolean"},"duration_s":{"type":"number"},"travel_m":{"type":"number"},
@@ -1203,6 +1205,7 @@ fn tool_definitions() -> Value {
                 "required": ["plan"],
                 "properties": {
                     "plan": { "type": "object", "properties": {
+                        "arm_posture":{"type":"string","enum":["preserve","relaxed","threat"],"description":"생략하면 잠긴 팔 자세 또는 기존 자세를 따릅니다. relaxed는 물건을 들지 않은 팔을 내리고 threat는 전투 자세를 유지합니다."},
                         "fps": { "type":"number", "minimum":10, "maximum":120, "default":60, "description":"새 걸음 클립의 초당 프레임 수" }
                     } },
                     "base_clip": { "type": "integer" }

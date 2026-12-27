@@ -495,6 +495,12 @@ fn aim_chain(skeleton: &Skeleton, pose: &mut [Transform], chain: &[usize], pts: 
     }
 }
 
+/// Automatic foot placement only. Reserve ten degrees of knee flexion without
+/// changing the end point of a manual IK drag.
+pub(crate) fn knee_reach(a: f32, b: f32) -> f32 {
+    (a*a + b*b + 2.*a*b*10f32.to_radians().cos()).sqrt()
+}
+
 /// Puts the last of `joints` at `target_world`. Every joint between turns about its own hinge, all by the same
 /// share, so a dog's leg stays a zigzag and an elbow keeps its side. Then the whole limb swings over to the target,
 /// and with a `pole_world` it rolls until its bend points there. The limb starts out as the world pose `bend_of`

@@ -5,6 +5,20 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub type Choice = (&'static str, &'static str, &'static str);
+pub const ARM_POSTURES: &[Choice] = &[
+    ("preserve", "기존 자세 유지", "Preserve"),
+    ("relaxed", "자유로운 손 내리기", "Relax free arms"),
+    ("threat", "전투·위협 자세", "Threat"),
+];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum ArmPosture {
+    #[default]
+    Preserve,
+    Relaxed,
+    Threat,
+}
+
 pub const ACTIONS: &[Choice] = &[
     ("walk", "걷기", "Walk"),
     ("side_step", "교차 옆걸음", "Cross step"),
@@ -216,7 +230,7 @@ pub fn presets() -> Vec<Choice> {
     PROFILES.iter().map(|x| x.0).collect()
 }
 pub fn catalog() -> Value {
-    json!({"presets":presets(),"action":ACTIONS,"rig":RIGS,"build":BUILDS,"personality":TRAITS,"emotion":EMOTIONS,"state":STATES,"weapon":WEAPONS,"power":STRENGTHS,
+    json!({"presets":presets(),"action":ACTIONS,"rig":RIGS,"build":BUILDS,"personality":TRAITS,"emotion":EMOTIONS,"state":STATES,"weapon":WEAPONS,"arm_posture":ARM_POSTURES,"power":STRENGTHS,
  "columns":["id","ko","en"],"units":"degrees, cm, seconds, percent (100 = 1), steps/min",
  "workflow":"preview_motion_style → new_clip → lock_motion_style → make_gait / compose_motion / edit → validate_motion → finalize_motion"})
 }
@@ -257,6 +271,8 @@ pub struct Request {
     pub emotion: Option<String>,
     pub state: Option<String>,
     pub weapon: Option<String>,
+    #[serde(default)]
+    pub arm_posture: ArmPosture,
     pub power: Option<String>,
     #[serde(default)]
     pub required: Vec<String>,

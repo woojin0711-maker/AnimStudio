@@ -105,14 +105,71 @@ fn pattern_phase(pattern: &str, front: bool, left: bool) -> Option<f32> {
 /// the way it holds its arms and its weapon are kept, and the gait is laid over them. The body stays in place
 /// and the feet go back under it at `speed`, so a foot on the ground never slides.
 pub fn make_gait(skeleton: &Skeleton, base: &[Transform], plan: &Value, fps: f32) -> Result<(Clip, GaitReport), String> {
-    make_gait_with_weapon(skeleton, base, plan, fps, None)
+    make_gait_with_weapon(skeleton, base, plan, fps, &[], None)
 }
 
 pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], plan: &Value, fps: f32,
-    weapon: Option<crate::compose::Weapon>) -> Result<(Clip, GaitReport), String> {
+    protected: &[usize], weapon: Option<crate::compose::Weapon>) -> Result<(Clip, GaitReport), String> {
     let body = read_body(skeleton);
     let chains = crate::ik::detect_humanoid_chains(skeleton);
     let hub = body.hub.ok_or("골반(몸의 중심 본)을 찾지 못했습니다.")?;
+    let posture = plan.get("arm_posture").map(|p| serde_json::from_value::<crate::motion_style::ArmPosture>(p.clone()))
+        .transpose().map_err(|_| "팔 자세는 preserve, relaxed, threat 중 하나입니다.")?.unwrap_or_default();
+    let relaxed = posture == crate::motion_style::ArmPosture::Relaxed && !body.four_legged;
+    let keep = |arm: &Limb| relaxed && (plan["two_handed"] == true || plan["two_handed"].is_object()
+        || protected.iter().any(|&b| b < skeleton.bones.len() &&
+            (arm.carrier == Some(b) || crate::anatomy::under(skeleton, b, arm.joints[0]))));
+    let mut prepared = base.to_vec();
+    if relaxed {
+        let fw = character_forward(skeleton, base);
+        let across = Vec3::Y.cross(fw).normalize_or_zero();
+        let world = skeleton.compute_world_matrices(base);
+        // A broad stance or long claws need more clearance than a narrow human stride.
+        let half_width = body.feet().map(|l| (pos(&world,l.joints[0])-pos(&world,hub)).length()).fold(0., f32::max);
+        for arm in body.limbs.iter().filter(|a| !a.stands && !keep(a) &&
+            matches!(a.part, BodyPartGroup::LeftArm | BodyPartGroup::RightArm)) {
+            let shoulder = pos(&world,arm.joints[0]);
+            let length = arm.joints.windows(2).take(2).map(|p| pos(&world,p[0]).distance(pos(&world,p[1]))).sum::<f32>();
+            let side = (shoulder - pos(&world,hub)).dot(across);
+            let outward = across * side.signum();
+            let hand = arm.end();
+            let finger = skeleton.bones.iter().enumerate()
+                .filter(|(b, joint)| joint.name.to_ascii_lowercase().contains("middle") && crate::anatomy::under(skeleton, *b, hand))
+                .map(|(b, _)| (b, pos(&world,b).distance(pos(&world,hand))))
+                .max_by(|a,b| a.1.total_cmp(&b.1));
+            let extra = finger.map_or(0., |(_,size)| (size - length * 0.25).max(0.));
+            let flare = ((2. * half_width + extra - side.abs()) / length.max(1e-4) + 0.30).clamp(0.12, 0.52);
+            // Aim the upper arm first, then use its new frame for the elbow.
+            for (i, pair) in arm.joints.windows(2).take(2).enumerate() {
+                let w = skeleton.compute_world_matrices(&prepared);
+                let direction = if i == 0 { -Vec3::Y + outward * (flare + 0.10) - fw * 0.10 }
+                    else { -Vec3::Y + outward * (flare - 0.08) + fw * 0.25 };
+                let bone = pair[0];
+                let Some(current) = (pos(&w, pair[1])-pos(&w,bone)).try_normalize() else {continue};
+                let delta = Quat::from_rotation_arc(current, direction.normalize());
+                let parent = skeleton.bones[bone].parent.map_or(Quat::IDENTITY, |b|rot(&w,b));
+                prepared[bone].rotation = (parent.inverse()*delta*rot(&w,bone)).normalize();
+            }
+            // Keep long fingers from curling back through the outer thigh as the arm descends.
+            if let Some((tip,_)) = finger {
+                let w = skeleton.compute_world_matrices(&prepared);
+                let wrist = pos(&w,hand);
+                let Some(axis) = (pos(&w,tip)-wrist).try_normalize() else { continue };
+                let Some(along) = (wrist-pos(&w,arm.joints[1])).try_normalize() else { continue };
+                let delta = Quat::from_rotation_arc(axis,along);
+                let turn = Quat::IDENTITY.slerp(delta, (40f32.to_radians()/axis.angle_between(along).max(1e-4)).min(1.));
+                crate::pose_tools::set_world_rotation(skeleton, &mut prepared, hand, turn*rot(&w,hand));
+                // Do not compensate for curled fingers by sharply bending a free wrist.
+                let neutral = skeleton.bones[hand].rest_local.rotation;
+                let aim = prepared[hand].rotation;
+                let angle = neutral.angle_between(aim);
+                if angle > 12f32.to_radians() {
+                    prepared[hand].rotation = neutral.slerp(aim, 12f32.to_radians() / angle).normalize();
+                }
+            }
+        }
+    }
+    let base = prepared.as_slice();
     let base_world = skeleton.compute_world_matrices(base);
     let forward = character_forward(skeleton, base);
     let left = Vec3::Y.cross(forward).normalize();
@@ -157,6 +214,10 @@ pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], pla
             None => ((k / 2 + usize::from(is_left)) % 2) as f32 * 0.5,
         };
         let length: f32 = limb.joints.windows(2).map(|w| pos(&base_world, w[1]).distance(pos(&base_world, w[0]))).sum();
+        let cap = if !body.four_legged && limb.joints.len() == 3 {
+            let knee = pos(&base_world, limb.joints[1]);
+            crate::ik::knee_reach(pos(&base_world, limb.joints[0]).distance(knee), home.distance(knee)) / length.max(1e-5)
+        } else { 0.999 };
         let stood = home.distance(pos(&base_world, limb.joints[0])) / length.max(1e-4);
         let from_ball = limb.tip.map(|t| home - pos(&base_world, t)).filter(|v| v.length() > 0.02 && !body.four_legged);
         legs.push(Leg {
@@ -167,7 +228,7 @@ pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], pla
             home,
             length,
             // A leg reaches further in a stride than it does standing, and never quite straight.
-            max_stretch: plan["max_stretch"].as_f64().map_or((stood + 0.6 * (0.985 - stood)).min(0.985), |v| v as f32).clamp(0.3, 0.999),
+            max_stretch: plan["max_stretch"].as_f64().map_or((stood + 0.6 * (0.985 - stood)).min(0.985), |v| v as f32).clamp(0.3, 0.999).min(cap),
             from_ball,
             from_heel: Vec3::new(0.0, home.y - floor, 0.0) + forward * 0.04,
         });
@@ -392,6 +453,7 @@ pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], pla
             turned(&mut pose, b, body_turn(0.0, tail_swing * late * share, 0.0));
         }
         for arm in &arms {
+            if keep(arm) { continue; }
             let k = usize::from(!matches!(arm.part, BodyPartGroup::LeftArm));
             let side = if k == 0 { 1.0 } else { -1.0 };
             // The arm goes forward with the opposite leg.
@@ -504,7 +566,11 @@ pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], pla
             let (at, pitch) = ankle(l, tau);
             let now = skeleton.compute_world_matrices(&pose);
             stretch[i] = stretch[i].max(pos(&now, l.limb.joints[0]).distance(at) / l.length);
-            pose = solve_limb_ik(skeleton, &pose, &l.limb.joints, at, None, Some(&base_world), true);
+            let target = if !body.four_legged && l.limb.joints.len() == 3 {
+                let origin = pos(&now, l.limb.joints[0]);
+                origin + (at-origin).clamp_length_max(l.max_stretch*l.length)
+            } else { at };
+            pose = solve_limb_ik(skeleton, &pose, &l.limb.joints, target, None, Some(&base_world), true);
             // The foot keeps the way it points on the ground, whatever the hips do above it.
             let end = l.limb.end();
             let world = skeleton.compute_world_matrices(&pose);

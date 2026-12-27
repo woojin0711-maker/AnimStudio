@@ -1,6 +1,7 @@
 mod slash;
 mod motion_gate;
 mod motion_samples;
+mod surface;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -2339,10 +2340,10 @@ impl AnimSession {
                     };
                     return Ok(json!({ "detected_plants": 0, "keyed_frames": 0, "reason": why }));
                 }
+                let mut next = self.current_stack().unwrap().clone();
+                let pin = bake_detected_foot_plants(&skel, &mut next, &plants, cfg.blend_time, self.ik_limits)?;
                 self.record_history("MCP Auto Foot-Lock");
-                let lim = self.ik_limits;
-                let st = self.current_stack_mut().unwrap();
-                let pin = bake_detected_foot_plants(&skel, st, &plants, cfg.blend_time, lim)?;
+                *self.current_stack_mut().unwrap() = next;
                 self.sync_working_pose();
                 Ok(json!({ "detected_plants": plant_count, "keyed_frames": pin.frames, "max_miss_m": pin.miss, "warning": pin.warning() }))
             }
@@ -2558,10 +2559,40 @@ impl AnimSession {
                 };
                 let model = self.model.as_ref().ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
                 let stack = self.stacks.get(base).ok_or_else(|| format!("클립 인덱스 범위 초과: {base}"))?;
-                let plan = &params["plan"];
+                let mut gait_plan = params["plan"].clone();
+                let request = stack.motion_style.as_ref().map(|v| &v["request"]);
+                if let Some(posture) = request.filter(|r| matches!(r["action"].as_str(),
+                    Some("walk" | "run" | "side_step"))).and_then(|r| r.get("arm_posture")) {
+                    if gait_plan.get("arm_posture").is_some_and(|v| v != posture) {
+                        return Err(format!("잠긴 팔 자세 조건과 걸음 계획이 다릅니다. 잠글 때 arm_posture를 {}로 지정하세요.",
+                            gait_plan["arm_posture"].as_str().unwrap_or("preserve")));
+                    }
+                    if gait_plan.is_object() { gait_plan["arm_posture"] = posture.clone(); }
+                }
+                let plan = &gait_plan;
+                let mut protected = Vec::new();
+                if plan["arm_posture"] == "relaxed" {
+                    protected.extend(self.props.iter().filter(|p| p.visible).map(|p| p.socket_bone));
+                    protected.extend(motion_samples::weapon_bones(model));
+                    for layer in stack.layers.iter().filter(|l| l.enabled && !l.is_auto_fix) {
+                        protected.extend(layer.clip.tracks.iter().map(|tr|tr.bone_index));
+                    }
+                    protected.extend(stack.base.tracks.iter().filter(|tr|
+                        !tr.key_kinds.is_empty() || !tr.key_tangents.is_empty()).map(|tr|tr.bone_index));
+                    if let Some(r) = request {
+                        if let Some((right,left)) = crate::motion_ops::find_hand_pair(&model.skeleton) {
+                            match r["weapon"].as_str() {
+                                Some("two_hand") => protected.extend([right,left]),
+                                Some("right" | "greatsword") => protected.push(right),
+                                Some("left") => protected.push(left),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
                 let fps = plan["fps"].as_f64().unwrap_or(60.0).clamp(10.0, 120.0) as f32;
-                let (clip, report) = crate::gait::make_gait_with_weapon(&model.skeleton, &start, plan, fps, if plan["two_handed"].is_object() || plan["two_handed"] == true { self.weapon()? } else { None })?;
+                let (clip, report) = crate::gait::make_gait_with_weapon(&model.skeleton, &start, plan, fps, &protected, if plan["two_handed"].is_object() || plan["two_handed"] == true { self.weapon()? } else { None })?;
                 let (idx, duration) = self.place_composed(Some(base), clip, method);
                 Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "fps": fps, "report": report }))
             }
@@ -3964,7 +3995,7 @@ impl AnimSession {
                     .filter(|_| matches!(genre, MotionGenre::Locomotion | MotionGenre::Quadruped))
                     .and_then(|v| serde_json::from_value::<crate::motion_style::Request>(v["request"].clone()).ok())
                     .filter(|q| q.gait() && q.travel_m.is_none() && q.ground_speed_mps.unwrap_or_default() == 0.)
-                    .and_then(|q| self.motion_samples(&q, None).ok().map(|m| motion_gate::carries_travel(&q, &m)));
+                    .and_then(|q| self.motion_samples(&q, None, false).ok().map(|m| motion_gate::carries_travel(&q, &m)));
                 let report = match inferred {
                     Some(moving) => crate::style_ai::score_motion_genre_with_travel(skel, st, genre, moving),
                     None => score_motion_genre(skel, st, genre),
@@ -4258,6 +4289,96 @@ mod tests {
         assert_eq!(issue["data"]["bone"], "Weapon_R");
         assert_eq!(issue["data"]["frame"], 30);
         assert!((issue["data"]["value"].as_f64().unwrap() - 8.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn paired_foot_lock_lowers_pelvis_and_rejects_impossible_steps_without_edits() {
+        let mut s = session();
+        let sk = &s.model.as_ref().unwrap().skeleton;
+        let plants = [18,22].map(|bone_index| crate::motion_ops::DetectedFootPlant {
+            bone_index, bone_name:sk.bones[bone_index].name.clone(), start_time:0., end_time:2., enabled:true,
+        });
+        let stack = &mut s.stacks[0];
+        // 30 cm pelvis travel over two planted feet already exceeds straight-leg reach.
+        let mut end = sk.bones[2].rest_local;
+        end.translation.z = 0.30;
+        stack.base.set_bone_key(2, 2., end, 1e-5);
+        let result = bake_detected_foot_plants(sk,stack,&plants,0.05,true).unwrap();
+        assert!(result.miss < 0.001);
+        for f in 0..=60 {
+            let w = sk.compute_world_matrices(&stack.evaluate(sk,f as f64/30.));
+            for foot in [18,22] {
+                let p = |b:usize|w[b].w_axis.truncate();
+                let angle = (p(foot-1)-p(foot-2)).angle_between(p(foot)-p(foot-1)).to_degrees();
+                assert!(angle >= 9.9, "{f}: {angle}");
+            }
+        }
+        assert!(stack.evaluate(sk,0.)[2].translation.y < end.translation.y - 0.01);
+        let mut s = session();
+        let mut tf = sk.bones[2].rest_local;
+        tf.translation.z = 4.;
+        s.stacks[0].base.set_bone_key(2,2.,tf,1e-5);
+        let original = s.stacks[0].clone();
+        assert!(bake_detected_foot_plants(sk,&mut s.stacks[0],&plants,0.,true).is_err());
+        assert_eq!(original,s.stacks[0]);
+    }
+
+    #[test]
+    fn only_explicit_walking_posture_restricts_new_gait() {
+        for (action, explicit) in [("idle",true), ("walk",false), ("walk",true)] {
+            let mut s = session();
+            let mut request = json!({"action":action,"preset":"knight"});
+            if explicit { request["arm_posture"] = json!("preserve"); }
+            s.execute_rpc("lock_motion_style",&request).unwrap();
+            let result = s.execute_rpc("make_gait",&json!({"plan":{"arm_posture":"relaxed"}}));
+            if action=="walk" && explicit {
+                assert!(result.unwrap_err().contains("잠글 때 arm_posture를 relaxed로 지정하세요"));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn raised_arm_is_only_a_warning_for_relaxed_walking() {
+        for posture in ["preserve","relaxed","threat"] {
+            let mut s = session();
+            let mut arm = s.model.as_ref().unwrap().skeleton.bones[10].rest_local;
+            arm.rotation = glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+            s.stacks[0].base.set_bone_key(10,0.,arm,1e-5);
+            s.execute_rpc("lock_motion_style", &json!({"action":"walk","preset":"knight","arm_posture":posture})).unwrap();
+            let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+            assert_eq!(v["free_arm_raised_pct"]["left"], 100.);
+            let warnings = v["issues"].as_array().unwrap().iter().filter(|x| x["code"] == "arm_posture").count();
+            assert_eq!(warnings,usize::from(posture=="relaxed"));
+        }
+    }
+
+    #[test]
+    fn relaxed_gait_protects_shield_and_marked_keys_and_is_undoable() {
+        let mut s = session();
+        let sk = s.model.as_ref().unwrap().skeleton.clone();
+        s.execute_rpc("attach_prop",&json!({"builtin":"shield","bone":"lowerarm_l"})).unwrap();
+        s.execute_rpc("lock_motion_style",&json!({"action":"walk","preset":"knight","arm_posture":"relaxed"})).unwrap();
+        let before = s.stacks.clone();
+        assert!(s.execute_rpc("make_gait",&json!({"plan":{"arm_posture":"threat"}})).is_err());
+        s.execute_rpc("make_gait",&json!({"plan":{"speed":0.5}})).unwrap();
+        let pose = s.current_stack().unwrap().evaluate(&sk,0.);
+        assert!(pose[9].rotation.angle_between(sk.bones[9].rest_local.rotation)<0.001);
+        assert!(pose[13].rotation.angle_between(sk.bones[13].rest_local.rotation)>0.5);
+        s.execute_rpc("undo",&json!({})).unwrap();
+        assert_eq!(s.stacks,before);
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert!(v["surface_overlaps"].is_null());
+        assert!(v["issues"].as_array().unwrap().iter().any(|i| i["code"] == "surface_unmeasured"));
+        assert_eq!(v["free_arm_raised_pct"]["intent"], "relaxed");
+        assert!(v["free_arm_raised_pct"]["left"].is_null());
+        assert!(v["free_arm_raised_pct"]["right"].is_number());
+        s.stacks[0].base.set_bone_key(13,0.,sk.bones[13].rest_local,1e-5);
+        s.stacks[0].base.set_key_kind(13,0.,KeyKind::Extreme,1e-5);
+        s.execute_rpc("make_gait",&json!({"plan":{"speed":0.5}})).unwrap();
+        let pose = s.current_stack().unwrap().evaluate(&sk,0.);
+        assert!(pose[13].rotation.angle_between(sk.bones[13].rest_local.rotation)<0.001);
     }
 
     #[test]

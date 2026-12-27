@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct MotionPanel {
-    selections: [usize; 8],
+    selections: [usize; 9],
     required: BTreeSet<String>,
     repeat: bool,
     goal: f32,
@@ -32,11 +32,13 @@ fn choose(ui: &mut egui::Ui, name: &str, k: &mut usize, options: &[Choice], tip:
         .show_ui(ui, |ui| {
             for (i, c) in options.iter().enumerate() {
                 ui.selectable_value(k, i, title(c))
-                    .on_hover_text(format!("{tip}\n{}", c.0));
+                    .on_hover_text(tip)
+                    .on_disabled_hover_text(t("잠근 조건은 되돌린 뒤 바꿀 수 있습니다.", "Undo the lock to change this choice."));
             }
         })
         .response
-        .on_hover_text(tip);
+        .on_hover_text(tip)
+        .on_disabled_hover_text(t("잠근 조건은 되돌린 뒤 바꿀 수 있습니다.", "Undo the lock to change this choice."));
     ui.end_row();
 }
 fn unit(r: &Rule) -> &str {
@@ -105,7 +107,7 @@ impl AnimApp {
         let ready = self.model.is_some() && self.current_stack().is_some();
         let mut command = None;
         let roles = presets();
-        let opts: [(&str, &[Choice], &str, &str); 8] = [
+        let opts: [(&str, &[Choice], &str, &str); 9] = [
             (
                 "action",
                 ACTIONS,
@@ -178,6 +180,9 @@ impl AnimApp {
                     "Two-handed weapons require both hands during impact, guard or the specified interval. The off hand may release otherwise.",
                 ),
             ),
+            ("arm_posture", ARM_POSTURES, t("걸을 때 팔 자세", "Walking arms"),
+                t("기존 자세는 팔 높이를 유지합니다. 손을 내리면 빈손만 허벅지 옆으로 내리고, 전투 자세는 높이 든 팔을 허용합니다.",
+                  "Keep the current pose, lower free hands beside the thighs, or allow raised arms for combat.")),
         ];
         if let Some(v) = &locked {
             let req = &v["request"];
@@ -419,6 +424,15 @@ fn show_result(ui: &mut egui::Ui, v: &Value) {
     };
     ui.separator();
     ui.strong(format!("{} · {status}", t("지난 실행", "Last check")));
+    if let Some(arms) = v["free_arm_raised_pct"].as_object() {
+        for (key,label) in [("left",t("왼손","Left hand")),("right",t("오른손","Right hand"))] {
+            let pct = arms.get(key).and_then(Value::as_f64).map(|x|format!("{x:.1}%"))
+                .unwrap_or_else(|| t("미측정", "Not measured").to_owned());
+            ui.label(format!("{} {label} · {pct}",t("빈손을 든 비율", "Raised free hand")))
+                .on_hover_text(t("팔꿈치를 45도 넘게 굽히고 손이 골반보다 키의 5% 넘게 높은 시간입니다. 물건을 든 손은 빼고 잽니다.",
+                    "Time with the elbow bent over 45 degrees and the free hand above the hips by more than 5% of height."));
+        }
+    }
     if let Some(events) = v["lock_history"].as_array().filter(|e| e.len() > 1) {
         let labels = events.iter().map(|row| match row["event"].as_str() {
             Some("unlock") if row["mcp"] == true => t("MCP 잠금 해제", "MCP undo"),
