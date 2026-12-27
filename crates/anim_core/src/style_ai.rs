@@ -59,6 +59,22 @@ pub fn score_motion_genre(
     stack: &LayerStack,
     genre: MotionGenre,
 ) -> GenreReport {
+    // Standalone genre review can read an explicit travel target from the lock.
+    // Motion validation also has footfall samples to infer travel without a target.
+    let moving = stack.motion_style.as_ref().is_some_and(|style| {
+        let q = &style["request"];
+        q["ground_speed_mps"].as_f64().unwrap_or_default() == 0.
+            && q["travel_m"].as_f64().is_some_and(|d| d > 0.)
+    });
+    score_motion_genre_with_travel(skeleton, stack, genre, moving)
+}
+
+pub(crate) fn score_motion_genre_with_travel(
+    skeleton: &Skeleton,
+    stack: &LayerStack,
+    genre: MotionGenre,
+    moving: bool,
+) -> GenreReport {
     let dur = stack.duration().max(0.1);
     let fps = stack.fps().max(1.0) as f64;
     let n = ((dur * fps).round() as usize).clamp(4, 180) + 1;
@@ -112,11 +128,11 @@ pub fn score_motion_genre(
 
     let y_range = pel_y.iter().copied().fold(f32::NEG_INFINITY, f32::max)
         - pel_y.iter().copied().fold(f32::INFINITY, f32::min);
-    let loop_gap_m = pel_pos
-        .first()
-        .zip(pel_pos.last())
-        .map(|(a, b)| a.distance(*b))
-        .unwrap_or(0.0);
+    let loop_gap_m = if moving && matches!(genre, MotionGenre::Locomotion | MotionGenre::Quadruped) {
+        crate::cleanup::travel_loop(skeleton, stack).max_pos_diff_m
+    } else {
+        pel_pos.first().zip(pel_pos.last()).map(|(a, b)| a.distance(*b)).unwrap_or(0.)
+    };
     let chest_range = if chest_yaw.is_empty() {
         0.0
     } else {

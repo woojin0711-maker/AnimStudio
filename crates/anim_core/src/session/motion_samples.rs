@@ -22,6 +22,7 @@ pub(super) struct Samples {
     pub visibility: Value,
     pub weapon: Option<&'static str>,
     pub prop_indices: Vec<usize>,
+    pub embedded_weapons: Vec<Value>,
     pub collision: Option<(usize, String, String)>,
     pub height: f32,
 }
@@ -156,6 +157,93 @@ pub(super) fn review_rig(s: &crate::skeleton::Skeleton) -> ReviewRig {
     }
 }
 
+// A named socket alone is not a weapon. Track only actual skinned geometry,
+// including descendants, using every influence for blended vertices.
+struct EmbeddedWeapon<'a> {
+    bone: usize,
+    vertices: Vec<&'a crate::mesh::SkinnedVertex>,
+    minimum: f32,
+    frame: usize,
+    below: usize,
+}
+
+impl EmbeddedWeapon<'_> {
+    fn sample(
+        &mut self,
+        skin: &[Mat4],
+        unit: f32,
+        floor: f32,
+        frame: usize,
+    ) -> Result<f32, String> {
+        let mut y = f32::INFINITY;
+        for v in &self.vertices {
+            let point = Vec3::from(v.position);
+            let mut height = 0.;
+            for k in 0..4 {
+                if v.weights[k] > 0. {
+                    let matrix = skin
+                        .get(v.joints[k] as usize)
+                        .ok_or("내장 무기의 본 연결을 확인하세요.")?;
+                    height += matrix.transform_point3(point).y * v.weights[k];
+                }
+            }
+            if !height.is_finite() {
+                return Err("내장 무기의 정점 위치를 계산할 수 없습니다.".into());
+            }
+            y = y.min(height);
+        }
+        let clearance = (y * unit - floor) * 100.;
+        if clearance < self.minimum {
+            self.minimum = clearance;
+            self.frame = frame;
+        }
+        self.below += usize::from(clearance < 0.);
+        Ok(clearance)
+    }
+}
+
+fn embedded_weapons(model: &Model) -> Vec<EmbeddedWeapon<'_>> {
+    let bones = &model.skeleton.bones;
+    let mut owner = vec![None; bones.len()];
+    for (i, bone) in bones.iter().enumerate() {
+        let name = bone.name.rsplit([':', '|']).next().unwrap_or_default();
+        let parent = bone.parent.and_then(|p| owner[p]);
+        let name = name.to_ascii_lowercase();
+        owner[i] = parent
+            .or_else(|| (name.starts_with("weapon") || name.starts_with("wpn_")).then_some(i));
+    }
+    if owner.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    let mut groups = BTreeMap::new();
+    for v in model.primitives.iter().flat_map(|p| &p.vertices) {
+        let bone = (0..4)
+            .filter(|&k| v.weights[k] > 0.)
+            .filter_map(|k| {
+                Some((
+                    owner.get(v.joints[k] as usize).copied().flatten()?,
+                    v.weights[k],
+                ))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(bone, _)| bone);
+        if let Some(bone) = bone {
+            groups
+                .entry(bone)
+                .or_insert_with(|| EmbeddedWeapon {
+                    bone,
+                    vertices: Vec::new(),
+                    minimum: f32::INFINITY,
+                    frame: 0,
+                    below: 0,
+                })
+                .vertices
+                .push(v);
+        }
+    }
+    groups.into_values().collect()
+}
+
 impl AnimSession {
     pub(super) fn motion_samples(
         &self,
@@ -232,6 +320,9 @@ impl AnimSession {
         };
         let solver = CollisionSolver::new(s, &[], &colliders, &cfg, s.bones.len());
         let hulls = model.compute_bone_local_hulls();
+        let mut embedded = embedded_weapons(model);
+        let weapon_unit = if embedded.is_empty() { 1. } else { crate::anatomy::physical_metres_per_unit(s) };
+        let mut skin = Vec::new();
         let soles: Vec<_> = feet
             .iter()
             .map(|l| crate::pose_tools::solid_subtree(s, l.end()))
@@ -341,6 +432,14 @@ impl AnimSession {
             }
             let p = |b: usize| pos(w[b]) * unit;
             let delta = |b: usize| rot(w[b]) * rot(bind[b]).inverse();
+            if !embedded.is_empty() {
+                skin.clear();
+                skin.extend(w.iter().zip(&s.bones).map(|(world, bone)| *world * bone.inverse_bind));
+                for weapon in &mut embedded {
+                    let clearance = weapon.sample(&skin, weapon_unit, q.floor_y.unwrap_or(0.), i)?;
+                    out.push("embedded_weapon_floor", i, (-clearance).max(0.));
+                }
+            }
             let hip = p(hub);
             hips.push(hip);
 
@@ -519,6 +618,9 @@ impl AnimSession {
                     );
                 }
                 let toe = l.tip.map(|j| p(j));
+                // A runner rolls the heel up around the planted ball of the foot.
+                // Track that same point at both ends of the velocity interval.
+                let contact = if q.action == "run" && !out.animal { toe.unwrap_or(c) } else { c };
                 let y = soles[k]
                     .iter()
                     .flat_map(|&j| hulls.get(j).into_iter().flatten().map(move |v| (j, v)))
@@ -552,7 +654,7 @@ impl AnimSession {
                     if prev[k] {
                         let dt = (t - times[i - 1]) as f32;
                         if dt > 0. {
-                            let slip = (flat(c - last_feet[k]) / dt + travel).length() * 100. / 30.;
+                            let slip = (flat(contact - last_feet[k]) / dt + travel).length() * 100. / 30.;
                             if !q.gait() {
                                 out.push("slide", i, slip);
                             } else if stance_frames[k] >= 2 {
@@ -577,7 +679,7 @@ impl AnimSession {
                     pending_slide[k] = None;
                     stance_frames[k] = 0;
                 }
-                last_feet[k] = c;
+                last_feet[k] = contact;
                 prev[k] = stance;
             }
             out.push("grounded", i, if planted > 0 { 100. } else { 0. });
@@ -705,6 +807,10 @@ impl AnimSession {
             last_point = Some(point);
         }
 
+        out.embedded_weapons = embedded.iter().map(|v| json!({
+            "bone":s.bones[v.bone].name, "vertex_count":v.vertices.len(),
+            "min_clearance_cm":v.minimum, "frame":v.frame, "below_floor_frames":v.below
+        })).collect();
         for (k, item) in launches.into_iter().enumerate() {
             if let Some((i, v)) = item {
                 out.push("swing_knee", i, v);

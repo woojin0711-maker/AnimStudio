@@ -3953,7 +3953,17 @@ impl AnimSession {
                     "quadruped" => MotionGenre::Quadruped,
                     other => return Err(format!("genre는 locomotion, idle_acting, hit_reaction, quadruped 중 하나입니다: {other}")),
                 };
-                let report = score_motion_genre(skel, st, genre);
+                // For a locked gait without a distance target, the footfall
+                // samples distinguish intentional travel from a drifting loop.
+                let inferred = st.motion_style.as_ref()
+                    .filter(|_| matches!(genre, MotionGenre::Locomotion | MotionGenre::Quadruped))
+                    .and_then(|v| serde_json::from_value::<crate::motion_style::Request>(v["request"].clone()).ok())
+                    .filter(|q| q.gait() && q.travel_m.is_none() && q.ground_speed_mps.unwrap_or_default() == 0.)
+                    .and_then(|q| self.motion_samples(&q, None).ok().map(|m| motion_gate::carries_travel(&q, &m)));
+                let report = match inferred {
+                    Some(moving) => crate::style_ai::score_motion_genre_with_travel(skel, st, genre, moving),
+                    None => score_motion_genre(skel, st, genre),
+                };
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             }
             "apply_style_transfer" => {
@@ -4196,6 +4206,82 @@ mod tests {
 
 
     #[test]
+    fn embedded_weapon_checks_blended_vertices_against_the_requested_floor() {
+        let mut s = session();
+        let model = s.model.as_mut().unwrap();
+        let mut bone = model.skeleton.bones[1].clone();
+        bone.name = "Weapon_R".into();
+        bone.rest_local.translation.y = 0.5;
+        bone.inverse_bind = glam::Mat4::from_translation(-Vec3::Y * 0.5);
+        let index = model.skeleton.bones.len();
+        let rest = bone.rest_local;
+        model.skeleton.bones.push(bone);
+        let vertex = |y| crate::mesh::SkinnedVertex {
+            position: [0., y, 0.],
+            normal: [0., 1., 0.],
+            uv: [0.; 2],
+            joints: [index as u32, 1, 0, 0],
+            weights: [0.25, 0.75, 0., 0.],
+        };
+        model.primitives.push(crate::mesh::MeshPrimitive {
+            name: "cane".into(),
+            vertices: vec![vertex(0.03), vertex(1.8)],
+            indices: vec![],
+            material_index: None,
+            morph_targets: vec![],
+        });
+        let mut low = rest;
+        low.translation.y -= 0.36;
+        for (t, tf) in [(0., rest), (1., low), (2., rest)] {
+            s.stacks[0].base.set_bone_key(index, t, tf, 1e-6);
+        }
+        s.sync_working_pose();
+        s.execute_rpc(
+            "lock_motion_style",
+            &json!({"action":"idle","preset":"noble","floor_y":0.02}),
+        )
+        .unwrap();
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert_eq!(v["measurements"]["checked_props"], json!([]));
+        let issue = v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["code"] == "embedded_weapon_floor_cm")
+            .unwrap();
+        assert_eq!(issue["blocking"], true);
+        assert_eq!(issue["data"]["bone"], "Weapon_R");
+        assert_eq!(issue["data"]["frame"], 30);
+        assert!((issue["data"]["value"].as_f64().unwrap() - 8.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn running_uses_the_planted_ball_when_the_ankle_pivots() {
+        let mut s = session();
+        s.stacks[0].base.tracks.clear();
+        for foot in [18, 22] {
+            let bones = &s.model.as_ref().unwrap().skeleton.bones;
+            let rest = bones[foot].rest_local;
+            let ball = bones[foot + 1].rest_local.translation;
+            for i in 0..=60 {
+                let mut pose = rest;
+                pose.rotation = Quat::from_rotation_y(i as f32 * 0.2);
+                pose.translation += ball - pose.rotation * ball;
+                s.stacks[0]
+                    .base
+                    .set_bone_key(foot, i as f64 / 30., pose, 1e-6);
+            }
+        }
+        s.execute_rpc(
+            "lock_motion_style",
+            &json!({"action":"run","preset":"noble","ground_speed_mps":0.}),
+        )
+        .unwrap();
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert!(v["planted_slip"]["median"].as_f64().unwrap() < 0.001);
+    }
+
+    #[test]
     fn gait_separates_planted_motion_from_dragging_on_two_and_four_legs() {
         for animal in [false, true] {
             let walks = [(0.7, true), (1.2, true), (0.5, false), (0.8, false)]
@@ -4269,6 +4355,11 @@ mod tests {
                     .unwrap();
                 assert_eq!(lp["passed"], false);
                 assert!((lp["value"]["value"].as_f64().unwrap() - 0.1).abs() < 1e-5);
+                if action != "idle" {
+                    let metric = &v["genre_report"]["metrics"][1];
+                    assert_eq!(metric["name"], "루프 연속성");
+                    assert!((metric["score"].as_f64().unwrap() - 60.).abs() < 0.001);
+                }
             }
         }
     }
@@ -4372,6 +4463,14 @@ mod tests {
         };
         assert_eq!(check(&mut s,"max_pos_diff_m")["passed"],true);
         assert_eq!(check(&mut s,"travel_m")["passed"],true);
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        let genre = s.execute_rpc("score_genre", &json!({})).unwrap();
+        assert_eq!(genre["metrics"][1]["name"], "루프 연속성");
+        assert_eq!(genre["metrics"][1]["score"], 100.);
+        assert_eq!(v["genre_report"], genre);
+        let mut inferred = session();
+        inferred.execute_rpc("lock_motion_style", &json!({"action":"walk","preset":"noble","loop_required":true})).unwrap();
+        assert_eq!(inferred.execute_rpc("score_genre", &json!({})).unwrap(), genre);
         assert_eq!(check(&mut s,"planted_slip_cm_30fps")["measured"],true);
         s.stacks[0].base.tracks.clear();
         assert_eq!(check(&mut s,"planted_slip_cm_30fps")["measured"],false);

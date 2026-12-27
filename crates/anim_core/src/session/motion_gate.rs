@@ -12,7 +12,7 @@ const GROUPS: [(&str, &str, f32); 8] = [
     ("readability", "가독성", 10.),
     ("game", "게임 적용성", 10.),
 ];
-fn carries_travel(q: &Request, m: &Samples) -> bool {
+pub(super) fn carries_travel(q: &Request, m: &Samples) -> bool {
     if q.ground_speed_mps.is_some_and(|v| v > 0.) {
         return false;
     }
@@ -723,6 +723,16 @@ impl AnimSession {
                 last["data"]["frame"] = dy[key][0]["frame"].clone();
             }
         }
+        if !m.embedded_weapons.is_empty() {
+            e.check(
+                "body",
+                "embedded_weapon_floor_cm",
+                m.max("embedded_weapon_floor"),
+                [0., 5.],
+                "P1",
+                "모델에 포함된 무기가 지면을 관통합니다. 무기와 팔의 자세를 확인하세요.",
+            );
+        }
         let armed = m.weapon.is_some();
         if q.weapon() != "auto" || slash || thrust {
             let ok = match q.weapon() {
@@ -1071,17 +1081,20 @@ impl AnimSession {
                 "팔과 골반의 상대 이동을 확인하세요.",
             );
         }
-        // Genre reports assume world-space walks and loops. Keep their scores separate.
+        // Use the same travel decision for the diagnostic and the blocking check.
         let genre = match q.action.as_str() {
-            _ if m.rig == "quadruped" => Some("quadruped"),
+            _ if m.rig == "quadruped" => Some(MotionGenre::Quadruped),
             _ if m.animal => None,
-            "walk" | "run" | "side_step" => Some("locomotion"),
-            "idle" => Some("idle_acting"),
-            "hit" => Some("hit_reaction"),
+            "walk" | "run" | "side_step" => Some(MotionGenre::Locomotion),
+            "idle" => Some(MotionGenre::IdleActing),
+            "hit" => Some(MotionGenre::HitReaction),
             _ => None,
         };
-        if let Some(name) = genre {
-            if let Ok(raw) = self.run_tool("score_genre", &json!({"genre":name})) {
+        if let Some(kind) = genre {
+            let report = crate::style_ai::score_motion_genre_with_travel(
+                &self.model.as_ref().unwrap().skeleton, self.current_stack().unwrap(), kind, carries_travel,
+            );
+            if let Ok(raw) = serde_json::to_value(report) {
                 for metric in raw["metrics"]
                     .as_array()
                     .into_iter()
@@ -1093,7 +1106,7 @@ impl AnimSession {
                         "P3",
                         &format!(
                             "{} · {}",
-                            metric["name"].as_str().unwrap_or(name),
+                            metric["name"].as_str().unwrap_or(kind.label_ko()),
                             metric["note"].as_str().unwrap_or_default()
                         ),
                         metric.clone(),
@@ -1123,6 +1136,8 @@ impl AnimSession {
                     rows.iter().enumerate().max_by(|(i,a),(j,b)| a.1.total_cmp(&b.1).then(j.cmp(i)))) {
                     if matches!(sample, "weapon_body" | "weapon_floor" | "grip") && !m.prop_indices.is_empty() {
                         issue["data"]["prop_index"] = json!(m.prop_indices[idx % m.prop_indices.len()]);
+                    } else if sample == "embedded_weapon_floor" && !m.embedded_weapons.is_empty() {
+                        issue["data"]["bone"] = m.embedded_weapons[idx % m.embedded_weapons.len()]["bone"].clone();
                     }
                     issue["data"]["frame"] = json!(frame);
                     issue["data"]["time_s"] = json!((frame as f32 / fps).min(d as f32));
@@ -1132,7 +1147,7 @@ impl AnimSession {
         if q.gait() { base["planted_slip"] = slide_report; }
         base["style"] = json!(style);
         base["visibility"] = m.visibility.take();
-        base["measurements"] = json!({"checked_props":m.prop_indices,"detected_rig":m.rig,"height_m":m.height,"feet":m.limbs,"steps":m.steps,"weapon_hand":m.weapon,"collision_peak":m.collision,"fps":fps,"duration_s":d,"peak_time_s":m.max("peak_time"),"peak_speed":m.max("peak_speed"),"double_support_pct":m.mean("double_support")});
+        base["measurements"] = json!({"checked_props":m.prop_indices,"embedded_weapons":m.embedded_weapons,"detected_rig":m.rig,"height_m":m.height,"feet":m.limbs,"steps":m.steps,"weapon_hand":m.weapon,"collision_peak":m.collision,"fps":fps,"duration_s":d,"peak_time_s":m.max("peak_time"),"peak_speed":m.max("peak_speed"),"double_support_pct":m.mean("double_support")});
         Ok(e.finish(base, finalize, q.min_score))
     }
 }

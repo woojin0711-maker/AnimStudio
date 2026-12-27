@@ -698,6 +698,8 @@ preview_motion_style에 {"rig":"winged","preset":"beast","action":"walk"}로 날
 
 제자리 60fps 걷기는 lock_motion_style에 {"action":"walk","preset":"noble","ground_speed_mps":1.2}를 넣습니다. 몸이 1초에 1m 전진하면 속도를 생략하고 travel_m을 1, loop_required를 true로 지정할 수 있습니다. 제자리에서 속도를 생략하면 planted_slip_cm_30fps가 미측정입니다. planted_slip에는 접지 양 끝을 제외한 표본 수(samples), 1/30초당 이동 거리의 중앙값(median), 75백분위수(p75), 최대값(peak), 몸 이동 반영 여부(carries_travel)가 나옵니다. 단위는 cm입니다. 걷기와 옆걸음의 중앙값 한계는 1cm입니다. run의 한계는 max(1, 속도 × 100 ÷ 30 × 0.25)입니다. 속도는 제자리이면 ground_speed_mps를, 직접 이동이면 실측 수평 이동 거리(m)를 클립 길이(초)로 나눈 값을 씁니다. 예를 들어 ground_speed_mps가 3이면 2.5cm까지 통과합니다. 비사람형에 lock_slash를 호출하면 지원하지 않는 이유를 반환합니다.
 
+validate_motion과 finalize_motion의 `measurements.checked_props`는 따로 붙인 소품 번호입니다. `measurements.embedded_weapons`는 모델의 `weapon*`·`wpn_*` 본과 자식에 연결된 메시를 별도로 나열합니다. 본 이름(bone), 정점 수(vertex_count), 바닥 아래 프레임 수(below_floor_frames), 최소 여유(min_clearance_cm)와 해당 프레임(frame)을 확인하세요. 기본 바닥은 Y=0m이며 `floor_y`로 바꿉니다. 예를 들어 여유가 −8.27cm이면 `embedded_weapon_floor_cm`이 한계 5cm를 넘어 차단됩니다. 사람형 run에서 발볼 본이 있으면 이 본의 이동으로 미끄러짐을 잽니다.
+
 validate_motion과 finalize_motion은 lock_history에 잠금·해제·다시 실행·재잠금 순서와 조건을 반환합니다. MCP undo 뒤 필수 조건을 빼거나 범위를 넓히고 다시 잠그면 relaxed_after_mcp_undo가 true이고 relaxed_lock으로 차단합니다. 동작 또는 표적을 바꾼 경우에도 원래 기준을 보장할 수 없어 차단합니다. 원래 기준으로 복원하면 이력만 남습니다. 예를 들어 0번 클립의 잠금을 되돌린 뒤 make_gait에 base_clip을 0으로 주면 새 클립에도 기존 이력이 이어집니다. 합성 응답의 slash_validation은 status와 blocking_count만 제공합니다.
 
 측정한 소품 번호는 measurements.checked_props에서 확인합니다. 예를 들어 issues의 data에 prop_index가 1, frame이 30, time_s가 0.5라면 두 번째 소품의 30프레임을 확인하세요.
