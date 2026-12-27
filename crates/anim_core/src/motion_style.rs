@@ -267,6 +267,8 @@ pub struct Request {
     pub travel_m: Option<f32>,
     pub travel_angle: Option<f32>,
     pub hit_window: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grip_window: Option<[f32; 2]>,
     pub target: Option<Value>,
     pub min_score: Option<f32>,
     pub event_s: Option<f32>,
@@ -293,6 +295,9 @@ impl Request {
     }
     pub fn gait(&self) -> bool {
         matches!(self.action.as_str(), "walk" | "run" | "side_step")
+    }
+    pub fn grip_required(&self) -> Option<[f32; 2]> {
+        if self.weapon() == "two_hand" { self.grip_window.or(self.hit_window) } else { None }
     }
     pub fn weapon(&self) -> &str {
         self.weapon.as_deref().unwrap_or("auto")
@@ -325,8 +330,11 @@ pub fn resolve(input: &Value) -> Result<Brief, String> {
 }
 
 pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String> {
-    let q: Request = serde_json::from_value(input.clone())
+    let mut q: Request = serde_json::from_value(input.clone())
         .map_err(|e| format!("스타일 입력 오류 / Invalid style: {e}"))?;
+    if q.grip_window.is_some() && q.weapon() == "auto" {
+        q.weapon = Some("two_hand".into());
+    }
     let (_, family, mut offsets) = *PROFILES
         .iter()
         .find(|p| p.0 .0 == q.preset)
@@ -352,8 +360,8 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
         || q.travel_m.is_some_and(|v| !(0.0..=10000.).contains(&v))
         || q.travel_angle
             .is_some_and(|v| !(-180.0..=180.).contains(&v) || q.travel_m.unwrap_or_default() == 0.)
-        || q.hit_window
-            .is_some_and(|w| !valid(w) || w[0] < 0. || w[1] > q.duration_s.unwrap_or(7200.))
+        || [q.hit_window, q.grip_window].into_iter().flatten()
+            .any(|w| !valid(w) || w[0] < 0. || w[1] > q.duration_s.unwrap_or(7200.))
         || q.floor_y.is_some_and(|y| !y.is_finite())
     {
         return Err(
@@ -375,7 +383,9 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
     if q.animal() && (attack || q.action == "guard") {
         return Err("검격·찌르기·방어는 현재 사람형의 손과 무기만 지원합니다. / Slash, thrust and guard require a human rig.".into());
     }
-    if (!attack && (q.hit_window.is_some() || q.target.is_some() || q.min_speed_mps.is_some()))
+    if (!attack && (q.target.is_some() || q.min_speed_mps.is_some()))
+        || (!attack && q.action != "guard" && q.hit_window.is_some())
+        || (q.grip_window.is_some() && q.weapon() != "two_hand")
         || (q.action != "slash"
             && (q.cut_edge.is_some()
                 || q.direction.is_some()

@@ -988,6 +988,41 @@ impl Rig<'_> {
 }
 
 pub(crate) const OFFHAND_LIMIT_CM: f32 = 20.;
+pub(crate) const GRIP_DRIFT_CM: f32 = 2.5;
+
+/// Distance to shaft and off-hand position in the weapon frame, both in cm.
+/// A release ends the reference pose. Trim the approach/departure ramps only
+/// where they actually meet a release, never inside an explicitly held window.
+pub(crate) fn grip_drifts(samples: &[(f32, Vec3)], required: bool, fps: f32) -> Vec<(usize, f32)> {
+    // A hand approaching or leaving the shaft faster than 6 cm/s.
+    let ramp_cm = 6.0 / fps;
+    let mut result = Vec::new();
+    let mut cursor = 0;
+    while cursor < samples.len() {
+        if !required && !(0.0..=OFFHAND_LIMIT_CM).contains(&samples[cursor].0) {
+            cursor += 1;
+            continue;
+        }
+        let mut start = cursor;
+        while cursor < samples.len() && (required || samples[cursor].0 <= OFFHAND_LIMIT_CM) {
+            cursor += 1;
+        }
+        let mut end = cursor;
+        if start > 0 {
+            while start + 1 < end && samples[start].0 > samples[start + 1].0 + ramp_cm {
+                start += 1;
+            }
+        }
+        if end < samples.len() {
+            while end > start + 1 && samples[end - 1].0 > samples[end - 2].0 + ramp_cm {
+                end -= 1;
+            }
+        }
+        let reference = samples[start].1;
+        result.extend((start..end).map(|i| (i, reference.distance(samples[i].1))));
+    }
+    result
+}
 
 fn infer_grip(o: &Value, span: Option<f32>, shaft_gap: Option<f32>, unit: f32) -> bool {
     // The wrist origin may sit outside the palm. Keep the close-hands cue
@@ -1041,7 +1076,7 @@ fn stationary_offhand_respects_the_initial_shaft_gap() {
     let left = s.find_bone_by_name("hand_l").unwrap();
     let w = s.compute_world_matrices(&s.rest_pose());
     let weapon = Weapon { bone: right, butt: Vec3::ZERO, tip: Vec3::Y, edge: None, double_edged: false };
-    for gap in [0.12, 0.15] {
+    for gap in [0.12, 0.15, 0.19] {
         let mut clip = crate::Clip::new_empty("still", 1., 60.);
         let mut key = s.bones[left].rest_local;
         let target = w[right].transform_point3(Vec3::new(0., 0.2, gap));
@@ -1102,7 +1137,7 @@ pub fn analyze_upper_body(
     let baseline = [rig.metrics(&zero, 0), rig.metrics(&zero, 1)];
     // Preserve a small authored gap (the wrist origin is not the palm).
     let ref_time = ts[0]; // times() always includes the requested pose or interval end.
-    let (ref_span, ref_gap, offset0) = if ref_time == 0. {
+    let (ref_span, ref_gap, _) = if ref_time == 0. {
         rig.grip_distance(&w0, weapon)
     } else {
         rig.grip_distance(&s.compute_world_matrices(&st.evaluate(s, ref_time)), weapon)
@@ -1110,12 +1145,20 @@ pub fn analyze_upper_body(
     // A pair of close hands may be a gesture. Only a held shaft supplies a gap.
     // Judge a requested interval at its own reference pose, in metres.
     let unit = crate::anatomy::metres_per_unit(s);
-    let both = infer_grip(o, ref_span, ref_gap, unit);
-    let allowance = if ref_span.is_some_and(|d| d * unit <= 0.45) {
-        ref_gap.unwrap_or(0.).min(OFFHAND_LIMIT_CM / (100. * unit))
-    } else {
-        0.
-    };
+    let window = o.get("grip_window").map(|v| {
+        let [lo, hi] = serde_json::from_value::<[f64; 2]>(v.clone())
+            .map_err(|_| "양손 필수 구간을 초 단위로 지정하세요.")?;
+        if o["two_handed"] == false || ref_gap.is_none() || lo < 0. || lo > hi
+            || lo < ts[0] - 1e-6 || hi > ts[ts.len() - 1] + 1e-6 {
+            return Err("양손 필수 구간과 손에 든 무기를 확인하세요.");
+        }
+        let start = ts.partition_point(|&t| t < lo - 1e-6);
+        let end = ts.partition_point(|&t| t <= hi + 1e-6);
+        if start == end { return Err("양손 필수 구간에 검사할 프레임이 없습니다."); }
+        Ok(start..end)
+    }).transpose()?;
+    let both = window.is_some() || infer_grip(o, ref_span, ref_gap, unit);
+    let mut grips = Vec::new();
     let mut groups = BTreeMap::<(String, String), (f32, Value)>::new();
     let mut summary = Value::Null;
     let mut highest = -1.;
@@ -1309,17 +1352,8 @@ pub fn analyze_upper_body(
             )
         }
         let (span, gap, offset) = rig.grip_distance(&w, weapon);
-        let drift = (gap.unwrap_or(0.) - allowance).max(offset.distance(offset0)) * unit * 100.;
-        if both && span.is_some() && drift > 2.5 {
-            issue(
-                "P0",
-                "two_hand_drift",
-                "two_hand_grip",
-                drift,
-                2.5,
-                "보조 손이 자루나 처음 잡은 자리에서 벗어납니다.",
-                "hold_with_both_hands로 along_m과 offset을 다시 맞추세요.",
-            )
+        if both && span.is_some() {
+            grips.push((gap.unwrap_or_default() * unit * 100., offset * unit * 100.));
         }
         if peak > highest {
             highest = peak;
@@ -1332,6 +1366,42 @@ pub fn analyze_upper_body(
         prev = Some((arms, t));
     }
     let mut issues: Vec<Value> = groups.into_values().map(|(_, v)| v).collect();
+    let range = window.clone().unwrap_or(0..grips.len());
+    let ts = &ts[range.clone()];
+    let grips = &grips[range];
+    let drifts = grip_drifts(grips, window.is_some(), st.fps());
+    // An explicit two-hand query must find at least one hold. Report the
+    // nearest pose when none exists, but the worst gap in a required window.
+    let missing = o["two_handed"] == true && drifts.is_empty();
+    if window.is_some() || missing {
+        let outside = grips.iter().enumerate().filter(|(_, g)| g.0 > OFFHAND_LIMIT_CM);
+        let gap_frame = if missing {
+            outside.min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+        } else {
+            outside.max_by(|a, b| a.1.0.total_cmp(&b.1.0))
+        };
+        if let Some((i, &(gap, _))) = gap_frame {
+            issues.push(json!({"kind":if missing { "two_hand_drift" } else { "secondary_distance_cm" },
+                "part":"two_hand_grip","severity":if missing { "P0" } else { "P1" },
+                "affected_frames":grips.iter().filter(|g| g.0 > OFFHAND_LIMIT_CM).count(),
+                "time_range":[ts[i],ts[i]],"frame":(ts[i]*st.fps() as f64).round() as usize,"time":ts[i],
+                "value":gap,"limit":OFFHAND_LIMIT_CM,"detail":if missing {
+                    "검사한 범위에서 보조 손이 자루에 닿지 않았습니다."
+                } else { "양손 필수 구간에서 보조 손이 자루를 벗어납니다." },
+                "fix":"지정한 구간과 보조 손 위치를 확인하세요."}));
+        }
+    }
+    let slipped: Vec<_> = drifts.iter().filter(|(_, v)| *v > GRIP_DRIFT_CM).collect();
+    if let Some(&&(i, drift)) = slipped.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+        issues.push(json!({
+            "kind":"two_hand_drift","part":"two_hand_grip","severity":"P0",
+            "frame":(ts[i]*st.fps() as f64).round() as usize,"time":ts[i],
+            "value":drift,"limit":GRIP_DRIFT_CM,"affected_frames":slipped.len(),
+            "time_range":[ts[slipped.first().unwrap().0], ts[slipped.last().unwrap().0]],
+            "detail":"보조 손이 잡은 자리에서 미끄러집니다.",
+            "fix":"두 손으로 잡는 구간의 손 위치를 확인하세요."
+        }));
+    }
     let cost: i32 = issues
         .iter()
         .map(|x| match x["severity"].as_str() {

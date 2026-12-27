@@ -1445,6 +1445,11 @@ impl AnimSession {
                     pick_weapon(skel, self.props.iter().map(|p| (p.socket_bone, p.visible)))
                         .filter(|&i| self.props[i].visible)
                         .map(|i| saved_prop_weapon(&self.props[i], Some(skel))).transpose()?
+                        .or_else(|| {
+                            if params["two_handed"] == true || params.get("grip_window").is_some() {
+                                motion_samples::embedded_grip(self.model.as_ref()?)
+                            } else { None }
+                        })
                 } else {
                     self.weapon()?
                 };
@@ -4479,6 +4484,218 @@ mod tests {
         end.translation += Vec3::new(0.,0.05,1.);
         s.stacks[0].base.set_bone_key(2,2.,end,1e-6);
         assert_eq!(check(&mut s,"max_pos_diff_m")["passed"],false);
+    }
+
+    // The prop is real. Place only the off hand, in centimetres along and
+    // perpendicular to its shaft. Other pose checks are independent of grip.
+    fn grip_session(pose: impl Fn(usize) -> (f32, f32)) -> AnimSession {
+        grip_session_at(30., 60, pose)
+    }
+
+    fn grip_session_at(fps: f32, frames: usize, pose: impl Fn(usize) -> (f32, f32)) -> AnimSession {
+        let mut s = session();
+        s.stacks[0].base.fps = fps;
+        s.stacks[0].base.duration = frames as f64 / fps as f64;
+        s.execute_rpc("attach_prop", &json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        let weapon = s.weapon().unwrap().unwrap();
+        let sk = &s.model.as_ref().unwrap().skeleton;
+        let unit = crate::anatomy::metres_per_unit(sk);
+        let w = sk.compute_world_matrices(&sk.rest_pose());
+        let left = sk.find_bone_by_name("hand_l").unwrap();
+        let base = w[weapon.bone].transform_point3(weapon.butt);
+        let axis = w[weapon.bone].transform_vector3(weapon.tip - weapon.butt).normalize();
+        let side = axis.any_orthonormal_vector();
+        for f in 0..=frames {
+            let (along, gap) = pose(f);
+            let target = base + (axis * along + side * gap) / (100. * unit);
+            let mut tf = sk.bones[left].rest_local;
+            tf.translation = w[sk.bones[left].parent.unwrap()].inverse().transform_point3(target);
+            s.stacks[0].base.set_bone_key(left, f as f64 / fps as f64, tf, 1e-6);
+        }
+        s.sync_working_pose();
+        s
+    }
+
+    fn check_grip(mut s: AnimSession, mut q: Value, blocked: bool) -> Value {
+        q["weapon"] = json!("two_hand");
+        q["preset"] = json!("knight");
+        if matches!(q["action"].as_str(), Some("slash" | "thrust")) {
+            q["target"] = json!({"distance":2.});
+        }
+        s.execute_rpc("lock_motion_style", &q).unwrap();
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert_eq!(v["grip"]["observed"], true, "{q} {}", v["status"]);
+        let issues = v["issues"].as_array().unwrap().iter().filter(|x|
+            matches!(x["code"].as_str(), Some("two_hand_drift" | "secondary_distance_cm" | "secondary_grip_cm" | "grip_hold_frames"))
+        ).collect::<Vec<_>>();
+        assert_eq!(issues.iter().any(|x| x["blocking"] == true), blocked, "{q} {issues:?}");
+        v
+    }
+
+    #[test]
+    fn grip_needs_one_continuous_tenth_second_in_unwindowed_attacks() {
+        for action in ["slash", "thrust", "guard"] {
+            let q = json!({"action":action});
+            for held in [1, 2, 3, 5, 6] {
+                // Two separated brushes must not add up to a valid hold.
+                let s = grip_session_at(60., 60, |i| {
+                    (10., if (5..5+held).contains(&i) || (35..35+held).contains(&i) { 12. } else { 45. })
+                });
+                let v = check_grip(s, q.clone(), held < 6);
+                let check = v["checks"].as_array().unwrap().iter().find(|x| x["code"] == "grip_hold_frames").unwrap();
+                assert_eq!(check["value"]["value"].as_f64(), Some(held as f64));
+                assert_eq!(v["issues"].as_array().unwrap().iter().any(|x|
+                    x["code"] == "grip_hold_frames" && x["severity"] == "P1" && x["blocking"] == true), held < 6);
+            }
+        }
+        let q = json!({"action":"guard"});
+        check_grip(grip_session(|i| (10., if i < 3 { 15. } else { 45. })), q.clone(), false);
+        for full in [false, true] {
+            let s = grip_session_at(60., 4, |i| (10., if i == 0 && !full { 45. } else { 15. }));
+            check_grip(s, q.clone(), !full);
+        }
+        let s = grip_session_at(60., 60, |i| (10., if i == 30 { 12. } else { 45. }));
+        check_grip(s, json!({"action":"guard","grip_window":[0.5,0.5]}), false);
+    }
+
+    #[test]
+    fn grip_window_added_after_mcp_undo_cannot_hide_slip() {
+        for (method, action, key) in [
+            ("lock_motion_style","walk","grip_window"),
+            ("lock_motion_style","death","grip_window"),
+            ("lock_motion_style","slash","grip_window"),
+            ("lock_motion_style","slash","hit_window"),
+            ("lock_slash","slash","grip_window"),
+            ("lock_slash","slash","hit_window"),
+        ] {
+            let mut s = grip_session(|i| (if i == 15 { 24. } else { 10. }, 12.));
+            let mut q = json!({"weapon":"two_hand"});
+            if method == "lock_motion_style" {
+                q["action"] = json!(action);
+                q["preset"] = json!("knight");
+            }
+            if action == "slash" { q["target"] = json!({"distance":2.}); }
+            s.execute_rpc(method, &q).unwrap();
+            let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+            let slip = v["issues"].as_array().unwrap().iter().find(|x| x["code"] == "two_hand_drift").unwrap();
+            assert_eq!(slip["severity"], "P0");
+            assert!((slip["data"]["value"].as_f64().unwrap() - 14.).abs() < 0.01);
+            s.execute_rpc("undo", &json!({})).unwrap();
+            q[key] = json!([1.,1.1]);
+            let lock = s.execute_rpc(method, &q).unwrap();
+            assert_eq!(lock["relaxed_after_mcp_undo"], true, "{method} {q}");
+            let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+            assert!(v["issues"].as_array().unwrap().iter().any(|x| x["code"] == "relaxed_lock" && x["blocking"] == true));
+        }
+    }
+
+    #[test]
+    fn explicit_grip_query_reports_nearest_miss_within_range() {
+        let mut s = grip_session(|i| (10., match i {
+            0 => 12., 15 => 25., 16..=20 => 30., _ => 45.,
+        }));
+        let v = s.execute_rpc("analyze_upper_body", &json!({"two_handed":true,"start_time":0.3,"end_time":1.})).unwrap();
+        let miss = v["issues"].as_array().unwrap().iter().find(|x| x["kind"] == "two_hand_drift").unwrap();
+        assert_eq!(miss["severity"], "P0");
+        assert_eq!(miss["frame"], 15);
+        assert!((miss["value"].as_f64().unwrap() - 25.).abs() < 0.01);
+    }
+
+    #[test]
+    fn grip_release_ramp_is_independent_of_sample_rate() {
+        for fps in [30., 60., 240.] {
+            let mut s = grip_session_at(fps, (2. * fps) as usize, |i| {
+                let t = i as f32 / fps;
+                (10., 12. + (t - 0.5).max(0.) * 10.)
+            });
+            let v = s.execute_rpc("analyze_upper_body", &json!({"two_handed":true})).unwrap();
+            assert!(!v["issues"].as_array().unwrap().iter().any(|x| x["kind"] == "two_hand_drift"), "{fps}");
+            let v = check_grip(s, json!({"action":"hit"}), false);
+            assert_eq!(v["grip"]["checked_frames"], (fps / 2.) as usize + 1);
+        }
+    }
+
+    #[test]
+    fn grip_only_required_during_impact_or_explicit_interval() {
+        for action in ["slash", "guard", "thrust"] {
+            let q = json!({"action":action,"hit_window":[0.5,1.5]});
+            let held = |i| (10., if (15..=45).contains(&i) { 12. } else { 40. });
+            let v = check_grip(grip_session(held), q.clone(), false);
+            assert_eq!(v["grip"]["checked_frames"], 31);
+            check_grip(grip_session(|i| if i == 30 { (10.,40.) } else { held(i) }), q, true);
+            check_grip(grip_session(|_| (10.,40.)), json!({"action":action}), true);
+            check_grip(grip_session(held), json!({"action":action}), false);
+        }
+        for action in ["slash", "death"] {
+            let mut q = json!({"action":action,"grip_window":[0.8,1.2]});
+            if action == "slash" { q["hit_window"] = json!([0.5,1.5]); }
+            let held = |i| (10., if (24..=36).contains(&i) { 19. } else { 40. });
+            check_grip(grip_session(held), q.clone(), false);
+            check_grip(grip_session(|i| if i == 24 { (10.,40.) } else { held(i) }), q.clone(), true);
+            q["grip_window"] = json!([0.,2.]);
+            check_grip(grip_session(held), q, true);
+        }
+    }
+
+    #[test]
+    fn grip_release_and_regrip_do_not_hide_internal_slip() {
+        for action in ["walk", "hit", "death", "idle"] {
+            let q = json!({"action":action});
+            let pose = |i| match i {
+                0..=19 => (10., 12.),
+                20..=24 => (10., 12. + 3. * (i-19) as f32),
+                25..=44 => (10., 40.),
+                _ => (21., 15.),
+            };
+            check_grip(grip_session(pose), q.clone(), false);
+            check_grip(grip_session(|_| (10.,40.)), q.clone(), false);
+            let v = check_grip(grip_session(|i| if i == 10 { (21.,12.) } else { pose(i) }), q, true);
+            let issue = v["issues"].as_array().unwrap().iter().find(|x| x["code"]=="two_hand_drift").unwrap();
+            assert_eq!(issue["data"]["frame"], 10);
+            assert!((issue["data"]["value"].as_f64().unwrap()-11.).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn standalone_grip_window_is_local_and_cannot_override_locks() {
+        let mut s = grip_session(|i| (10., if (15..=45).contains(&i) { 15. } else { 40. }));
+        for (window, fail) in [([0.5,1.5],false), ([0.,2.],true)] {
+            let v = s.execute_rpc("analyze_upper_body", &json!({"grip_window":window})).unwrap();
+            assert_eq!(v["issues"].as_array().unwrap().iter()
+                .any(|x| x["kind"]=="secondary_distance_cm"), fail);
+        }
+        for w in [json!([1,0]),json!([-1,0]),json!([0,1,2])] {
+            assert!(s.execute_rpc("lock_motion_style", &json!({"action":"walk","preset":"knight","grip_window":w})).is_err());
+            assert!(s.execute_rpc("lock_slash", &json!({"target":{"distance":2.},"grip_window":w})).is_err());
+        }
+        let q = json!({"action":"death","preset":"knight","grip_window":[0.,2.]});
+        s.execute_rpc("lock_motion_style", &q).unwrap();
+        assert!(s.execute_rpc("validate_motion", &json!({"grip_window":[0.5,1.5]})).is_err());
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert_eq!(v["grip"]["checked_frames"], 61);
+    }
+
+    #[test]
+    fn grip_window_survives_reload_and_undo_cannot_relax_it() {
+        for method in ["lock_motion_style", "lock_slash"] {
+            for new in [None, Some([0.6,1.4])] {
+                let mut s = grip_session(|_| (10., 12.));
+                let mut q = json!({"weapon":"two_hand","grip_window":[0.5,1.5]});
+                if method == "lock_slash" { q["target"] = json!({"distance":2.}); }
+                else { q["action"] = json!("walk"); q["preset"] = json!("knight"); }
+                s.execute_rpc(method, &q).unwrap();
+                s.stacks = serde_json::from_slice(&serde_json::to_vec(&s.stacks).unwrap()).unwrap();
+                let v = s.execute_rpc("validate_motion",&json!({})).unwrap();
+                assert_eq!(v["grip"]["checked_frames"], 31);
+                s.execute_rpc("undo",&json!({})).unwrap();
+                q.as_object_mut().unwrap().remove("grip_window");
+                if let Some(w) = new { q["grip_window"] = json!(w); }
+                let lock = s.execute_rpc(method, &q).unwrap();
+                assert_eq!(lock["relaxed_after_mcp_undo"], true);
+                let v = s.execute_rpc("validate_motion",&json!({})).unwrap();
+                assert!(v["issues"].as_array().unwrap().iter().any(|x| x["code"] == "relaxed_lock" && x["blocking"] == true));
+            }
+        }
     }
 
     #[test]

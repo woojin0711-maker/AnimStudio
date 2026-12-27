@@ -22,6 +22,7 @@ pub(super) struct Samples {
     pub visibility: Value,
     pub weapon: Option<&'static str>,
     pub prop_indices: Vec<usize>,
+    pub offhand_observed: bool,
     pub embedded_weapons: Vec<Value>,
     pub collision: Option<(usize, String, String)>,
     pub height: f32,
@@ -244,6 +245,32 @@ fn embedded_weapons(model: &Model) -> Vec<EmbeddedWeapon<'_>> {
     groups.into_values().collect()
 }
 
+// Some skinned weapons expose two authored shaft endpoints below the
+// hand socket. Never treat an empty helper bone or a worn prop as a grip.
+fn shaft(model: &Model, weapons: &[EmbeddedWeapon<'_>]) -> Option<Weapon> {
+    let s = &model.skeleton;
+    let (right, left) = crate::motion_ops::find_hand_pair(s)?;
+    weapons.iter().find_map(|w| {
+        let bone = w.bone;
+        if ![right, left].iter().any(|&h| crate::anatomy::under(s, bone, h)) {
+            return None;
+        }
+        let end = |suffix: &str| {
+            let name = format!("{}{suffix}", s.bones[bone].name);
+            s.bones.iter().find(|b| b.parent == Some(bone) && b.name.eq_ignore_ascii_case(&name))
+                .map(|b| b.rest_local.translation)
+        };
+        let (tip, butt) = (end("_a")?, end("_b")?);
+        (tip.distance_squared(butt) > 1e-8).then_some(Weapon {
+            bone, tip, butt, edge: None, double_edged: false,
+        })
+    })
+}
+
+pub(super) fn embedded_grip(model: &Model) -> Option<Weapon> {
+    shaft(model, &embedded_weapons(model))
+}
+
 impl AnimSession {
     pub(super) fn motion_samples(
         &self,
@@ -353,7 +380,10 @@ impl AnimSession {
         }).min_by_key(|&(_, is_left)| is_left != (q.weapon() == "left")).map(|x| x.0)
             .or_else(|| out.prop_indices.first().copied());
         let prop = prop_idx.map(|i| &self.props[i]);
-        let held = prop.and_then(|p| hand(p.socket_bone));
+        let built_in = if q.weapon() == "two_hand" && prop.is_none_or(|p| hand(p.socket_bone).is_none()) {
+            shaft(model, &embedded)
+        } else { None };
+        let held = built_in.and_then(|w| hand(w.bone)).or_else(|| prop.and_then(|p| hand(p.socket_bone)));
         out.weapon = held.map(|l| if left(l.part) { "left" } else { "right" });
         let fingers: Vec<Vec<_>> = arms
             .iter()
@@ -384,7 +414,9 @@ impl AnimSession {
         let mut stance_frames = vec![0usize; feet.len()];
         let mut launches = vec![None; feet.len()];
         let mut arm_start = None;
-        let mut free_hand0 = None;
+        let mut grips = Vec::new();
+        let window = q.grip_required();
+        let mut grip_start = 0;
         let mut first_pose = None;
         let speed = q.ground_speed_mps.unwrap_or(0.);
         let heading = q.ground_angle.unwrap_or(0.).to_radians();
@@ -697,6 +729,23 @@ impl AnimSession {
                 }
             }
             let mut point = arms.first().map(|l| p(l.end())).unwrap_or(hip);
+            let mut record_grip = |m: Mat4, butt: Vec3, tip: Vec3, handle: f32| {
+                if q.weapon() != "two_hand" || window.is_some_and(|[lo, hi]| {
+                    (t as f32) < lo - 1e-6 || t as f32 > hi + 1e-6
+                }) { return; }
+                if let Some(other) = arms.iter().find(|l| held.is_some_and(|a| a.end() != l.end())) {
+                    let hand = p(other.end());
+                    let v = tip - butt;
+                    let ratio = (hand - butt).dot(v) / v.length_squared().max(1e-10);
+                    let grip = butt + v * ratio.clamp(0., handle);
+                    if grips.is_empty() { grip_start = i; }
+                    grips.push((hand.distance(grip) * 100., rot(m).inverse() * (hand - butt) * 100.));
+                }
+            };
+            if let Some(weapon) = built_in {
+                let m = w[weapon.bone];
+                record_grip(m, m.transform_point3(weapon.butt) * unit, m.transform_point3(weapon.tip) * unit, 1.);
+            }
             for (id, pr, track, raw, socket0, worn_on) in &mut equipment {
                 let primary = Some(*id) == prop_idx;
                 let local = track
@@ -710,37 +759,11 @@ impl AnimSession {
                     i,
                     off.distance(*socket0.get_or_insert(off)) * unit * 100.,
                 );
-                if let Some(other) = arms
-                    .iter()
-                    .find(|l| primary && held.is_some_and(|a| a.end() != l.end()))
                 {
-                    let v = m.inverse().transform_point3(pos(w[other.end()]));
-                    let saved = *free_hand0.get_or_insert(v);
-                    out.push(
-                        "secondary_grip",
-                        i,
-                        m.transform_vector3(v - saved).length() * unit * 100.,
-                    );
-                }
-                {
-                    let x = raw;
-                    let tip = m.transform_point3(x.tip) * unit;
-                    let butt = m.transform_point3(x.butt) * unit;
-                    if q.weapon() == "two_hand" {
-                        if let Some(other) = arms
-                            .iter()
-                            .find(|l| primary && held.is_some_and(|a| a.end() != l.end()))
-                        {
-                            let v = tip - butt;
-                            let ratio =
-                                (p(other.end()) - butt).dot(v) / v.length_squared().max(1e-10);
-                            let grip = butt + v * ratio.clamp(0., 0.45);
-                            out.push(
-                                "secondary_distance",
-                                i,
-                                p(other.end()).distance(grip) * 100.,
-                            );
-                        }
+                    let tip = m.transform_point3(raw.tip) * unit;
+                    let butt = m.transform_point3(raw.butt) * unit;
+                    if primary && built_in.is_none() {
+                        record_grip(m, butt, tip, 0.45);
                     }
                     out.push(
                         "weapon_floor",
@@ -819,6 +842,18 @@ impl AnimSession {
                 out.steps.push(0);
                 step_points.push((0, k));
             }
+        }
+        out.offhand_observed = !grips.is_empty();
+        let drift = crate::upper_body::grip_drifts(&grips, window.is_some(), fps);
+        if drift.is_empty() && matches!(q.action.as_str(), "slash" | "thrust" | "guard") {
+            // Even the nearest frame is outside the shaft corridor.
+            if let Some((i, &(gap, _))) = grips.iter().enumerate().min_by(|a, b| a.1.0.total_cmp(&b.1.0)) {
+                out.push("secondary_distance", grip_start + i, gap);
+            }
+        }
+        for (i, movement) in drift {
+            out.push("secondary_distance", grip_start + i, grips[i].0);
+            out.push("secondary_grip", grip_start + i, movement);
         }
         out.steps.sort_unstable();
         if !head_path.is_empty() {

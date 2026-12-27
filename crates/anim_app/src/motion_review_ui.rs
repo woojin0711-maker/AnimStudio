@@ -174,8 +174,8 @@ impl AnimApp {
                 WEAPONS,
                 t("무기", "Weapon"),
                 t(
-                    "무기 부착과 파지를 확인하고 무기를 든 팔은 따로 검사합니다.",
-                    "Verify grip and exclude the weapon arm from free-arm rules.",
+                    "양손 무기는 타격·방어 또는 지정한 구간에서 두 손으로 잡습니다. 그 밖에는 보조 손을 떼어도 됩니다.",
+                    "Two-handed weapons require both hands during impact, guard or the specified interval. The off hand may release otherwise.",
                 ),
             ),
         ];
@@ -207,6 +207,11 @@ impl AnimApp {
                     }
                     if b.request.loop_required == Some(true) {
                         ui.label(t("반복 연결 필수", "Loop required"));
+                    }
+                    if let Some([lo, hi]) = b.request.grip_required() {
+                        ui.label(format!("{} {lo:.3}–{hi:.3} {}", t("양손 필수 구간", "Required grip"), t("초", "s")))
+                            .on_hover_text(t("이 구간에서만 두 손으로 잡아야 합니다. 구간은 잠글 때 MCP에서 지정합니다.",
+                                "Hold with both hands only during this interval. Set it via MCP when locking."));
                     }
                     if let Some([lo, hi]) = b.request.hit_window {
                         ui.label(format!(

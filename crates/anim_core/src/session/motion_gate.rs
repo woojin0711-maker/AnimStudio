@@ -371,10 +371,20 @@ fn matching_slash(q: &Request, existing: Option<&Value>) -> Result<Option<Value>
             if previous["min_speed_mps"].as_f64().map(|x| x as f32) == Some(speed as f32) {
                 resolved["min_speed_mps"] = previous["min_speed_mps"].clone();
             }
-            if previous != resolved {
+            if previous.as_object().unwrap().iter().any(|(k, v)| match k.as_str() {
+                "weapon" => q.weapon() != "two_hand",
+                "hit_window" => *v != json!(q.hit_window),
+                "grip_window" => *v != json!(q.grip_window),
+                _ => resolved[k] != *v,
+            }) {
                 return Err("잠긴 검격 조건과 충돌합니다. / Existing slash conflict.".into());
             }
         }
+        if q.weapon() == "two_hand" {
+            resolved["weapon"] = json!("two_hand");
+        }
+        if let Some(w) = q.grip_window { resolved["grip_window"] = json!(w); }
+        if let Some(w) = q.hit_window { resolved["hit_window"] = json!(w); }
         slash = Some(resolved);
     } else if slash.is_some() {
         return Err(
@@ -425,8 +435,25 @@ impl LayerStack {
 // or action cannot be proven stricter, so it requires a separate clip.
 fn weaker(old: &Value, new: &Value) -> bool {
     let lower = |a:&Value,b:&Value,key:&str| a[key].as_f64().unwrap_or(0.) > b[key].as_f64().unwrap_or(0.);
+    for key in ["slash", "request"] {
+        let (a, b) = (&old[key], &new[key]);
+        if a["weapon"] == "two_hand" {
+            // Narrowing contact timing can also shorten a required grip.
+            let window = |v: &Value| v["grip_window"].as_array().or_else(|| v["hit_window"].as_array())
+                .and_then(|w| Some([w.first()?.as_f64()?, w.get(1)?.as_f64()?]));
+            if b["weapon"] != "two_hand"
+                || (!a["grip_window"].is_null() && b["grip_window"].is_null())
+                || (window(a).is_none() && window(b).is_some())
+                || window(a).is_some_and(|x| window(b).is_none_or(|y| y[0] > x[0] || y[1] < x[1])) {
+                return true;
+            }
+        }
+    }
     let (a,b) = (&old["slash"], &new["slash"]);
-    if !a.is_null() && (lower(a,b,"min_speed_mps") || a["target"] != b["target"]
+    if !a.is_null() && ((!a["hit_window"].is_null() && (
+        b["hit_window"][0].as_f64() < a["hit_window"][0].as_f64()
+        || b["hit_window"][1].as_f64() > a["hit_window"][1].as_f64()
+    )) || lower(a,b,"min_speed_mps") || a["target"] != b["target"]
         || a["cut_edge"] != b["cut_edge"] || (a["direction"] != "any" && a["direction"] != b["direction"])) {
         return true;
     }
@@ -514,9 +541,20 @@ impl AnimSession {
             None if slash => None,
             None => return Ok(unable("먼저 동작 스타일을 잠그세요. / Lock a style first.")),
         };
-        let fallback: Request =
+        let mut fallback: Request =
             serde_json::from_value(json!({"preset":"knight","action":"slash"})).unwrap();
+        if let (None, Some(intent)) = (&style, &st.slash_intent) {
+            let Ok(locked) = slash::brief(intent) else {
+                return Ok(unable("저장된 검격 조건을 확인하세요."));
+            };
+            fallback.weapon = locked["weapon"].as_str().map(str::to_owned);
+            fallback.grip_window = serde_json::from_value(locked["grip_window"].clone()).ok();
+            fallback.hit_window = serde_json::from_value(locked["hit_window"].clone()).ok();
+        }
         let q = style.as_ref().map(|b| &b.request).unwrap_or(&fallback);
+        if q.grip_required().is_some_and(|w| w[1] > d as f32 + 1e-6) {
+            return Ok(unable("양손 필수 구간이 클립의 길이를 넘습니다."));
+        }
         let mut base = if slash {
             self.validate_slash("validate_slash", &json!({}))?
         } else {
@@ -557,6 +595,10 @@ impl AnimSession {
             issues: base["issues"].as_array().cloned().unwrap_or_default(),
             ..Default::default()
         };
+        if m.max("secondary_grip").is_some_and(|x| x > crate::upper_body::GRIP_DRIFT_CM) {
+            e.issues.push(issue("two_hand_drift", "P0", "보조 손이 잡은 자리에서 미끄러집니다.",
+                json!({"value":m.max("secondary_grip"),"limit":crate::upper_body::GRIP_DRIFT_CM})));
+        }
         let dy = &base["dynamics"];
         if !m.animal {
             e.source("body", "joint_limits", |x| {
@@ -777,22 +819,44 @@ impl AnimSession {
                 "P1",
                 "무기 끝이 지면을 관통합니다.",
             );
-            if q.weapon() == "two_hand" {
-                e.check(
-                    "delivery",
-                    "secondary_distance_cm",
-                    m.max("secondary_distance"),
-                    [0., crate::upper_body::OFFHAND_LIMIT_CM],
-                    "P1",
-                    "보조 손이 자루 근처에 있어야 합니다.",
-                );
+        }
+        if q.weapon() == "two_hand" && q.grip_required().is_none()
+            && matches!(q.action.as_str(), "slash" | "thrust" | "guard") && m.offhand_observed
+        {
+            // Only consecutive samples after release-ramp trimming count.
+            let longest = m.rows.get("secondary_grip").and_then(|rows| {
+                rows.chunk_by(|a, b| b.0 == a.0 + 1).map(|run| run.len()).max()
+            }).unwrap_or(0);
+            let frames = (d * fps as f64).round() as f32 + 1.;
+            let minimum = if d < 0.1 { frames } else { (fps / 10.).ceil() };
+            e.check(
+                "delivery",
+                "grip_hold_frames",
+                Some(longest as f32),
+                [minimum, frames],
+                "P1",
+                "양손으로 잡은 구간이 없습니다. 0.1초 이상, 더 짧은 동작은 처음부터 끝까지 잡아야 합니다.",
+            );
+        }
+        if q.weapon() == "two_hand" && (q.grip_required().is_some()
+            || m.rows.contains_key("secondary_distance") || !m.offhand_observed)
+        {
+            e.check(
+                "delivery",
+                "secondary_distance_cm",
+                m.max("secondary_distance"),
+                [0., crate::upper_body::OFFHAND_LIMIT_CM],
+                "P1",
+                "보조 손이 자루 근처에 있어야 합니다.",
+            );
+            if m.rows.contains_key("secondary_grip") {
                 e.check(
                     "delivery",
                     "secondary_grip_cm",
                     m.max("secondary_grip"),
                     [0., 3.],
                     "P1",
-                    "보조 손이 처음 잡은 위치에서 벗어납니다.",
+                    "보조 손이 이 구간에서 잡은 위치를 벗어납니다.",
                 );
             }
         }
@@ -1117,6 +1181,7 @@ impl AnimSession {
         }
         for issue in &mut e.issues {
             let sample = match issue["code"].as_str().unwrap_or_default() {
+                "two_hand_drift" => "secondary_grip",
                 "slip_cm_30fps" | "planted_slip_cm_30fps" => "slide",
                 "limb_length_pct" => "stretch",
                 "joint_participation_pct" => "participation",
@@ -1145,6 +1210,11 @@ impl AnimSession {
             }
         }
         if q.gait() { base["planted_slip"] = slide_report; }
+        if q.weapon() == "two_hand" {
+            base["grip"] = json!({"required_window":q.grip_required(),
+                "checked_frames":m.rows.get("secondary_grip").map_or(0, Vec::len),
+                "observed":m.offhand_observed});
+        }
         base["style"] = json!(style);
         base["visibility"] = m.visibility.take();
         base["measurements"] = json!({"checked_props":m.prop_indices,"embedded_weapons":m.embedded_weapons,"detected_rig":m.rig,"height_m":m.height,"feet":m.limbs,"steps":m.steps,"weapon_hand":m.weapon,"collision_peak":m.collision,"fps":fps,"duration_s":d,"peak_time_s":m.max("peak_time"),"peak_speed":m.max("peak_speed"),"double_support_pct":m.mean("double_support")});

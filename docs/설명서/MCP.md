@@ -703,3 +703,11 @@ validate_motion과 finalize_motion의 `measurements.checked_props`는 따로 붙
 validate_motion과 finalize_motion은 lock_history에 잠금·해제·다시 실행·재잠금 순서와 조건을 반환합니다. MCP undo 뒤 필수 조건을 빼거나 범위를 넓히고 다시 잠그면 relaxed_after_mcp_undo가 true이고 relaxed_lock으로 차단합니다. 동작 또는 표적을 바꾼 경우에도 원래 기준을 보장할 수 없어 차단합니다. 원래 기준으로 복원하면 이력만 남습니다. 예를 들어 0번 클립의 잠금을 되돌린 뒤 make_gait에 base_clip을 0으로 주면 새 클립에도 기존 이력이 이어집니다. 합성 응답의 slash_validation은 status와 blocking_count만 제공합니다.
 
 측정한 소품 번호는 measurements.checked_props에서 확인합니다. 예를 들어 issues의 data에 prop_index가 1, frame이 30, time_s가 0.5라면 두 번째 소품의 30프레임을 확인하세요.
+
+## 양손으로 꼭 잡아야 하는 구간
+
+60fps, 1초 검격에서 24~36프레임에만 두 손으로 잡고 앞뒤에는 손을 떼려면 `lock_motion_style`에 `{"preset":"knight","action":"slash","weapon":"two_hand","target":{"distance":2},"hit_window":[0.4,0.6]}`을 보냅니다. 검격·찌르기는 첫 접촉 시각도 확인합니다. 방어는 이 구간을 방어 시간으로 씁니다. `"grip_window":[0.3,0.7]`을 추가하면 양손 검사는 이 구간(18~42프레임)을 우선합니다. 전 구간 고정이 필요할 때만 `[0,1]`처럼 시작부터 끝까지 지정합니다. 구간은 잠글 때 초 단위로 지정하며 검사나 완성 판정에서 바꿀 수 없습니다.
+
+두 구간을 모두 생략하면 보조 손이 자루에서 20cm 이내인 연속 구간마다 새로 기준을 잡고 손이 미끄러지는지 봅니다. 양손 검격·찌르기·방어에서는 한 번에 0.1초 이상(60fps에서 6프레임, 30fps에서 3프레임) 연속으로 잡아야 합니다. 0.1초보다 짧은 클립은 처음부터 끝까지 잡아야 합니다. 이동·피격·경직·사망 등에서는 한 손으로만 들거나 손을 떼고 다른 자리에서 다시 잡아도 됩니다. 이때도 `grip_window`를 지정하면 그 안에서는 두 손으로 잡아야 합니다. 손을 억지로 붙여 어깨와 손목이 꼬이지 않도록 구간과 손 위치를 먼저 확인하세요.
+
+검격 전용 `lock_slash`에도 `{"target":{"distance":2},"weapon":"two_hand","grip_window":[0.4,0.6]}`을 사용할 수 있습니다. `validate_motion`에서 `secondary_distance_cm`(자루까지 거리)과 `secondary_grip_cm`(잡은 자리에서 이동한 거리)을 확인합니다. MCP로 되돌린 뒤 필수 구간을 줄이거나 지우면 `relaxed_after_mcp_undo`가 켜지고 완성이 차단됩니다.

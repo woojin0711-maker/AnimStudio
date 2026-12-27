@@ -207,7 +207,8 @@ fn style_schema() -> Value {
         "overrides":{"type":"object","description":"규칙 ID별 ideal, allowed, warning, limit [최소,최대], weight, required. 범위는 안쪽부터 서로 포함해야 합니다."},
         "loop_required":{"type":"boolean"},"duration_s":{"type":"number"},"travel_m":{"type":"number"},
         "travel_angle":{"type":"number","description":"첫 자세 기준 수평 이동 각도. travel_m과 함께 사용."},
-        "hit_window":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"첫 접촉 허용 시각 [초, 초]"},
+        "hit_window":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0},"description":"첫 접촉 허용 또는 방어 구간 [시작 초, 끝 초]. 양손 무기의 기본 파지 구간입니다."},
+        "grip_window":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0},"description":"두 손으로 잡아야 하는 구간 [시작 초, 끝 초]. 타격 구간보다 우선합니다. 둘 다 없으면 실제로 잡은 구간만 검사합니다."},
         "target":{"type":"object","description":"검격·찌르기 목표 distance(m), angle(도), height, radius(m)"},
         "min_score":{"type":"number","minimum":0,"maximum":100},"min_speed_mps":{"type":"number"},
         "direction":{"type":"string","enum":["any","left","right","up","down"]},"cut_edge":{"type":"string","enum":["outer","inner"]},
@@ -370,7 +371,7 @@ fn tool_definitions() -> Value {
         {
             "name":"analyze_upper_body",
             "description":"상체 각도와 양손 간격을 읽습니다. two_handed를 생략하면 검사 시작 자세에서 손에 든 무기 축과 보조 손의 거리가 8cm 이내이거나, 축까지 20cm 이내이면서 양손 간격이 35cm 이내일 때 양손 파지로 봅니다. 쇄골 고정·역꺾임, 팔꿈치 잠김, 손목 꼬임, 몸통 관통, 파지 이탈을 진단합니다. time은 단일 자세, 생략하면 구간 전체와 최대 거상 시각을 봅니다. issues는 종류와 부위별 최악 프레임, affected_frames와 time_range를 보여 줍니다. 읽기 전용입니다.",
-            "inputSchema":{"type":"object","properties":{"time":{"type":"number"},"start_time":{"type":"number"},"end_time":{"type":"number"},"two_handed":{"type":"boolean"}}}
+            "inputSchema":{"type":"object","properties":{"time":{"type":"number"},"start_time":{"type":"number"},"end_time":{"type":"number"},"two_handed":{"type":"boolean"},"grip_window":style_schema()["properties"]["grip_window"]}}
         },
         {
             "name":"polish_upper_body",
@@ -936,6 +937,9 @@ fn tool_definitions() -> Value {
             "description": "활성 클립에 한 번 베기의 목표와 최소 접촉 속도를 고정합니다. 같은 클립의 조건은 덮어쓸 수 없습니다. 합성 전 기준 클립 또는 기존 검격에서 호출하세요.",
             "inputSchema":{"type":"object","required":["target"],"additionalProperties":false,"properties":{
                 "target":{"type":"object","required":["distance"],"description":"시작 골반 기준 거리 distance(m), 방향 angle(도), 높이 height(m 또는 두 값), 반경 radius(m)."},
+                "weapon":{"type":"string","enum":["two_hand"]},
+                "grip_window":style_schema()["properties"]["grip_window"],
+                "hit_window":style_schema()["properties"]["hit_window"],
                 "min_speed_mps":{"type":"number","minimum":0.1,"maximum":100,"default":10},
                 "cut_edge":{"type":"string","enum":["outer","inner"]},
                 "direction":{"type":"string","enum":["any","down","up","left","right"]}

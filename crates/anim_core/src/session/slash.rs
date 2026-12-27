@@ -6,7 +6,7 @@ pub(super) fn brief(p: &Value) -> Result<Value, String> {
         || p.as_object().unwrap().keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "target" | "min_speed_mps" | "cut_edge" | "direction"
+                "target" | "min_speed_mps" | "cut_edge" | "direction" | "weapon" | "hit_window" | "grip_window"
             )
         })
     {
@@ -31,9 +31,24 @@ pub(super) fn brief(p: &Value) -> Result<Value, String> {
         .map_or(Some("any"), Value::as_str)
         .filter(|d| matches!(*d, "any" | "left" | "right" | "up" | "down"))
         .ok_or("베는 방향을 확인하세요.")?;
-    Ok(
-        json!({"target":{"distance":t.distance,"height":t.height,"radius":t.radius,"angle":t.angle},"min_speed_mps":speed,"cut_edge":edge,"direction":direction}),
-    )
+    let mut intent = json!({"target":{"distance":t.distance,"height":t.height,"radius":t.radius,"angle":t.angle},"min_speed_mps":speed,"cut_edge":edge,"direction":direction});
+    if p.get("weapon").is_some_and(|v| v != "two_hand") {
+        return Err("검격 양손 조건에는 weapon: two_hand를 사용하세요.".into());
+    }
+    if p.get("weapon").is_some() || p.get("grip_window").is_some() {
+        intent["weapon"] = json!("two_hand");
+    }
+    for key in ["hit_window", "grip_window"] {
+        if let Some(value) = p.get(key) {
+            let [lo, hi] = serde_json::from_value::<[f32; 2]>(value.clone())
+                .map_err(|_| format!("{key} 구간을 확인하세요."))?;
+            if !(0.0..=7200.).contains(&hi) || !(0.0..=hi).contains(&lo) {
+                return Err(format!("{key} 구간을 확인하세요."));
+            }
+            intent[key] = json!([lo, hi]);
+        }
+    }
+    Ok(intent)
 }
 
 #[derive(Default)]
@@ -293,11 +308,14 @@ impl AnimSession {
         let nonhuman = self.model.as_ref().is_some_and(|m| {
             motion_samples::review_rig(&m.skeleton).kind != "human"
         });
-        let grip = self.current_stack().and_then(|st| st.motion_style.as_ref())
-            .and_then(|v| v["request"]["weapon"].as_str())
+        // Explicit two-hand locks use the animated prop samples in motion_gate.
+        // Do not run a second, unwindowed test against the static socket.
+        let grip = self.current_stack().and_then(|st| {
+            st.motion_style.as_ref().and_then(|v| v["request"]["weapon"].as_str())
+                .or_else(|| st.slash_intent.as_ref()?.get("weapon")?.as_str())
+        })
             .and_then(|kind| match kind {
-                "two_hand" => Some(true),
-                "right" | "left" | "none" | "greatsword" => Some(false),
+                "two_hand" | "right" | "left" | "none" | "greatsword" => Some(false),
                 _ => None,
             });
         for tool in [
