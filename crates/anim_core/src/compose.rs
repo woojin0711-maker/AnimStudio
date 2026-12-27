@@ -679,6 +679,11 @@ pub(crate) fn compose_with_soles(
         return Err("척추 본을 찾을 수 없습니다.".to_string());
     }
     let chest = *spine.last().unwrap_or(&pelvis);
+    // Once a vertebra has its own policy the editor measures that chain
+    // per bone. Do not constrain it a second time as a single joint.
+    let limiter = body.as_ref().map(|lim| crate::anatomy::Limiter::with_policy(skel, weapon, lim.clone()));
+    let split_spine = limiter.as_ref().is_some_and(|l| l.has_override(skel, &spine));
+    let split_neck = limiter.as_ref().is_some_and(|l| l.has_override(skel, &neck_chain));
     let w0 = skel.compute_world_matrices(start);
     let leg = |s: &str| -> Result<Leg, String> {
         let foot = need(&format!("Foot_{s}"))?;
@@ -1130,7 +1135,7 @@ pub(crate) fn compose_with_soles(
         hips[1][i] += e * 0.5 * alive * life(i, fps, 3);
         hips[2][i] += e * 0.6 * alive * life(i, fps, 4);
     }
-    if let (Some(lim), Some(human)) = (&body, &human) {
+    if let (Some(lim), Some(human), false) = (&body, &human, split_spine) {
         // Hips lead a turn only as far as the waist winds, bends and tilts. Past that the pelvis
         // goes with the chest, which keeps its timing because the strike hangs on it.
         for i in 0..frames {
@@ -1261,6 +1266,7 @@ pub(crate) fn compose_with_soles(
     };
     // How far the head still turns each way from where the start pose holds it.
     let neck_room = match (&body, &human) {
+        _ if split_neck => [180.; 2],
         (Some(lim), Some(human)) => {
             let turned = human.neck_twist(&w0);
             [(lim.neck.twist[0] - turned).max(0.0), (lim.neck.twist[1] + turned).max(0.0)]
@@ -1473,6 +1479,7 @@ pub(crate) fn compose_with_soles(
         // The head turns level, and on a chest that is bent over that leans the neck as well as
         // twisting it: past what the neck gives the head tips with the chest instead.
         let give = match (&body, &human) {
+            _ if split_neck => Quat::IDENTITY,
             (Some(lim), Some(human)) => {
                 let level = neck_turned(turn, 1.0) * rotation(&w0[head]);
                 let chest_now = body_delta(chest0, upper[0][i], upper[1][i], upper[2][i]) * rotation(&w0[chest]);
@@ -1552,6 +1559,10 @@ pub(crate) fn compose_with_soles(
             }
         }
 
+        if let Some(l) = &limiter {
+            if split_spine { l.clamp(skel, start, &mut pose, &spine); }
+            if split_neck { l.clamp(skel, start, &mut pose, &neck_chain); }
+        }
         poses.push(pose);
     }
     {
@@ -1917,7 +1928,7 @@ pub(crate) fn compose_with_soles(
         let found = check_body(skel, &times, &poses, lim, weapon)?;
         let ranges: Vec<_> = found.findings.iter().filter(|f| f.kind == "range").collect();
         for f in &ranges {
-            report.penalty += 0.5 * (f.value - f.limit - lim.slack_deg).max(0.0);
+            report.penalty += 0.5 * (f.value - f.limit).max(0.0);
         }
         for f in ranges.iter().take(4) {
             report.warnings.push(format!("{} 사람 몸으로는 안 되는 자세입니다. 그 부위의 키를 줄이거나 골반과 발을 그쪽으로 옮기세요.", f.message));

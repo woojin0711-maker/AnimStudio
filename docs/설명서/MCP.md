@@ -512,9 +512,19 @@ AI가 쓰는 명령은 113개입니다. 이름을 외울 필요는 없고 하고
 - **자동 보정 레이어가 안 골라집니다.** 다시 계산될 때마다 덮어써지므로 막아 두었습니다. 기본 클립이나 다른 레이어를 고치세요.
 - **고쳤는데 화면이 그대로입니다.** 위의 덮어쓰기 레이어가 그 본을 가리고 있습니다. `set_layer_weight`에 `"enabled": false`를 주어 잠깐 끄고 봅니다.
 
+## 관절별 한도 확인과 변경
+
+1. 60fps 클립의 24프레임에서 `get_joint_limit {"bone":"upperarm_l"}`로 방향 이름과 현재 범위를 확인합니다. `axes` 앞 네 값은 `swing_deg`, 뒤 두 값은 `twist_deg` 순서입니다.
+2. `set_joint_limit {"bone":"upperarm_l","twist_deg":30}`은 안쪽 돌림만 바꿉니다. `bend_deg`, `outside_deg`, `reverse_deg`, `inside_deg`, `twist_deg`, `reverse_twist_deg`를 각각 0~180도로 지정합니다. 어깨의 안쪽 모음은 40° 그대로입니다.
+3. `set_joint_limit {"bone":"clavicle_l","outside_deg":10}`으로 쇄골 올리기를 10°로 제한하고 `set_bone_pose {"bone":"clavicle_l","time":0.4,"rotate_by_deg":[60,0,0],"apply_limits":true}`로 시험합니다. 로컬 X가 어느 방향인지는 모델마다 다릅니다.
+4. `set_joint_limit {"bone":"clavicle_l","mode":"free"}`로 해당 본을 풀거나 `mode:"reset"`으로 기본값을 복원합니다. 설정 변경도 `undo`, `redo` 대상이고 프로젝트 저장 후 유지됩니다. 기존 키는 바꾸지 않습니다.
+5. `check_body_limits {"show_limits":true}`에서 `missing_roles`와 직접 설정을 봅니다. 부분 리그는 인식 가능한 관절과 본의 로컬 축을 사용하며 전신 하중을 계산할 수 없습니다. 이미 초과한 자세를 교정할 때만 `apply_body_limits`를 호출합니다. 보정 레이어가 생기면 손과 발의 이동량도 확인합니다.
+
 ## 본 움직이기: 관절 제한과 `clamped`
 
 ### 무엇을 하나
+
+`check_body_limits {"show_rig":true}`는 기본 보조 방향의 초과를 `rig`(P3 참고)로 표시합니다. 핵심 방향과 직접 지정한 방향은 한도보다 0.25° 넘게 벗어나면 `range`(P0)로 표시하고 `finalize_motion`을 차단합니다. 편집은 두 종류 모두 제한합니다. 예를 들어 `set_joint_limit {"bone":"neck_01","twist_deg":10,"reverse_twist_deg":10}`을 실행하고 `head`에도 같은 값을 지정합니다. `compose_motion {"plan":{"duration":1,"body_limits":true,"look":[[0,0,0],[0.5,120,0],[1,0,0]]}}`으로 30프레임에서 고개를 돌려 보세요. 목과 머리 각 본의 돌림이 10°에서 멈춥니다. `mode:"free"`로 푼 본은 합성할 때도 자유롭고 `mode:"reset"`으로 복원하면 기본 제한이 돌아옵니다. 허리도 같은 방식으로 설정합니다.
 
 `set_bone_pose`로 본을 돌릴 때도 화면에서처럼 관절이 반대로 꺾이지 않게 막습니다. 사람형의 기본 제한은 무릎 굽힘 150°, 팔꿈치 굽힘 160°입니다. 두 관절 모두 반대로는 **5°**, 옆으로는 **25°**, 뼈 축을 따라서는 **30°**까지 움직입니다. IK로 움직일 때도 적용됩니다.
 

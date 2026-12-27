@@ -339,7 +339,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_bone_pose",
-            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다. rotate_by_deg는 지금 회전에 더하는 상대 회전이며, space가 character면 캐릭터가 보는 방향 기준으로 x+ 앞으로 숙임, y+ 왼쪽으로 돎, z+ 오른쪽으로 기욺입니다(world, local도 가능). move_by_world는 지금 위치에서 월드 기준으로 옮길 거리(m)입니다. from을 주면 rotate_by_deg와 move_by_world가 지금 자세가 아니라 그 자세에서 잰 값이 됩니다(start: 클립의 0초 자세, rest: 모델의 기준 자세). 같은 값을 두 번 넣어도 더 가지 않으니, 자세를 순서대로 잡는 동작(네발 동물, 쓰러지기, 앉기)은 from:\"start\"와 space:\"character\"로 키마다 \"처음 자세에서 몇 도\"를 적으세요. apply_limits(기본은 화면의 관절 제한 스위치, 처음엔 켜짐)가 켜져 있으면 실제 몸으로 안 되는 쪽으로는 돌지 않습니다: 무릎·팔꿈치는 반대로 5도까지만, 굽힘은 무릎 150도·팔꿈치 160도까지, 목·허리·어깨·고관절·발목·손가락은 사람 범위까지, 동물 다리는 반대로만 막고, 손목은 막지 않습니다. 본에 직접 넣은 관절 각도 제한이 늘 먼저이고, 이미 범위를 넘은 자세는 그대로 두고 더 나빠지지만 않게 합니다. 막혔으면 답의 clamped에 [{bone, reason, limit_deg(멈춘 각도), attempted_deg(돌리려던 각도)}]가 들어 있습니다. 로봇이나 괴물처럼 일부러 반대로 꺾을 때는 apply_limits:false로 쓰세요.",
+            "description": "현재 활성 레이어에 본의 로컬 위치·회전(deg 또는 quat)·스케일 키를 찍습니다. rotate_by_deg는 지금 회전에 더하는 상대 회전이며, space가 character면 캐릭터가 보는 방향 기준으로 x+ 앞으로 숙임, y+ 왼쪽으로 돎, z+ 오른쪽으로 기욺입니다(world, local도 가능). move_by_world는 지금 위치에서 월드 기준으로 옮길 거리(m)입니다. from을 주면 rotate_by_deg와 move_by_world가 지금 자세가 아니라 그 자세에서 잰 값이 됩니다(start: 클립의 0초 자세, rest: 모델의 기준 자세). 같은 값을 두 번 넣어도 더 가지 않으니, 자세를 순서대로 잡는 동작(네발 동물, 쓰러지기, 앉기)은 from:\"start\"와 space:\"character\"로 키마다 \"처음 자세에서 몇 도\"를 적으세요. apply_limits(기본은 화면의 관절 제한 스위치, 처음엔 켜짐)가 켜져 있으면 실제 몸으로 안 되는 쪽으로는 돌지 않습니다: 무릎·팔꿈치는 반대로 5도까지만, 굽힘은 무릎 150도·팔꿈치 160도까지, 목·허리·어깨·고관절·발목·손가락은 사람 범위까지, 손목과 쇄골도 방향별로 제한합니다. get_joint_limit으로 확인하세요. 본에 직접 넣은 관절 각도 제한이 늘 먼저이고, 이미 범위를 넘은 자세는 그대로 두고 더 나빠지지만 않게 합니다. 막혔으면 답의 clamped에 [{bone, reason, limit_deg(멈춘 각도), attempted_deg(돌리려던 각도)}]가 들어 있습니다. 로봇이나 괴물처럼 일부러 반대로 꺾을 때는 apply_limits:false로 쓰세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -518,14 +518,16 @@ fn tool_definitions() -> Value {
             "description": "손목 등 자식 본의 축을 부모 방향과 일직선으로 정렬합니다.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "bone": {} },
+                "properties": { "bone": {}, "apply_limits": { "type": "boolean" } },
                 "required": ["bone"]
             }
         },
         {
             "name": "mirror_pose",
             "description": "현재 포즈를 좌우 반전합니다.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": {
+                    "apply_limits": { "type": "boolean" }
+                } }
         },
         {
             "name": "smooth_range",
@@ -1046,7 +1048,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "check_body_limits",
-            "description": "활성 클립이 사람 몸으로 할 수 있는 동작인지 검사합니다. 관절 가동범위(굽힘·벌림·비틀림, 무릎이 펴지면 고관절이 덜 올라가는 것처럼 근육으로 묶인 범위 포함), 관절 속도, 필요한 근력(팔·허리, 무기 무게 포함), 몸 전체 가속(발 마찰), 뼈 길이를 봅니다. findings는 심한 순서이고(kind: range 가동범위, speed, strength, body, bone, 그리고 rig), peaks는 관절별 최댓값입니다(lean: 앞·바깥·뒤·안쪽 도, twist: 안·바깥 도, speed: 꺾기·비틀기 도/초, torque: 굽히기·비틀기 N·m). kind가 rig인 항목(쇄골, 팔꿈치·무릎이 꺾이는 방향, 팔·다리 뼈 자체의 비틀림, 발끝 안팎)은 리그가 뼈를 어떻게 굴리느냐에 달려 실제 모션 캡처도 넘는 참고값이니, 그 부위 메시가 꼬여 보일 때만 show_rig:true로 보세요(평소에는 counts의 개수만). 붙어 있는 소품(여러 개면 attach_prop 설명의 무기 하나)은 그 손이 쥔 무기로 봅니다. limits로 기본값을 일부만 바꿀 수 있고(예: {\"wrist_grip\":[30,20,30,27], \"strength\":1, \"weapon_kg\":3, \"body_kg\":90, \"slack_deg\":5, \"knee\":{\"swing\":[0,10,150,10]}}), show_limits로 쓰인 값 전체를 봅니다. 가동범위 기본값은 건강한 젊은 성인입니다. 힘 쪽은 일부러 넉넉합니다: strength 기본 8(관절 속도·근력 한계를 사람의 8배로), friction 기본 4(발이 바닥을 미는 힘을 4배로). 게임 공격은 사람보다 몇 배 세게 만드는 것이 보통이라, 확 튀는 구간만 speed·strength·body로 잡습니다. 사람 기준으로 보려면 limits에 {\"strength\":1, \"friction\":1}을 주세요.",
+            "description": "활성 클립이 사람 몸으로 할 수 있는 동작인지 검사합니다. 관절 가동범위(굽힘·벌림·비틀림, 무릎이 펴지면 고관절이 덜 올라가는 것처럼 근육으로 묶인 범위 포함), 관절 속도, 필요한 근력(팔·허리, 무기 무게 포함), 몸 전체 가속(발 마찰), 뼈 길이를 봅니다. findings는 심한 순서이고(kind: range 가동범위, speed, strength, body, bone, 그리고 rig), peaks는 관절별 최댓값입니다(lean: 앞·바깥·뒤·안쪽 도, twist: 안·바깥 도, speed: 꺾기·비틀기 도/초, torque: 굽히기·비틀기 N·m). 관절별 설정과 해제 상태를 반영합니다. missing_roles는 찾지 못한 본입니다. 부분 리그는 본별 각도만 검사하며 전신 하중을 계산하지 않습니다. 붙어 있는 소품(여러 개면 attach_prop 설명의 무기 하나)은 그 손이 쥔 무기로 봅니다. limits로 기본값을 일부만 바꿀 수 있고(예: {\"wrist_grip\":[30,20,30,27], \"strength\":1, \"weapon_kg\":3, \"body_kg\":90, \"slack_deg\":5, \"knee\":{\"swing\":[0,10,150,10]}}), show_limits로 쓰인 값 전체를 봅니다. 가동범위 기본값은 건강한 젊은 성인입니다. 힘 쪽은 일부러 넉넉합니다: strength 기본 8(관절 속도·근력 한계를 사람의 8배로), friction 기본 4(발이 바닥을 미는 힘을 4배로). 게임 공격은 사람보다 몇 배 세게 만드는 것이 보통이라, 확 튀는 구간만 speed·strength·body로 잡습니다. 사람 기준으로 보려면 limits에 {\"strength\":1, \"friction\":1}을 주세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1134,6 +1136,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "apply_limits": { "type": "boolean" },
                     "hand": { "type": "string", "enum": ["right", "left", "both"] },
                     "amount": { "type": "number" }
                 }
@@ -1367,6 +1370,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "apply_limits": { "type": "boolean" },
                     "factor": { "type": "number" },
                     "time": { "type": "number" },
                     "reference_time": { "type": "number" },
@@ -1378,7 +1382,7 @@ fn tool_definitions() -> Value {
         {
             "name": "bake_auto_twist",
             "description": "스켈레톤의 트위스트/롤 본(twist, roll)을 자동 감지해, 손목·어깨·고관절·발목의 비틀림을 나눠 활성 클립의 모든 키 시각에 굽습니다. 나누는 비율은 본의 이름이 아니라 팔다리에서 놓인 자리로 정합니다(손목에 가까울수록 손을 많이 따라감). bones로 트위스트 본만 골라 구울 수 있고(예: [\"lowerarm_twist_01_r\"]) 생략하면 전부입니다. 레이어를 고른 채로 불러도 손이 돌아간 정도는 전체를 합친 자세에서 읽습니다. 그 본에 있던 키는 덮어씁니다. 내보내기 도구는 비틀림을 저절로 나누지 않으니 파일에 넣으려면 먼저 구우세요.",
-            "inputSchema": { "type": "object", "properties": { "bones": { "type": "array", "items": { "type": "string" } } } }
+            "inputSchema": { "type": "object", "properties": { "apply_limits": { "type": "boolean" }, "bones": { "type": "array", "items": { "type": "string" } } } }
         },
         {
             "name": "list_constraints",
@@ -1514,6 +1518,24 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name":"get_joint_limit",
+            "description":"한 본의 현재 제한, 방향 순서, 설정 출처와 스위치 상태를 읽습니다.",
+            "inputSchema":{"type":"object","properties":{"bone":{"description":"본 이름 또는 번호"}},"required":["bone"]}
+        },
+        {
+            "name":"set_joint_limit",
+            "description":"해당 관절만 수정(edit), 해제(free), 기본 복원(reset)합니다. get_joint_limit의 axes 순서대로 굽힘·바깥·반대·안쪽·돌림·반대 돌림 중 바꿀 값만 줍니다.",
+            "inputSchema":{"type":"object","properties":{
+                "bone":{"description":"본 이름 또는 번호"},"mode":{"type":"string","enum":["edit","reset","free"]},
+                "bend_deg":{"type":"number","minimum":0,"maximum":180},
+                "outside_deg":{"type":"number","minimum":0,"maximum":180},
+                "reverse_deg":{"type":"number","minimum":0,"maximum":180},
+                "inside_deg":{"type":"number","minimum":0,"maximum":180},
+                "twist_deg":{"type":"number","minimum":0,"maximum":180},
+                "reverse_twist_deg":{"type":"number","minimum":0,"maximum":180}
+            },"required":["bone"]}
+        },
+        {
             "name": "set_main_joint",
             "description": "본의 점을 뷰포트에서 주요 관절로 보일지(main), 보조 본으로 숨길지(aux), 자동 판정으로 돌릴지(auto) 정합니다. 보이기와 고르기만 바뀌고 움직임·IK·관절 제한은 그대로입니다. mirror가 true면 반대쪽 본도 같이 바뀝니다. 프로젝트에 저장됩니다.",
             "inputSchema": {
@@ -1541,6 +1563,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "apply_limits": { "type": "boolean" },
                     "hand": { "type": "string", "enum": ["right", "left", "both"] },
                     "preset": { "type": "string", "enum": ["open", "relaxed", "fist", "sword", "trigger", "point", "peace"] },
                     "time": { "type": "number" },
@@ -1559,6 +1582,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "apply_limits": { "type": "boolean" },
                     "bones": { "type": "array", "minItems": 1 },
                     "time": { "type": "number" },
                     "pitch_deg": { "type": "number" },
@@ -3107,7 +3131,7 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 124, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 126, "unexpected MCP tool count: {}", arr.len());
         let names: std::collections::BTreeSet<_> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names.len(), arr.len(), "duplicate MCP tool name");
         assert!(names.contains("preview_attack"));

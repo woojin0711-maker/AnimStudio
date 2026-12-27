@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::clip::{Clip, Interpolation};
-use crate::ik::{solve_limb_ik, BodyPartGroup};
+use crate::ik::{solve_limb_with_limits, BodyPartGroup};
 use crate::limbs::{read_body, Limb};
 use crate::pose_tools::character_forward;
 use crate::skeleton::{Skeleton, Transform};
@@ -99,6 +99,15 @@ fn pattern_phase(pattern: &str, front: bool, left: bool) -> Option<f32> {
         ("bound", true, _) => 0.5,
         _ => return None,
     })
+}
+
+fn gait_limiter(skeleton: &Skeleton) -> crate::anatomy::Limiter {
+    // A rig's toe heading can exceed the default side angles during stance.
+    // Keep pitch and roll, and let the project override either side as usual.
+    let mut lim = crate::anatomy::BodyLimits::default();
+    lim.ankle.swing[1] = 180.;
+    lim.ankle.swing[3] = 180.;
+    crate::anatomy::Limiter::with_policy(skeleton, None, lim)
 }
 
 /// Makes a clip of one cycle that repeats without a seam. `base` is the pose the body stands in: its posture,
@@ -556,6 +565,7 @@ pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], pla
     for (b, tf) in base.iter().enumerate() {
         clip.set_bone_key(b, 0.0, *tf, 1e-4);
     }
+    let limiter = gait_limiter(skeleton);
     let mut stretch = vec![0.0_f32; legs.len()];
     let mut poses = Vec::with_capacity(frames + 1);
     for k in 0..=frames {
@@ -570,12 +580,14 @@ pub(crate) fn make_gait_with_weapon(skeleton: &Skeleton, base: &[Transform], pla
                 let origin = pos(&now, l.limb.joints[0]);
                 origin + (at-origin).clamp_length_max(l.max_stretch*l.length)
             } else { at };
-            pose = solve_limb_ik(skeleton, &pose, &l.limb.joints, target, None, Some(&base_world), true);
+            pose = solve_limb_with_limits(skeleton, &pose, &l.limb.joints, target, None, Some(&base_world), Some(&limiter));
             // The foot keeps the way it points on the ground, whatever the hips do above it.
             let end = l.limb.end();
             let world = skeleton.compute_world_matrices(&pose);
             let parent = skeleton.bones[end].parent.map_or(Quat::IDENTITY, |p| rot(&world, p));
             pose[end].rotation = (parent.inverse() * Quat::from_axis_angle(left, pitch) * rot(&base_world, end)).normalize();
+            // IK has already checked thigh and knee. Only the foot changed since then.
+            limiter.clamp(skeleton, base, &mut pose, &[end]);
             if let (Some(tip), true) = (l.limb.tip, l.from_ball.is_some() && pitch > 0.0) {
                 // Heel up, toes flat.
                 let world = skeleton.compute_world_matrices(&pose);
@@ -666,6 +678,78 @@ mod tests {
                 assert!((chest + 2.0 * hips).abs() < 0.15);
             }
         }
+    }
+
+    #[test]
+    fn a_turned_foot_rolls_smoothly_and_keeps_the_ball_planted() {
+        let skel = man();
+        let foot = skel.find_bone_by_name("foot_r").unwrap();
+        let ball = skel.find_bone_by_name("ball_r").unwrap();
+        let mut base = skel.rest_pose();
+        // Start with the right foot already turned out. Clipping its heading
+        // causes a rotation spike on one stance and lifts the ball on the other.
+        let thigh = skel.find_bone_by_name("thigh_r").unwrap();
+        base[foot].rotation = Quat::from_rotation_y(-45_f32.to_radians());
+        for leg in [-20_f32, -40.] {
+            base[thigh].rotation = Quat::from_rotation_y(leg.to_radians());
+            let (clip, _) = make_gait(&skel, &base, &json!({"speed":1.2, "period":1.0}), 60.).unwrap();
+            let mut turns = Vec::new();
+            let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+            for frame in 0..=60 {
+                let pose = sample_pose(&skel, &clip, frame as f64 / 60.);
+                let world = skel.compute_world_matrices(&pose);
+                turns.push(rot(&world, foot));
+                // Right heel lands at 30. The ball carries weight until lift-off at 7.
+                if frame >= 34 || frame <= 7 {
+                    let y = pos(&world, ball).y;
+                    low = low.min(y);
+                    high = high.max(y);
+                }
+            }
+            let steps: Vec<_> = turns.windows(2).map(|q| q[0].angle_between(q[1]).to_degrees()).collect();
+            let jump = steps.windows(2).map(|s| (s[0] - s[1]).abs()).fold(0., f32::max);
+            assert!(jump <= 3., "rotation step changed by {jump} degrees");
+            assert!(high - low <= 0.005, "ball height varied by {} m", high - low);
+        }
+    }
+
+    #[test]
+    fn gait_only_relaxes_default_ankle_side_angles() {
+        use crate::ik::{anatomical_limit_overrides, set_anatomical_limit_overrides, AnatomicalJointLimit};
+
+        let skel = man();
+        let foot = skel.find_bone_by_name("foot_r").unwrap();
+        let ball = skel.find_bone_by_name("ball_r").unwrap();
+        let rest = skel.rest_pose();
+        let shin = rest[foot].translation.normalize();
+        let toes = rest[ball].translation.normalize();
+        let angle = |limiter: &crate::anatomy::Limiter, axis, degrees: f32| {
+            let mut pose = rest.clone();
+            pose[foot].rotation = Quat::from_axis_angle(axis, degrees.to_radians());
+            limiter.clamp(&skel, &rest, &mut pose, &[foot]);
+            pose[foot].rotation.angle_between(rest[foot].rotation).to_degrees()
+        };
+        let gait = gait_limiter(&skel);
+        let manual = crate::anatomy::Limiter::new(&skel);
+        for sign in [-1., 1.] {
+            assert!((angle(&gait, shin, 60. * sign) - 60.).abs() < 0.01);
+            assert!((angle(&manual, shin, 60. * sign) - 40.).abs() < 0.01);
+            for axis in [Vec3::X, toes] {
+                let expected = angle(&manual, axis, 61. * sign);
+                assert!(expected < 61.);
+                assert!((angle(&gait, axis, 61. * sign) - expected).abs() < 0.01, "{axis:?} {sign} {expected}");
+            }
+        }
+
+        let previous = anatomical_limit_overrides();
+        let mut limits = previous.clone();
+        // Only the two side angles are explicit. The other four inherit defaults.
+        limits.insert("foot_r".into(), AnatomicalJointLimit::from_values([0., 10., 0., 20., 0., 0.], 0b110101));
+        set_anatomical_limit_overrides(limits);
+        let custom = gait_limiter(&skel);
+        set_anatomical_limit_overrides(previous);
+        let sides = [angle(&custom, shin, 60.), angle(&custom, shin, -60.)];
+        assert!((sides[0] - 10.).abs() < 0.01 && (sides[1] - 20.).abs() < 0.01, "{sides:?}");
     }
 
     #[test]

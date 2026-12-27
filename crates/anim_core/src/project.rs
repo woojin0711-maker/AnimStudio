@@ -450,7 +450,16 @@ mod tests {
             stacks: vec![stack],
             pose_library: PoseLibrary::default(),
             joint_limits: BTreeMap::new(),
-            anatomical_joint_limits: BTreeMap::from([("calf_l".into(), AnatomicalJointLimit { bend_deg: 120.0, reverse_deg: 0.0, swing_deg: 180.0, twist_deg: 180.0 })]),
+            anatomical_joint_limits: BTreeMap::from([(
+                "calf_l".into(),
+                AnatomicalJointLimit {
+                    bend_deg: 120.0,
+                    reverse_deg: 0.0,
+                    swing_deg: 180.0,
+                    twist_deg: 180.0,
+                    ..Default::default()
+                },
+            )]),
             main_joint_overrides: BTreeMap::from([("skirt_01".into(), true), ("lowerarm_twist_01_l".into(), false)]),
             colliders: Some(vec![BodyCollider {
                 bone_index: 2,

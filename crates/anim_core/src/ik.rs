@@ -77,6 +77,9 @@ pub struct PartKinematicConfig {
     pub full_body_pull: bool,
     pub body_pull_strength: f32,
     pub apply_limits: bool,
+    /// Runtime model index. Always derived from the current attachment.
+    #[serde(skip)]
+    pub grip_bone: Option<usize>,
     /// Move drags translate the grabbed bones themselves, ignoring FK/IK. Any FK/IK switch turns it off.
     #[serde(default)]
     pub free_move: bool,
@@ -91,6 +94,7 @@ impl Default for PartKinematicConfig {
             full_body_pull: true,
             body_pull_strength: 1.0,
             apply_limits: true,
+            grip_bone: None,
             free_move: false,
         }
     }
@@ -184,6 +188,11 @@ pub fn infer_joint_limit(bone_name: &str) -> Option<JointLimit> {
             min_deg: Vec3::new(-155.0, -25.0, -155.0),
             max_deg: Vec3::new(155.0, 25.0, 155.0),
         })
+    } else if n.contains("clavicle") || n.contains("collar") || n.contains("shoulder") {
+        Some(JointLimit {
+            min_deg: Vec3::splat(-55.),
+            max_deg: Vec3::splat(55.),
+        })
     } else if n.contains("wrist") || n.contains("hand") {
         Some(JointLimit {
             min_deg: Vec3::new(-75.0, -45.0, -75.0),
@@ -244,17 +253,50 @@ pub fn set_joint_limit_override(bone_name: &str, limit: Option<JointLimit>) {
 
 /// A user's range for one joint read the body's way: degrees it bends its own way, the wrong way,
 /// to the side and in twist. 180 or more on all four means the user freed it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnatomicalJointLimit {
     pub bend_deg: f32,
     pub reverse_deg: f32,
     pub swing_deg: f32,
     pub twist_deg: f32,
+    #[serde(default)]
+    pub inside_deg: Option<f32>,
+    #[serde(default)]
+    pub reverse_twist_deg: Option<f32>,
+    /// Bits in a partial edit that still follow the dynamic body defaults.
+    #[serde(default)]
+    pub inherited: u8,
+    /// Keep older project X/Y/Z directions when editing a single field.
+    #[serde(default)]
+    pub local_axes: bool,
 }
 
 impl AnatomicalJointLimit {
+    pub fn values(self) -> [f32; 6] {
+        [self.bend_deg, self.swing_deg, self.reverse_deg, self.inside_deg.unwrap_or(self.swing_deg),
+         self.twist_deg, self.reverse_twist_deg.unwrap_or(self.twist_deg)]
+    }
+
+    pub fn from_values([bend_deg, swing_deg, reverse_deg, inside, twist_deg, reverse_twist]: [f32; 6], inherited: u8) -> Self {
+        Self {
+            bend_deg,
+            swing_deg,
+            reverse_deg,
+            inside_deg: Some(inside),
+            twist_deg,
+            reverse_twist_deg: Some(reverse_twist),
+            inherited,
+            local_axes: false,
+        }
+    }
+
+    pub fn resolve(self, defaults: [f32; 6]) -> [f32; 6] {
+        let a = self.values();
+        std::array::from_fn(|i| if self.inherited & (1 << i) != 0 { defaults[i] } else { a[i].clamp(0., 180.) })
+    }
+
     pub fn is_free(&self) -> bool {
-        [self.bend_deg, self.reverse_deg, self.swing_deg, self.twist_deg].iter().all(|&d| d >= 180.0)
+        self.inherited == 0 && self.values().iter().all(|&d| d >= 180.0)
     }
 }
 
@@ -281,7 +323,12 @@ pub fn set_anatomical_limit_override(bone_name: &str, limit: Option<AnatomicalJo
 /// The limit to apply to a bone: the user's override when there is one, otherwise the guess
 /// from its name.
 pub fn joint_limit_for(bone_name: &str) -> Option<JointLimit> {
-    JOINT_LIMIT_OVERRIDES.with_borrow(|map| map.get(bone_name).copied()).or_else(|| infer_joint_limit(bone_name))
+    if ANATOMICAL_LIMIT_OVERRIDES.with_borrow(|map| map.contains_key(bone_name)) {
+        return None;
+    }
+    JOINT_LIMIT_OVERRIDES
+        .with_borrow(|map| map.get(bone_name).copied())
+        .or_else(|| infer_joint_limit(bone_name))
 }
 
 pub fn clamp_local_rotation(rot: Quat, rest_rot: Quat, limit: &JointLimit) -> Quat {
@@ -480,16 +527,10 @@ fn aim_chain(skeleton: &Skeleton, pose: &mut [Transform], chain: &[usize], pts: 
         let goal_dir = goal_vec.normalize();
         let dq = Quat::from_rotation_arc(cur_dir, goal_dir);
         let p_rot = parent_world_rot(skeleton, &world_now, cur_b);
-        let mut new_rot = (p_rot.inverse() * dq * p_rot * pose[cur_b].rotation).normalize();
         let before = apply_limits.then(|| pose.to_vec());
-        if apply_limits {
-            if let Some(lim) = joint_limit_for(&skeleton.bones[cur_b].name) {
-                new_rot = clamp_local_rotation(new_rot, skeleton.bones[cur_b].rest_local.rotation, &lim);
-            }
-        }
-        pose[cur_b].rotation = new_rot;
+        pose[cur_b].rotation = (p_rot.inverse() * dq * p_rot * pose[cur_b].rotation).normalize();
         if let Some(before) = before {
-            // The X·Y·Z guess leaves both ways of a knee open; the body's range does not.
+            // Let the common policy choose anatomical, legacy or fallback axes once.
             crate::anatomy::clamp_pose_to_joint_limits(skeleton, &before, pose, &[cur_b]);
         }
     }
@@ -515,6 +556,20 @@ pub fn solve_limb_ik(
     bend_of: Option<&[Mat4]>,
     apply_limits: bool,
 ) -> Vec<Transform> {
+    let limiter = apply_limits.then(|| crate::anatomy::Limiter::new(skeleton));
+    solve_limb_with_limits(skeleton, local_pose, joints, target_world, pole_world, bend_of, limiter.as_ref())
+}
+
+pub(crate) fn solve_limb_with_limits(
+    skeleton: &Skeleton,
+    local_pose: &[Transform],
+    joints: &[usize],
+    target_world: Vec3,
+    pole_world: Option<Vec3>,
+    bend_of: Option<&[Mat4]>,
+    limiter: Option<&crate::anatomy::Limiter>,
+) -> Vec<Transform> {
+    let apply_limits = limiter.is_some();
     let mut pose = local_pose.to_vec();
     if joints.len() < 2 || joints.iter().any(|&b| b >= pose.len()) || !target_world.is_finite() {
         return pose;
@@ -536,8 +591,13 @@ pub fn solve_limb_ik(
     };
 
     let mut folds = folds_between(&bones);
+    // A custom hinge (including a free one) must reach the final policy
+    // before the solver guesses which way it is allowed to fold.
+    let automatic = apply_limits && !ANATOMICAL_LIMIT_OVERRIDES.with_borrow(|map| {
+        joints[1..joints.len() - 1].iter().any(|&b| map.contains_key(&skeleton.bones[b].name))
+    });
     if let ([fold], [own_side]) = (&mut folds[..], &nature[..]) {
-        if apply_limits && own_side.length() >= SURE_FOLD && fold.dot(*own_side) < 0.0 {
+        if automatic && own_side.length() >= SURE_FOLD && fold.dot(*own_side) < 0.0 {
             let hinge = own_side.normalize();
             let back = hinge.dot(bones[0].cross(bones[1])).atan2(bones[0].reject_from_normalized(hinge).dot(bones[1]));
             let over = Quat::from_axis_angle(hinge, -2.0 * back);
@@ -556,7 +616,7 @@ pub fn solve_limb_ik(
         }
     }
     let quickest = hinges.iter().map(|h| h.length()).fold(1e-6, f32::max);
-    let deepest: f32 = if apply_limits { 2.7 } else { 3.05 };
+    let deepest: f32 = if automatic { 2.7 } else { 3.05 };
     // Share -1 is the limb stretched straight, 0 as it is, 1 with its quickest joint folded all the way.
     let shape = |share: f32| {
         let (mut turn, mut end) = (Quat::IDENTITY, bones[0]);
@@ -612,12 +672,14 @@ pub fn solve_limb_ik(
     for (i, &b) in moving.iter().enumerate() {
         set_world_rotation(skeleton, &mut pose, b, aim * at[i] * turns[i]);
     }
-    if apply_limits && !crate::anatomy::clamp_pose_to_joint_limits(skeleton, local_pose, &mut pose, moving).is_empty() {
+    let Some(limiter) = limiter else { return pose };
+    let pending = joints.last().copied();
+    if !limiter.clamp_impl(skeleton, local_pose, &mut pose, moving, pending).is_empty() {
         // One had to give: at least point what is left at the target.
         let now = skeleton.compute_world_matrices(&pose);
         let end = (world_pos(&now, joints[joints.len() - 1]) - origin).normalize_or(line);
         apply_world_rotation_delta(skeleton, &mut pose, joints[0], Quat::from_rotation_arc(end, line), false);
-        crate::anatomy::clamp_pose_to_joint_limits(skeleton, local_pose, &mut pose, moving);
+        limiter.clamp_impl(skeleton, local_pose, &mut pose, moving, pending);
     }
     pose
 }
@@ -735,14 +797,8 @@ pub(crate) fn apply_world_rotation_delta(
     }
     let world = skeleton.compute_world_matrices(pose);
     let p_rot = parent_world_rot(skeleton, &world, bone_idx);
-    let mut new_rot = (p_rot.inverse() * dq_world.normalize() * p_rot * pose[bone_idx].rotation).normalize();
     let before = apply_limits.then(|| pose.to_vec());
-    if apply_limits {
-        if let Some(lim) = joint_limit_for(&skeleton.bones[bone_idx].name) {
-            new_rot = clamp_local_rotation(new_rot, skeleton.bones[bone_idx].rest_local.rotation, &lim);
-        }
-    }
-    pose[bone_idx].rotation = new_rot;
+    pose[bone_idx].rotation = (p_rot.inverse() * dq_world.normalize() * p_rot * pose[bone_idx].rotation).normalize();
     if let Some(before) = before {
         crate::anatomy::clamp_pose_to_joint_limits(skeleton, &before, pose, &[bone_idx]);
     }
@@ -1157,6 +1213,7 @@ fn apply_pinned_limbs_ik_except(
     let body = read_body(skeleton);
     let ref_world = skeleton.compute_world_matrices(reference_pose);
 
+    let limiter = cfg.apply_limits.then(|| crate::anatomy::Limiter::with_grip(skeleton, cfg.grip_bone));
     for limb in body.limbs.iter().filter(|l| cfg.pinned.contains(&l.end())) {
         if grabbed.is_some_and(|g| limb.is_end(g)) {
             continue;
@@ -1169,9 +1226,12 @@ fn apply_pinned_limbs_ik_except(
         }
         // The bend comes from the reference pose, so moving the pelvis sideways does not tilt the knee.
         let bend_of = (!grabbed.is_some_and(|g| limb.joints.contains(&g))).then_some(&ref_world[..]);
-        pose = solve_limb_ik(skeleton, &pose, &limb.joints, target, None, bend_of, cfg.apply_limits);
+        pose = solve_limb_with_limits(skeleton, &pose, &limb.joints, target, None, bend_of, limiter.as_ref());
         // Pinned feet stay flat and hands keep their grip.
         set_world_rotation(skeleton, &mut pose, end, rot);
+        if let Some(l) = &limiter {
+            l.clamp(skeleton, current_pose, &mut pose, &limb.joints);
+        }
     }
 
     pose
@@ -2282,6 +2342,25 @@ pub(crate) mod tests {
         assert_eq!(names("head"), Some(vec!["neck_01", "head"]));
         assert_eq!(names("leg_back_l_02"), Some(vec!["leg_back_l_01", "leg_back_l_02"]));
         assert_eq!(names("leg_front_r_04").map(|j| j.len()), Some(4));
+    }
+
+    #[test]
+    fn fabrik_honors_free_and_custom_ranges_before_legacy_xyz() {
+        let skel = arm_skeleton();
+        let name = &skel.bones[0].name;
+        let aim = || {
+            let pose = solve_fabrik(&skel, &skel.rest_pose(), &[0, 1], Vec3::new(0., 2., 0.), 16, 1e-4, true);
+            pose[0].rotation.to_scaled_axis().z.to_degrees()
+        };
+        set_joint_limit_override(name, Some(JointLimit { min_deg: Vec3::splat(-5.), max_deg: Vec3::splat(5.) }));
+        let legacy = aim();
+        set_anatomical_limit_override(name, Some(AnatomicalJointLimit::from_values([180.; 6], 0)));
+        let free = aim();
+        set_anatomical_limit_override(name, Some(AnatomicalJointLimit::from_values([30.; 6], 0)));
+        let custom = aim();
+        set_anatomical_limit_override(name, None);
+        set_joint_limit_override(name, None);
+        assert!((legacy - 5.).abs() < 0.01 && (free - 90.).abs() < 0.01 && (custom - 30.).abs() < 0.01, "{legacy}, {free}, {custom}");
     }
 
     #[test]

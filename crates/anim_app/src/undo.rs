@@ -136,7 +136,16 @@ mod tests {
         let mut c = b.clone();
         c.main_joint_overrides.insert("skirt_01".into(), true);
         assert_eq!(b.changed(&c), Some("본 점 표시 변경"));
-        c.anatomical_joint_limits.insert("calf_l".into(), AnatomicalJointLimit { bend_deg: 120.0, reverse_deg: 0.0, swing_deg: 180.0, twist_deg: 180.0 });
+        c.anatomical_joint_limits.insert(
+            "calf_l".into(),
+            AnatomicalJointLimit {
+                bend_deg: 120.0,
+                reverse_deg: 0.0,
+                swing_deg: 180.0,
+                twist_deg: 180.0,
+                ..Default::default()
+            },
+        );
         assert_eq!(b.changed(&c), Some("관절 각도 제한"));
         // One step puts back both the main-joint choice and the joint range, as Ctrl+Z does.
         let mut history = anim_core::EditHistory::new(8);

@@ -54,7 +54,7 @@ use crate::physics::{
 };
 use crate::pipeline::{export_engine_notifies_json, retarget_clip_with_ik};
 use crate::pose_tools::{
-    align_bone_with_parent, apply_world_pin_to_range, character_forward, mirror_pose,
+    align_bone_with_parent, apply_world_pin_with_grip, character_forward, mirror_pose,
     plant_feet_to_floor, set_world_rotation, sole_heights, PoseLibrary,
 };
 use crate::posing_studio::{apply_chain_curve, apply_finger_grip, FingerGripParams, HandSide};
@@ -67,7 +67,7 @@ use crate::style_ai::{
     apply_style_transfer_layer, generate_smart_inbetweens, score_motion_genre, MotionGenre,
     StyleTransferConfig,
 };
-use crate::twist::{bake_auto_twist, detect_twist_bindings};
+use crate::twist::{bake_auto_twist_with_limits, detect_twist_bindings};
 
 pub const KEY_EPS: f64 = 1e-3;
 
@@ -368,6 +368,7 @@ pub struct AnimSession {
 /// What one undo step puts back: the active clip and the main-joint marks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistorySnapshot {
+    limits: Option<(BTreeMap<String, crate::ik::JointLimit>, BTreeMap<String, crate::ik::AnatomicalJointLimit>)>,
     // A reversible change in clip slots (room import or motion generation).
     pub merge: Option<ClipMerge>,
     props: Option<Vec<SavedProp>>,
@@ -464,7 +465,13 @@ impl AnimSession {
     }
 
     fn snapshot(&self) -> HistorySnapshot {
-        HistorySnapshot { props: None, merge: None, stack: self.current_stack().cloned(), main_joint_overrides: self.main_joint_overrides.clone() }
+        HistorySnapshot {
+            limits: None,
+            props: None,
+            merge: None,
+            stack: self.current_stack().cloned(),
+            main_joint_overrides: self.main_joint_overrides.clone(),
+        }
     }
 
     fn restore(&mut self, snap: HistorySnapshot) {
@@ -630,15 +637,27 @@ impl AnimSession {
 
     pub fn merge_room(&mut self, mut change: ClipMerge) {
         change.apply_with_props(&mut self.stacks, &mut self.active_stack, self.props.iter_mut().map(|p| &mut p.tracks));
-        self.history.record("작업실 클립 가져오기", HistorySnapshot {
-            props: None, merge: Some(change), stack: None, main_joint_overrides: BTreeMap::new(),
-        });
+        self.history.record(
+            "작업실 클립 가져오기",
+            HistorySnapshot {
+                props: None,
+                merge: Some(change),
+                stack: None,
+                limits: None,
+                main_joint_overrides: BTreeMap::new(),
+            },
+        );
         self.sync_working_pose();
     }
 
     fn step_history(&mut self, undo: bool) -> Option<String> {
         let (label, mut snap) = self.history.take(undo)?;
-        let reverse = if let Some(props) = &mut snap.props {
+        let reverse = if let Some((xyz, anatomical)) = &mut snap.limits {
+            std::mem::swap(xyz, &mut self.joint_limits);
+            std::mem::swap(anatomical, &mut self.anatomical_joint_limits);
+            self.use_own_limits();
+            snap
+        } else if let Some(props) = &mut snap.props {
             std::mem::swap(props, &mut self.props);
             if let (Some(stack), Some(current)) = (&mut snap.stack, self.current_stack_mut()) {
                 std::mem::swap(stack, current);
@@ -727,6 +746,61 @@ impl AnimSession {
     }
 
     /// The prop that counts as the weapon (see `pick_weapon`).
+    fn grip_bone(&self) -> Option<usize> {
+        let skel = &self.model.as_ref()?.skeleton;
+        pick_weapon(skel, self.props.iter().map(|p| (p.socket_bone, p.visible))).map(|i| self.props[i].socket_bone)
+    }
+
+    fn joint_settings(&mut self, params: &Value, set: bool) -> Result<Value, String> {
+        let b = self.resolve_bone(&params["bone"])?;
+        let read = |s: &Self| crate::anatomy::limit_info(&s.model.as_ref().unwrap().skeleton, b, s.grip_bone(), Some(&s.working_pose));
+        let info = read(self);
+        if set {
+            let name = info.bone_name.clone();
+            let mut v = info.values();
+            let mut changed = 0u8;
+            let fields = ["bend_deg", "outside_deg", "reverse_deg", "inside_deg", "twist_deg", "reverse_twist_deg"];
+            for (i, key) in fields.iter().enumerate() {
+                if let Some(x) = params.get(*key) {
+                    v[i] = x
+                        .as_f64()
+                        .filter(|n| (0.0..=180.0).contains(n))
+                        .ok_or_else(|| format!("{key}: 0~180도 숫자가 필요합니다."))? as f32;
+                    changed |= 1 << i;
+                }
+            }
+            let action = params.get("mode").map_or(Some("edit"), Value::as_str);
+            let next = match (action, changed) {
+                (Some("reset"), 0) => None,
+                (Some("free"), 0) => Some(crate::ik::AnatomicalJointLimit::from_values([180.; 6], 0)),
+                (Some("edit"), 1..) => Some(info.edited(v, changed)),
+                _ => return Err("edit에는 한도 숫자를, free와 reset에는 본만 지정하세요.".into()),
+            };
+            if self.anatomical_joint_limits.get(&name).copied() != next || next.is_none() && self.joint_limits.contains_key(&name) {
+                self.history.record(
+                    "관절 각도 제한",
+                    HistorySnapshot {
+                        limits: Some((self.joint_limits.clone(), self.anatomical_joint_limits.clone())),
+                        props: None,
+                        merge: None,
+                        stack: None,
+                        main_joint_overrides: BTreeMap::new(),
+                    },
+                );
+                if let Some(a) = next {
+                    self.anatomical_joint_limits.insert(name, a);
+                } else {
+                    self.anatomical_joint_limits.remove(&name);
+                    self.joint_limits.remove(&name);
+                }
+                self.use_own_limits();
+            }
+        }
+        let mut out = json!(read(self));
+        out["enabled"] = json!(self.ik_limits);
+        Ok(out)
+    }
+
     fn weapon(&self) -> Result<Option<Weapon>, String> {
         let pick = self
             .model
@@ -833,9 +907,16 @@ impl AnimSession {
             replaced, tail, keep: self.stacks.len(), active: Some(idx), prop_tracks: None,
         };
         change.apply(&mut self.stacks, &mut self.active_stack);
-        self.history.record(format!("MCP {method}"), HistorySnapshot {
-            merge: Some(change), props: None, stack: None, main_joint_overrides: BTreeMap::new(),
-        });
+        self.history.record(
+            format!("MCP {method}"),
+            HistorySnapshot {
+                merge: Some(change),
+                props: None,
+                stack: None,
+                limits: None,
+                main_joint_overrides: BTreeMap::new(),
+            },
+        );
         self.play_time = 0.0;
         self.sync_working_pose();
         (idx, duration)
@@ -940,6 +1021,15 @@ impl AnimSession {
             .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
         let (times, poses) = sample_stack(&model.skeleton, stack, range);
         let mut out = serde_json::to_value(check_body(&model.skeleton, &times, &poses, &lim, weapon)?).map_err(|e| e.to_string())?;
+        out["policy"] = json!("project overrides > body defaults > local XYZ");
+        let skel = &model.skeleton;
+        let missing: Vec<_> = ["Hips","Neck","Head","Hand_L","Hand_R","UpperArm_L","UpperArm_R","LowerArm_L","LowerArm_R",
+            "UpperLeg_L","UpperLeg_R","LowerLeg_L","LowerLeg_R","Foot_L","Foot_R"].into_iter()
+            .filter(|r| crate::motion_ops::bone_for_role(skel,r).is_none()).collect();
+        out["missing_roles"] = json!(missing);
+        if !missing.is_empty() {
+            out["partial_rig"] = json!(true);
+        }
         // Real motion capture breaks the "rig" readings too: `counts` says how many there are.
         if params["show_rig"].as_bool() != Some(true) {
             if let Some(findings) = out["findings"].as_array_mut() {
@@ -947,6 +1037,8 @@ impl AnimSession {
             }
         }
         if params["show_limits"].as_bool() == Some(true) {
+            out["anatomical_joint_limits"] = json!(self.anatomical_joint_limits);
+            out["joint_limits"] = json!(self.joint_limits);
             out["limits"] = serde_json::to_value(&lim).map_err(|e| e.to_string())?;
         }
         Ok(out)
@@ -969,14 +1061,24 @@ impl AnimSession {
     /// Live expert edits must not restart a correction owned by the simple UI.
     pub fn execute_rpc_in_mode(&mut self, method: &str, params: &Value, expert: bool) -> Result<Value, String> {
         self.use_own_limits();
+        if matches!(method, "get_joint_limit" | "set_joint_limit") {
+            return self.joint_settings(params, method == "set_joint_limit");
+        }
         // Prop edits are independent of character layers, including automatic corrections.
         if matches!(method, "attach_prop" | "detach_prop" | "set_prop_transform" | "set_prop_bone_pose") {
             let previous = self.props.clone();
             let result = self.run_tool(method, params)?;
             if previous != self.props {
-                self.history.record(format!("MCP {method}"), HistorySnapshot {
-                    props: Some(previous), stack: None, merge: None, main_joint_overrides: BTreeMap::new(),
-                });
+                self.history.record(
+                    format!("MCP {method}"),
+                    HistorySnapshot {
+                        props: Some(previous),
+                        stack: None,
+                        merge: None,
+                        limits: None,
+                        main_joint_overrides: BTreeMap::new(),
+                    },
+                );
             }
             return Ok(result);
         }
@@ -1422,7 +1524,7 @@ impl AnimSession {
                     let skel = &self.model.as_ref().unwrap().skeleton;
                     let mut pose = self.working_pose.clone();
                     pose[bi] = tf;
-                    clamped = crate::anatomy::clamp_pose_to_joint_limits(skel, &self.working_pose, &mut pose, &[bi]);
+                    clamped = crate::anatomy::clamp_edit(skel, &self.working_pose, &mut pose, self.grip_bone());
                     tf = pose[bi];
                 }
                 if let Some(slot) = self.working_pose.get_mut(bi) {
@@ -1553,6 +1655,7 @@ impl AnimSession {
                 let mut cfg = PartKinematicConfig::default();
                 cfg.set_all(KinematicMode::Ik);
                 cfg.apply_limits = limits;
+                cfg.grip_bone = self.grip_bone();
                 cfg.full_body_pull = full_body_pull;
                 cfg.body_pull_strength = body_pull_strength;
                 let rot_before = skel.compute_world_matrices(&self.working_pose)[bi]
@@ -1591,12 +1694,6 @@ impl AnimSession {
                     if !full_body_pull { solved.clone_from(&self.working_pose); }
                     r.solve_arm_pose_with_wrist_relief(&mut solved, k, &opt, target, aim_dir,
                         world_rot.or(keep_rotation.then_some(rot_before)), 6.0)?;
-                    if limits {
-                        let changed: Vec<_> = solved.iter().zip(&self.working_pose).enumerate()
-                            .filter_map(|(i,(a,b))| (a != b).then_some(i)).collect();
-                        clamped.extend(crate::anatomy::clamp_pose_to_joint_limits(&skel, &self.working_pose, &mut solved, &changed)
-                            .into_iter().map(|hit| hit.bone_name));
-                    }
                 } else if let Some((dir, local_axis)) = aim_dir {
                     // The smallest turn that points the prop the right way keeps the grip's roll.
                     let now = skel.compute_world_matrices(&solved)[bi].to_scale_rotation_translation().1;
@@ -1624,6 +1721,35 @@ impl AnimSession {
                             clamped.push(skel.bones[i].name.clone());
                         }
                     }
+                }
+                if limits {
+                    // The shaft specifies a direction, not the roll around that direction.
+                    // Keep the nearest feasible roll when the initial wrist would be clipped.
+                    let proposed = solved[bi].rotation;
+                    clamped.extend(
+                        crate::anatomy::clamp_edit(&skel, &self.working_pose, &mut solved, self.grip_bone())
+                            .into_iter()
+                            .map(|h| h.bone_name),
+                    );
+                    if let Some((dir, local_axis)) = aim_dir.filter(|_| clamped.contains(&skel.bones[bi].name)) {
+                        let world = skel.compute_world_matrices(&solved);
+                        let end = world[bi].to_scale_rotation_translation().1;
+                        let parent = end * solved[bi].rotation.inverse();
+                        let aimed = parent * proposed;
+                        let aimed = Quat::from_rotation_arc(aimed * local_axis, dir) * aimed;
+                        let limiter = crate::anatomy::Limiter::with_weapon(&skel, self.weapon()?);
+                        let mut trial = solved.clone();
+                        for i in 1..=90 {
+                            let step = (i + 1) / 2 * if i % 2 == 0 { -4 } else { 4 };
+                            trial[bi].rotation = (parent.inverse() * Quat::from_axis_angle(dir, (step as f32).to_radians()) * aimed).normalize();
+                            if limiter.clamp(&skel, &self.working_pose, &mut trial, &[bi]).is_empty() {
+                                solved[bi] = trial[bi];
+                                break;
+                            }
+                        }
+                    }
+                    clamped.sort();
+                    clamped.dedup();
                 }
                 let metrics = upper.map_or(Value::Null, |(r,k)| r.metrics(&solved,k));
                 self.record_history("MCP Solve IK");
@@ -1792,8 +1918,9 @@ impl AnimSession {
                 self.record_history("MCP Pin Range");
                 let skel = self.model.as_ref().unwrap().skeleton.clone();
                 let lim = self.ik_limits;
+                let grip = self.grip_bone();
                 let st = self.current_stack_mut().unwrap();
-                let pin = apply_world_pin_to_range(&skel, st, bi, s, e, b, lim, lock_rotation)?;
+                let pin = apply_world_pin_with_grip(&skel, st, bi, s, e, b, lim, lock_rotation, grip)?;
                 self.sync_working_pose();
                 Ok(json!({ "keyed_frames": pin.frames, "max_miss_m": pin.miss, "warning": pin.warning() }))
             }
@@ -1829,7 +1956,10 @@ impl AnimSession {
                 self.ensure_active_stack();
                 self.record_history("MCP Align Bone");
                 let skel = self.model.as_ref().unwrap().skeleton.clone();
-                let next = align_bone_with_parent(&skel, &self.working_pose, bi);
+                let mut next = align_bone_with_parent(&skel, &self.working_pose, bi);
+                if params["apply_limits"].as_bool().unwrap_or(self.ik_limits) {
+                    crate::anatomy::clamp_edit(&skel, &self.working_pose, &mut next, self.grip_bone());
+                }
                 self.apply_pose_diff_and_key(&next, true);
                 Ok(json!({ "aligned_bone": bi }))
             }
@@ -1842,7 +1972,10 @@ impl AnimSession {
                     .clone();
                 self.ensure_active_stack();
                 self.record_history("MCP Mirror Pose");
-                let next = mirror_pose(&skel, &self.working_pose);
+                let mut next = mirror_pose(&skel, &self.working_pose);
+                if params["apply_limits"].as_bool().unwrap_or(self.ik_limits) {
+                    crate::anatomy::clamp_edit(&skel, &self.working_pose, &mut next, self.grip_bone());
+                }
                 self.apply_pose_diff_and_key(&next, true);
                 let pairs = read_body(&skel).mirror.iter().flatten().count() / 2;
                 let mut out = json!({ "mirrored": true, "bone_pairs": pairs });
@@ -3006,13 +3139,24 @@ impl AnimSession {
                     _ => &["Hand_R"],
                 };
                 let amount = params["amount"].as_f64().unwrap_or(1.0).clamp(0.0, 1.2) as f32;
-                let curl: Vec<(usize, glam::Quat)> = sides
+                let mut curl: Vec<(usize, glam::Quat)> = sides
                     .iter()
                     .filter_map(|s| crate::motion_ops::bone_for_role(skel, s))
                     .flat_map(|hand| crate::motion_ops::finger_curl(skel, hand, amount))
                     .collect();
                 if curl.is_empty() {
                     return Err("손가락 본을 찾지 못했습니다.".to_string());
+                }
+                if params["apply_limits"].as_bool().unwrap_or(self.ik_limits) {
+                    let old = self.current_stack().ok_or("활성 클립이 없습니다.")?.evaluate(skel, 0.);
+                    let mut next = old.clone();
+                    for &(b, q) in &curl {
+                        next[b].rotation = q;
+                    }
+                    crate::anatomy::clamp_edit(skel, &old, &mut next, self.grip_bone());
+                    for (b, q) in &mut curl {
+                        *q = next[*b].rotation;
+                    }
                 }
                 self.record_history("MCP Curl Fingers");
                 // On the base clip, so that it holds for the whole clip and for what is composed from it.
@@ -3528,7 +3672,10 @@ impl AnimSession {
                     Some(rt) => st_ro.evaluate(&skel, rt),
                     None => skel.rest_pose(),
                 };
-                let pushed = push_pull_pose(&cur, &reference, factor, bones.as_deref());
+                let mut pushed = push_pull_pose(&cur, &reference, factor, bones.as_deref());
+                if params["apply_limits"].as_bool().unwrap_or(self.ik_limits) {
+                    crate::anatomy::clamp_edit(&skel, &cur, &mut pushed, self.grip_bone());
+                }
                 self.record_history("MCP Push/Pull Pose");
                 let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
                 let mut written = 0usize;
@@ -3537,7 +3684,7 @@ impl AnimSession {
                         || old_tf.rotation.angle_between(new_tf.rotation) > 1e-5
                         || old_tf.scale.distance(new_tf.scale) > 1e-5
                     {
-                        st.key_active(bi, t, new_tf, KEY_EPS);
+                        st.set_bone_pose_at(&skel, t, bi, new_tf, KEY_EPS);
                         written += 1;
                     }
                 }
@@ -3553,9 +3700,10 @@ impl AnimSession {
                     let names: Vec<&str> = twists.iter().map(|&b| skel.bones[b].name.as_str()).collect();
                     return Err(format!("'{}'은(는) 비틀림을 나눌 수 있는 트위스트 본이 아닙니다. 쓸 수 있는 본: {}", skel.bones[b].name, names.join(", ")));
                 }
+                let limits = params["apply_limits"].as_bool().unwrap_or(self.ik_limits);
                 self.record_history("MCP Bake Auto Twist");
                 let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
-                let written = bake_auto_twist(&skel, st, only.as_deref(), KEY_EPS);
+                let written = bake_auto_twist_with_limits(&skel, st, only.as_deref(), KEY_EPS, limits);
                 self.sync_working_pose();
                 Ok(json!({ "written_keys": written }))
             }
@@ -3908,11 +4056,15 @@ impl AnimSession {
                 if let Some(v) = params["pinky"].as_f64() { grip.pinky_curl = v as f32; }
                 if let Some(v) = params["spread"].as_f64() { grip.spread = v as f32; }
                 let mut pose = self.current_stack().ok_or("활성 클립이 없습니다.")?.evaluate(&skel, t);
+                let before = pose.clone();
                 let changed = apply_finger_grip(&skel, &mut pose, side, &grip);
+                if params["apply_limits"].as_bool().unwrap_or(self.ik_limits) {
+                    crate::anatomy::clamp_edit(&skel, &before, &mut pose, self.grip_bone());
+                }
                 self.record_history("MCP Finger Grip");
                 let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
                 for &bi in &changed {
-                    st.key_active(bi, t, pose[bi], KEY_EPS);
+                    st.set_bone_pose_at(&skel, t, bi, pose[bi], KEY_EPS);
                 }
                 self.play_time = t;
                 self.sync_working_pose();
@@ -3929,11 +4081,15 @@ impl AnimSession {
                 let s_curve = params["s_curve_deg"].as_f64().unwrap_or(0.0) as f32;
                 let phase = params["wave_phase"].as_f64().unwrap_or(0.0) as f32;
                 let mut pose = self.current_stack().ok_or("활성 클립이 없습니다.")?.evaluate(&skel, t);
+                let before = pose.clone();
                 let changed = apply_chain_curve(&skel, &mut pose, &chain, pitch, yaw, s_curve, phase);
+                if params["apply_limits"].as_bool().unwrap_or(self.ik_limits) {
+                    crate::anatomy::clamp_edit(&skel, &before, &mut pose, self.grip_bone());
+                }
                 self.record_history("MCP Chain Curve");
                 let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
                 for &bi in &changed {
-                    st.key_active(bi, t, pose[bi], KEY_EPS);
+                    st.set_bone_pose_at(&skel, t, bi, pose[bi], KEY_EPS);
                 }
                 self.play_time = t;
                 self.sync_working_pose();
@@ -4240,6 +4396,67 @@ mod tests {
         s
     }
 
+    #[test]
+    fn joint_limit_directions_history_and_invalid_input() {
+        let mut s = session();
+        let get = json!({"bone":"upperarm_l"});
+        let initial = s.execute_rpc("get_joint_limit", &get).unwrap();
+        assert_eq!(initial["swing_deg"], json!([180., 175., 60., 40.]));
+        let changed = s.execute_rpc("set_joint_limit", &json!({"bone":"upperarm_l","twist_deg":10})).unwrap();
+        assert_eq!(changed["swing_deg"], initial["swing_deg"]);
+        assert_eq!(changed["twist_deg"], json!([10., 100.]));
+        assert!(s.execute_rpc("set_joint_limit", &json!({"bone":"upperarm_l","inside_deg":181})).is_err());
+        s.undo().unwrap();
+        assert_eq!(s.execute_rpc("get_joint_limit", &get).unwrap(), initial);
+        s.redo().unwrap();
+        assert_eq!(s.execute_rpc("get_joint_limit", &get).unwrap(), changed);
+        s.execute_rpc("set_joint_limit", &json!({"bone":"upperarm_l","mode":"free"})).unwrap();
+        assert!(crate::ik::joint_limit_for("upperarm_l").is_none());
+        s.execute_rpc("set_joint_limit", &json!({"bone":"upperarm_l","mode":"reset"})).unwrap();
+        assert_eq!(s.execute_rpc("get_joint_limit", &get).unwrap(), initial);
+    }
+
+    #[test]
+    fn local_joint_edits_preserve_legacy_axes_and_other_bones() {
+        let mut s = session();
+        let old: crate::ik::AnatomicalJointLimit = serde_json::from_value(json!({
+            "bend_deg":100,"swing_deg":20,"reverse_deg":5,"twist_deg":10
+        }))
+        .unwrap();
+        assert_eq!(old.values(), [100., 20., 5., 20., 10., 10.]);
+        let xyz = crate::ik::JointLimit {
+            min_deg: Vec3::new(-11., -22., -33.),
+            max_deg: Vec3::new(44., 55., 66.),
+        };
+        s.joint_limits.insert("upperarm_l".into(), xyz);
+        let changed = s.execute_rpc("set_joint_limit", &json!({"bone":"upperarm_l","twist_deg":10})).unwrap();
+        assert_eq!(changed["swing_deg"], json!([44., 55., 11., 22.]));
+        assert_eq!(changed["twist_deg"], json!([10., 33.]));
+        assert_eq!(s.joint_limits["upperarm_l"], xyz);
+        let before = s.stacks.clone();
+        s.execute_rpc("set_joint_limit", &json!({"bone":"head","mode":"free"})).unwrap();
+        assert_eq!(s.stacks, before);
+        let neck = s.execute_rpc("get_joint_limit", &json!({"bone":"neck_01"})).unwrap();
+        assert_eq!(neck["twist_deg"], json!([80., 80.]));
+        let request = json!({"bones":["head"],"pitch_deg":150.});
+        s.execute_rpc("apply_chain_curve", &request).unwrap();
+        let head = s.resolve_bone(&json!("head")).unwrap();
+        assert!(s.working_pose[head].rotation.to_scaled_axis().length().to_degrees() > 149.);
+        assert!(s.execute_rpc("check_body_limits", &json!({})).unwrap()["counts"]["range"].is_null());
+    }
+
+    #[test]
+    fn neck_limit_does_not_creep_when_repeating_a_target() {
+        let mut s = session();
+        let args = json!({"bone":"head","from":"rest","space":"world","rotate_by_deg":[0,100,0],"apply_limits":true});
+        let b = s.resolve_bone(&args["bone"]).unwrap();
+        s.execute_rpc("set_bone_pose", &args).unwrap();
+        let q = s.working_pose[b].rotation;
+        for _ in 1..45 {
+            s.execute_rpc("set_bone_pose", &args).unwrap();
+        }
+        assert!((q.inverse() * s.working_pose[b].rotation).to_scaled_axis().length().to_degrees() < 0.01);
+    }
 
     #[test]
     fn embedded_weapon_checks_blended_vertices_against_the_requested_floor() {
@@ -5530,7 +5747,13 @@ mod tests {
         assert_eq!(set["changed"].as_array().unwrap().len(), 1 + usize::from(twin.is_some()), "{set}");
         let read = s.execute_rpc("get_main_joints", &json!({})).unwrap();
         assert!(read["main_bones"].as_array().unwrap().contains(&json!(cloth_name)));
-        let lim = crate::ik::AnatomicalJointLimit { bend_deg: 100.0, reverse_deg: 0.0, swing_deg: 180.0, twist_deg: 180.0 };
+        let lim = crate::ik::AnatomicalJointLimit {
+            bend_deg: 100.0,
+            reverse_deg: 0.0,
+            swing_deg: 180.0,
+            twist_deg: 180.0,
+            ..Default::default()
+        };
         s.anatomical_joint_limits.insert("calf_l".to_string(), lim);
 
         let path = std::env::temp_dir().join(format!("animstudio_main_joints_{}.animproj.json", std::process::id()));
@@ -6005,11 +6228,14 @@ mod tests {
         let y = s.execute_rpc("get_bone_pose", &json!({ "bone": "pelvis" })).unwrap()["world_position"][1].as_f64().unwrap();
         assert!((y - 0.85).abs() < 1e-4, "{y}");
         let want = Quat::from_rotation_y(0.3);
-        s.execute_rpc(
-            "solve_ik",
-            &json!({ "end_bone": "foot_l", "target_world": [0.12, 0.1, 0.05], "world_rotation_quat": want.to_array(), "time": 0.0 }),
-        )
-        .unwrap();
+        let mut args = json!({ "end_bone": "foot_l", "target_world": [0.12, 0.1, 0.05], "world_rotation_quat": want.to_array(), "time": 0.0 });
+        let constrained = s.execute_rpc("solve_ik", &args).unwrap();
+        assert!(constrained["clamped"].as_array().unwrap().contains(&json!("foot_l")));
+        assert!(s.execute_rpc("check_body_limits", &json!({})).unwrap()["counts"]["range"].is_null());
+        s.undo().unwrap();
+        // Exact world orientation is opt-in when it exceeds the ankle range.
+        args["apply_limits"] = json!(false);
+        s.execute_rpc("solve_ik", &args).unwrap();
         let p = s.execute_rpc("get_bone_pose", &json!({ "bone": "foot_l" })).unwrap();
         let q = &p["world_rotation_quat"];
         let got = Quat::from_xyzw(
@@ -6226,6 +6452,30 @@ mod tests {
             let b = skel.compute_world_matrices(&s.current_stack().unwrap().evaluate(&skel, t));
             for (i, (x, y)) in a.iter().zip(&b).enumerate() {
                 assert!((x.w_axis - y.w_axis).length() < 0.004, "{} at {t}", skel.bones[i].name);
+            }
+        }
+    }
+
+    #[test]
+    fn compose_respects_split_neck_spine_and_free_overrides() {
+        for free in [false, true] {
+            let mut s = session();
+            steady(&mut s);
+            for b in ["neck_01", "head", "spine_01"] {
+                let args = if free { json!({"bone":b,"mode":"free"}) }
+                    else { json!({"bone":b,"twist_deg":10,"reverse_twist_deg":10}) };
+                s.execute_rpc("set_joint_limit", &args).unwrap();
+            }
+            s.execute_rpc("compose_motion", &json!({"plan":{
+                "duration":1., "fps":30, "body_limits":true,
+                "look":[[0,0,0],[0.5,-110,0],[1,0,0]],
+                "chest":[[0,0,0,0],[0.5,85,0,0],[1,0,0,0]]
+            }})).unwrap();
+            let check = s.execute_rpc("check_body_limits", &json!({})).unwrap();
+            for b in ["neck_01", "head", "spine_01"] {
+                let peak = check["peaks"][b]["twist"].as_array().unwrap().iter()
+                    .map(|v| v.as_f64().unwrap()).fold(0., f64::max);
+                assert_eq!(peak > 10., free, "{b}: {peak}");
             }
         }
     }

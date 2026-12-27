@@ -2,7 +2,7 @@
 //! shared pelvis once. A failed solve never partially writes the stack.
 use super::*;
 use crate::{
-    ik::{knee_reach, solve_limb_ik},
+    ik::{knee_reach, solve_limb_with_limits},
     pose_tools::{bake_times, set_world_rotation},
 };
 
@@ -99,6 +99,7 @@ pub(super) fn plant_pair(
             spread(times[i] + stack.duration());
         }
     }
+    let limiter = limits.then(|| crate::anatomy::Limiter::new(skeleton));
     let mut result = PinResult::default();
     let mut next = stack.clone();
     let moved = lowered.iter().any(|&d| d > 0.);
@@ -108,6 +109,7 @@ pub(super) fn plant_pair(
             continue;
         }
         let mut pose = stack.evaluate(skeleton, t);
+        let before = pose.clone();
         let w = skeleton.compute_world_matrices(&pose);
         let parent = skeleton.bones[hub].parent.map_or(Mat4::IDENTITY, |b| w[b]);
         pose[hub].translation -= parent.inverse().transform_vector3(Vec3::Y * lowered[i]);
@@ -130,13 +132,14 @@ pub(super) fn plant_pair(
                 let reach = knee_reach(hip.distance(knee), knee.distance(pos(&w, foot)));
                 let origin = hip - Vec3::Y * lowered[i];
                 let safe = origin + (target - origin).clamp_length_max(reach);
-                pose = solve_limb_ik(skeleton, &pose, &leg.joints, safe, None, None, limits);
+                pose = solve_limb_with_limits(skeleton, &pose, &leg.joints, safe, None, None, limiter.as_ref());
                 set_world_rotation(
                     skeleton,
                     &mut pose,
                     foot,
                     w[foot].to_scale_rotation_translation().1,
                 );
+                if let Some(l) = &limiter { l.clamp(skeleton, &before, &mut pose, &[foot]); }
                 result.frames += 1;
             }
             for &b in &leg.joints {

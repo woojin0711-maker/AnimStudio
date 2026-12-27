@@ -139,8 +139,10 @@ pub(crate) fn bake_limb_goal(
     (t0, t1): (f64, f64),
     blend_time: f64,
     apply_limits: bool,
+    grip: Option<usize>,
     goal: impl Fn(&[Mat4]) -> (Vec3, Option<Quat>),
 ) -> PinResult {
+    let limiter = apply_limits.then(|| crate::anatomy::Limiter::with_grip(skeleton, grip));
     let end_bone = joints[joints.len() - 1];
     let span = (t1 - t0).max(0.0);
     let times = bake_times(stack, joints, t0, t1);
@@ -155,16 +157,22 @@ pub(crate) fn bake_limb_goal(
             1.0
         };
         let (place, turn) = goal(&skeleton.compute_world_matrices(cur));
-        let mut solved = solve_limb_ik(skeleton, cur, joints, place, None, None, apply_limits);
+        let mut solved = crate::ik::solve_limb_with_limits(skeleton, cur, joints, place, None, None, limiter.as_ref());
         if let Some(turn) = turn {
             set_world_rotation(skeleton, &mut solved, end_bone, turn);
+        }
+        for &b in joints {
+            solved[b] = blend_transform(cur[b], solved[b], w);
+        }
+        if let Some(l) = &limiter {
+            l.clamp(skeleton, cur, &mut solved, joints);
         }
         if w >= 1.0 {
             miss = miss.max(skeleton.compute_world_matrices(&solved)[end_bone].w_axis.truncate().distance(place));
         }
-        let keyed = if turn.is_some() { joints } else { &joints[..joints.len() - 1] };
+        let keyed = if turn.is_some() || solved[end_bone] != cur[end_bone] { joints } else { &joints[..joints.len() - 1] };
         for &b in keyed {
-            stack.set_bone_pose_at(skeleton, t, b, blend_transform(cur[b], solved[b], w), 1e-3);
+            stack.set_bone_pose_at(skeleton, t, b, solved[b], 1e-3);
         }
     }
     PinResult { frames: times.len(), miss }
@@ -182,6 +190,20 @@ pub fn apply_world_pin_to_range(
     apply_limits: bool,
     lock_rotation: bool,
 ) -> Result<PinResult, String> {
+    apply_world_pin_with_grip(skeleton, stack, end_bone, start_time, end_time, blend_time, apply_limits, lock_rotation, None)
+}
+
+pub fn apply_world_pin_with_grip(
+    skeleton: &Skeleton,
+    stack: &mut LayerStack,
+    end_bone: usize,
+    start_time: f64,
+    end_time: f64,
+    blend_time: f64,
+    apply_limits: bool,
+    lock_rotation: bool,
+    grip: Option<usize>,
+) -> Result<PinResult, String> {
     let (t0, t1) = if start_time <= end_time {
         (start_time.max(0.0), end_time.max(0.0))
     } else {
@@ -198,7 +220,7 @@ pub fn apply_world_pin_to_range(
         .ok_or_else(|| "유효하지 않은 본 인덱스입니다.".to_string())?;
     let turn_of = |world: &[Mat4]| world[end_bone].to_scale_rotation_translation().1;
     let lock_rot = lock_rotation.then(|| turn_of(&start_world));
-    Ok(bake_limb_goal(skeleton, stack, &joints, (t0, t1), blend_time, apply_limits, |world| {
+    Ok(bake_limb_goal(skeleton, stack, &joints, (t0, t1), blend_time, apply_limits, grip, |world| {
         (target_world, lock_rot.or_else(|| Some(turn_of(world))))
     }))
 }
@@ -436,9 +458,15 @@ fn plant_legs_to_floor(
         }
     }
 
+    let limiter = apply_limits.then(|| crate::anatomy::Limiter::new(skeleton));
     let plant = |pose: Vec<Transform>, t: &FootPlantTarget| {
-        let mut out = solve_limb_ik(skeleton, &pose, &t.joints, t.ankle_target, None, None, apply_limits);
+        let mut out = crate::ik::solve_limb_with_limits(skeleton, &pose, &t.joints, t.ankle_target, None, None, limiter.as_ref());
         level_foot_sole_and_reset_toes(skeleton, &mut out, &rest_world, t.foot_b, &t.foot_subtree);
+        if let Some(l) = &limiter {
+            let changed: Vec<_> = pose.iter().zip(&out).enumerate()
+                .filter_map(|(i, (a, b))| (a != b).then_some(i)).collect();
+            l.clamp(skeleton, &pose, &mut out, &changed);
+        }
         out
     };
     // Pass 1: leg IK + sole leveling + toe flatten

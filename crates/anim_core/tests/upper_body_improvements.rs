@@ -128,9 +128,13 @@ fn raised_arm_tracks_clavicle_and_target() {
 fn relief_preserves_weapon_direction() {
     let mut s = scene();
     staff(&mut s);
-    let args =
-        json!({"end_bone":"hand_r","target_world":[-0.19,0.92,0.0],"aim_prop_dir":[-0.866,0.,0.5]});
-    let raw = rpc(&mut s, "solve_ik", args.clone());
+    let args = json!({"end_bone":"hand_r","target_world":[-0.19,0.92,0.0],"aim_prop_dir":[-0.866,0.,0.5]});
+    let limited = rpc(&mut s, "solve_ik", args.clone());
+    assert!(number(&limited["wrist_roll_deg"]).abs() <= 95.01, "{limited}");
+    rpc(&mut s, "undo", json!({}));
+    let mut unrestricted = args.clone();
+    unrestricted["apply_limits"] = json!(false);
+    let raw = rpc(&mut s, "solve_ik", unrestricted);
     rpc(&mut s, "undo", json!({}));
     let mut opt = args;
     opt["wrist_relief"] = json!(true);
@@ -278,10 +282,23 @@ fn support_hand_follows_rotation_and_position() {
     key(&mut s, "hand_r", 1., Quat::from_rotation_x(0.6));
     let original = s.stacks.clone();
     let relative = rot(world(&s, "hand_r", 0.)).inverse() * rot(world(&s, "hand_l", 0.));
+    let limited = rpc(&mut s, "hold_with_both_hands", json!({"align_rotation":true,"sparse_keys":true}));
+    assert!(limited["clamped"].as_array().unwrap().contains(&json!("hand_l")), "{limited}");
+    let report = rpc(&mut s, "check_body_limits", json!({}));
+    assert!(
+        !report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["joint"] == "왼 손목" && v["kind"] == "range"),
+        "{report}"
+    );
+    rpc(&mut s, "undo", json!({}));
+    assert_eq!(s.stacks, original);
     let out = rpc(
         &mut s,
         "hold_with_both_hands",
-        json!({"align_rotation":true,"sparse_keys":true}),
+        json!({"align_rotation":true,"sparse_keys":true,"apply_limits":false}),
     );
     assert!(
         number(&out["max_miss_m"]) < 0.01 && number(&out["keyed_frames"]) < 61.,

@@ -120,6 +120,17 @@ pub fn num_slider_opts<Num: egui::emath::Numeric>(
     .inner
 }
 
+/// Unit-free numeric input paired with a slider. Reading the UI must not round stored angles.
+pub fn num_box(ui: &mut egui::Ui, v: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::Response {
+    ui.add(
+        egui::DragValue::new(v)
+            .range(range)
+            .clamp_existing_to_range(false)
+            .speed(0.25)
+            .max_decimals(2),
+    )
+}
+
 /// Aligned 3-column `egui::Grid` row: `[label] | [slider + number] | [unit]`.
 /// Keeps only the number inside the grey box and attaches `tip` to both label and slider.
 #[allow(clippy::too_many_arguments)]

@@ -225,6 +225,11 @@ pub fn with_auto_twist(skeleton: &Skeleton, stack: &LayerStack) -> LayerStack {
 /// frame when a constraint moves the driver between them. The roll is read from the whole stack: a layer alone
 /// does not know how the hand is turned. `only` limits it to those twist bones. Where nothing rolls there are no keys.
 pub fn bake_auto_twist(skeleton: &Skeleton, stack: &mut LayerStack, only: Option<&[usize]>, eps: f64) -> usize {
+    bake_auto_twist_with_limits(skeleton, stack, only, eps, true)
+}
+
+pub(crate) fn bake_auto_twist_with_limits(skeleton: &Skeleton, stack: &mut LayerStack, only: Option<&[usize]>, eps: f64, limits: bool) -> usize {
+    let limiter = limits.then(|| crate::anatomy::Limiter::new(skeleton));
     let mut bindings = detect_twist_bindings(skeleton);
     bindings.retain(|b| only.is_none_or(|only| only.contains(&b.twist_bone)));
     let mut times = if stack.constraints.iter().any(|c| c.enabled) { frame_times(stack) } else { stack.base.all_key_times() };
@@ -236,7 +241,12 @@ pub fn bake_auto_twist(skeleton: &Skeleton, stack: &mut LayerStack, only: Option
         .into_iter()
         .map(|t| {
             let mut pose = stack.evaluate(skeleton, t);
+            let before = limits.then(|| pose.clone());
             turned += apply_twist_bindings(skeleton, &mut pose, &bindings);
+            if let (Some(l), Some(old)) = (&limiter, before) {
+                let changed: Vec<_> = bindings.iter().map(|b| b.twist_bone).filter(|&b| old[b] != pose[b]).collect();
+                l.clamp(skeleton, &old, &mut pose, &changed);
+            }
             (t, pose)
         })
         .collect();

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anim_core::{
     adapt_pose_to_terrain, align_bone_with_parent, anim_only_model, apply_auto_twist_bones_unkeyed, apply_hitstop_impact, apply_pinned_limbs_ik,
-    apply_style_transfer_layer, apply_world_pin_to_range, attach_model_as_prop, auto_generate_colliders, auto_map_skeletons,
+    apply_style_transfer_layer, apply_world_pin_with_grip, attach_model_as_prop, auto_generate_colliders, auto_map_skeletons,
     bake_auto_physics_to_layer, bake_ballistic_impact_to_layer, bake_detected_foot_plants, bake_floor_collision_to_stack,
     bake_partial_ragdoll_to_layer, bake_self_collision_to_layer, bake_spring_chains_to_layer,
     bake_two_hand_grip_lock, bake_weapon_inertia_to_layer, batch_export_clips, char_scale, check_loop_continuity,
@@ -4364,7 +4364,7 @@ impl AnimApp {
                 || skel.bones.get(bi).is_some_and(|b| b.parent.is_none())
         });
         let hulls = (!self.bone_hulls.is_empty()).then_some(self.bone_hulls.as_slice());
-        let clamped = enforce_floor_collision(
+        let mut clamped = enforce_floor_collision(
             &skel,
             &self.working_pose,
             hulls,
@@ -4372,6 +4372,7 @@ impl AnimApp {
             self.floor_limb_slide,
             skip_limb,
         );
+        self.hold_joint_limits(&skel,&mut clamped);
         self.apply_pose_diff_to_working_and_key(&skel, &clamped);
     }
 
@@ -5129,8 +5130,7 @@ impl AnimApp {
             return false;
         }
         let before = &self.working_pose;
-        let bones: Vec<usize> = (0..next.len()).filter(|&i| before.get(i) != next.get(i)).collect();
-        let hits = anim_core::clamp_pose_to_joint_limits(skel, before, next, &bones);
+        let hits = anim_core::anatomy::clamp_edit(skel, before, next, self.held_weapon().map(|w| w.0));
         if let Some(hit) = hits.first() {
             self.status_msg = hit.reason.clone();
         }
@@ -6319,8 +6319,12 @@ impl AnimApp {
             // Read-only calls leave a drag in progress and the playback alone.
             let only_reads = matches!(
                 req.method.as_str(),
-                "get_scene_info" | "get_auto_fix" | "get_main_joints"
-                    | "get_prop_bones" | "get_bone_pose"
+                "get_scene_info"
+                    | "get_auto_fix"
+                    | "get_main_joints"
+                    | "get_joint_limit"
+                    | "get_prop_bones"
+                    | "get_bone_pose"
                     | "list_presets"
                     | "check_loop"
                     | "sample_bone_curve"
@@ -6338,6 +6342,9 @@ impl AnimApp {
                     | "list_morphs"
                     | "rename_clip"
             );
+            if req.method == "set_joint_limit" {
+                self.track_side_edits();
+            }
             if !only_reads {
                 self.stop_playing();
                 self.abandon_clip_edits(self.active_stack);
@@ -6419,6 +6426,11 @@ impl AnimApp {
                     self.record_project(format!("MCP {method}"), added);
                 }
                 // Main-joint marks are recorded by `track_side_edits`; only the clip is taken here.
+                if method == "set_joint_limit" && !steps.is_empty() {
+                    self.edit_run = None;
+                    self.track_side_edits();
+                    self.edit_run = None;
+                }
                 if method == "set_auto_fix" && !steps.is_empty() {
                     self.simple.manual = true;
                 }
@@ -8284,70 +8296,130 @@ impl AnimApp {
     /// Shows how far one bone may turn, read the body's way (bend, the wrong way, side, twist), and lets the user change it.
     /// Undo needs nothing here: the ranges are part of `Side`, which records each change by itself.
     fn draw_joint_limit_editor(&mut self, ui: &mut egui::Ui, bi: usize) {
-        let Some(info) = self.model.as_ref().filter(|m| bi < m.skeleton.bones.len()).map(|m| anim_core::joint_limit_info(&m.skeleton, bi)) else {
+        let Some(model) = &self.model else { return };
+        if bi >= model.skeleton.bones.len() {
             return;
-        };
-        let name = info.bone_name.clone();
-        let free = anim_core::AnatomicalJointLimit { bend_deg: 180.0, reverse_deg: 180.0, swing_deg: 180.0, twist_deg: 180.0 };
-        // What holds the bone now, in the four numbers the user edits. A side or twist that is not held reads 180.
-        let shown = info.anatomical_limit.unwrap_or_else(|| match (info.swing_deg, info.bend_deg) {
-            (Some([front, outside, back, inside]), _) => anim_core::AnatomicalJointLimit {
-                bend_deg: front,
-                reverse_deg: back,
-                swing_deg: outside.max(inside),
-                twist_deg: info.twist_deg.map_or(180.0, |[a, b]| a.max(b)),
-            },
-            (None, bend) => anim_core::AnatomicalJointLimit {
-                bend_deg: bend.unwrap_or(180.0),
-                reverse_deg: info.reverse_deg.unwrap_or(180.0),
-                ..free
-            },
-        });
-        let custom = info.anatomical_limit.is_some() || info.user_limit.is_some();
+        }
+        let grip = self.held_weapon().map(|w| w.0);
+        let info = anim_core::anatomy::limit_info(&model.skeleton, bi, grip, Some(&self.working_pose));
+        let name = &info.bone_name;
+        let custom = info.anatomical_limit.is_some() || anim_core::joint_limit_overrides().contains_key(name);
+        let disabled = t("본을 고르면 이 관절의 한도를 바꿀 수 있습니다.", "Select a bone to change its limits.");
         egui::CollapsingHeader::new(t("관절 각도 제한", "Joint Limit"))
             .id_salt("joint_limit_editor")
-            .default_open(false)
             .show(ui, |ui| {
-                ui.small(&info.reason);
-                let mut lim = shown;
-                let mut changed = false;
-                egui::Grid::new(("joint_limit_grid", bi)).num_columns(3).spacing([6.0, 3.0]).show(ui, |ui| {
-                    for (lbl, v, tip) in [
-                        (t("굽힘", "Bend"), &mut lim.bend_deg, "관절이 원래 접히는 쪽(무릎은 뒤, 팔꿈치는 앞)으로 몇 도까지 굽는지 정합니다."),
-                        (t("반대쪽", "Reverse"), &mut lim.reverse_deg, "원래 접히는 쪽의 반대로 몇 도까지 꺾이는지 정합니다. 무릎과 팔꿈치는 0에 가까워야 자연스럽습니다."),
-                        (t("옆", "Side"), &mut lim.swing_deg, "옆으로 몇 도까지 기울어지는지 정합니다. 어깨와 고관절처럼 여러 방향으로 도는 관절에 씁니다."),
-                        (t("돌림", "Twist"), &mut lim.twist_deg, "뼈를 축으로 몇 도까지 비틀리는지 정합니다. 180이면 막지 않습니다."),
-                    ] {
-                        changed |= grid_slider(ui, lbl, v, 0.0..=180.0, egui::SliderClamping::Edits, Some(0), false, "°", tip).changed();
+                ui.small(if !self.kinematics.apply_limits {
+                    t(
+                        "포즈 탭에서 관절 제한을 켜야 새 편집에 적용됩니다.",
+                        "Enable Joint Limits in Pose to constrain new edits.",
+                    )
+                } else if info.anatomical_limit.is_some_and(|a| a.is_free()) {
+                    t("이 관절은 자유롭게 움직입니다.", "This joint is free.")
+                } else if info.mapped && info.user_limit.is_none() {
+                    t(
+                        "기본 자세와 뼈 방향으로 잽니다. 바꾼 값만 프로젝트에 저장합니다.",
+                        "Measured from the bind pose. Only edited limits override the defaults.",
+                    )
+                } else if info.source == "leg" {
+                    t(
+                        "동물 다리는 거꾸로 접히는 쪽만 막습니다. 직접 지정하면 본의 축을 씁니다.",
+                        "Animal legs stop reverse bending. Custom values use local axes.",
+                    )
+                } else {
+                    t(
+                        "본의 기본 자세에서 X·Y·Z 축으로 잽니다.",
+                        "Measured along local X, Y and Z from the bind pose.",
+                    )
+                });
+                let mut values = info.values();
+                let mut changed = 0u8;
+                ui.spacing_mut().slider_width = (ui.available_width() * 0.32).clamp(42., 112.);
+                egui::Grid::new(("joint_limit_grid", bi)).num_columns(4).spacing([5., 3.]).show(ui, |ui| {
+                    for (i, value) in values.iter_mut().enumerate() {
+                        let label = if info.mapped {
+                            let ko = info.axes[i];
+                            let en = match ko {
+                                "앞으로 내밈" => "Forward", "위로 으쓱" => "Raise", "뒤로 당김" => "Back", "아래로 내림" => "Lower",
+                                "손바닥 쪽으로 굽힘" => "Palm", "손등 쪽으로 젖힘" => "Back of hand",
+                                "엄지 쪽으로 꺾음" => "Thumb", "새끼손가락 쪽으로 꺾음" => "Little finger",
+                                "왼쪽으로 기욺" => "Left", "오른쪽으로 기욺" => "Right",
+                                "옆으로 꺾임" => if i==1 {"Side +"} else {"Side −"},
+                                _ => ["Bend","Outward","Reverse","Inward","Twist +","Twist −"][i],
+                            };
+                            if ko == "옆으로 꺾임" {
+                                t(if i == 1 { "옆 +" } else { "옆 −" }, en)
+                            } else {
+                                t(ko, en)
+                            }
+                        } else {
+                            ["+X", "+Y", "−X", "−Y", "+Z", "−Z"][i]
+                        };
+                        let tip = format!(
+                            "{} {}",
+                            label,
+                            t(
+                                "방향으로 돌릴 수 있는 최대 각도입니다. 드래그하거나 숫자를 입력하세요.",
+                                "sets the maximum angle in this direction. Drag or type a value."
+                            )
+                        );
+                        ui.add_sized([ui.spacing().slider_width, 18.], egui::Label::new(label).wrap())
+                            .on_hover_text(&tip)
+                            .on_disabled_hover_text(disabled);
+                        let s = ui
+                            .add(
+                                egui::Slider::new(value, 0.0..=180.)
+                                    .show_value(false)
+                                    .clamping(egui::SliderClamping::Edits),
+                            )
+                            .on_hover_text(&tip)
+                            .on_disabled_hover_text(disabled);
+                        let n = crate::lang::num_box(ui, value, 0.0..=180.)
+                            .on_hover_text(&tip)
+                            .on_disabled_hover_text(disabled);
+                        if s.changed() || n.changed() {
+                            changed |= 1 << i;
+                        }
+                        ui.label("°");
+                        ui.end_row();
                     }
                 });
-                if changed {
-                    anim_core::set_joint_limit_override(&name, None);
-                    anim_core::set_anatomical_limit_override(&name, Some(lim));
+                if changed != 0 {
+                    anim_core::set_anatomical_limit_override(name, Some(info.edited(values, changed)));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(custom, egui::Button::new(t("기본값으로", "Reset")).small())
-                        .on_hover_text("직접 정한 값을 지우고, 몸의 모양으로 짐작한 원래 범위로 되돌립니다.")
-                        .on_disabled_hover_text("직접 바꾼 값이 없어 이미 원래 범위입니다.")
+                        .on_hover_text(t(
+                            "이 관절에 직접 넣은 값을 지우고 기본 범위를 씁니다.",
+                            "Restore the default range of this joint.",
+                        ))
+                        .on_disabled_hover_text(t("이미 기본값입니다.", "Already at the defaults."))
                         .clicked()
                     {
-                        anim_core::set_joint_limit_override(&name, None);
-                        anim_core::set_anatomical_limit_override(&name, None);
+                        self.edit_run = None;
+                        anim_core::set_joint_limit_override(name, None);
+                        anim_core::set_anatomical_limit_override(name, None);
                     }
                     if ui
                         .small_button(t("제한 없음", "No Limit"))
-                        .on_hover_text("이 본은 어느 쪽으로든 막지 않고 돌아가게 합니다. 로봇이나 괴물처럼 관절이 자유로운 본에 씁니다.")
+                        .on_hover_text(t(
+                            "이 관절만 자유롭게 돌립니다. 다른 관절의 제한은 유지합니다.",
+                            "Free this joint only. Other joints keep their limits.",
+                        ))
+                        .on_disabled_hover_text(disabled)
                         .clicked()
                     {
-                        anim_core::set_joint_limit_override(&name, None);
-                        anim_core::set_anatomical_limit_override(&name, Some(free));
+                        self.edit_run = None;
+                        anim_core::set_anatomical_limit_override(name, Some(anim_core::AnatomicalJointLimit::from_values([180.; 6], 0)));
                     }
                 });
-                ui.small(t("편집 도구의 '관절 제한'이 켜져 있을 때 지킵니다. 작업 파일에 함께 저장됩니다.", "Kept while Joint Limits is on; saved with the project."));
             })
             .header_response
-            .on_hover_text("고른 본이 어느 쪽으로 몇 도까지 돌아가는지 보고 고칩니다. 무릎이 반대로 꺾이는 것처럼 실제로 안 되는 자세를 막을 때 씁니다.");
+            .on_hover_text(t(
+                "선택한 관절의 방향별 최대 각도를 확인하고 바꿉니다.",
+                "Inspect and change limits for this joint.",
+            ))
+            .on_disabled_hover_text(disabled);
     }
 
     fn layer_display_name(name: &str) -> String {
@@ -9562,11 +9634,12 @@ impl AnimApp {
                                 self.ensure_active_stack();
                                 self.record_history("구간 고정");
                                 let ((ps, pe), pb, lim) = (self.tool_range(), self.pin_blend, self.kinematics.apply_limits);
+                                let grip = self.held_weapon().map(|w| w.0);
                                 let mut pinned = anim_core::PinResult::default();
                                 let mut last_err: Option<String> = None;
                                 if let Some(st) = self.current_stack_mut() {
                                     for bi in &targets {
-                                        match apply_world_pin_to_range(&skel, st, *bi, ps, pe, pb, lim, false) {
+                                        match apply_world_pin_with_grip(&skel, st, *bi, ps, pe, pb, lim, false, grip) {
                                             Ok(pin) => {
                                                 pinned.frames = pinned.frames.max(pin.frames);
                                                 pinned.miss = pinned.miss.max(pin.miss);
@@ -9808,6 +9881,7 @@ impl AnimApp {
                                 for bi in targets {
                                     next = align_bone_with_parent(&skel, &next, bi);
                                 }
+                                self.hold_joint_limits(&skel, &mut next);
                                 self.apply_pose_diff_to_working_and_key(&skel, &next);
                             }
                         }
@@ -9822,7 +9896,8 @@ impl AnimApp {
                             self.stop_playing();
                             self.ensure_active_stack();
                             self.record_history("좌우 반전");
-                            let next = mirror_pose(&skel, &self.working_pose);
+                            let mut next = mirror_pose(&skel, &self.working_pose);
+                            self.hold_joint_limits(&skel, &mut next);
                             self.apply_pose_diff_to_working_and_key(&skel, &next);
                             self.apply_floor_to_working_pose(None);
                             self.status_msg = if read_body(&skel).mirror.iter().flatten().next().is_some() {
@@ -9929,7 +10004,7 @@ impl AnimApp {
                 self.picker_studio_ui.draw_chain_poser(ui, &skel, &mut pose_copy, sel_bone, &sel_bones, &mut ps_res);
             }
             // Bending a spine or tail turns joints like the gizmo does; a pose taken from the library is left as it is.
-            if ps_res.undo_label == Some("등·꼬리 굽히기") {
+            if matches!(ps_res.undo_label, Some("등·꼬리 굽히기" | "손 모양")) {
                 self.hold_joint_limits(&skel, &mut pose_copy);
             }
             self.apply_picker_studio_result(&skel, &pose_copy, ps_res);
@@ -12878,6 +12953,7 @@ impl AnimApp {
                                     let base = stack.evaluate(&skel, kt);
                                     let world = skel.compute_world_matrices(&base);
                                     let mut cfg = self.kinematics.clone();
+                                    cfg.grip_bone = self.held_weapon().map(|w| w.0);
                                     cfg.set_all(KinematicMode::Ik);
                                     let next = solve_viewport_translate_drag(
                                         &skel,
@@ -12891,8 +12967,7 @@ impl AnimApp {
                                     );
                                     let mut next = self.with_symmetry(&skel, &base, next, &[db], db);
                                     if cfg.apply_limits {
-                                        let changed: Vec<_> = (0..base.len()).filter(|&i| !base[i].same_pose(next[i])).collect();
-                                        anim_core::clamp_pose_to_joint_limits(&skel, &base, &mut next, &changed);
+                                        anim_core::anatomy::clamp_edit(&skel, &base, &mut next, self.held_weapon().map(|w| w.0));
                                     }
                                     for (cb, (&old, &new)) in base.iter().zip(&next).enumerate() {
                                         if !old.same_pose(new) {
@@ -13010,6 +13085,7 @@ impl AnimApp {
                         &self.main_joint_overrides,
                     );
 
+                    self.kinematics.grip_bone = self.held_weapon().map(|w| w.0);
                     if !self.kinematics.pinned.is_empty() {
                         let pinned: Vec<usize> = self.kinematics.pinned.iter().copied().collect();
                         draw_pinned_bone_markers(&vp_painter, &world_mats, view_proj, rect, &pinned);
@@ -14093,6 +14169,23 @@ mod tests {
         }
 
         #[test]
+        fn joint_limits_roundtrip_through_window_history_without_editing_clips() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            let previous = app.stacks.clone();
+            let get = json!({"bone":"tip"});
+            let initial = call(&mut app, None, "get_joint_limit", get.clone());
+            let changed = call(&mut app, None, "set_joint_limit", json!({"bone":"tip","inside_deg":10}));
+            assert_eq!(changed["swing_deg"][3], json!(10.));
+            call(&mut app, None, "undo", json!({}));
+            assert_eq!(call(&mut app, None, "get_joint_limit", get.clone()), initial);
+            call(&mut app, None, "redo", json!({}));
+            assert_eq!(call(&mut app, None, "get_joint_limit", get), changed);
+            assert_eq!(app.stacks, previous);
+            anim_core::clear_anatomical_limit_overrides();
+        }
+
+        #[test]
         fn review_and_capture_keep_the_open_take_and_its_single_undo_step() {
             let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
             let mut app = rig_fixture();
@@ -14408,6 +14501,7 @@ mod tests {
                     reverse_deg: 0.,
                     swing_deg: 10.,
                     twist_deg: 20.,
+                    ..Default::default()
                 },
             )]);
             anim_core::set_anatomical_limit_overrides(anatomical.clone());

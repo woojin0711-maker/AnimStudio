@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clip::slerp_shortest;
 use crate::ik::{
-    apply_world_rotation_delta, auto_detect_two_bone_chain, clamp_local_rotation,
-    detect_humanoid_chains, joint_limit_for, solve_limb_ik, BodyPartGroup,
+    apply_world_rotation_delta, auto_detect_two_bone_chain, detect_humanoid_chains, solve_limb_ik, BodyPartGroup,
 };
 use crate::layer::{LayerMode, LayerStack};
 use crate::limbs::{read_body, Limb};
@@ -1572,21 +1571,10 @@ pub fn bake_partial_ragdoll_to_layer(
             let new_dir = (goal_tip - pivot).normalize_or(cur_dir);
             let dq_world = safe_rotation_arc(cur_dir, new_dir);
             let p_rot = parent_world_rot(skeleton, &cur_w, b);
-            let mut new_rot =
-                (p_rot.inverse() * dq_world * p_rot * out_pose[b].rotation).normalize();
-            if cfg.apply_joint_limits {
-                if let Some(lim) = joint_limit_for(&skeleton.bones[b].name) {
-                    new_rot = clamp_local_rotation(
-                        new_rot,
-                        skeleton.bones[b].rest_local.rotation,
-                        &lim,
-                    );
-                }
-            }
-            out_pose[b].rotation = new_rot;
+            out_pose[b].rotation = (p_rot.inverse() * dq_world * p_rot * out_pose[b].rotation).normalize();
         }
         if cfg.apply_joint_limits {
-            // The X·Y·Z guess leaves both ways of a knee open; the body's range does not.
+            // Preserve existing excess and apply per-bone overrides before any axis guess.
             crate::anatomy::clamp_pose_to_joint_limits(skeleton, anim_pose, &mut out_pose, &affected_bones);
         }
 

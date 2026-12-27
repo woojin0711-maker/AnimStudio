@@ -1711,7 +1711,7 @@ pub fn bake_two_hand_grip_lock(
         }
     };
 
-    Ok(bake_limb_goal(skeleton, stack, &joints, (t0, t1), blend_time, apply_limits, |world| {
+    Ok(bake_limb_goal(skeleton, stack, &joints, (t0, t1), blend_time, apply_limits, Some(primary_hand), |world| {
         (world[primary_hand].transform_point3(offset_local), None)
     }))
 }
@@ -1735,7 +1735,7 @@ pub fn bake_hand_sliding_on_shaft(
 ) -> Result<PinResult, String> {
     let joints = ik_joints(skeleton, secondary_hand).ok_or_else(|| "보조 손 위에 굽힐 관절이 두 개 있어야 합니다.".to_string())?;
     let shaft = shaft.normalize_or(Vec3::Y);
-    Ok(bake_limb_goal(skeleton, stack, &joints, (t0.min(t1).max(0.0), t0.max(t1).max(0.0)), blend_time, apply_limits, |world| {
+    Ok(bake_limb_goal(skeleton, stack, &joints, (t0.min(t1).max(0.0), t0.max(t1).max(0.0)), blend_time, apply_limits, Some(primary_hand), |world| {
         let from = world[primary_hand].transform_point3(offset);
         let along = world[primary_hand].transform_vector3(shaft).normalize_or(Vec3::Y);
         let mut t = (world[secondary_hand].w_axis.truncate() - from).dot(along).clamp(lo, hi);
@@ -1936,7 +1936,7 @@ pub fn bake_detected_foot_plants(
             goals.push((plant, sole, spot));
             continue;
         }
-        let done = bake_limb_goal(skeleton, stack, &limb.joints, range, blend_time, apply_limits, |world| {
+        let done = bake_limb_goal(skeleton, stack, &limb.joints, range, blend_time, apply_limits, None, |world| {
             (spot + at(world, foot) - at(world, sole), Some(world[foot].to_scale_rotation_translation().1))
         });
         total.frames += done.frames;

@@ -886,13 +886,15 @@ pub fn pose_upper_body(
         off = Some(k);
         targets[k] = Some(rig.grip(&mut p, source, w, k, grip, false)?);
     }
-    let clamped = if limits {
-        limit(&Limiter::new(s), s, &mut p, current)
-    } else {
-        vec![]
-    };
+    let limiter = limits.then(|| Limiter::with_weapon(s, weapon));
+    let mut clamped = limiter.as_ref().map_or_else(Vec::new, |l| limit(l, s, &mut p, current));
     if o["auto_twist"] == true {
         twist::apply_twist_bindings(s, &mut p, &rig.twists);
+        if let Some(l) = &limiter {
+            clamped.extend(limit(l, s, &mut p, current));
+        }
+        clamped.sort();
+        clamped.dedup();
     }
     check(&p)?;
     let mut result = json!({"changed_bones":names(s,&changed(current,&p)),"clamped":clamped,"two_hand_miss_m":null});
@@ -1454,7 +1456,7 @@ pub fn polish_upper_body(
         work.remove_layer(idx);
     }
     let initial = work.evaluate(s, lo);
-    let limiter = limits.then(|| Limiter::new(s));
+    let limiter = limits.then(|| Limiter::with_weapon(s, weapon));
     let mut frames = Vec::new();
     let mut clamped = BTreeSet::new();
     let mut previous = [None; 2];
@@ -1604,6 +1606,9 @@ pub fn polish_upper_body(
         }
         if flag(o, "auto_twist", true) {
             twist::apply_twist_bindings(s, &mut p, &rig.twists);
+            if let Some(l) = &limiter {
+                clamped.extend(limit(l, s, &mut p, &old));
+            }
         }
         if strength <= 0. {
             p.clone_from(&old)
@@ -1727,7 +1732,7 @@ pub(crate) fn hold(
     }
     let base = st.evaluate(s, start);
     let fade = n(o, "blend_time", 0.) as f64;
-    let limiter = limits.then(|| Limiter::new(s));
+    let limiter = limits.then(|| Limiter::with_weapon(s, Some(weapon)));
     let mut frames = vec![];
     let mut clamped = BTreeSet::new();
     let mut bones = vec![a.upper, a.lower, a.end];
@@ -1740,6 +1745,7 @@ pub(crate) fn hold(
         let mut p = old.clone();
         let target = rig.grip(&mut p, &base, weapon, k, o, true)?;
         if let Some(l) = &limiter {
+            l.swivel_for_grip(s, &old, &mut p, a.upper, a.end);
             clamped.extend(limit(l, s, &mut p, &old));
         }
         if fade > 0. {
@@ -1748,12 +1754,17 @@ pub(crate) fn hold(
                 p[b].rotation = old[b].rotation.slerp(p[b].rotation, factor)
             }
         }
+        if fade > 0. {
+            if let Some(l) = &limiter {
+                clamped.extend(limit(l, s, &mut p, &old));
+            }
+        }
         check(&p)?;
         let keep = !sparse
             || t == start
             || t == end
             || existing.iter().any(|x| (x - t).abs() <= GRIP_KEY_EPS);
-        frames.push((t, p, target, keep));
+        frames.push((t, p, target, keep, old));
     }
     // A previous bake may already contain several keys inside the same
     // tolerance. Upsert replaces only the first. Collapse duplicates on
@@ -1769,7 +1780,7 @@ pub(crate) fn hold(
     let mut keyed = 0;
     // Re-evaluate sparse interpolation, inserting the worst residual first.
     loop {
-        for (t, p, _, keep) in &mut frames {
+        for (t, p, _, keep, _) in &mut frames {
             if *keep {
                 for &b in &bones {
                     st.set_bone_pose_at(s, *t, b, p[b], GRIP_KEY_EPS)
@@ -1782,12 +1793,19 @@ pub(crate) fn hold(
             break;
         }
         let mut worst = (1., None);
-        for (i, (t, p, _, _)) in frames.iter().enumerate() {
+        for (i, (t, p, _, _, old)) in frames.iter().enumerate() {
             if existing.iter().any(|x| (x - t).abs() <= GRIP_KEY_EPS) || *t == start || *t == end {
                 continue;
             }
             let want = s.compute_world_matrices(p)[other];
-            let got = s.compute_world_matrices(&st.evaluate(s, *t))[other];
+            let mut interpolated = st.evaluate(s, *t);
+            let got = s.compute_world_matrices(&interpolated)[other];
+            // A short angular interpolation can still leave an asymmetric
+            // range. Retain the constrained sample before considering error.
+            if limiter.as_ref().is_some_and(|l| !limit(l, s, &mut interpolated, old).is_empty()) {
+                worst.1 = Some(i);
+                break;
+            }
             let err = (pos(want).distance(pos(got)) / 0.003)
                 .max(rot(want).angle_between(rot(got)).to_degrees() / 2.);
             if err > worst.0 {
@@ -1800,7 +1818,7 @@ pub(crate) fn hold(
     }
     let miss = frames
         .iter()
-        .map(|(t, _, goal, _)| {
+        .map(|(t, _, goal, _, _)| {
             pos(s.compute_world_matrices(&st.evaluate(s, *t))[other]).distance(*goal)
         })
         .fold(0., f32::max);
