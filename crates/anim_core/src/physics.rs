@@ -130,6 +130,11 @@ pub fn char_scale(skeleton: &Skeleton) -> f32 {
 }
 
 fn body_scale_from_rest(skeleton: &Skeleton, world: &[Mat4]) -> f32 {
+    raw_body_scale(skeleton, world).clamp(0.05, 20.0)
+}
+
+// Solver margins are capped, but unit detection needs the original scale.
+pub(crate) fn raw_body_scale(skeleton: &Skeleton, world: &[Mat4]) -> f32 {
     let at = |b: usize| world[b].w_axis.truncate();
     let chains = detect_humanoid_chains(skeleton);
     let span = if let (Some(l), Some(r)) = (chains.left_leg, chains.right_leg) {
@@ -151,7 +156,7 @@ fn body_scale_from_rest(skeleton: &Skeleton, world: &[Mat4]) -> f32 {
     if !span.is_finite() || span < 1e-3 {
         return 1.0;
     }
-    (span / REFERENCE_JOINT_SPAN_M).clamp(0.05, 20.0)
+    span / REFERENCE_JOINT_SPAN_M
 }
 
 /// Character size, and per bone the factor that turns a distance tuned in metres for a
@@ -815,6 +820,18 @@ impl<'a> CollisionSolver<'a> {
             solver.targets.push(CollisionTarget { bone: b, movers, pairs });
         }
         solver
+    }
+
+    /// Read the same rest-pose exclusions and body pairs as the solver, without pushing any joint.
+    pub(crate) fn review_depth(&self, world: &[Mat4]) -> Option<(f32, usize, usize)> {
+        self.targets.iter().flat_map(|t| {
+            let p = world[t.bone].w_axis.truncate();
+            t.pairs.iter().map(move |(c, radius)| {
+                let m = world[c.bone_index];
+                let q = closest_point_on_segment(p, m.transform_point3(c.offset), m.transform_point3(c.end_offset));
+                ((radius - p.distance(q)).max(0.), t.bone, c.bone_index)
+            })
+        }).max_by(|a,b| a.0.total_cmp(&b.0))
     }
 
     pub(crate) fn resolve(&self, pose: &[Transform]) -> Vec<Transform> {

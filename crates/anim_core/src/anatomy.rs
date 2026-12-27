@@ -22,10 +22,37 @@ use crate::skeleton::{Skeleton, Transform};
 
 pub(crate) const G: f32 = 9.81;
 
-/// Metres per rig unit. A rig far from human size is taken to be a person in other units.
+// Raw GLB skeletons have no reliable unit flag. Keep the centimetre
+// heuristic separate from the size normalization used for anatomical limits.
+fn raw_scale(skel: &Skeleton) -> f32 {
+    let world = skel.compute_world_matrices(&skel.rest_pose());
+    crate::physics::raw_body_scale(skel, &world)
+}
+
+fn centimetres(scale: f32) -> bool {
+    (20.0..=600.0).contains(&scale)
+}
+
+/// Physical distances such as loop error must not shrink for large characters.
+pub fn physical_metres_per_unit(skel: &Skeleton) -> f32 {
+    if centimetres(raw_scale(skel)) {
+        0.01
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn metres_per_unit(skel: &Skeleton) -> f32 {
-    let scale = crate::physics::char_scale(skel);
-    if (0.5..=2.0).contains(&scale) { 1.0 } else { 1.0 / scale }
+    let scale = raw_scale(skel);
+    if centimetres(scale) {
+        return 0.01;
+    }
+    let scale = scale.clamp(0.05, 20.0);
+    if (0.5..=2.0).contains(&scale) {
+        1.0
+    } else {
+        1.0 / scale
+    }
 }
 
 /// One joint. A zero speed or torque is not checked.

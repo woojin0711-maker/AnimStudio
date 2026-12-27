@@ -8,7 +8,7 @@ use crate::shortcuts::{Shortcuts, GROUPS};
 const TUTORIAL: &str = include_str!("../../../docs/튜토리얼.md");
 const EXAMPLES: &str = include_str!("help_examples.md");
 /// One file per category, in the order of the tree.
-const MANUAL: [&str; 23] = [
+const MANUAL: [&str; 25] = [
     include_str!("../../../docs/설명서/화면.md"),
     include_str!("../../../docs/설명서/본과_포즈.md"),
     include_str!("../../../docs/설명서/표정과_음성.md"),
@@ -22,6 +22,8 @@ const MANUAL: [&str; 23] = [
     include_str!("../../../docs/설명서/물리.md"),
     include_str!("../../../docs/설명서/소품.md"),
     include_str!("../../../docs/설명서/검수.md"),
+    include_str!("../../../docs/설명서/동작스타일.md"),
+    include_str!("../../../docs/설명서/완성도.md"),
     include_str!("../../../docs/설명서/리그.md"),
     include_str!("../../../docs/설명서/프리셋.md"),
     include_str!("../../../docs/설명서/파일.md"),
@@ -627,7 +629,10 @@ mod tests {
         let categories: Vec<&[Page]> = pages().chunk_by(|a, b| a.category == b.category).collect();
         // The manual, the tutorial, the examples and the shortcut list, each under its own name.
         assert_eq!(categories.len(), MANUAL.len() + 3);
-        assert_eq!(categories.len(), 26);
+        assert_eq!(categories.len(), 28);
+        for name in ["동작 스타일", "동작 완성도"] {
+            assert!(categories.iter().any(|group| group[0].category == name));
+        }
         for c in &categories {
             assert!(!c[0].category.is_empty() && !c[0].category.contains('#'), "{}", c[0].category);
             assert_eq!(categories.iter().filter(|o| o[0].category == c[0].category).count(), 1, "{}", c[0].category);

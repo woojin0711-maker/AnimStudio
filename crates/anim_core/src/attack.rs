@@ -23,7 +23,7 @@ mod preview;
 pub(crate) use preview::preview;
 mod release;
 mod surface;
-mod view;
+pub(crate) mod view;
 #[derive(serde::Deserialize)]
 struct Support {
     weight: Vec<[f32; 2]>,

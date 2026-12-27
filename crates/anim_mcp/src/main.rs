@@ -190,10 +190,33 @@ const REVIEW_GUIDE: &str = include_str!("../../../docs/설명서/동작시안.md
 
 /// What a client that knows nothing of the program needs before its first call.
 const INSTRUCTIONS: &str = "AnimStudio는 게임 캐릭터 애니메이션을 만들고 고치는 프로그램입니다. 좌표는 m, Y가 위, 시간은 초입니다.\n\
+제작 전 list_motion_styles로 역할과 감정을 정하고 preview_motion_style로 실측 기준을 확인하세요. load_model 뒤 새 기준 클립(new_clip)에 lock_motion_style로 먼저 잠그세요. make_gait/compose_motion/refine_motion 뒤 motion_validation과 validate_motion을 확인하세요. 조건을 낮추지 말고 애니메이션을 고친 뒤 finalize_motion이 finalized일 때만 완성입니다. 점수만 보고 통과시키지 마세요.\n\
 순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 새 체형과 무기 시안은 combat, 일반은 general, 상체는 upper_body, 시안 비교와 손의 호는 review) → pose_upper_body로 자세 설정 → analyze_upper_body로 진단 → 필요 시 polish_upper_body로 보정 → 편집 → capture_viewport로 눈 확인 → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
 아끼는 법: 앞의 답이 필요 없는 호출은 batch로 묶고, get_scene_info는 두 번째부터 bones:false, 그림은 times로 한 장에, sample_bone_curve는 include와 step으로 필요한 만큼만 받으세요. 시안은 base_clip을 고정하고 plan.name을 달리하세요. review_motion으로 같은 구간을 비교한 뒤 capture_times를 capture_viewport의 times로 넘기고 clip 번호만 바꿔 의도한 움직임인지 확인하세요.\n\
 내보내기 답의 clips로 파일에 시킨 클립만 들었는지 확인하고 끝내세요.\n\
 같은 창이나 서버를 함께 쓰면 모든 호출에 scene 이름을 넣어 작업실을 나누세요. batch는 바깥에 한 번만 넣습니다.";
+
+fn style_schema() -> Value {
+    use anim_core::motion_style::*;
+    let options = |items:&[Choice]| json!({"type":"string","enum":items.iter().map(|c|c.0).collect::<Vec<_>>()});
+    json!({"type":"object","additionalProperties":false,"required":["action","preset"],"properties":{
+        "action":options(ACTIONS),"preset":options(&presets()),"rig":options(RIGS),"build":options(BUILDS),
+        "personality":options(TRAITS),"emotion":options(EMOTIONS),"state":options(STATES),
+        "weapon":options(WEAPONS),"power":options(STRENGTHS),
+        "required":{"type":"array","items":{"type":"string"},"description":"미측정 또는 limit 위반 시 차단할 규칙 ID. preview_motion_style의 rules 참조."},
+        "overrides":{"type":"object","description":"규칙 ID별 ideal, allowed, warning, limit [최소,최대], weight, required. 범위는 안쪽부터 서로 포함해야 합니다."},
+        "loop_required":{"type":"boolean"},"duration_s":{"type":"number"},"travel_m":{"type":"number"},
+        "travel_angle":{"type":"number","description":"첫 자세 기준 수평 이동 각도. travel_m과 함께 사용."},
+        "hit_window":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"첫 접촉 허용 시각 [초, 초]"},
+        "target":{"type":"object","description":"검격·찌르기 목표 distance(m), angle(도), height, radius(m)"},
+        "min_score":{"type":"number","minimum":0,"maximum":100},"min_speed_mps":{"type":"number"},
+        "direction":{"type":"string","enum":["any","left","right","up","down"]},"cut_edge":{"type":"string","enum":["outer","inner"]},
+        "event_s":{"type":"number","description":"피격의 충격 시각(초). 반응 시작 전의 고요한 자세부터 검사용 클립을 잡으세요."},
+        "ground_speed_mps":{"type":"number","description":"제자리 이동에 더할 캐릭터 이동 속도(m/s). 루트 이동이 이미 있으면 0."},
+        "ground_angle":{"type":"number","description":"추가 이동 방향(도). 정면 0, 오른쪽 90."},
+        "floor_y":{"type":"number","description":"바닥 높이(m)"},"view":{"type":"object","description":"검사 카메라 yaw, pitch(도)"}
+    }})
+}
 
 fn tool_definitions() -> Value {
     let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
@@ -346,7 +369,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name":"analyze_upper_body",
-            "description":"상체 각도와 양손 간격을 읽고 쇄골 고정·역꺾임, 팔꿈치 잠김, 손목 꼬임, 몸통 관통, 파지 이탈을 진단합니다. time은 단일 자세, 생략하면 구간 전체와 최대 거상 시각을 봅니다. issues는 종류와 부위별 최악 프레임, affected_frames와 time_range를 보여 줍니다. 읽기 전용입니다.",
+            "description":"상체 각도와 양손 간격을 읽습니다. two_handed를 생략하면 검사 시작 자세에서 손에 든 무기 축과 보조 손의 거리가 8cm 이내이거나, 축까지 20cm 이내이면서 양손 간격이 35cm 이내일 때 양손 파지로 봅니다. 쇄골 고정·역꺾임, 팔꿈치 잠김, 손목 꼬임, 몸통 관통, 파지 이탈을 진단합니다. time은 단일 자세, 생략하면 구간 전체와 최대 거상 시각을 봅니다. issues는 종류와 부위별 최악 프레임, affected_frames와 time_range를 보여 줍니다. 읽기 전용입니다.",
             "inputSchema":{"type":"object","properties":{"time":{"type":"number"},"start_time":{"type":"number"},"end_time":{"type":"number"},"two_handed":{"type":"boolean"}}}
         },
         {
@@ -889,6 +912,24 @@ fn tool_definitions() -> Value {
                 "smooth_recovery":{"type":"boolean","default":false,"description":"두 번 일어서면 한 번에 일어서는 복귀 구간을 임시로 시험합니다."},
                 "keep_clear":{"type":"array","items":{"type":"object"}}
             },"required":["plan"]}
+        },
+        {
+            "name":"list_motion_styles","description":"모델을 열기 전 스타일, 체형, 성격, 감정, 무기, 동작 ID와 한글·영문 이름을 조회합니다.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        },
+        {
+            "name":"preview_motion_style","description":"제작 전 수치 범위와 보행 힌트를 계산하고 규칙 충돌을 검사합니다. 모델 없이 호출할 수 있습니다.","inputSchema":style_schema()
+        },
+        {
+            "name":"lock_motion_style","description":"편집 전 활성 클립에 스타일과 필수 조건을 고정합니다. 검격은 target 또는 기존 검격 잠금이 필요합니다. 덮어쓸 수 없습니다.","inputSchema":style_schema()
+        },
+        {
+            "name":"validate_motion","description":"스타일, 원래 경고, 8영역 점수와 측정 범위, 차단 사유를 함께 재검사합니다.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        },
+        {
+            "name":"finalize_motion","description":"전 항목을 다시 검사합니다. finalized일 때만 완성입니다. 실패 시 batch도 중단합니다.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         },
         {
             "name": "lock_slash",
@@ -1762,6 +1803,10 @@ impl RoomStore for Server {
     }
 }
 
+fn completion_rejected(name: &str, result: &Value) -> bool {
+    matches!(name, "finalize_slash" | "finalize_motion") && result["status"] != "finalized"
+}
+
 impl Server {
     fn room(&self, name: &str) -> Option<&AnimSession> {
         if name == self.active_name() { Some(&self.session) } else { self.parked.get(name) }
@@ -1896,6 +1941,14 @@ impl Server {
             let name = c["name"].as_str().unwrap_or("");
             let given = if c["arguments"].is_null() { json!({}) } else { c["arguments"].clone() };
             let done = if name == "batch" { Err("batch 안에 batch는 넣을 수 없습니다.".to_string()) } else { self.call_tool(name, &given, scene) };
+            let done = match done {
+                Ok(mut r) if completion_rejected(name, &r) => {
+                    // A quiet batch must not discard a failed completion or run later edits.
+                    round_numbers(&mut r);
+                    Err(r.to_string())
+                }
+                other => other,
+            };
             match done {
                 Ok(r) if !quiet || i + 1 == calls.len() => results.push(json!({ "name": name, "result": r })),
                 Ok(_) => {}
@@ -1962,8 +2015,7 @@ impl Server {
             }
             let _ = std::fs::remove_file(p);
         }
-        let failed = done.is_err() || (name == "finalize_slash"
-            && done.as_ref().is_ok_and(|v| v["status"] != "finalized"));
+        let failed = done.as_ref().map_or(true, |v| completion_rejected(name, v));
         let text = match done {
             Ok(Value::String(s)) | Err(s) => s,
             Ok(mut val) => {
@@ -2036,6 +2088,45 @@ mod tests {
         round_numbers(&mut v);
         assert_eq!(v.to_string(), r#"{"a":[0.3,0.0,3],"b":{"c":1.0},"world_rotation_quat":[[0.123457]]}"#);
         assert_eq!(["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+    }
+
+    #[test]
+    fn style_tools_work_before_a_model_and_batch_stops_before_edits() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT","1");
+        let mut server=Server::default();
+        let req=json!({"preset":"noble","action":"walk"});
+        assert_eq!(server.answer("list_motion_styles",json!({}))["isError"],false);
+        assert_eq!(server.answer("preview_motion_style",req.clone())["isError"],false);
+        server.session.stacks.push(anim_core::LayerStack::from_base(anim_core::Clip::new_empty("style",1.,60.)));
+        server.session.active_stack=Some(0);
+        let v=server.answer("batch",json!({"quiet":true,"calls":[{"name":"finalize_motion"},{"name":"lock_motion_style","arguments":req}]}));
+        assert_eq!(v["isError"],true);
+        assert!(server.session.stacks[0].motion_style.is_none());
+        assert_eq!(server.answer("lock_motion_style",req)["isError"],false);
+        assert_eq!(server.answer("finalize_motion",json!({}))["isError"],true);
+    }
+
+    #[test]
+    fn batch_stops_on_rejected_slash_even_in_quiet_mode() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        for quiet in [true, false] {
+            let mut server = Server::default();
+            server.session.stacks.push(anim_core::LayerStack::from_base(anim_core::Clip::new_empty("slash", 1.0, 60.0)));
+            server.session.active_stack = Some(0);
+            let r = server.answer("batch", json!({"quiet":quiet, "calls":[
+                {"name":"validate_slash"},
+                {"name":"finalize_slash"},
+                {"name":"lock_slash","arguments":{"target":{"distance":1.5}}}
+            ]}));
+            assert_eq!(r["isError"], true);
+            let text = r["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("2번째 호출(finalize_slash)") && text.contains("unverified"), "{text}");
+            assert!(server.session.stacks[0].slash_intent.is_none());
+        }
+        assert!(completion_rejected("finalize_slash", &json!({"status":"blocked"})));
+        assert!(!completion_rejected("finalize_slash", &json!({"status":"finalized"})));
     }
 
     #[test]
@@ -3009,11 +3100,11 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 119, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 124, "unexpected MCP tool count: {}", arr.len());
         let names: std::collections::BTreeSet<_> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names.len(), arr.len(), "duplicate MCP tool name");
         assert!(names.contains("preview_attack"));
-        for tool in ["lock_slash", "validate_slash", "finalize_slash"] { assert!(names.contains(tool)); }
+        for tool in ["lock_slash", "validate_slash", "finalize_slash", "list_motion_styles", "preview_motion_style", "lock_motion_style", "validate_motion", "finalize_motion"] { assert!(names.contains(tool)); }
         for t in arr {
             let name = t["name"].as_str().unwrap();
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {

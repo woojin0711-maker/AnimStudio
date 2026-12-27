@@ -1,7 +1,7 @@
 //! A slash verdict is never cached or trusted from a project or a caller.
 use super::*;
 
-fn brief(p: &Value) -> Result<Value, String> {
+pub(super) fn brief(p: &Value) -> Result<Value, String> {
     if !p.is_object()
         || p.as_object().unwrap().keys().any(|k| {
             !matches!(
@@ -40,6 +40,7 @@ fn brief(p: &Value) -> Result<Value, String> {
 struct Gate {
     issues: Vec<Value>,
     missing: bool,
+    dynamics: Value,
 }
 impl Gate {
     fn add(&mut self, code: &str, level: &str, message: &str, data: &Value) {
@@ -164,20 +165,28 @@ impl Gate {
         } else {
             "passed"
         };
-        json!({"status":status,"intent":p,"min_speed_mps":p["min_speed_mps"],"speed_mps":c["first_speed_m_s"],"contact":c,"issues":self.issues,"blocking_count":n})
+        json!({"dynamics":self.dynamics,"status":status,"intent":p,"min_speed_mps":p["min_speed_mps"],"speed_mps":c["first_speed_m_s"],"contact":c,"issues":self.issues,"blocking_count":n})
     }
 }
 
 impl AnimSession {
     pub(super) fn lock_slash(&mut self, p: &Value) -> Result<Value, String> {
+        if self.model.as_ref().is_some_and(|m| motion_samples::review_rig(&m.skeleton).kind != "human") {
+            return Err("검격 조건은 현재 사람형의 손과 무기만 지원합니다. / Slash requires a human rig.".into());
+        }
         let intent = brief(p)?;
         let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
+        if st.motion_style.is_some() {
+            return Err("잠긴 동작 스타일을 바꿀 수 없습니다. / Style already locked.".into());
+        }
         if st.slash_intent.is_some() {
             return Err("이미 잠근 검격 조건입니다.".into());
         }
         self.record_history("MCP lock_slash");
-        self.current_stack_mut().unwrap().slash_intent = Some(intent.clone());
-        Ok(json!({"status":"locked","intent":intent}))
+        let st = self.current_stack_mut().unwrap();
+        st.slash_intent = Some(intent.clone());
+        st.record_lock();
+        Ok(st.report_locks(json!({"status":"locked","intent":intent})))
     }
 
     pub(super) fn validate_slash(&mut self, method: &str, args: &Value) -> Result<Value, String> {
@@ -264,12 +273,45 @@ impl AnimSession {
                 &Value::Null,
             ),
         }
+        self.collect_warnings(&mut g);
+        Ok(g.finish(method == "finalize_slash", &p, &contact))
+    }
+
+    fn collect_warnings(&mut self, g: &mut Gate) {
+        if let Err(e) = self.read_warnings(g) {
+            g.add("diagnostics", "UNVERIFIED", &e, &Value::Null);
+        }
+    }
+
+    pub(super) fn motion_warnings(&mut self) -> Value {
+        let mut g = Gate::default();
+        self.collect_warnings(&mut g);
+        g.finish(false, &Value::Null, &Value::Null)
+    }
+
+    fn read_warnings(&mut self, g: &mut Gate) -> Result<(), String> {
+        let nonhuman = self.model.as_ref().is_some_and(|m| {
+            motion_samples::review_rig(&m.skeleton).kind != "human"
+        });
+        let grip = self.current_stack().and_then(|st| st.motion_style.as_ref())
+            .and_then(|v| v["request"]["weapon"].as_str())
+            .and_then(|kind| match kind {
+                "two_hand" => Some(true),
+                "right" | "left" | "none" | "greatsword" => Some(false),
+                _ => None,
+            });
         for tool in [
             "check_body_limits",
             "analyze_upper_body",
             "analyze_dynamics",
         ] {
-            let report = match self.run_tool(tool, &json!({"show_rig":true})) {
+            if nonhuman && tool != "analyze_dynamics" { continue; }
+            let args = if tool == "analyze_dynamics" && self.weapon().ok().flatten().is_some() {
+                json!({"strike_bone":"prop_tip"})
+            } else if tool == "analyze_upper_body" {
+                grip.map_or_else(|| json!({}), |both| json!({"two_handed":both}))
+            } else { json!({"show_rig":true}) };
+            let report = match self.run_tool(tool, &args) {
                 Ok(v) => v,
                 Err(e) => {
                     g.add(tool, "UNVERIFIED", &e, &Value::Null);
@@ -314,6 +356,7 @@ impl AnimSession {
                     }
                 }
                 _ => {
+                    g.dynamics = report.clone();
                     for (key, label) in [
                         ("wrist_roll_warnings", "손목 회전"),
                         ("euler_flip_warnings", "관절 회전 반전"),
@@ -334,7 +377,7 @@ impl AnimSession {
                 }
             }
         }
-        Ok(g.finish(method == "finalize_slash", &p, &contact))
+        Ok(())
     }
 }
 

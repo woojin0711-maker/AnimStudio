@@ -20,6 +20,14 @@ impl Default for SlashReview {
     }
 }
 
+impl SlashReview {
+    pub(super) fn fill_requirements(&self, params: &mut Value) {
+        params["min_speed_mps"] = json!(self.speed);
+        params["cut_edge"] = json!(if self.inner { "inner" } else { "outer" });
+        params["direction"] = json!(self.direction);
+    }
+}
+
 impl AnimApp {
     pub(super) fn draw_slash_review(&mut self, ui: &mut egui::Ui, has_clip: bool) {
         let locked = self.current_stack().and_then(|s| s.slash_intent.clone());
@@ -70,6 +78,8 @@ impl AnimApp {
                     method = Some("finalize_slash");
                 }
             });
+        } else if self.current_stack().is_some_and(|s|s.motion_style.is_some()) {
+            ui.small(t("다른 종류의 동작으로 잠긴 클립입니다.", "Locked to a different action."));
         } else {
             let draft = &mut self.review.slash;
             egui::Grid::new("slash_speed")
@@ -186,7 +196,10 @@ impl AnimApp {
                         .as_str()
                         .or(issue["code"].as_str())
                         .unwrap_or("—");
-                    let severity = issue["severity"].as_str().unwrap_or("—");
+                    let severity = match issue["severity"].as_str() {
+                        Some("UNVERIFIED") => t("미측정", "UNVERIFIED"),
+                        other => other.unwrap_or("—"),
+                    };
                     let data = &issue["data"];
                     let frame = data["frame"]
                         .as_u64()

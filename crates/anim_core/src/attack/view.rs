@@ -166,13 +166,13 @@ fn geometry(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct View {
+pub(crate) struct View {
     yaw: f32,
     pitch: f32,
 }
 
 impl View {
-    pub(super) fn parse(spec: &Value) -> Result<Self, String> {
+    pub(crate) fn parse(spec: &Value) -> Result<Self, String> {
         let map = spec.as_object().ok_or("view에는 yaw와 pitch를 넣으세요.")?;
         if map.keys().any(|k| !matches!(k.as_str(), "yaw" | "pitch")) {
             return Err("view에는 yaw와 pitch만 넣을 수 있습니다.".into());
@@ -185,7 +185,7 @@ impl View {
         Ok(Self { yaw, pitch })
     }
 
-    pub(super) fn check(
+    pub(crate) fn check(
         self,
         session: &AnimSession,
         clip: usize,
