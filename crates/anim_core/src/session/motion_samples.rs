@@ -78,7 +78,35 @@ pub(super) struct ReviewRig {
     hub: Option<usize>,
     feet: Vec<crate::limbs::Limb>,
     compact: bool,
+    /// Has no leg at all: a plant, a carpet, a bust. `kind` stays `human`, since a pair of arms on its own is read that way.
+    pub legless: bool,
 }
+impl ReviewRig {
+    /// Read as the caller asks, when the skeleton bears it out. A rig with legs is never `nonhuman`.
+    pub fn asked(mut self, s: &crate::skeleton::Skeleton, rig: Option<&str>) -> Self {
+        if rig == Some("nonhuman") && self.legless {
+            self.kind = "nonhuman";
+            self.hub = self.hub.or_else(|| crate::pose_tools::find_pelvis_or_root_bone(s));
+        }
+        self
+    }
+}
+
+/// The point a target is measured from. A legless creature without a pelvis is measured from its root.
+pub(super) fn body_center(s: &crate::skeleton::Skeleton) -> Option<usize> {
+    bone_for_role(s, "Hips").or(read_body(s).hub).or_else(|| crate::pose_tools::find_pelvis_or_root_bone(s).filter(|_| review_rig(s).legless))
+}
+
+/// A bone named after a leg, on either side or none.
+pub(super) fn leg_bone(s: &crate::skeleton::Skeleton) -> Option<&str> {
+    use crate::ik::{detect_side_from_tokens, has_any_token, is_leg_tokens, tokenize_bone_name};
+    s.bones.iter().map(|b| b.name.as_str()).find(|n| {
+        let t = tokenize_bone_name(n);
+        // An empty `ik_foot_l` comes with every Unreal skeleton, legs or not.
+        !has_any_token(&t, &["ik"]) && (is_leg_tokens(&t, detect_side_from_tokens(&t)) || has_any_token(&t, &["femur", "tibia", "hoof", "paw", "thighs", "legs", "feet"]))
+    })
+}
+
 pub(super) fn review_rig(s: &crate::skeleton::Skeleton) -> ReviewRig {
     use crate::ik::{detect_side_from_tokens, has_any_token, tokenize_bone_name, BoneSide};
     let body = read_body(s);
@@ -136,6 +164,12 @@ pub(super) fn review_rig(s: &crate::skeleton::Skeleton) -> ReviewRig {
             compact = true;
         }
     }
+    // Vines and the corners of a carpet reach the floor on both sides too. Only where nothing else speaks of a leg or an arm.
+    const HANGING: &[&str] = &["vine", "branch", "twig", "leaf", "stem", "petal", "tendril", "fringe", "corner", "carpet", "rug"];
+    let limbless = leg_bone(s).is_none() && !names.iter().any(|t| crate::ik::is_arm_tokens(t));
+    if limbless && !feet.is_empty() && feet.iter().all(|l| l.joints.iter().all(|&b| has(b, HANGING))) {
+        feet.clear();
+    }
     let wings = [BoneSide::Left, BoneSide::Right]
         .into_iter()
         .all(|k| (0..names.len()).any(|i| has(i, &["wing"]) && side(i) == Some(k)));
@@ -143,7 +177,7 @@ pub(super) fn review_rig(s: &crate::skeleton::Skeleton) -> ReviewRig {
     let propulsion = (0..names.len()).any(|i| has(i, &["prop", "propeller", "rotor", "thruster"]));
     let kind = if feet.len() > 4 && !fingers {
         "multiped"
-    } else if body.four_legged || compact {
+    } else if (body.four_legged && !feet.is_empty()) || compact {
         "quadruped"
     } else if wings && !fingers && feet.len() == 2 {
         "winged"
@@ -155,6 +189,7 @@ pub(super) fn review_rig(s: &crate::skeleton::Skeleton) -> ReviewRig {
     ReviewRig {
         kind,
         hub: if kind == "human" { body.hub } else { hub },
+        legless: kind == "human" && feet.is_empty() && leg_bone(s).is_none(),
         feet,
         compact,
     }
@@ -277,7 +312,48 @@ pub(super) fn embedded_grip(model: &Model) -> Option<Weapon> {
     shaft(model, &embedded_weapons(model))
 }
 
+/// How far the turned skin reaches below the floor the model stands on, with every weight of every vertex.
+pub(super) struct FloorGap {
+    /// 0 when nothing is below.
+    pub depth_mm: f64,
+    pub frame: usize,
+}
+
 impl AnimSession {
+    pub(super) fn floor_gap(&self) -> Result<FloorGap, String> {
+        let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
+        let s = &model.skeleton;
+        let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
+        let lowest = |skin: &[Mat4]| -> Result<f32, String> {
+            let mut low = f32::INFINITY;
+            for v in model.primitives.iter().flat_map(|p| &p.vertices) {
+                let p = Vec3::from(v.position);
+                let mut y = 0.;
+                for k in (0..4).filter(|&k| v.weights[k] > 0.) {
+                    let m = skin.get(v.joints[k] as usize).ok_or("모델 표면의 본 연결을 확인하세요.")?;
+                    y += (m.x_axis.y * p.x + m.y_axis.y * p.y + m.z_axis.y * p.z + m.w_axis.y) * v.weights[k];
+                }
+                if !y.is_finite() {
+                    return Err("모델 표면의 위치를 계산할 수 없습니다.".into());
+                }
+                low = low.min(y);
+            }
+            if low.is_finite() { Ok(low) } else { Err("바닥과 비교할 모델 표면이 없습니다.".into()) }
+        };
+        let skin = |pose: &[Transform]| -> Vec<Mat4> { s.compute_world_matrices(pose).iter().zip(&s.bones).map(|(w, b)| *w * b.inverse_bind).collect() };
+        let floor = lowest(&skin(&s.rest_pose()))?;
+        let fps = f64::from(st.fps());
+        let mut worst = (f32::INFINITY, 0);
+        for i in 0..=(st.duration() * fps).round() as usize {
+            let low = lowest(&skin(&st.evaluate(s, (i as f64 / fps).min(st.duration()))))?;
+            if low < worst.0 {
+                worst = (low, i);
+            }
+        }
+        let depth = f64::from((floor - worst.0).max(0.) * crate::anatomy::physical_metres_per_unit(s));
+        Ok(FloorGap { depth_mm: depth * 1000., frame: worst.1 })
+    }
+
     pub(super) fn motion_samples(
         &self,
         q: &Request,
@@ -288,7 +364,9 @@ impl AnimSession {
         let s = &model.skeleton;
         let st = self.current_stack().ok_or("클립 없음 / No clip")?;
         let body = read_body(s);
-        let rig = review_rig(s);
+        let rig = review_rig(s).asked(s, q.rig.as_deref());
+        // Without legs or a body to go by, every bone is read.
+        let whole = matches!(rig.kind, "flying" | "nonhuman");
         let hub = rig
             .hub
             .ok_or("골반이나 몸체 중심을 찾지 못했습니다. / No body hub.")?;
@@ -304,7 +382,8 @@ impl AnimSession {
         let chest = bone_for_role(s, "Chest").or_else(|| bone_for_role(s, "Spine"));
         let rest = s.rest_pose();
         let bind = s.compute_world_matrices(&rest);
-        let unit = crate::anatomy::metres_per_unit(s);
+        // Ground speed, plant slip and strike targets are in real metres, never scaled to human stature.
+        let unit = crate::anatomy::physical_metres_per_unit(s);
         let (lo, hi) = model.compute_bounds();
         let floor = q
             .floor_y
@@ -355,7 +434,7 @@ impl AnimSession {
         let solver = CollisionSolver::new(s, &[], &colliders, &cfg, s.bones.len());
         let hulls = model.compute_bone_local_hulls();
         let mut embedded = embedded_weapons(model);
-        let weapon_unit = if embedded.is_empty() { 1. } else { crate::anatomy::physical_metres_per_unit(s) };
+        let weapon_unit = if embedded.is_empty() { 1. } else { unit };
         let mut skin = Vec::new();
         let soles: Vec<_> = feet
             .iter()
@@ -436,6 +515,8 @@ impl AnimSession {
 
         let mut speed_peak = (0., 1usize);
         let mut last_point = None;
+        let mut last_bones: Vec<Vec3> = Vec::new();
+        let mut tops = Vec::new();
         let mut strike_path = Vec::new();
         let mut joint_peak = 0f32;
         let mut moved_bones = vec![false; s.bones.len()];
@@ -450,7 +531,7 @@ impl AnimSession {
                 (len * unit > 0.02).then_some((p[0], p[1], len))
             })
             .collect();
-        if rig.kind == "flying" {
+        if whole {
             rig_pairs.extend(s.bones.iter().enumerate().filter_map(|(j, b)| {
                 let parent = b.parent?;
                 if j == hub || !crate::anatomy::under(s, j, hub) {
@@ -645,17 +726,19 @@ impl AnimSession {
                     out.push("width", i, 100. * distance / width);
                 }
             }
-            if rig.kind == "flying" {
+            if whole {
                 // A craft has no sole. Check its hull against the floor instead.
-                if let Some(y) = hulls
+                let ys = || hulls
                     .iter()
                     .enumerate()
                     .take(w.len())
                     .flat_map(|(j, hull)| hull.iter().map(move |v| (j, v)))
-                    .map(|(j, &v)| w[j].transform_point3(v).y * unit - floor)
-                    .reduce(f32::min)
-                {
+                    .map(|(j, &v)| w[j].transform_point3(v).y * unit - floor);
+                if let Some(y) = ys().reduce(f32::min) {
                     out.push("floor", i, (-y * 100.).max(0.));
+                }
+                if let Some(y) = ys().reduce(f32::max) {
+                    tops.push(y);
                 }
             }
             let mut planted = 0;
@@ -844,8 +927,15 @@ impl AnimSession {
             }
             let initial = *arm_start.get_or_insert(point - hip);
             out.push("gesture", i, ((point - hip) - initial).length() * 100. / h);
+            // Nothing says which part of a legless creature acts, so its fastest bone does.
+            let whole_step = (rig.kind == "nonhuman").then(|| {
+                let now: Vec<Vec3> = (0..w.len()).map(p).collect();
+                let step = last_bones.iter().zip(&now).map(|(a, b): (&Vec3, &Vec3)| a.distance(*b)).fold(0., f32::max);
+                last_bones = now;
+                step
+            });
             if let Some(last) = last_point {
-                let v = point.distance(last) * fps;
+                let v = whole_step.unwrap_or_else(|| point.distance(last)) * fps;
                 if v > speed_peak.0 {
                     speed_peak = (v, i)
                 }
@@ -918,7 +1008,7 @@ impl AnimSession {
         out.push("joint_motion", 0, joint_peak);
         let main = (0..s.bones.len())
             .filter(|&j| {
-                if rig.kind == "flying" || rig.compact {
+                if whole || rig.compact {
                     rig_pairs.iter().any(|&(a, b, _)| j == a || j == b)
                 } else {
                     body.limb_of(j).is_some_and(|l| l.joints.contains(&j))
@@ -939,7 +1029,11 @@ impl AnimSession {
         }
         let vertical = hips.iter().map(|v| v.y).collect::<Vec<_>>();
         out.push("bounce", 0, 100. * span(&vertical) / h);
-        out.push("drop", n, 100. * (hips[0].y - hips[n].y) / h);
+        // The hub of a legless creature may be a root that never moves. What falls is its top.
+        out.push("drop", n, match (rig.kind, tops.first().zip(tops.last())) {
+            ("nonhuman", Some((a, b))) => 100. * (a - b) / h,
+            _ => 100. * (hips[0].y - hips[n].y) / h,
+        });
         out.push(
             "sway",
             0,
@@ -1008,7 +1102,7 @@ impl AnimSession {
         }
         let focus = impact
             .map_or(speed_peak.1, |t| (t * fps).round() as usize)
-            .clamp(1, n - 1);
+            .clamp(1, (n - 1).max(1));
         let bone = prop
             .map(|p| p.socket_bone)
             .or_else(|| {
@@ -1107,6 +1201,35 @@ mod rig_tests {
     fn a_human_is_not_an_animal_on_request() {
         let s = crate::ik::tests::humanoid_skeleton();
         assert_eq!(review_rig(&s).kind, "human");
+        let r = review_rig(&s).asked(&s, Some("nonhuman"));
+        assert_eq!((r.kind, r.legless), ("human", false));
+    }
+    #[test]
+    fn only_a_rig_without_any_leg_is_legless() {
+        let pot = [("root", 0), ("pot", 0), ("stem_01", 1), ("flower", 2)];
+        let s = sample(&pot);
+        let r = review_rig(&s).asked(&s, Some("nonhuman"));
+        assert_eq!((r.kind, r.legless, r.feet.len()), ("nonhuman", true, 0));
+        assert!(r.hub.is_some());
+        // Not asked for, it stays what older clips were locked to.
+        assert_eq!(review_rig(&s).kind, "human");
+        // A carpet lies on corners that hang like legs.
+        let mut carpet = vec![("root", 0), ("carpet_mid", 0)];
+        for side in ["l", "r"] {
+            for k in 1..=3 {
+                let up = if k == 1 { 1 } else { carpet.len() - 1 };
+                carpet.push((Box::leak(format!("corner_{side}_0{k}").into_boxed_str()), up));
+            }
+        }
+        assert!(review_rig(&sample(&carpet)).legless);
+        // The same shape under names that say nothing is read as legs, and one leg bone anywhere is enough.
+        let blank: Vec<_> = carpet.iter().enumerate().map(|(i, b)| (&*Box::leak(format!("bone_{i}{}", if b.0.contains("_l") { "_l" } else { "" }).into_boxed_str()), b.1)).collect();
+        assert!(!review_rig(&sample(&blank)).legless);
+        for leg in ["thigh_l", "calf_r", "Foot_L", "front_foot_r", "LeftUpLeg", "RightToeBase"] {
+            let mut bones = pot.to_vec();
+            bones.push((leg, 1));
+            assert!(!review_rig(&sample(&bones)).legless, "{leg}");
+        }
     }
     #[test]
     fn special_styles_keep_incompatible_requirements_out() {

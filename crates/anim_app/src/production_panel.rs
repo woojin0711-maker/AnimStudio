@@ -18,6 +18,11 @@ pub(super) struct ProductionPanel {
     speed: f32,
     /// Where the speed slider stood when the form was opened.
     opened_speed: f32,
+    /// One held pose, or a body that stands still while the `bones` turn by `turn` degrees.
+    pose: bool,
+    accessory: bool,
+    bones: Vec<String>,
+    turn: f32,
     /// The form being edited. What the panel has no field for stays as it was submitted.
     kept: Value,
     error: Option<String>,
@@ -39,6 +44,18 @@ impl Moment {
             out["time_s"] = json!(self.time);
         }
         out
+    }
+
+    /// Hands or feet that land together. Without it the other side has nothing to say.
+    fn set_both(&mut self, on: bool) {
+        self.kept = self.form();
+        let Some(hit) = self.kept.as_object_mut() else { return };
+        for key in ["simultaneous_both", "other_bone", "other_target"] {
+            hit.remove(key);
+        }
+        if on {
+            hit.insert("simultaneous_both".into(), json!(true));
+        }
     }
 }
 
@@ -63,6 +80,10 @@ impl ProductionPanel {
             effect: EFFECTS.iter().position(|c| form["effect"] == c.0).map_or(0, |i| i + 1),
             speed,
             opened_speed: speed,
+            pose: form["static_pose"] == true,
+            accessory: form["accessory_only"] == true,
+            bones: form["target_bones"].as_array().into_iter().flatten().filter_map(|b| b.as_str().map(String::from)).collect(),
+            turn: form["min_turn_deg"].as_f64().unwrap_or(5.) as f32,
             kept: form.clone(),
             seen: self.seen.take(),
             ..Default::default()
@@ -98,6 +119,14 @@ impl ProductionPanel {
         }
         if kind == "special" && self.effect > 0 {
             form["effect"] = json!(EFFECTS[self.effect - 1].0);
+        }
+        if kind == "none" && self.pose {
+            form["static_pose"] = json!(true);
+        }
+        if matches!(kind, "none" | "special") && self.accessory {
+            form["accessory_only"] = json!(true);
+            form["target_bones"] = json!(self.bones);
+            form["min_turn_deg"] = json!(self.turn);
         }
         if !self.kept["change_reason"].is_null() {
             form["change_reason"] = self.kept["change_reason"].clone();
@@ -177,15 +206,13 @@ impl AnimApp {
         h.finish()
     }
 
-    /// Added to the message after a person exports. The export itself is never stopped.
-    pub(super) fn export_note(&mut self, only_active: bool) -> String {
+    /// Clips without a passed check, told after a person exports. The export itself is never stopped.
+    pub(super) fn export_note(&mut self, only_active: bool) -> usize {
         // What the panel remembers may miss a prop file replaced by one of the same size and date. A save reads the bytes.
         self.review.production.forget();
         let active = self.active_stack.map(|i| i as u64);
-        let bad = self.production_statuses().as_array().into_iter().flatten()
-            .filter(|c| c["status"] != "passed" && (!only_active || c["clip_index"].as_u64() == active)).count();
-        if bad == 0 { return String::new() }
-        format!(" · {}: {bad}", t("의도 맞춤 검사를 통과하지 않은 클립(검수 탭에서 확인)", "Clips without a passed check (see Review)"))
+        self.production_statuses().as_array().into_iter().flatten()
+            .filter(|c| c["status"] != "passed" && (!only_active || c["clip_index"].as_u64() == active)).count()
     }
 
     pub(super) fn export_status_line(&mut self, ui: &mut egui::Ui) {
@@ -252,6 +279,8 @@ impl AnimApp {
             }
         } else {
             let has_target = self.review.target_on;
+            let selected: Vec<String> = self.model.as_ref().map(|m| &m.skeleton.bones).into_iter()
+                .flat_map(|bones| self.effective_selected_bones().into_iter().map(|b| bones[b].name.clone())).collect();
             let d = &mut self.review.production;
             let tip = t("누가 왜 무엇을 하는지 한 문장으로 쓰세요. 예: 기사가 물러난 적을 잡으려고 한 걸음 나가며 검을 내리친다.",
                 "One sentence on who does what and why.");
@@ -270,6 +299,14 @@ impl AnimApp {
             if melee(kind) {
                 moments(ui, "production_hits", t("타격", "Hit"), t("무기나 몸이 처음 닿는 시각입니다. 이 시각 앞뒤 0.1초 안에 닿아야 합니다.",
                     "When it first touches. Contact must happen within 0.1 s."), &mut d.hits, end, now);
+                for (n, m) in d.hits.iter_mut().enumerate().filter(|(_, m)| m.kept["type"].as_str().unwrap_or(kind) == "strike") {
+                    let mut both = m.kept["simultaneous_both"] == true;
+                    if ui.checkbox(&mut both, format!("{} {}: {}", t("타격", "Hit"), n + 1, t("양쪽이 함께 닿음", "Both sides land together")))
+                        .on_hover_text(t("두 손이나 두 발로 한 번에 내리칠 때 켭니다. 고른 본의 반대쪽도 좌우로 마주 보는 자리에 0.05초 안에 함께 닿아야 통과합니다. 한 손으로만 치면 끄세요.",
+                            "For both hands or feet in one blow. The opposite side must also land, within 0.05 s, at the mirrored spot.")).changed() {
+                        m.set_both(both);
+                    }
+                }
                 if kind != "slash" {
                     egui::Grid::new("production_speed").num_columns(3).show(ui, |ui| {
                         grid_slider(ui, t("닿는 속도", "Contact speed"), &mut d.speed, 2.0..=30.0, egui::SliderClamping::Edits, Some(1), false, "m/s",
@@ -291,11 +328,37 @@ impl AnimApp {
                     ui.end_row();
                 });
             }
+            if kind == "none" {
+                let tip = t("쓰러진 자세처럼 1~3프레임 동안 한 자세만 담은 클립일 때 켭니다. 이름이 Pose로 끝나야 하고, 바닥을 뚫지 않는지와 실제로 자세를 잡았는지 봅니다.",
+                    "For a clip of 1 to 3 frames that holds one pose. Its name must end in Pose.");
+                ui.add_enabled(!d.accessory || d.pose, egui::Checkbox::new(&mut d.pose, t("멈춘 자세 하나", "One held pose"))).on_hover_text(tip)
+                    .on_disabled_hover_text(t("부속만 움직이는 클립은 멈춘 자세가 아닙니다. 아래 체크를 먼저 끄세요.", "Turn off the option below first. Moving parts are not a held pose."));
+            }
+            if matches!(kind, "none" | "special") {
+                let tip = t("몸은 그대로 두고 등불, 밸브, 고리처럼 몸에 매달린 것만 움직이는 클립일 때 켭니다. 고르지 않은 본이 움직이면 불합격입니다. 다리 없는 뼈대에는 쓸 수 없습니다.",
+                    "For a clip where only hanging parts such as a lantern or valve move. Any other moving bone fails. Unavailable on legless rigs.");
+                ui.add_enabled(kind != "none" || !d.pose || d.accessory, egui::Checkbox::new(&mut d.accessory, t("부속만 움직임", "Only parts move"))).on_hover_text(tip)
+                    .on_disabled_hover_text(t("멈춘 자세에는 움직이는 부속이 없습니다. 위 체크를 먼저 끄세요.", "Turn off the option above first. A held pose has no moving part."));
+                if d.accessory {
+                    ui.add(egui::Label::new(format!("{}: {}", t("움직일 부속", "Parts"), if d.bones.is_empty() { t("없음", "none").into() } else { d.bones.join(", ") })).wrap())
+                        .on_hover_text(t("움직임을 잴 본입니다. 몸통과 팔다리, 무기가 달린 본은 넣을 수 없습니다.", "Bones that must move. Body, limb and weapon bones are refused."));
+                    if ui.add_enabled(!selected.is_empty(), egui::Button::new(t("고른 본을 부속으로", "Use selected bones")))
+                        .on_hover_text(t("뷰포트나 본 목록에서 지금 고른 본으로 부속 목록을 바꿉니다. 여러 개를 함께 고를 수 있습니다.", "Replace the list with the bones selected now."))
+                        .on_disabled_hover_text(t("뷰포트에서 등불이나 밸브의 본을 먼저 고르세요.", "Select the bones of the part first.")).clicked() {
+                        d.bones = selected;
+                    }
+                    egui::Grid::new("production_turn").num_columns(3).show(ui, |ui| {
+                        grid_slider(ui, t("도는 양", "Turn"), &mut d.turn, 5.0..=720.0, egui::SliderClamping::Never, Some(0), false, "°",
+                            t("부속마다 적어도 이만큼 돌아야 합니다. 오가며 돈 각도를 모두 더합니다. 밸브 한 바퀴는 360입니다.",
+                              "Least turn of each part, added up both ways. One turn of a valve is 360."));
+                    });
+                }
+            }
             if !matches!(kind, "none" | "setup") {
                 moments(ui, "production_shots", t("발사", "Shot"), t("총이나 활을 쏘는 시각입니다. 이때 총구가 적 기둥을 향해야 합니다. 원거리 공격은 하나 이상 있어야 하고, 쏘지 않는 준비 동작은 공격 종류를 준비로 고르세요.",
                     "When it fires. The muzzle must point at the post. A ranged attack needs at least one."), &mut d.shots, end, now);
             }
-            let tip = t("쏘는 공격이나 준비 동작처럼 직접 때리지 않는 이유, 대기나 걷기를 반복하지 않게 만든 이유를 씁니다. 해당하지 않으면 비워 두세요.",
+            let tip = t("쏘는 공격이나 준비 동작, 피해 없는 돌진 반복처럼 직접 때리지 않는 이유, 대기나 걷기를 반복하지 않게 만든 이유를 씁니다. 해당하지 않으면 비워 두세요.",
                 "Why an attack does not strike, or why an idle or walk does not loop. Otherwise leave empty.");
             ui.label(t("이유", "Reason")).on_hover_text(tip);
             ui.add(egui::TextEdit::singleline(&mut d.reason).desired_width(f32::INFINITY)).on_hover_text(tip);
@@ -354,6 +417,8 @@ fn show_check(ui: &mut egui::Ui, n: usize, c: &Value) {
     };
     let name = c[if crate::lang::is_english() { "check" } else { "label" }].as_str().unwrap_or_default();
     let hit = c["hit"].as_u64().map(|h| format!(" {h}")).unwrap_or_default();
+    // Which hand or foot, when both land in one blow.
+    let hit = hit + &c["bone"].as_str().filter(|_| !c["side"].is_null()).map(|b| format!(" ({b})")).unwrap_or_default();
     ui.push_id(n, |ui| {
         ui.colored_label(color, format!("{name}{hit} · {mark}")).on_hover_text(format!("{}: {}", t("기준", "Limit"), c["limit"].as_str().unwrap_or("—")));
         for p in c["problems"].as_array().into_iter().flatten() {
@@ -424,13 +489,14 @@ mod tests {
         assert!(app.status_msg.contains("의도 맞춤 검사를 통과하지 않은 클립"), "{}", app.status_msg);
         app.stacks[0].base.tracks.clear();
         rpc(&mut app, "submit_production_intent", fixture::punch_form()).unwrap();
+        rpc(&mut app, "add_marker", json!({"time":0.42,"end_time":0.52,"name":"WeaponTrace"})).unwrap();
         animate(&mut app, 90, fixture::PUNCH);
         assert_eq!(rpc(&mut app, "run_production_checks", json!({})).unwrap()["status"], "passed");
         for (tool, args, out) in fixture::exports(&dir.0) {
             rpc(&mut app, tool, args).unwrap_or_else(|e| panic!("{tool}: {e}"));
             assert!(out.exists(), "{tool}");
         }
-        assert_eq!(app.export_note(false), "");
+        assert_eq!(app.export_note(false), 0);
     }
 
     #[test]
@@ -522,6 +588,29 @@ mod tests {
     }
 
     #[test]
+    fn switching_attack_type_keeps_both_checked_boxes_clickable() {
+        let _device = super::super::tests::TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+        let mut app = app("Death_Pose", 1, &[]);
+        let _ = frame(&ctx, &mut app, vec![]);
+        let kind = |name| ATTACK_TYPES.iter().position(|c| c.0 == name).unwrap();
+        let pose = t("멈춘 자세 하나", "One held pose");
+        let parts = t("부속만 움직임", "Only parts move");
+        for first in [pose, parts] {
+            app.review.production.attack = kind("none");
+            click(&ctx, &mut app, pose);
+            app.review.production.attack = kind("special");
+            click(&ctx, &mut app, parts);
+            app.review.production.attack = kind("none");
+            assert!(app.review.production.pose && app.review.production.accessory);
+            click(&ctx, &mut app, first);
+            assert_eq!((app.review.production.pose, app.review.production.accessory), (first != pose, first != parts));
+            click(&ctx, &mut app, if first == pose { parts } else { pose });
+            assert!(!app.review.production.pose && !app.review.production.accessory);
+        }
+    }
+
+    #[test]
     fn the_panel_submits_checks_and_undoes() {
         let _device = super::super::tests::TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = egui::Context::default();
@@ -536,7 +625,11 @@ mod tests {
         // Every attack field at the narrowest panel, before the plain idle is submitted.
         for attack in 0..ATTACK_TYPES.len() {
             (app.review.production.attack, app.review.production.hits, app.review.production.shots) = (attack, vec![at(0.4), at(0.9)], vec![at(0.2)]);
-            let _ = frame(&ctx, &mut app, vec![]);
+            for (pose, accessory) in [(true, false), (false, true)] {
+                let d = &mut app.review.production;
+                (d.pose, d.accessory, d.bones) = (pose, accessory, vec!["lantern_long_name_l".into(); 6]);
+                let _ = frame(&ctx, &mut app, vec![]);
+            }
         }
         app.review.production.load(Some(0), &Value::Null);
         app.review.production.purpose = form["purpose"].as_str().unwrap().into();
@@ -603,6 +696,56 @@ mod tests {
         p.speed = 6.0;
         let made = p.form(&form["style"], &Value::Null);
         assert_eq!(made["hits"].as_array().unwrap().iter().map(|h| h["min_speed_mps"].clone()).collect::<Vec<_>>(), [Value::Null, json!(6.0), json!(6.0), json!(6.0)]);
+    }
+
+    #[test]
+    fn the_panel_says_both_sides_one_pose_and_moving_parts() {
+        let style = json!({"loop_required":false});
+        let named = |kind: &str| ATTACK_TYPES.iter().position(|c| c.0 == kind).unwrap();
+        // Editing only the purpose keeps every field of the new forms.
+        let base = json!({"purpose":"등불이 흔들려 맞은 것을 보인다","attack_type":"none","loop":false,"style":style});
+        let mut parts = base.clone();
+        (parts["accessory_only"], parts["target_bones"], parts["min_turn_deg"]) = (json!(true), json!(["lantern_l", "hook_r"]), json!(12.0));
+        let mut pose = base.clone();
+        pose["static_pose"] = json!(true);
+        let mut slam = base.clone();
+        slam["attack_type"] = json!("strike");
+        slam["hits"] = json!([{"time_s":1.6,"strike_bone":"hand_r","min_speed_mps":3.0,"simultaneous_both":true,"other_bone":"hand_l","other_target":{"distance":1.2}}]);
+        for form in [&parts, &pose, &slam] {
+            let mut p = ProductionPanel::default();
+            p.load(Some(0), form);
+            assert_eq!(p.form(&style, &Value::Null), *form);
+        }
+        // Another kind takes along nothing that it cannot have.
+        let mut p = ProductionPanel::default();
+        p.load(Some(0), &parts);
+        p.attack = named("setup");
+        assert!(p.form(&style, &Value::Null)["accessory_only"].is_null());
+        // Off: the other side goes with it. On again: the mirrored side is the gate's to find.
+        p.load(Some(0), &slam);
+        p.hits[0].set_both(false);
+        assert_eq!(p.form(&style, &Value::Null)["hits"], json!([{"time_s":1.6,"strike_bone":"hand_r","min_speed_mps":3.0}]));
+        p.hits[0].set_both(true);
+        assert_eq!(p.form(&style, &Value::Null)["hits"], json!([{"time_s":1.6,"strike_bone":"hand_r","min_speed_mps":3.0,"simultaneous_both":true}]));
+    }
+
+    #[test]
+    fn the_status_bar_shows_every_warning_before_it_cuts() {
+        let path = "D:/아주/긴/폴더/이름/".repeat(8);
+        for (english, words) in [(false, ["미통과 123개", "미측정 변환 적용됨"]), (true, ["123 not passed", "Unmeasured twist"])] {
+            for what in ["An exceptionally long format name that used to hide both warnings after seventy letters", "GLB", "FBX(Unity)", "BVH", "USDA", "GLB (애니메이션 전용)", "GLB (animation only)", "엔진 노티파이 JSON", "Engine notifies JSON", "배치", "Batch"] {
+                let all = super::super::exported(english, what, 123, true, &path);
+                let shown: String = all.chars().take(super::super::STATUS_CHARS).collect();
+                assert!(words.iter().all(|w| shown.contains(w)), "{shown}");
+                // The history keeps the path and what each warning means.
+                assert!(all.contains(&path));
+                for detail in if english { ["see Review", "Auto Twist"] } else { ["검수 탭에서 확인", "팔 비틀림 나누기"] } {
+                    assert!(all.contains(detail), "{all}");
+                }
+                let clean = super::super::exported(english, what, 0, false, "a.glb");
+                assert!(clean.ends_with(": a.glb") && !clean.contains('·'), "{clean}");
+            }
+        }
     }
 
     #[test]

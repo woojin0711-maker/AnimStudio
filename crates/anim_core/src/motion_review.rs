@@ -158,6 +158,12 @@ fn chain_length(limb: &Limb, world: &[Mat4]) -> f32 {
         .sum()
 }
 
+/// Degrees between two rotations, exact for tiny ones too.
+pub(crate) fn turn_deg(a: glam::Quat, b: glam::Quat) -> f32 {
+    let delta = a.inverse() * b;
+    2. * delta.xyz().length().atan2(delta.w.abs()).to_degrees()
+}
+
 /// Monitor parent-relative rotation in every recognized limb, including
 /// the arm opposite a held prop. Position-only measurements miss a spinning
 /// joint above an otherwise stationary hand.
@@ -188,12 +194,7 @@ impl JointSteps {
         for (bone, prev) in &mut self.joints {
             let next = pose[*bone].rotation;
             if let Some(t) = self.previous.filter(|t| time - *t > 1e-6) {
-                let delta = prev.inverse() * next;
-                let step = 2.
-                    * glam::Vec3::new(delta.x, delta.y, delta.z)
-                        .length()
-                        .atan2(delta.w.abs())
-                        .to_degrees();
+                let step = turn_deg(*prev, next);
                 let speed = step / (time - t) as f32;
                 if speed > self.peak.map_or(0., |p| p.3) {
                     self.peak = Some((*bone, index, step, speed));

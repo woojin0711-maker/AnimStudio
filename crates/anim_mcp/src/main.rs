@@ -215,7 +215,7 @@ fn style_schema() -> Value {
         "target":{"type":"object","description":"검격·찌르기·타격 목표 distance(m), angle(도), height, radius(m)"},
         "strike_bone":{"type":"string","description":"action이 strike일 때 때리는 본 이름. 날 없는 둔기를 손에 들었으면 prop_tip."},
         "min_score":{"type":"number","minimum":0,"maximum":100},"min_speed_mps":{"type":"number"},
-        "direction":{"type":"string","enum":["any","left","right","up","down"]},"cut_edge":{"type":"string","enum":["outer","inner"]},
+        "direction":{"type":"string","enum":["any","left","right","up","down"]},"cut_edge":{"type":"string","enum":["outer","inner"],"description":"낫은 명시한 blade_edge가 안쪽을 향하는 외날(double_edged=false, grip_edge_side=inner)이면 inner를 씁니다. 칼등은 허용하지 않습니다."},
         "event_s":{"type":"number","description":"피격의 충격 시각(초). 반응 시작 전의 고요한 자세부터 검사용 클립을 잡으세요."},
         "ground_speed_mps":{"type":"number","description":"제자리 이동에 더할 캐릭터 이동 속도(m/s). 루트 이동이 이미 있으면 0."},
         "ground_angle":{"type":"number","description":"추가 이동 방향(도). 정면 0, 오른쪽 90."},
@@ -715,7 +715,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "submit_production_intent",
-            "description": "활성 클립의 제작 의도를 양식에 맞게 제출하고 동작 스타일을 함께 잠급니다. 키를 만들기 전에 새 클립(new_clip)에서 부르세요. 무기가 있으면 attach_prop을 먼저 합니다. 접수한 뒤에 만든 동작만 내보낼 수 있고, 다시 연 프로젝트와 복사한 클립은 다시 접수한 뒤 고쳐야 합니다. 같은 클립에 다시 제출할 때는 타격·발사·속도·목표를 줄일 수 없습니다. 공격 이름(Atk_, Slash 등)을 회피·피격·몸짓으로 낮추거나, 이름·뼈대·무기와 맞지 않는 의도는 받지 않습니다. 조준 대기·장전·사격·소환처럼 직접 때리지 않는 공격은 ranged, setup, special과 이유로 제출합니다. WeaponTrace 같은 타격 마커가 있으면 이 셋으로 낼 수 없습니다.",
+            "description": "활성 클립의 제작 의도를 양식에 맞게 제출하고 동작 스타일을 함께 잠급니다. 키를 만들기 전에 새 클립(new_clip)에서 부르세요. 무기가 있으면 attach_prop을 먼저 합니다. 접수한 뒤에 만든 동작만 내보낼 수 있고, 다시 연 프로젝트와 복사한 클립은 다시 접수한 뒤 고쳐야 합니다. 같은 클립에 다시 제출할 때는 타격·발사·속도·목표를 줄일 수 없습니다. 공격 이름(Atk_, Slash 등)을 회피·피격·몸짓으로 낮추거나, 이름·뼈대·무기와 맞지 않는 의도는 받지 않습니다. 조준 대기·장전·사격·소환처럼 직접 때리지 않는 공격은 ranged, setup, special과 이유로 제출합니다. WeaponTrace 같은 타격 마커가 있으면 이 셋으로 낼 수 없습니다. Atk_Charge_Loop처럼 피해가 없는 돌진·준비 반복은 setup, loop:true와 이유로 냅니다. 한 자세만 담은 1~3프레임 클립은 static_pose, 부속만 움직이는 클립은 accessory_only로 냅니다. 다리가 없는 몬스터는 style.rig를 nonhuman으로 적습니다.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -723,18 +723,26 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "purpose": { "type": "string", "description": "누가 왜 무엇을 하는지 10자 이상의 문장. 예: 앞에 선 기사의 목을 노려 오른쪽에서 크게 벤다" },
                     "attack_type": { "type": "string", "enum": anim_core::session::ATTACK_TYPES.iter().map(|c| c.0).collect::<Vec<_>>(), "description": "slash 날로 베기, thrust 끝으로 찌르기, strike 맨손·발·몸통·물기·발톱·둔기, ranged 사격·투척(shots 필수), setup 쏘거나 때리지 않는 예고·조준 대기·장전·마무리, special 소환·분사, none 공격 아님" },
-                    "loop": { "type": "boolean", "description": "반복해서 재생할 동작인가. style.loop_required와 같아야 하며, 생략하면 그 값이 자동으로 들어갑니다." },
+                    "loop": { "type": "boolean", "description": "반복해서 재생할 동작인가. style.loop_required와 같아야 하며, 생략하면 그 값이 자동으로 들어갑니다. true면 접수할 때 클립의 반복 재생도 켜져 저장됩니다." },
                     "hits": { "type": "array", "description": "slash, thrust, strike에 필수. 때리는 순간마다 하나씩 시각 순서로 적습니다. 연타와 사격 뒤 총검은 모든 타격을 적으세요. 타임라인에 WeaponTrace, HitBox, Hit_1 같은 타격 마커가 있으면 마커마다 하나씩 있어야 합니다.", "items": { "type": "object", "properties": {
                         "time_s": { "type": "number", "description": "처음 닿을 시각(초). 앞뒤 0.1초 안에 닿아야 합니다." },
                         "type": { "type": "string", "enum": ["slash", "thrust", "strike"], "description": "생략하면 attack_type" },
                         "target": { "type": "object", "description": "생략하면 style.target" },
                         "strike_bone": { "type": "string", "description": "때리는 본 이름 또는 prop_tip" }, "min_speed_mps": { "type": "number" }, "direction": { "type": "string" },
-                        "weapon_end": { "type": "string", "enum": ["tip", "butt"], "description": "prop_tip으로 때릴 때 먼저 닿을 쪽. 생략하면 tip, 자루나 개머리판이면 butt" } } } },
+                        "weapon_end": { "type": "string", "enum": ["tip", "butt"], "description": "prop_tip으로 때릴 때 먼저 닿을 쪽. 생략하면 tip, 자루나 개머리판이면 butt" },
+                        "simultaneous_both": { "type": "boolean", "description": "strike에서 양손이나 양발이 마커 하나 안에서 함께 때릴 때 true. 두 쪽 모두 자기 목표에 정한 속도로 닿아야 하고, 닿는 시각 차이는 0.05초까지입니다." },
+                        "other_bone": { "type": "string", "description": "simultaneous_both일 때 반대쪽 본. 생략하면 strike_bone의 좌우 짝" },
+                        "other_target": { "type": "object", "description": "simultaneous_both일 때 반대쪽이 닿을 목표. 생략하면 target을 좌우로 뒤집은 자리" } } } },
                     "shots": { "type": "array", "description": "쏘거나 던지는 순간의 time_s와 겨눈 target. ranged와, 사격과 근접 타격을 함께 하는 공격에 필수입니다. 그 순간 총구의 앞쪽이 목표에서 15도 안을 향해야 합니다. Fire, Throw 같은 발사 마커가 있으면 마커마다 하나씩, 마커와 같은 시각(2프레임 안)에 적습니다.", "items": { "type": "object", "properties": {
                         "time_s": { "type": "number" }, "target": { "type": "object" },
                         "type": { "type": "string", "enum": ["fire", "throw"], "description": "생략하면 fire(든 무기로 쏨). 손으로 던지면 throw" },
                         "bone": { "type": "string", "description": "throw에 필수. 던지는 손의 본" } } } },
                     "effect": { "type": "string", "enum": anim_core::session::EFFECTS.iter().map(|c| c.0).collect::<Vec<_>>(), "description": "special의 효과 종류. BloodSpear처럼 이름에 무기가 있지만 손으로 때리지 않는 공격에 필수이며, 효과가 나오는 시각에 GroundSpike 같은 마커가 있어야 합니다." },
+                    "static_pose": { "type": "boolean", "description": "Death_Pose처럼 이름이 Pose로 끝나는 1~3프레임 정지 자세일 때 true. attack_type none, loop false만 됩니다. 기준 자세에서 실제로 바꾼 자세인지와 바닥 관통을 봅니다." },
+                    "accessory_only": { "type": "boolean", "description": "몸은 그대로 두고 등불·밸브 같은 부속만 움직이는 클립(덧씌우는 동작)일 때 true. attack_type은 none이나 special, target_bones 필수. nonhuman에는 쓸 수 없습니다. 적지 않은 본이 0.1° 넘게 움직이면 불합격입니다." },
+                    "additive": { "type": "boolean", "description": "accessory_only와 같은 뜻. 둘 중 하나만 적으세요." },
+                    "target_bones": { "type": "array", "items": { "type": "string" }, "description": "accessory_only에서 움직이는 부속 본. 몸통·머리·팔다리 본은 받지 않습니다." },
+                    "min_turn_deg": { "type": "number", "minimum": 5, "maximum": 36000, "description": "accessory_only에서 부속마다 돌아야 하는 누적 각도(도). 생략하면 5, 밸브 한 바퀴면 360" },
                     "change_reason": { "type": "string", "description": "같은 클립에 조건을 바꿔 다시 제출할 때 필수(10자 이상)" },
                     "reason": { "type": "string", "description": "ranged, setup, special이거나, 대기·이동·Loop 동작을 반복하지 않게 만들 때 필수(10자 이상)" },
                     "style": style_schema()
@@ -1075,14 +1083,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "add_marker",
-            "description": "활성 클립의 타임라인에 점 또는 구간(end_time) 마커를 찍습니다. time과 name 하나(end_time을 주면 AnimNotifyState 구간 마커), 또는 markers: [{time, end_time?, name}] 여러 개. 같은 이름의 마커가 있으면 옮깁니다.",
+            "description": "활성 클립의 타임라인에 점 또는 구간(end_time) 마커를 찍습니다. time과 name 하나(end_time을 주면 AnimNotifyState 구간 마커), 또는 markers: [{time, end_time?, name}] 여러 개. 이름이 같아도 시각이 다르면 함께 남습니다. 두 번 때리면 WeaponTrace를 타격마다 하나씩 찍으세요. 이름과 시작 시각이 모두 같으면 새 값으로 바꿉니다. 마커를 옮기려면 replace:true로 부르세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "time": { "type": "number" },
                     "end_time": { "type": "number" },
                     "name": { "type": "string" },
-                    "markers": { "type": "array", "items": { "type": "object" } }
+                    "markers": { "type": "array", "items": { "type": "object" } },
+                    "replace": { "type": "boolean", "description": "true면 같은 이름의 기존 마커를 모두 지우고 이번에 준 것만 남깁니다. 기본 false" }
                 }
             }
         },
@@ -2702,6 +2711,7 @@ mod tests {
         blocked(&mut server, "접수한 뒤로 동작이 바뀌지 않았습니다");
         server.session = session(human(), "Atk_Punch", 90, &[]);
         tool(&mut server, "submit_production_intent", punch_form()).unwrap();
+        mark(&mut server.session, 0.47);
         key(&mut server.session, PUNCH);
         blocked(&mut server, "run_production_checks");
         let report = tool(&mut server, "run_production_checks", json!({})).unwrap();
@@ -2718,6 +2728,30 @@ mod tests {
             tool(&mut server, name, args).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(out.exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn the_intent_form_tells_of_every_field_the_gate_reads() {
+        use production_fixture::*;
+        let tools = json!(tool_definitions());
+        let props = |name: &str| tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"].clone();
+        let form = props("submit_production_intent");
+        for key in ["static_pose", "accessory_only", "additive", "target_bones", "min_turn_deg"] {
+            assert!(form[key]["description"].is_string(), "{key}");
+        }
+        for key in ["simultaneous_both", "other_bone", "other_target"] {
+            assert!(form["hits"]["items"]["properties"][key]["description"].is_string(), "{key}");
+        }
+        assert!(form["style"].to_string().contains("nonhuman"));
+        assert_eq!(props("add_marker")["replace"]["type"], "boolean");
+        // Two blows of the same name stay two, unless the caller asks to move them.
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server { session: session(human(), "Atk_Punch", 90, &[]), ..Default::default() };
+        tool(&mut server, "add_marker", json!({"markers":[{"time":0.3,"name":"WeaponTrace"},{"time":0.9,"name":"WeaponTrace"}]})).unwrap();
+        assert_eq!(server.session.stacks[0].markers.len(), 2);
+        tool(&mut server, "add_marker", json!({"time":0.5,"name":"WeaponTrace","replace":true})).unwrap();
+        assert_eq!(server.session.stacks[0].markers.len(), 1);
     }
 
     #[test]

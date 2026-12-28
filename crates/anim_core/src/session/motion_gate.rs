@@ -12,6 +12,17 @@ const GROUPS: [(&str, &str, f32); 8] = [
     ("readability", "가독성", 10.),
     ("game", "게임 적용성", 10.),
 ];
+/// What a submitted form says the clip is. Only the production checks may ask for anything but `Motion`, since only they
+/// make sure that the form is true.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Scope {
+    Motion,
+    /// One pose held for one to three frames. Nothing moves, so nothing about movement can be asked.
+    Still,
+    /// Only parts hanging from the body move. The production checks measure those parts instead of the limbs.
+    Accessory,
+}
+
 pub(super) fn carries_travel(q: &Request, m: &Samples) -> bool {
     if q.ground_speed_mps.is_some_and(|v| v > 0.) {
         return false;
@@ -215,9 +226,13 @@ impl Evaluation {
             1.,
         );
     }
-    fn styles(&mut self, b: &Brief, m: &Samples) {
+    fn styles(&mut self, b: &Brief, m: &Samples, scope: Scope) {
         self.style = json!({});
         for (id, r) in &b.rules {
+            // A body that stands still has no rhythm to read. What was asked for by name is still owed.
+            if scope != Scope::Motion && !r.required && !m.rows.contains_key(id.as_str()) {
+                continue;
+            }
             if id == "arm_asym" && m.weapon.is_some() && !r.required {
                 continue;
             }
@@ -563,11 +578,15 @@ impl AnimSession {
     }
 
     pub(super) fn motion_verdict(&mut self, finalize: bool, args: &Value) -> Result<Value, String> {
-        let result = self.evaluate_motion(finalize, args)?;
+        self.motion_verdict_of(finalize, args, Scope::Motion)
+    }
+
+    pub(super) fn motion_verdict_of(&mut self, finalize: bool, args: &Value, scope: Scope) -> Result<Value, String> {
+        let result = self.evaluate_motion(finalize, args, scope)?;
         Ok(self.current_stack().unwrap().report_locks(result))
     }
 
-    fn evaluate_motion(&mut self, finalize: bool, args: &Value) -> Result<Value, String> {
+    fn evaluate_motion(&mut self, finalize: bool, args: &Value, scope: Scope) -> Result<Value, String> {
         if !args.as_object().is_some_and(|x| x.is_empty()) {
             return Err(
                 "검사 중에는 조건을 변경할 수 없습니다. / No overrides during review.".into(),
@@ -578,7 +597,8 @@ impl AnimSession {
             .ok_or("활성 클립 없음 / No active clip")?;
         let d = st.duration();
         let fps = st.fps();
-        if !(1.0..=240.).contains(&fps) || !(4.0..=7200.).contains(&(d * fps as f64)) {
+        let least = if scope == Scope::Still { 1. - 1e-3 } else { 4. };
+        if !(1.0..=240.).contains(&fps) || !(least..=7200.).contains(&(d * fps as f64)) {
             return Ok(unable("4~7200 프레임, 1~240 fps 범위를 확인하세요."));
         }
         let slash = st.slash_intent.is_some();
@@ -834,7 +854,7 @@ impl AnimSession {
             Some(
                 if q.rig.as_deref().unwrap_or("human") == m.rig
                     && match m.rig {
-                        "flying" => m.limbs == 0,
+                        "flying" | "nonhuman" => m.limbs == 0,
                         "multiped" => m.limbs > 4,
                         "quadruped" => m.limbs == 4,
                         _ => m.limbs >= 2,
@@ -862,7 +882,7 @@ impl AnimSession {
             "P0",
             "팔다리 길이가 기준 자세에서 3% 넘게 변했습니다.",
         );
-        if m.rig != "flying" || m.rows.contains_key("penetration") {
+        if !matches!(m.rig, "flying" | "nonhuman") || m.rows.contains_key("penetration") {
             e.check(
                 "body",
                 "penetration_cm",
@@ -987,7 +1007,7 @@ impl AnimSession {
                 );
             }
         }
-        if m.rig != "flying" && !q.gait() && matches!(q.action.as_str(), "idle" | "guard") {
+        if !matches!(m.rig, "flying" | "nonhuman") && !q.gait() && matches!(q.action.as_str(), "idle" | "guard") {
             e.check(
                 "balance",
                 "balance_pct",
@@ -1090,7 +1110,7 @@ impl AnimSession {
                 );
             }
         }
-        if q.action != "idle" && q.action != "guard" {
+        if scope == Scope::Motion && q.action != "idle" && q.action != "guard" {
             e.check(
                 "delivery",
                 "joint_participation_pct",
@@ -1112,6 +1132,7 @@ impl AnimSession {
             }
         }
         match q.action.as_str() {
+            _ if scope != Scope::Motion => {}
             "jump" => {
                 let rows = &m.rows["grounded"];
                 let jump =
@@ -1233,7 +1254,7 @@ impl AnimSession {
                 "P2",
                 "타격 직전 속도가 떨어집니다.",
             );
-        } else if !q.gait() {
+        } else if !q.gait() && scope == Scope::Motion {
             e.check(
                 "timing",
                 "accel_pct",
@@ -1259,9 +1280,10 @@ impl AnimSession {
             "선택한 카메라에서 무기 또는 주 동작 부위의 가림을 확인하세요.",
         );
         if let Some(b) = &style {
-            e.styles(b, &m);
+            e.styles(b, &m, scope);
         }
-        if !slash
+        if scope == Scope::Motion
+            && !slash
             && !thrust
             && !q.gait()
             && matches!(q.action.as_str(), "hit" | "guard" | "gesture")
@@ -1463,7 +1485,7 @@ mod tests {
             m.push(id, 0, 1000.);
         }
         let mut e = Evaluation::default();
-        e.styles(&b, &m);
+        e.styles(&b, &m, Scope::Motion);
         let messages = e
             .issues
             .iter()
@@ -1548,7 +1570,7 @@ mod tests {
             for (key, _, _) in GROUPS {
                 e.mark(key, "positive", true, Some(100.), true, json!(1), 100.);
             }
-            e.styles(&b, &m);
+            e.styles(&b, &m, Scope::Motion);
             let result = e.finish(json!({}), true, None);
             assert_eq!(result["status"], expected);
             assert!(result["score"].as_f64().unwrap() > 99.);

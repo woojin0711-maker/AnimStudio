@@ -7,7 +7,7 @@
 //! The checks then run on exactly the clip that will be written. A pass is remembered in memory under a
 //! fingerprint of everything the checks read, so one changed key, prop or limit makes it void. It is never read
 //! from a project, a caller or an environment variable, and there is no option to skip it.
-use super::*;
+use super::{motion_gate::Scope, *};
 use crate::motion_style::{self as style, Request};
 use std::collections::HashMap;
 use std::hash::Hasher;
@@ -36,13 +36,24 @@ const THROW_S: f64 = 0.1;
 /// Every delivered clip reads 0. The elbow's reading turns with the forearm, so it stays advice.
 const MAX_REVERSED_KNEE_DEG: f64 = 10.;
 /// Raise this when a check or a limit changes: every earlier pass becomes void.
-const POLICY: u32 = 3;
+const POLICY: u32 = 4;
 const MAX_TARGET_RADIUS: f32 = 0.6;
 const MAX_TARGET_SPAN: f32 = 2.5;
 const MAX_FLOOR_SHIFT_M: f32 = 0.1;
 /// A held weapon this fast against the body is a blow, whatever the form calls it. A fall may fling it faster.
 const HIDDEN_BLOW_MPS: f64 = 10.;
 const FLUNG_WEAPON_MPS: f64 = 14.;
+/// Both sides of one blow land within three frames at 60 fps, or they are two blows.
+const BOTH_SIDES_S: f64 = 0.05;
+/// A pose is one picture. More frames are a motion.
+const MAX_POSE_FRAMES: usize = 3;
+/// A turn below this is not seen on a needle or a lantern.
+const MIN_ACCESSORY_DEG: f32 = 5.;
+/// Compare the rest surface and the animated surface in the same coordinate system.
+const FLOOR_MM: f64 = 0.;
+/// What `made_since` calls no movement either.
+const STILL_DEG: f64 = 0.1;
+const STILL_MM: f64 = 0.5;
 
 const NO_RECEIPT: &str = "이 프로그램이 접수한 기록이 없는 의도입니다. 파일에 적힌 의도, 다시 연 프로젝트, 복사한 클립은 접수로 치지 않습니다. submit_production_intent로 다시 제출하고 그 뒤에 동작을 만드세요.";
 const REMAKE: &str = "검사를 끄거나 기준을 낮추는 방법은 없습니다. 통과할 때까지 다시 제작하세요.";
@@ -68,7 +79,7 @@ pub const EFFECTS: &[style::Choice] = &[
 ];
 
 /// A word that makes a clip an attack by itself.
-const BLOW: &[&str] = &["slash", "stab", "thrust", "strike", "slam", "smash", "punch", "kick", "bite", "claw", "sweep", "swipe",
+const BLOW: &[&str] = &["slash", "stab", "thrust", "strike", "slam", "smash", "maul", "pummel", "punch", "kick", "bite", "claw", "sweep", "swipe",
     "swing", "bash", "jab", "pierce", "lunge", "pounce", "stomp", "cleave", "chop", "headbutt", "uppercut", "spin", "combo",
     "베기", "찌르", "내려치", "휘두르", "휘둘", "강타", "발차기", "주먹", "물기", "할퀴", "박치기", "연타"];
 const ATTACK: &[&str] = &["atk", "attack", "charge", "공격", "타격", "돌진"];
@@ -98,6 +109,12 @@ struct NameSense {
     stage: bool,
     /// How many blows the name announces.
     blows: usize,
+    /// `Double` without a combo: two blows, or one that both sides land together.
+    pair: bool,
+    /// The running part of a charge (`Charge_Loop`): moving, before anything is hit.
+    cruise: bool,
+    /// Ends in `Pose`.
+    pose: bool,
 }
 
 fn matches_word(token: &str, word: &str) -> bool {
@@ -134,8 +151,14 @@ fn read_name(name: &str, model: Option<&str>) -> NameSense {
     let blows = if at(&["triple", "triad"]).is_some() { 3 }
         else if at(&["double", "twice", "twin"]).is_some() { 2 }
         else { combo.unwrap_or(1 + usize::from(at(&["combo", "연타"]).is_some())) };
-    NameSense { attack, melee, armed: attack && !melee && at(WEAPON).is_some(), shot: attack && at(SHOT).is_some(),
-        stage: last(STAGE).is_some_and(|s| act.is_none_or(|a| s > a)), blows }
+    let ends = |words: &[&str]| tokens.iter().rfind(|t| !t.chars().all(|c| c.is_ascii_digit())).is_some_and(|t| words.contains(&t.as_str()));
+    // A charge that also names a blow, a weapon or a shot promises more than running.
+    let runs = |t: &String| matches!(t.as_str(), "charge" | "rush" | "돌진");
+    let strikes = |t: &String| [BLOW, CONTACT, WEAPON, SHOT, LAUNCH].iter().any(|l| l.iter().any(|w| matches_word(t, w)));
+    let cruise = ends(&["loop", "루프", "반복"]) && !tokens.iter().any(|t| strikes(t) && !runs(t));
+    let pair = blows == 2 && at(&["double", "twin"]).is_some() && at(&["twice", "combo", "연타"]).is_none();
+    NameSense { pair, cruise, pose: ends(&["pose", "포즈", "자세"]), attack, melee, armed: attack && !melee && at(WEAPON).is_some(), shot: attack && at(SHOT).is_some(),
+        stage: ends(STAGE) && last(STAGE).is_some_and(|s| act.is_none_or(|a| s > a)), blows }
 }
 
 /// What the timeline itself says happens, one entry for each event, in time order.
@@ -143,10 +166,19 @@ fn read_name(name: &str, model: Option<&str>) -> NameSense {
 struct Events {
     /// `(from, until)` of each window in which a weapon or a body part deals damage by touching.
     traces: Vec<(f64, f64)>,
-    /// The traces, and the hits that are only named (`Hit_1`). A gun or a spray may be marked that way too.
+    /// The traces, and the hits that are only named (`Hit_1`). Special effects must use their own markers.
     blows: Vec<(f64, f64)>,
     shots: Vec<f64>,
     effects: usize,
+    // End markers close a damage window without adding a hit, but are still attack evidence.
+    combat_end: bool,
+}
+
+/// Choose the earliest closing compatible window so later hits can use the others.
+fn take_window(open: &mut Vec<(f64, f64)>, t: f64, slack: f64) -> Option<(f64, f64)> {
+    let fits = (0..open.len()).filter(|&i| (open[i].0 - slack..=open[i].1 + slack).contains(&t));
+    let i = fits.min_by(|&a, &b| open[a].1.total_cmp(&open[b].1))?;
+    Some(open.remove(i))
 }
 
 /// Gives every window one time of its own and returns the windows left without. A time never answers for two.
@@ -155,11 +187,7 @@ fn unanswered(windows: &[(f64, f64)], times: impl Iterator<Item = f64>, slack: f
     let mut times: Vec<f64> = times.collect();
     times.sort_by(f64::total_cmp);
     for t in times {
-        // Of the windows it fits, the one that closes first: the others can still wait for a later time.
-        let fits = (0..open.len()).filter(|&i| (open[i].0 - slack..=open[i].1 + slack).contains(&t));
-        if let Some(i) = fits.min_by(|&a, &b| open[a].1.total_cmp(&open[b].1)) {
-            open.remove(i);
-        }
+        take_window(&mut open, t, slack);
     }
     open.into_iter().map(|w| w.0).collect()
 }
@@ -176,13 +204,16 @@ fn read_markers(st: &LayerStack) -> Events {
     for m in marks {
         let tokens = crate::ik::tokenize_bone_name(&m.name);
         let has = |words: &[&str]| tokens.iter().any(|t| words.iter().any(|w| matches_word(t, w)));
+        let word: String = m.name.to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
+        let hit = has(&["피해", "판정"]) || tokens.iter().any(|t| t.starts_with("hit") || t.ends_with("hit"))
+            || word.contains("damage") || word.contains("trace");
         if has(&["end", "종료"]) {
+            out.combat_end |= hit || word.contains("hitbox") || has(SHOT) || has(LAUNCH);
             continue;
         }
-        let word: String = m.name.to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
         if word.contains("weapontrace") || word.contains("hitbox") || matches!(word.as_str(), "trace" | "tracestart" | "hitstart" | "hitwindow" | "damagewindow") {
             add(&mut out.traces, m.time, m.end_time.unwrap_or(m.time + 0.3));
-        } else if matches!(word.as_str(), "hit" | "타" | "타격") {
+        } else if hit || matches!(word.as_str(), "hit" | "타" | "타격") {
             add(&mut named, m.time, m.end_time.unwrap_or(m.time));
         }
         let fired = has(SHOT) || has(LAUNCH);
@@ -222,6 +253,26 @@ struct Blow {
     /// For `prop_tip`: which half of the weapon lands, `tip` unless it says `butt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     weapon_end: Option<String>,
+    /// One blow of both fists: the other side has to land in the same window, and as hard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    simultaneous_both: bool,
+    /// The bone of the other side, the twin of `strike_bone` unless it is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_bone: Option<String>,
+    /// What the other side hits, the mirrored target unless it is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_target: Option<Value>,
+}
+impl Blow {
+    /// The bone and the target of the other side.
+    fn other_side(&self, s: &crate::skeleton::Skeleton, bone: &str, target: &Value) -> Option<(String, Value)> {
+        let twin = || Some(s.bones[(*read_body(s).mirror.get(s.find_bone_by_name(bone)?)?)?].name.clone());
+        let mut there = target.clone();
+        if let Some(a) = there["angle"].as_f64() {
+            there["angle"] = json!(-a);
+        }
+        Some((self.other_bone.clone().or_else(twin)?, self.other_target.clone().unwrap_or(there)))
+    }
 }
 
 /// The moment a held gun or bow is fired or a thing leaves the hand, and at what.
@@ -261,6 +312,17 @@ struct Form {
     /// Why a form that was accepted before is handed in again with other conditions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change_reason: Option<String>,
+    /// One held pose of one to three frames, never an attack.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    static_pose: bool,
+    /// Only the `target_bones` move, on a body that stands still.
+    #[serde(default, alias = "additive", skip_serializing_if = "std::ops::Not::not")]
+    accessory_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_bones: Option<Vec<String>>,
+    /// Degrees each target turns in all, added up along the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_turn_deg: Option<f32>,
     style: Value,
 }
 
@@ -304,6 +366,18 @@ impl Form {
         self.shots.as_deref().unwrap_or_default()
     }
 
+    fn targets(&self) -> &[String] {
+        self.target_bones.as_deref().unwrap_or_default()
+    }
+
+    fn min_turn(&self) -> f32 {
+        self.min_turn_deg.unwrap_or(MIN_ACCESSORY_DEG)
+    }
+
+    fn scope(&self) -> Scope {
+        if self.static_pose { Scope::Still } else if self.accessory_only { Scope::Accessory } else { Scope::Motion }
+    }
+
     fn explained(&self) -> bool {
         self.reason.as_deref().is_some_and(says_something)
     }
@@ -316,10 +390,12 @@ impl Form {
             json!({"time_s":h.time_s,"type":kind,"target":own(&h.target),"direction":h.direction.as_deref().unwrap_or("any"),
                 "strike_bone":h.strike_bone.as_deref().map_or_else(|| self.style["strike_bone"].clone(), |b| json!(b)),
                 "weapon_end":h.weapon_end.as_deref().unwrap_or("tip"),
+                "both":h.simultaneous_both.then(|| json!([h.other_bone, h.other_target])),
                 "min_speed_mps":h.min_speed_mps.map(f64::from).or_else(|| self.style["min_speed_mps"].as_f64())})
         }).collect();
         let shots: Vec<Value> = self.shots().iter().map(|s| json!({"time_s":s.time_s,"target":s.target,"type":s.kind.as_deref().unwrap_or("fire"),"bone":s.bone})).collect();
-        json!({"attack_type":self.attack_type,"loop":self.looping,"effect":self.effect,"hits":hits,"shots":shots})
+        json!({"attack_type":self.attack_type,"loop":self.looping,"effect":self.effect,"hits":hits,"shots":shots,
+            "static_pose":self.static_pose,"accessory":self.accessory_only.then(|| json!([self.targets(), self.min_turn()]))})
     }
 
     /// What this form asks less of than one accepted before. A new blow or a higher speed is fine.
@@ -333,6 +409,13 @@ impl Form {
                 return Some(word);
             }
         }
+        // Both let a clip off the checks of a moving body, so neither can be added to a form that did not have it.
+        if self.static_pose && !old.static_pose {
+            return Some("정지 자세");
+        }
+        if self.accessory_only && (!old.accessory_only || self.min_turn() < old.min_turn() - 1e-3 || !old.targets().iter().all(|b| self.targets().contains(b))) {
+            return Some("부속 움직임");
+        }
         let near = |a: &Value, b: &Value| a.as_f64().zip(b.as_f64()).is_some_and(|(a, b)| (a - b).abs() < 1e-3);
         // The same place, no wider and no taller.
         let within = |a: &Value, b: &Value| match (crate::overlay::Target::read(a), crate::overlay::Target::read(b)) {
@@ -343,6 +426,7 @@ impl Form {
         for (key, word) in [("hits", "타격"), ("shots", "발사")] {
             let kept = |b: &Value| new[key].as_array().into_iter().flatten().any(|a| near(&a["time_s"], &b["time_s"]) && within(&a["target"], &b["target"])
                 && ["type", "strike_bone", "weapon_end", "bone"].iter().all(|k| a[*k] == b[*k])
+                && (b["both"].is_null() || alike(&a["both"], &b["both"]))
                 && (b["direction"].is_null() || b["direction"] == "any" || a["direction"] == b["direction"])
                 && b["min_speed_mps"].as_f64().is_none_or(|v| a["min_speed_mps"].as_f64().is_some_and(|w| w >= v - 1e-4)));
             if !before[key].as_array().into_iter().flatten().all(kept) {
@@ -367,16 +451,26 @@ impl Form {
         let named = |rule: &dyn Fn(&NameSense) -> bool| names.iter().zip(&sense).find(|(_, s)| rule(s)).map(|(n, _)| n.as_str()).unwrap_or_default();
         let shown = named(&|s| s.attack);
         let attack = sense.iter().any(|s| s.attack);
+        let events = &scene.events;
+        // The run of a charge is no blow yet, as long as nothing on the timeline says that anything lands or flies.
+        let quiet = !events.combat_end && events.traces.is_empty() && events.blows.is_empty() && events.shots.is_empty() && events.effects == 0;
+        let running = |s: &NameSense| s.cruise && kind == "setup" && self.looping && quiet;
+        let hits_by_name = |s: &NameSense| s.melee && !s.stage && !running(s);
         // A name the clip once had counts as much as the one it has now.
-        let melee = sense.iter().any(|s| s.melee && !s.stage);
+        let melee = sense.iter().any(hits_by_name);
+        // Earlier names remain binding even if there are no markers.
+        no(kind == "setup" && sense.iter().any(|s| s.attack && !s.stage && !running(s)),
+            "setup: 공격 이름은 준비·조준·마무리 단계 또는 타격 없는 Loop 반복(loop=true)으로 끝나야 합니다.");
+        no(kind == "setup" && !quiet, "setup: 타격·발사·효과 마커가 있는 구간은 무피해 준비로 제출할 수 없습니다.");
         let armed = sense.iter().any(|s| s.armed && !s.stage);
         let fires = sense.iter().any(|s| s.shot && !s.stage);
-        let events = &scene.events;
         no(attack && kind == "none", &format!("'{shown}'은 공격 이름인데 attack_type이 none입니다. 공격 종류를 밝히세요."));
         no(attack && !self.melee() && !matches!(action, "gesture" | "idle"), &format!(
             "'{shown}'은 공격 이름인데 동작을 {action}(으)로 낮췄습니다. 베기는 slash, 찌르기는 thrust, 몸·둔기 타격은 strike로 만드세요."));
         no(melee && !self.melee() && kind != "none", &format!(
-            "'{}'은 직접 때리는 공격 이름입니다. {kind}(으)로 분류해 타격 검사를 피할 수 없습니다.", named(&|s| s.melee && !s.stage)));
+            "'{}'은 직접 때리는 공격 이름입니다. {kind}(으)로 분류해 타격 검사를 피할 수 없습니다. 때리기 전의 돌진 반복은 이름이 Charge_Loop로 끝나고, 타격·발사·효과 마커가 없고, loop가 true인 setup만 됩니다.", named(&hits_by_name)));
+        no(matches!(kind, "setup" | "special") && !events.blows.is_empty(), &format!(
+            "{kind}은 직접 때리지 않는 동작인데 타임라인에 타격 마커가 {}개 있습니다. 실제 공격 종류로 제출하세요.", events.blows.len()));
         no(!events.traces.is_empty() && !self.melee(), &format!(
             "타임라인에 직접 때리는 구간 마커(WeaponTrace 등)가 {}개 있습니다. {kind}(으)로 분류할 수 없습니다. slash, thrust, strike 중 실제 종류로 제출하세요.", events.traces.len()));
         no(armed && !self.melee() && !matches!(kind, "none" | "ranged") && self.effect.is_none(), &format!(
@@ -394,6 +488,7 @@ impl Form {
         }
 
         no(self.looping != (q.loop_required == Some(true)), "loop와 style.loop_required가 다릅니다.");
+        no(made && self.looping && !scene.looping, "loop: 반복 의도로 접수했는데 클립의 반복 재생이 꺼져 있습니다. make_seamless_loop로 다시 잇거나 set_interpolation의 looping을 true로 되돌리세요.");
         no(scene.looping && !self.looping, "loop: 이 클립은 반복 재생으로 설정되어 있습니다. loop를 true로 제출해 이음매 검사를 받으세요.");
         let tokens = names.first().map(|n| crate::ik::tokenize_bone_name(n)).unwrap_or_default();
         let has = |words: &[&str]| tokens.iter().any(|t| words.contains(&t.as_str()));
@@ -402,7 +497,10 @@ impl Form {
         no(!attack && !self.explained() && !q.gait() && scene.rig != "flying" && has(&["walk", "run"]),
             "reason: 걷기·달리기 이름인데 이동 동작으로 만들지 않은 이유를 10자 이상으로 쓰세요.");
 
-        no(q.rig.as_deref().unwrap_or("human") != scene.rig, &format!("style.rig가 실제 뼈대({})와 다릅니다.", scene.rig));
+        match (q.rig.as_deref().unwrap_or("human"), motion_samples::leg_bone(scene.skeleton)) {
+            ("nonhuman", Some(leg)) => no(true, &format!("style.rig: 이 뼈대에는 다리 뼈({leg})가 있어 다리 없는 비사람형(nonhuman)으로 제출할 수 없습니다. 실제 뼈대는 {}입니다.", scene.rig)),
+            (rig, _) => no(rig != scene.rig, &format!("style.rig가 실제 뼈대({})와 다릅니다.", scene.rig)),
+        }
         no(q.weapon() == "auto" && scene.holds, "style.weapon: 손에 무기를 들었으니 auto 대신 어느 손인지 밝히세요.");
         no(q.weapon() == "none" && (scene.holds || scene.built_in), "style.weapon이 none인데 손에 무기가 있습니다.");
         no(!matches!(q.weapon(), "none" | "auto") && !scene.holds && !scene.built_in, &format!(
@@ -416,10 +514,11 @@ impl Form {
         if self.melee() {
             let hits = self.hits();
             no(hits.is_empty(), "hits: 때리는 순간마다 time_s(초)를 적으세요.");
-            let promised = sense.iter().map(|s| s.blows).max().unwrap_or(1);
+            let both = hits.iter().any(|h| h.simultaneous_both);
+            let promised = sense.iter().map(|s| if s.pair && both { 1 } else { s.blows }).max().unwrap_or(1);
             let missed: Vec<String> = unanswered(&events.blows, hits.iter().map(|h| h.time_s), HIT_WINDOW_S).iter().map(|t| format!("{t:.2}초")).collect();
             no(!missed.is_empty(), &format!("hits: 타격 마커는 {}개인데 {}의 타격을 적지 않았습니다. 마커마다 타격을 하나씩 적으세요. 한 타격이 두 마커를 대신할 수 없습니다.", events.blows.len(), missed.join(", ")));
-            no(!hits.is_empty() && hits.len() < promised, &format!("hits: 이름은 {promised}번 때리는 공격인데 타격을 {}개만 적었습니다.", hits.len()));
+            no(!hits.is_empty() && hits.len() < promised, &format!("hits: 이름은 {promised}번 때리는 공격인데 타격을 {}개만 적었습니다. 양손이 함께 한 번 치면 그 타격에 simultaneous_both를 true로 적으세요.", hits.len()));
             no(hits.iter().any(|h| !inside(h.time_s)), "hits.time_s: 처음 닿을 시각을 클립 안에서 지정하세요.");
             no(hits.windows(2).any(|w| w[1].time_s - w[0].time_s < MIN_HIT_GAP_S - 1e-6), "hits: 시각 순서로 적고 0.2초 이상 띄우세요. 더 가까우면 한 번 닿은 것을 두 번 셀 수 있습니다.");
             no(!hits.is_empty() && !hits.iter().any(|h| h.kind.as_deref().unwrap_or(kind) == kind), "hits: attack_type과 같은 종류의 타격이 하나 이상 있어야 합니다.");
@@ -440,6 +539,26 @@ impl Form {
                     &format!("hits {n}번 weapon_end: strike_bone이 prop_tip인 타격에서 tip이나 butt를 씁니다."));
                 no(own != "strike" && h.strike_bone.is_some(), &format!("hits {n}번 strike_bone은 strike에만 씁니다."));
                 no(own == "strike" && bone.is_some_and(|b| scene.blade(b)), "날 있는 무기의 공격은 strike가 아니라 slash 또는 thrust로 만드세요.");
+                if h.simultaneous_both {
+                    no(own != "strike" || bone == Some("prop_tip"), &format!("hits {n}번 simultaneous_both: 두 손이나 두 발로 치는 strike에만 씁니다."));
+                    let side = |b: &str| scene.skeleton.find_bone_by_name(b).map(|i| (i, crate::ik::detect_side_from_tokens(&crate::ik::tokenize_bone_name(b))));
+                    let ours = bone.and_then(side);
+                    let other = bone.and_then(|b| h.other_side(scene.skeleton, b, h.target.as_ref().unwrap_or(&json!(q.target))));
+                    let theirs = other.as_ref().and_then(|o| side(&o.0));
+                    // A hand pairs with the other hand or what is on it, not with a foot that happens to move. Only a bone
+                    // without a twin goes by the side in its name.
+                    let twins = ours.zip(theirs).is_some_and(|((a, x), (b, y))| {
+                        let under = |a, b| crate::anatomy::under(scene.skeleton, a, b);
+                        !under(a, b) && !under(b, a) && match read_body(scene.skeleton).mirror.get(a).copied().flatten() {
+                            Some(twin) => under(b, twin),
+                            None => x.is_some() && y.is_some() && x != y,
+                        }
+                    });
+                    no(!twins, &format!("hits {n}번 other_bone: strike_bone의 반대쪽 본을 찾지 못했습니다. 왼쪽과 오른쪽의 서로 다른 본을 적으세요."));
+                    no(other.as_ref().is_some_and(|o| !small(&o.1)), &format!("hits {n}번 other_target: {size}"));
+                    no(other.as_ref().is_some_and(|o| scene.blade(&o.0)), "날 있는 무기의 공격은 strike가 아니라 slash 또는 thrust로 만드세요.");
+                }
+                no(!h.simultaneous_both && (h.other_bone.is_some() || h.other_target.is_some()), &format!("hits {n}번 other_bone과 other_target은 simultaneous_both가 true일 때만 씁니다."));
                 no(h.direction.as_deref().is_some_and(|d| own != "slash" || !matches!(d, "any" | "left" | "right" | "up" | "down")),
                     &format!("hits {n}번 direction은 slash에서 any, left, right, up, down 중 하나입니다."));
             }
@@ -463,9 +582,49 @@ impl Form {
             no(s.thrown() != s.bone.is_some(), &format!("shots {n}번 bone: 던지는 손의 본 이름은 throw에만, 그리고 반드시 적으세요."));
             no(s.bone.as_deref().is_some_and(|b| b == "prop_tip" || !scene.has(b)), &format!("shots {n}번 bone: 이 모델에 없는 본입니다."));
         }
+        let silent = !events.combat_end && events.traces.is_empty() && events.blows.is_empty() && events.shots.is_empty() && self.hits.is_none() && self.shots.is_none();
+        if self.static_pose {
+            no(self.accessory_only, "static_pose와 accessory_only는 함께 쓸 수 없습니다.");
+            no(kind != "none" || attack || sense.iter().any(|s| s.melee || s.shot || s.armed), "static_pose: 공격에는 쓸 수 없습니다. 이름과 attack_type이 모두 공격이 아니어야 합니다.");
+            no(!sense.first().is_some_and(|s| s.pose), "static_pose: 클립 이름이 Pose로 끝나는 정지 자세에만 씁니다.");
+            no(!(1. - 1e-6..=MAX_POSE_FRAMES as f64 + 1e-6).contains(&scene.frames) || (scene.frames - scene.frames.round()).abs() > 1e-6, &format!("static_pose: 1~{MAX_POSE_FRAMES}프레임짜리 클립에만 씁니다(지금 {}프레임).", scene.frames));
+            no(self.looping, "static_pose: loop는 false로 제출하세요.");
+            no(q.gait() || matches!(action, "jump" | "dodge"), "static_pose: 이동 동작에는 쓸 수 없습니다.");
+            no(!silent || events.effects > 0, "static_pose: 타격·발사·효과 마커나 hits, shots와 함께 쓸 수 없습니다.");
+        }
+        if self.accessory_only {
+            no(scene.rig == "nonhuman", "accessory_only: 다리 없는 뼈대(nonhuman)는 몸과 부속을 구분할 수 없습니다. 몸 전체의 동작으로 제출하세요.");
+            no(!matches!(kind, "none" | "special"), &format!("accessory_only: {kind}에는 쓸 수 없습니다. 몸이 때리거나 쏘지 않는 none과 special에만 씁니다."));
+            no(sense.iter().any(|s| s.melee || s.shot || s.armed), "accessory_only: 때리거나 쏘는 이름의 클립에는 쓸 수 없습니다.");
+            no(!matches!(action, "gesture" | "idle" | "hit"), "accessory_only: style.action은 gesture, idle, hit 중 하나입니다.");
+            no(!silent, "accessory_only: 타격·발사 마커나 hits, shots와 함께 쓸 수 없습니다.");
+            no(self.targets().is_empty(), "target_bones: 움직이는 부속 본의 이름을 하나 이상 적으세요.");
+            no(!(MIN_ACCESSORY_DEG..=36000.).contains(&self.min_turn()), &format!("min_turn_deg: {MIN_ACCESSORY_DEG}~36000도로 정하세요."));
+            for b in self.targets() {
+                if let Some(why) = scene.not_an_accessory(b) {
+                    no(true, &format!("target_bones: '{b}' {why}"));
+                }
+            }
+        } else {
+            no(self.target_bones.is_some() || self.min_turn_deg.is_some(), "target_bones와 min_turn_deg는 accessory_only가 true일 때만 씁니다.");
+        }
         no(q.floor_y.is_some_and(|y| (y - scene.floor).abs() > MAX_FLOOR_SHIFT_M), "style.floor_y가 모델의 실제 바닥과 10cm 넘게 다릅니다.");
         out
     }
+}
+
+/// The movement of one bone against its parent over a clip.
+#[derive(Default)]
+struct Turns {
+    bone: usize,
+    /// Degrees, added up along the way.
+    total: f64,
+    /// The furthest from the first frame, in degrees, and in millimetres (a change of scale in thousandths).
+    away: f64,
+    shift_mm: f64,
+    /// Degrees per second, reached on `frame`.
+    fastest: f64,
+    frame: usize,
 }
 
 struct Scene<'a> {
@@ -474,10 +633,14 @@ struct Scene<'a> {
     holds: bool,
     built_in: bool,
     skeleton: &'a crate::skeleton::Skeleton,
+    meshes: &'a [crate::mesh::MeshPrimitive],
+    /// Bones that hold a weapon or a prop, or are one themselves.
+    loaded: Vec<usize>,
     /// Hands that hold a weapon with an edge.
     blades: Vec<usize>,
     slash_speed: Option<f32>,
     duration: f64,
+    frames: f64,
     looping: bool,
     events: Events,
     floor: f32,
@@ -486,6 +649,22 @@ impl Scene<'_> {
     /// Can this part of the character be measured at all?
     fn has(&self, bone: &str) -> bool {
         if bone == "prop_tip" { self.holds } else { self.skeleton.find_bone_by_name(bone).is_some() }
+    }
+
+    /// Why this bone may not move on a body that is said to stand still.
+    fn not_an_accessory(&self, bone: &str) -> Option<&'static str> {
+        let s = self.skeleton;
+        let Some(b) = s.find_bone_by_name(bone) else { return Some("본이 이 모델에 없습니다.") };
+        let below = |i: usize| crate::anatomy::under(s, i, b);
+        let body = read_body(s);
+        if (0..s.bones.len()).any(|i| below(i) && body.is_flesh(s, i)) {
+            return Some("본은 몸통·머리·팔다리·꼬리·날개이거나 그것을 움직입니다. 몸에 매달린 부속만 적으세요.");
+        }
+        if self.loaded.iter().any(|&w| below(w)) {
+            return Some("본에는 무기나 소품이 달려 있습니다. 무기가 움직이면 부속 동작이 아닙니다.");
+        }
+        let seen = self.meshes.iter().flat_map(|m| &m.vertices).any(|v| (0..4).any(|k| v.weights[k] > 0.1 && below(v.joints[k] as usize)));
+        (!seen).then_some("본에는 보이는 표면이 없어 움직여도 화면에서 달라지지 않습니다.")
     }
 
     /// Does a strike with this bone really use a blade?
@@ -566,6 +745,13 @@ impl LayerStack {
         self.note_name(&from);
     }
 
+    /// A clip accepted as a loop stays marked as one when its motion is replaced.
+    pub fn keep_loop(&mut self) {
+        if self.production_intent.as_ref().is_some_and(|v| v["form"]["loop"] == true) {
+            self.base.looping = true;
+        }
+    }
+
     /// A clip made out of `source` keeps what that one was.
     pub(super) fn descend_from(&mut self, source: &Self) {
         for name in source.known_names() {
@@ -579,6 +765,7 @@ impl LayerStack {
         let told = |n: &String| {
             let s = read_name(n, None);
             (!old.melee || s.melee) && (!old.armed || s.armed || s.melee) && (!old.shot || s.shot) && (old.stage || !s.stage) && s.attack && s.blows >= old.blows
+                && (old.cruise || !s.cruise) && (old.pair || !s.pair)
         };
         if old.attack && !self.known_names().iter().any(told) {
             self.lock_history.push(json!({"event":"rename","from":from}));
@@ -636,6 +823,10 @@ fn remake(code: &str) -> &'static str {
         "submission" => "submit_production_intent로 의도를 접수한 다음 동작을 만드세요.",
         "changed" => "다른 작업이 끝난 뒤 run_production_checks를 다시 실행하세요.",
         "weapon_end" | "grip" => "때리는 끝이 먼저 목표에 닿게 손과 무기의 방향을 다시 잡으세요.",
+        "simultaneous" => "두 손이나 두 발의 타격 키를 같은 프레임에 두고 양쪽 모두 목표에 닿게 하세요.",
+        "accessory_turn" => "target_bones에 적은 부속의 회전 키를 더 크게, 끊기지 않게 나누어 넣으세요.",
+        "body_still" => "몸의 키를 지우고 부속만 움직이거나, 몸도 움직이는 동작이면 accessory_only 없이 새 클립에서 제출하세요.",
+        "static_pose" => "기준 자세가 아닌 실제 자세를 만들고 모든 프레임에 같은 자세를 두세요.",
         "aim" => "쏘는 순간 총구나 화살촉이 목표를 향하게 손과 가슴 방향을 다시 잡으세요.",
         "hit_window" => "타격 키의 시각을 의도한 시각에 맞추세요.",
         "max_pos_diff_m" | "max_rot_diff_deg" => "make_seamless_loop로 잇거나 마지막 자세를 첫 자세와 같게 다시 만드세요.",
@@ -713,17 +904,22 @@ impl AnimSession {
                 armed.push((h, saved_prop_weapon(p, Some(s))?.edge.is_some()));
             }
         }
-        let unit = crate::anatomy::metres_per_unit(s);
+        let unit = crate::anatomy::physical_metres_per_unit(s);
         let low = model.compute_bounds().0.y * unit;
+        let rig = motion_samples::review_rig(s);
+        let weapons = motion_samples::weapon_bones(model);
         Ok(Scene {
             model: Some(&model.name),
-            rig: motion_samples::review_rig(s).kind,
+            rig: if rig.legless { "nonhuman" } else { rig.kind },
             holds: !armed.is_empty(),
-            built_in: motion_samples::weapon_bones(model).into_iter().any(|b| hand_of(b).is_some()),
+            built_in: weapons.iter().any(|&b| hand_of(b).is_some()),
+            meshes: &model.primitives,
+            loaded: weapons.into_iter().chain(self.props.iter().filter(|p| p.visible).map(|p| p.socket_bone)).collect(),
             blades: armed.iter().filter(|a| a.1).map(|a| a.0).collect(),
             skeleton: s,
             slash_speed: st.slash_intent.as_ref().and_then(|v| v["min_speed_mps"].as_f64()).map(|v| v as f32),
             duration: st.duration(),
+            frames: st.duration() * f64::from(st.fps()),
             looping: st.base.looping,
             events: read_markers(st),
             floor: if low.is_finite() { low } else { 0. },
@@ -841,6 +1037,8 @@ impl AnimSession {
         let mut props = self.props.clone();
         props.iter_mut().for_each(|p| p.tracks.retain(|t| t.clip == clip));
         let st = self.current_stack_mut().unwrap();
+        // Before the receipt remembers the clip: the mark alone is not a motion that was made.
+        st.base.looping = form.looping;
         st.production_intent = Some(saved.clone());
         st.lock_history.push(event);
         st.receipt = issue(Arc::new(Receipt { intent: saved.clone(), stack: st.clone(), props }));
@@ -894,8 +1092,8 @@ impl AnimSession {
         if held.is_empty() {
             return Ok(None);
         }
-        let hub = read_body(s).hub.ok_or("골반이나 몸체 중심을 찾지 못했습니다.")?;
-        let unit = crate::anatomy::metres_per_unit(s);
+        let hub = motion_samples::body_center(s).ok_or("골반이나 몸체 중심을 찾지 못했습니다.")?;
+        let unit = crate::anatomy::physical_metres_per_unit(s);
         let n = (st.duration() * f64::from(st.fps())).round() as usize;
         let mut last: Option<Vec<Vec3>> = None;
         let mut best = (0f32, 0);
@@ -952,8 +1150,9 @@ impl AnimSession {
 
     fn fill_rows(&mut self, form: &Form, q: &Request, rows: &mut Vec<Value>, score: &mut Value) -> Result<(), String> {
         let human = !q.animal();
+        let scope = form.scope();
         // `finalize_motion` runs everything `validate_motion` does and, for a slash, `finalize_slash` too.
-        let verdict = self.motion_verdict(true, &json!({}))?;
+        let verdict = self.motion_verdict_of(true, &json!({}), scope)?;
         *score = verdict["score"].clone();
         let blocking: Vec<&Value> = verdict["issues"].as_array().into_iter().flatten().filter(|i| i["blocking"] == true).collect();
         let list = |pick: &dyn Fn(&Value) -> bool| -> Vec<Value> {
@@ -963,6 +1162,10 @@ impl AnimSession {
             }).collect()
         };
         for (check, label) in [("check_body_limits", "신체 한계"), ("analyze_upper_body", "상체"), ("analyze_dynamics", "연속성·힘 전달")] {
+            if form.static_pose && check == "analyze_dynamics" {
+                rows.push(row(check, label, "not_applicable", Value::Null, "한 자세라 힘의 전달을 재지 않습니다.", vec![]));
+                continue;
+            }
             if !human && check != "analyze_dynamics" {
                 rows.push(row(check, label, "not_applicable", Value::Null, "사람형 전용 검사입니다. 비사람형은 finalize_motion의 다리 길이·겹침·바닥 검사를 받습니다.", vec![]));
                 continue;
@@ -1016,13 +1219,34 @@ impl AnimSession {
             rows.push(row("check_loop", "반복 연결", "not_applicable", Value::Null, "반복하지 않는 동작", vec![]));
         }
 
+        if q.rig.as_deref() == Some("nonhuman") {
+            rows.push(row("support", "지지발", "not_applicable", Value::Null, "디딜 다리가 없는 뼈대입니다. 바닥 관통은 표면 전체를 0mm로 잽니다.", vec![]));
+        }
+        if q.rig.as_deref() == Some("nonhuman") || scope != Scope::Motion {
+            let gap = self.floor_gap()?;
+            let mut r = judged("floor_contact", "바닥 관통", Some(gap.depth_mm), |v| v <= FLOOR_MM, "0mm", "몸의 표면이 바닥 아래로 내려갑니다.");
+            if let Some(p) = r["problems"].get_mut(0) {
+                p["frame"] = json!(gap.frame);
+            }
+            rows.push(r);
+        }
+        if scope != Scope::Motion {
+            self.still_rows(form, rows)?;
+        }
+
         let s = &self.model.as_ref().unwrap().skeleton;
         let focus = match q.strike_bone.as_deref() {
             Some(b) => self.resolve_moving_point(&json!(b))?.0,
             None => self.grip_bone().or_else(|| crate::motion_ops::find_hand_pair(s).map(|(r, l)| if q.weapon() == "left" { l } else { r }))
-                .or_else(|| read_body(s).hub).ok_or("검토할 본을 찾지 못했습니다.")?,
+                .or_else(|| motion_samples::body_center(s)).ok_or("검토할 본을 찾지 못했습니다.")?,
         };
-        let review = crate::motion_review::review(self, &json!({"bone":focus}))?;
+        let mut review = crate::motion_review::review(self, &json!({"bone":focus}))?;
+        // That reading follows limbs. Where the parts that move are none, every bone is followed.
+        if scope == Scope::Accessory || q.rig.as_deref() == Some("nonhuman") {
+            if let Some(t) = self.local_turns()?.into_iter().max_by(|a, b| a.fastest.total_cmp(&b.fastest)).filter(|t| t.fastest > 0.) {
+                review["current"]["fastest_joint"] = json!({"bone":s.bones[t.bone].name,"degrees_per_second":t.fastest,"frame":t.frame});
+            }
+        }
         // The reading names no joint only when none of them turned at all. Anything else missing was not measured.
         let fastest = match &review["current"] {
             Value::Object(o) => match o.get("fastest_joint") {
@@ -1032,9 +1256,12 @@ impl AnimSession {
             },
             _ => None,
         };
-        rows.push(judged("review_motion", "관절 속도", fastest, |v| v <= MAX_JOINT_DEG_S, "초당 2400° 이하",
-            &format!("{}이(가) 한순간에 튑니다.", review["current"]["fastest_joint"]["bone"].as_str().unwrap_or("관절"))));
-
+        if form.static_pose {
+            rows.push(row("review_motion", "관절 속도", "not_applicable", Value::Null, "정지 자세는 움직임이 없는지 따로 확인합니다.", vec![]));
+        } else {
+            rows.push(judged("review_motion", "관절 속도", fastest, |v| v <= MAX_JOINT_DEG_S, "초당 2400° 이하",
+                &format!("{}이(가) 한순간에 튑니다.", review["current"]["fastest_joint"]["bone"].as_str().unwrap_or("관절"))));
+        }
         let genre = match (q.rig.as_deref().unwrap_or("human"), q.action.as_str()) {
             ("quadruped", _) => Some("quadruped"),
             ("human", _) if q.gait() => Some("locomotion"),
@@ -1077,15 +1304,136 @@ impl AnimSession {
         // Every event on the timeline and every line of the form was really measured, each by a row of its own.
         let events = self.current_stack().map(read_markers).unwrap_or_default();
         let measured = |check: &str, key: &str| rows.iter().filter(|r| r["check"] == check).filter_map(|r| r[key].as_u64()).collect::<std::collections::BTreeSet<_>>().len();
-        let (hits, shots) = (measured("hit_contact", "hit"), measured("aim", "shot"));
+        // A blow of both sides counts once both were measured.
+        let hits = form.hits().iter().enumerate().filter(|(n, h)|
+            rows.iter().filter(|r| r["check"] == "hit_contact" && r["hit"] == json!(n + 1)).count() == 1 + usize::from(h.simultaneous_both)).count();
+        let shots = measured("aim", "shot");
         // `conflicts` lets only a melee form have hits, and only an effect without a weapon leave its shots out.
         let blows = if form.melee() { events.blows.len() } else { 0 };
         let fired = if form.shots().is_empty() { 0 } else { events.shots.len() };
         if hits + shots + blows + fired > 0 || form.melee() {
-            let ok = hits == form.hits().len() && shots == form.shots().len() && hits >= blows && shots >= fired;
+            // Never fewer markers than blows either: the game deals the damage of a blow at its marker.
+            let ok = hits == form.hits().len() && shots == form.shots().len() && hits == blows && shots >= fired;
             rows.push(row("events", "마커와 검사 대조", if ok { "passed" } else { "unverified" },
                 json!({"hit_markers":blows,"hits":form.hits().len(),"hits_measured":hits,"shot_markers":fired,"shots":form.shots().len(),"shots_measured":shots}), "마커마다 검사 하나",
-                if ok { vec![] } else { vec![problem("events", "타격이나 발사 마커 가운데 검사하지 못한 것이 있습니다.", &Value::Null)] }));
+                if ok { vec![] } else { vec![if blows < form.hits().len() {
+                    let mut p = problem("events", "타격 마커가 hits보다 적습니다. 타격마다 마커가 하나씩 있어야 게임에서 피해가 들어갑니다.", &json!({"value":blows,"limit":form.hits().len()}));
+                    p["fix"] = json!("add_marker로 hits마다 WeaponTrace 구간을 하나씩 넣으세요. 이름이 같아도 시각이 다르면 함께 남습니다.");
+                    p
+                } else { problem("events", "타격이나 발사 마커 가운데 검사하지 못한 것이 있습니다.", &Value::Null) }] }));
+        }
+        Ok(())
+    }
+
+    /// How every bone turns against the bone it hangs from, frame by frame.
+    fn local_turns(&self) -> Result<Vec<Turns>, String> {
+        let s = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
+        let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
+        let fps = f64::from(st.fps());
+        let n = (st.duration() * fps).round() as usize;
+        let unit = crate::anatomy::physical_metres_per_unit(s);
+        let first = st.evaluate(s, 0.);
+        let mut last = first.clone();
+        let mut out: Vec<Turns> = (0..s.bones.len()).map(|bone| Turns { bone, ..Default::default() }).collect();
+        for i in 1..=n {
+            let now = st.evaluate(s, (i as f64 / fps).min(st.duration()));
+            for (t, ((a, b), z)) in out.iter_mut().zip(last.iter().zip(&now).zip(&first)) {
+                let step = f64::from(crate::motion_review::turn_deg(a.rotation, b.rotation));
+                if !step.is_finite() || !b.translation.is_finite() || !b.scale.is_finite() {
+                    return Err("본의 회전을 계산할 수 없습니다.".into());
+                }
+                // Less than this is rounding, and must not add up over a long clip.
+                t.total += if step > 1e-3 { step } else { 0. };
+                t.away = t.away.max(f64::from(crate::motion_review::turn_deg(z.rotation, b.rotation)));
+                t.shift_mm = t.shift_mm.max(f64::from(z.translation.distance(b.translation) * unit * 1000.)).max(f64::from(z.scale.distance(b.scale)) * 1000.);
+                if step * fps > t.fastest {
+                    (t.fastest, t.frame) = (step * fps, i);
+                }
+            }
+            last = now;
+        }
+        Ok(out)
+    }
+
+    /// The checks that stand in for those of a moving body: a pose that is really made and held, or parts that really
+    /// turn on a body that really stands still.
+    fn still_rows(&self, form: &Form, rows: &mut Vec<Value>) -> Result<(), String> {
+        let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
+        let s = &model.skeleton;
+        let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
+        let turns = self.local_turns()?;
+        // Evaluate the editor's joint limits on a copy. Never change the authored pose.
+        let limiter = crate::anatomy::Limiter::with_grip(s, self.grip_bone());
+        let rest = s.rest_pose();
+        let bones: Vec<_> = (0..s.bones.len()).collect();
+        let fps = f64::from(st.fps());
+        let mut violations = Vec::new();
+        for i in 0..=(st.duration() * fps).round() as usize {
+            let mut pose = st.evaluate(s, (i as f64 / fps).min(st.duration()));
+            for hit in limiter.clamp(s, &rest, &mut pose, &bones) {
+                violations.push(problem("joint_limits", &format!("{} {}", hit.bone_name, hit.reason),
+                    &json!({"frame":i,"value":hit.attempted_deg,"limit":hit.limit_deg})));
+            }
+            if !violations.is_empty() { break; }
+        }
+        rows.push(row("joint_limits", "관절 제한", if violations.is_empty() { "passed" } else { "failed" },
+            json!(violations.len()), "위반 0건", violations));
+        let moves = |t: &&Turns| t.away > STILL_DEG || t.shift_mm > STILL_MM;
+        rows.push(row("body_motion", "몸의 속도·역학", "not_applicable", Value::Null,
+            if form.static_pose { "한 자세만 담은 클립이라 움직임의 속도와 흐름을 재지 않습니다." } else { "몸은 서 있고 부속만 움직이는 클립입니다. 부속의 회전을 따로 잽니다." }, vec![]));
+        if form.static_pose {
+            let made = st.evaluate(s, 0.).iter().zip(s.rest_pose()).map(|(a, b)| f64::from(crate::motion_review::turn_deg(a.rotation, b.rotation))).fold(0., f64::max);
+            rows.push(judged("static_pose", "편집한 자세", Some(made).filter(|v| v.is_finite()), |v| v >= 1., "기준 자세와 1° 이상", "모델의 기준 자세 그대로입니다."));
+            let moving = turns.iter().find(moves);
+            rows.push(row("pose_held", "자세 유지", if moving.is_none() { "passed" } else { "failed" }, json!(moving.map(|t| t.away)), "모든 프레임이 같은 자세",
+                moving.map(|t| problem("static_pose", &format!("{}이(가) 움직입니다. 정지 자세가 아닙니다.", s.bones[t.bone].name), &json!({"value":t.away,"limit":STILL_DEG,"frame":t.frame}))).into_iter().collect()));
+            return Ok(());
+        }
+        let targets: Vec<usize> = form.targets().iter().filter_map(|b| s.find_bone_by_name(b)).collect();
+        let hangs = |b: usize| targets.contains(&b);
+        let mut wrong: Vec<Value> = turns.iter().filter(|t| !hangs(t.bone)).filter(moves).take(3).map(|t| problem("body_still",
+            &format!("target_bones에 없는 {}이(가) 움직입니다.", s.bones[t.bone].name), &json!({"value":t.away.max(t.shift_mm),"limit":"0.1°, 0.5mm","frame":t.frame}))).collect();
+        if self.props.iter().filter(|p| p.visible).flat_map(|p| &p.tracks).any(|t| Some(t.clip) == self.active_stack && t.keys.len() > 1) {
+            wrong.push(problem("body_still", "소품에 움직이는 키가 있습니다. 소품이 움직이면 부속 동작이 아닙니다.", &Value::Null));
+        }
+        rows.push(row("body_still", "본체 정지", if wrong.is_empty() { "passed" } else { "failed" }, json!(wrong.len()), "부속 말고는 움직임 없음", wrong));
+
+        let hulls = model.compute_bone_local_hulls();
+        let (fps, unit) = (f64::from(st.fps()), crate::anatomy::physical_metres_per_unit(s));
+        let least = f64::from(form.min_turn());
+        for &b in &targets {
+            let t = &turns[b];
+            let mut bad = Vec::new();
+            // Allow only floating-point rounding when adding frame-to-frame rotations.
+            if t.total + 1e-3 < least || t.away + 1e-3 < f64::from(MIN_ACCESSORY_DEG) {
+                bad.push(problem("accessory_turn", "부속이 접수한 만큼 돌지 않습니다.", &json!({"value":t.total,"limit":least})));
+            }
+            if t.shift_mm > STILL_MM {
+                bad.push(problem("accessory_turn", "부속이 달린 자리에서 떨어져 움직입니다. 회전 키만 쓰세요.", &json!({"value":t.shift_mm,"limit":STILL_MM})));
+            }
+            if t.fastest > MAX_JOINT_DEG_S {
+                bad.push(problem("rapid_accessory", "부속이 한순간에 튑니다.", &json!({"value":t.fastest,"limit":MAX_JOINT_DEG_S,"frame":t.frame})));
+            }
+            // As fast as a weapon it is one, whatever it is called.
+            let mut before: Option<Vec<Vec3>> = None;
+            let mut tip = (0f64, 0);
+            for i in 0..=(st.duration() * fps).round() as usize {
+                let world = s.compute_world_matrices(&st.evaluate(s, (i as f64 / fps).min(st.duration())));
+                let now: Vec<Vec3> = (0..s.bones.len().min(hulls.len())).filter(|&k| crate::anatomy::under(s, k, b))
+                    .flat_map(|k| hulls[k].iter().map(move |&p| (k, p))).map(|(k, p)| world[k].transform_point3(p) * unit).collect();
+                let v = before.iter().flatten().zip(&now).map(|(a, b)| f64::from(a.distance(*b)) * fps).fold(0., f64::max);
+                if v > tip.0 {
+                    tip = (v, i);
+                }
+                before = Some(now);
+            }
+            if tip.0 >= HIDDEN_BLOW_MPS {
+                bad.push(problem("intent", "부속의 끝이 무기처럼 빠릅니다. 때리는 동작이면 실제 공격 종류로 제출하세요.", &json!({"value":tip.0,"limit":HIDDEN_BLOW_MPS,"frame":tip.1})));
+            }
+            let mut r = row("accessory", "부속 움직임", if bad.is_empty() { "passed" } else { "failed" },
+                json!({"turned_deg":t.total,"away_deg":t.away,"fastest_deg_s":t.fastest,"tip_m_s":tip.0}), &format!("{least}° 이상, 초당 2400° 이하, 끝 10 m/s 미만"), bad);
+            r["bone"] = json!(s.bones[b].name);
+            rows.push(r);
         }
         Ok(())
     }
@@ -1093,15 +1441,30 @@ impl AnimSession {
     /// Every blow in the form gets its own window. No blow can stand in for another.
     fn attack_rows(&self, form: &Form, q: &Request, rows: &mut Vec<Value>) -> Result<(), String> {
         let slash = self.current_stack().and_then(|s| s.slash_intent.clone()).unwrap_or_default();
+        let s = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
+        // One line for each side that has to land. Both sides are held to everything below.
+        let mut sides = Vec::new();
         for (n, h) in form.hits().iter().enumerate() {
             let own = h.kind.as_deref().unwrap_or(&form.attack_type);
-            let same = own == form.attack_type;
             let target = h.target.clone().unwrap_or_else(|| json!(q.target));
+            let bone = h.strike_bone.clone().or_else(|| q.strike_bone.clone()).filter(|_| own == "strike");
+            let other = bone.as_deref().filter(|_| h.simultaneous_both).map(|b|
+                h.other_side(s, b, &target).ok_or("simultaneous_both: 반대쪽 본을 찾지 못했습니다.")).transpose()?;
+            sides.push((n, h, own, bone, target, h.simultaneous_both.then_some("strike_bone")));
+            if let Some((bone, target)) = other {
+                sides.push((n, h, own, Some(bone), target, Some("other_bone")));
+            }
+        }
+        let mut windows = read_markers(self.current_stack().ok_or("활성 클립 없음")?).blows;
+        let assigned: Vec<_> = form.hits().iter().map(|h| take_window(&mut windows, h.time_s, HIT_WINDOW_S)).collect();
+        let mut landed: Option<(usize, Option<f64>)> = None;
+        for (n, h, own, bone, target, side) in sides {
+            let same = own == form.attack_type;
+            let bone = bone.as_deref();
             let speed = h.min_speed_mps.map(f64::from).or_else(|| slash["min_speed_mps"].as_f64().filter(|_| own == "slash"))
                 .or_else(|| q.min_speed_mps.map(f64::from).filter(|_| same)).unwrap_or(f64::from(match own { "slash" => MIN_SLASH_MPS, "thrust" => MIN_THRUST_MPS, _ => MIN_STRIKE_MPS }));
             let kind = match own { "slash" => "sweep", "thrust" => "thrust", _ => "impact" };
             let edge = slash["cut_edge"].as_str().unwrap_or("outer");
-            let bone = h.strike_bone.as_deref().or(q.strike_bone.as_deref()).filter(|_| own == "strike");
             let mut ask = json!({"kind":kind,"hit_time":h.time_s,"target":target});
             if own == "slash" {
                 ask["cut_edge"] = json!(edge);
@@ -1125,7 +1488,15 @@ impl AnimSession {
                 }
                 Err(e) => bad.push(problem("review_attack", &e, &Value::Null)),
             }
-            let tag = |mut r: Value| { r["hit"] = json!(n + 1); r["time_s"] = json!(h.time_s); r };
+            let tag = |mut r: Value| {
+                r["hit"] = json!(n + 1);
+                r["time_s"] = json!(h.time_s);
+                if let Some(side) = side {
+                    r["side"] = json!(side);
+                    r["bone"] = json!(bone);
+                }
+                r
+            };
             rows.push(tag(row("attack_profile", "공격 기준", "passed", measured, &format!("참고 {reference}"), vec![])));
             let mut r = row("review_attack", "공격 검사", if bad.is_empty() { "passed" } else { "failed" }, json!(bad.len()), "결함 0건", bad);
             r["advice"] = json!(advice);
@@ -1173,9 +1544,22 @@ impl AnimSession {
                     bad.push(problem("grip", "손으로 잡은 구간이 먼저 닿았습니다.", &json!({"value":along,"limit":format!("{from:.2}~{to:.2} 밖")})));
                 }
             }
+            if h.simultaneous_both && !assigned[n].is_some_and(|(start, end)| {
+                let inside = |t: f64| (start - 1e-6..=end + 1e-6).contains(&t);
+                inside(h.time_s) && contact["first_s"].as_f64().is_some_and(inside)
+            }) {
+                bad.push(problem("hit_window", "양쪽 모두 같은 타격 마커 구간 안에 닿아야 합니다.",
+                    &json!({"value":contact["first_s"],"range":assigned[n]})));
+            }
             rows.push(tag(row("hit_contact", "타격 접촉", if bad.is_empty() { "passed" } else { "failed" },
-                json!({"first_s":contact["first_s"],"speed_m_s":contact["first_speed_m_s"],"part":contact["first_part"],"min_gap_m":contact["min_gap_m"]}),
+                json!({"first_s":contact["first_s"],"speed_m_s":contact["first_speed_m_s"],"part":contact["first_part"],"first_side":contact["first_side"],"edge_error_deg":contact["edge_error_deg"],"min_gap_m":contact["min_gap_m"]}),
                 &format!("{}초 ±0.1초, {speed} m/s 이상", h.time_s), bad)));
+            if side == Some("strike_bone") {
+                landed = Some((n, contact["first_s"].as_f64()));
+            } else if let Some((_, first)) = landed.filter(|l| side.is_some() && l.0 == n) {
+                let apart = first.zip(contact["first_s"].as_f64()).map(|(a, b)| (a - b).abs());
+                rows.push(tag(judged("simultaneous", "양쪽 동시 타격", apart, |v| v <= BOTH_SIDES_S + 1e-6, "0.05초 이하", "두 쪽이 함께 닿지 않습니다. 한쪽이 닿지 않거나 늦습니다.")));
+            }
             if own != "strike" {
                 // Each blow is read in its own window: a good first cut does not speak for a bad second one.
                 rows.push(tag(match self.score_active(&json!({"hit_start":(h.time_s - HIT_WINDOW_S).max(0.),"hit_end":h.time_s + HIT_WINDOW_S})) {
@@ -1191,9 +1575,9 @@ impl AnimSession {
     fn shot_target(&self, shot: &Shot) -> Result<(crate::overlay::Target, Vec3), String> {
         let s = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
         let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
-        let hub = crate::motion_ops::bone_for_role(s, "Hips").or(read_body(s).hub).ok_or("골반이나 몸체 중심을 찾지 못했습니다.")?;
+        let hub = motion_samples::body_center(s).ok_or("골반이나 몸체 중심을 찾지 못했습니다.")?;
         let target = crate::overlay::Target::read(&shot.target)?.ok_or("쏠 목표가 필요합니다.")?;
-        let start = s.compute_world_matrices(&st.evaluate(s, 0.))[hub].w_axis.truncate() * crate::anatomy::metres_per_unit(s);
+        let start = s.compute_world_matrices(&st.evaluate(s, 0.))[hub].w_axis.truncate() * crate::anatomy::physical_metres_per_unit(s);
         Ok((target, target.foot(s, start)))
     }
 
@@ -1209,7 +1593,7 @@ impl AnimSession {
             Some(w) => w.at(&world, shot.time_s),
             None => motion_samples::embedded_grip(model).map(|w| [w.tip, w.butt].map(|p| world[w.bone].transform_point3(p)))
                 .ok_or("쏘는 무기의 방향을 잴 수 없습니다. 무기를 손에 붙이세요.")?,
-        }.map(|p| p * crate::anatomy::metres_per_unit(s));
+        }.map(|p| p * crate::anatomy::physical_metres_per_unit(s));
         let barrel = (tip - butt).try_normalize().ok_or("무기의 앞뒤 끝을 구별할 수 없습니다.")?;
         // The least turn that would bring the line of fire onto the post. A line has two ends, a shot only one.
         let miss = (0..=32).map(|k| {
@@ -1226,7 +1610,7 @@ impl AnimSession {
         let bone = self.resolve_bone(&json!(shot.bone))?;
         let s = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
         let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
-        let at = |t: f64| s.compute_world_matrices(&st.evaluate(s, t))[bone].w_axis.truncate() * crate::anatomy::metres_per_unit(s);
+        let at = |t: f64| s.compute_world_matrices(&st.evaluate(s, t))[bone].w_axis.truncate() * crate::anatomy::physical_metres_per_unit(s);
         let from = (shot.time_s - THROW_S).max(0.);
         let (hand, flat) = (at(shot.time_s), |v: Vec3| v.with_y(0.));
         let path = hand - at(from);
@@ -1437,6 +1821,43 @@ mod tests {
     #[allow(dead_code)]
     mod fixture;
     use fixture::*;
+
+    #[test]
+    fn quadruped_metres_do_not_depend_on_stature() {
+        // The same moving quadruped in metres and centimetres must reach the same 3 m target.
+        let measure = |size: f32, raw: f32| {
+            let model = scaled_beast(size * raw);
+            let (low, high) = model.compute_bounds();
+            let unit = crate::anatomy::physical_metres_per_unit(&model.skeleton);
+            assert_eq!(unit, 1. / raw);
+            let mut s = session(model, "Idle", 60, &[]);
+            call(&mut s, "submit_production_intent", idle_form("quadruped", "none")).unwrap();
+            let sk = &s.model.as_ref().unwrap().skeleton;
+            let root = sk.find_bone_by_name("root").unwrap();
+            let rest = sk.bones[root].rest_local;
+            let forward = crate::pose_tools::character_forward(sk, &sk.rest_pose());
+            s.stacks[0].base.set_bone_key(root, 0., rest, 1e-5);
+            s.stacks[0].base.set_bone_key(root, 1., Transform { translation: rest.translation + forward * 4. * raw, ..rest }, 1e-5);
+            let v = call(&mut s, "validate_motion", json!({})).unwrap();
+            let height = v["measurements"]["height_m"].as_f64().unwrap();
+            assert!((height - f64::from((high.y - low.y) / raw)).abs() < 1e-4, "{height}");
+            let target = json!({"distance":3.,"radius":0.12,"height":[0.,1.5]});
+            let contact = s.strike_contact("head", &target, None).unwrap();
+            let speed = contact["first_speed_m_s"].as_f64().unwrap();
+            assert!((speed - 4.).abs() < 0.01, "{contact}");
+            (height, contact["first_s"].as_f64().unwrap())
+        };
+        let base = measure(1., 1.);
+        for metres in [0.25, 0.5, 0.833865, 1.2] {
+            let scale = (metres / base.0) as f32;
+            let (height, time) = measure(scale, 1.);
+            assert!((height - metres).abs() < 1e-4);
+            if metres >= 0.5 {
+                let cm = measure(scale, 100.);
+                assert!((height - cm.0).abs() < 1e-4 && (time - cm.1).abs() < 1e-4);
+            }
+        }
+    }
 
     /// Lets `f` run at the next look between a measurement and the state it was made from.
     fn midway(f: impl FnMut() + 'static) {

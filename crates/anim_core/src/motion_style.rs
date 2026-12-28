@@ -40,6 +40,7 @@ pub const RIGS: &[Choice] = &[
     ("winged", "날개형 두발", "Winged biped"),
     ("multiped", "다족형", "Multi-legged"),
     ("flying", "비행체", "Flying machine"),
+    ("nonhuman", "다리 없는 비사람형", "Legless creature"),
 ];
 pub const BUILDS: &[Choice] = &[
     ("standard", "보통", "Average"),
@@ -310,8 +311,12 @@ impl Request {
     pub fn animal(&self) -> bool {
         matches!(
             self.rig.as_deref(),
-            Some("quadruped" | "winged" | "multiped" | "flying")
+            Some("quadruped" | "winged" | "multiped" | "flying" | "nonhuman")
         )
+    }
+    /// Stands on no leg: nothing about steps, support or balance can be asked of it.
+    pub fn footless(&self) -> bool {
+        matches!(self.rig.as_deref(), Some("flying" | "nonhuman"))
     }
     pub fn gait(&self) -> bool {
         matches!(self.action.as_str(), "walk" | "run" | "side_step")
@@ -421,7 +426,7 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
                 || !matches!(q.weapon(), "auto" | "none")))
         || (matches!(q.preset.as_str(), "wolf" | "warhorse")
             && q.rig.as_deref() != Some("quadruped"))
-        || (q.rig.as_deref() == Some("flying") && (q.gait() || q.action == "jump"))
+        || (q.footless() && (q.gait() || q.action == "jump"))
     {
         return Err(
             "동작·신체·무기 조건이 충돌합니다. / Incompatible action, rig or weapon.".into(),
@@ -1188,7 +1193,7 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
     if q.rig.as_deref() == Some("multiped") {
         rules.remove("cadence");
     }
-    if q.rig.as_deref() == Some("flying") {
+    if q.footless() {
         rules.retain(|id, _| matches!(id.as_str(), "accel_pct" | "decel_pct"));
     }
     for id in &q.required {

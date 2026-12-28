@@ -261,7 +261,7 @@ impl AnimSession {
                         contact = r["surface_contact"].clone();
                         g.contact(&contact, &p);
                         let unit =
-                            crate::anatomy::metres_per_unit(&self.model.as_ref().unwrap().skeleton);
+                            crate::anatomy::physical_metres_per_unit(&self.model.as_ref().unwrap().skeleton);
                         let grip = r["grip_translation"].as_f64().map(|x| x * f64::from(unit));
                         g.measure(
                             &json!({"grip_m":grip}),
@@ -313,7 +313,8 @@ impl AnimSession {
 
     fn read_warnings(&mut self, g: &mut Gate) -> Result<(), String> {
         let nonhuman = self.model.as_ref().is_some_and(|m| {
-            motion_samples::review_rig(&m.skeleton).kind != "human"
+            let asked = self.current_stack().and_then(|st| st.motion_style.as_ref()?["request"]["rig"].as_str());
+            motion_samples::review_rig(&m.skeleton).asked(&m.skeleton, asked).kind != "human"
         });
         // Explicit two-hand locks use the animated prop samples in motion_gate.
         // Do not run a second, unwindowed test against the static socket.
@@ -414,6 +415,19 @@ impl AnimSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inner_edge_never_accepts_the_spine_or_flat() {
+        let p = brief(&json!({"target":{"distance":1.5},"cut_edge":"inner"})).unwrap();
+        let mut c = json!({"any":true,"touching_at_start":false,"first_side":"inner","edge_error_deg":8,
+            "position_along_shaft":0.7,"first_speed_m_s":12,"closing_speed_m_s":3,
+            "sustained_m_s":5,"follow_m":0.1,"direction_ruf":[0,-1,0]});
+        assert!(judge_contact(&c, &p).is_empty());
+        for wrong in ["outer", "back_spine", "flat", "point"] {
+            c["first_side"] = json!(wrong);
+            assert!(judge_contact(&c, &p).iter().any(|i| i["blocking"] == true && i["code"] == "cut_edge"));
+        }
+    }
 
     #[test]
     fn all_required_contact_checks_must_pass_together() {

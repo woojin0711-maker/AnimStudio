@@ -110,13 +110,13 @@ impl AnimApp {
             ui.checkbox(
                 &mut draft.inner,
                 t(
-                    "양날검의 안쪽 날로 베기",
-                    "Use inner edge of a double-edged sword",
+                    "안쪽 날로 베기",
+                    "Use the inner edge",
                 ),
             )
             .on_hover_text(t(
-                "끄면 바깥 날로 베는지 확인합니다. 양날검의 반대쪽 날을 쓸 때만 켜세요.",
-                "Off checks the outer edge. Turn on for the opposite edge of a double-edged sword.",
+                "양날검의 반대쪽 날이나 낫처럼 안으로 향한 외날로 벨 때 켭니다. 외날은 소품에 지정한 날이 먼저 닿아야 합니다. 끄면 바깥 날을 검사합니다.",
+                "Check the inner edge of a double-edged blade or an inward-facing single edge. The spine never cuts. Turn off for the outer edge.",
             ));
             if ui.add_enabled(has_clip && self.review.target_on && !self.review.butt, egui::Button::new(t("검격 조건 잠금", "Lock slash requirements")))
                 .on_hover_text(t("현재 적 기둥과 베기 조건을 이 클립에 고정합니다. 잘못 잠갔다면 실행 취소하세요.", "Lock this target and slash requirements to the clip. Undo to revert."))

@@ -8,7 +8,7 @@ fn boxes(draft: &rig::RigDraft, name: &str) -> Model {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let height = draft.joints.iter().map(|j| j.pos.y).fold(0f32, f32::max);
-    for (i, joint) in draft.joints.iter().enumerate().skip(1) {
+    for (i, joint) in draft.joints.iter().enumerate().skip(1).filter(|(_, j)| !j.name.contains("socket")) {
         let from = joint.pos;
         let to = draft.joints.iter().find(|c| c.parent == Some(i)).map_or_else(|| {
             let along = joint.parent.map_or(Vec3::Y, |p| (from - draft.joints[p].pos).normalize_or(Vec3::Y));
@@ -51,12 +51,39 @@ pub fn human() -> Model {
 }
 
 pub fn beast() -> Model {
+    scaled_beast(1.)
+}
+
+pub fn scaled_beast(scale: f32) -> Model {
     let mut draft = rig::quadruped_template(Vec3::new(-0.3, 0., -0.7), Vec3::new(0.3, 1.0, 0.7));
     // The template names forelegs like arms, which reads as a person.
     for j in &mut draft.joints {
+        j.pos *= scale;
         j.name = j.name.replace("upperarm", "front_thigh").replace("lowerarm", "front_calf").replace("hand", "front_foot");
     }
     boxes(&draft, "Hound")
+}
+
+fn joints(draft: &mut rig::RigDraft, extra: &[(&str, Option<&str>, [f32; 3])]) {
+    for (name, parent, pos) in extra {
+        let parent = parent.map(|p| draft.joints.iter().position(|j| j.name == p).unwrap());
+        draft.joints.push(rig::RigJoint { name: (*name).into(), parent, pos: Vec3::from(*pos), deform: true });
+    }
+}
+
+/// A flower in a pot: no legs, no arms, no pelvis.
+pub fn plant() -> Model {
+    let mut draft = rig::RigDraft { joints: vec![], mirror_x: None };
+    joints(&mut draft, &[("root", None, [0.; 3]), ("pot", Some("root"), [0., 0.02, 0.]), ("stem_01", Some("pot"), [0., 0.5, 0.]),
+        ("stem_02", Some("stem_01"), [0., 0.9, 0.]), ("bloom", Some("stem_02"), [0., 1.3, 0.])]);
+    boxes(&draft, "Potted")
+}
+
+/// A person with a valve and a lantern on the back, and an empty socket.
+pub fn boiler() -> Model {
+    let mut draft = rig::humanoid_template(Vec3::new(-0.3, 0., -0.2), Vec3::new(0.3, 1.75, 0.2));
+    joints(&mut draft, &[("valve", Some("spine_02"), [0., 1.3, -0.25]), ("lantern", Some("spine_02"), [0.12, 1.2, -0.25]), ("socket_vent", Some("spine_02"), [0., 1.2, -0.2])]);
+    boxes(&draft, "Stoker")
 }
 
 /// Keys as `(bone, frame, turn in degrees about world X, Y, Z)` added to the rest pose at 60 fps.
@@ -89,9 +116,16 @@ pub fn call(s: &mut AnimSession, method: &str, params: Value) -> Result<Value, S
 /// The order an automated caller has to follow: an empty clip, its intent, then the motion.
 pub fn made(model: Model, name: &str, frames: u32, keys: &[(&str, u32, [f32; 3])], form: Value) -> AnimSession {
     let mut s = session(model, name, frames, &[]);
+    let hits: Vec<f64> = form["hits"].as_array().into_iter().flatten().map(|h| h["time_s"].as_f64().unwrap()).collect();
     call(&mut s, "submit_production_intent", form).unwrap_or_else(|e| panic!("{name}: {e}"));
+    hits.into_iter().for_each(|t| mark(&mut s, t));
     key(&mut s, keys);
     s
+}
+
+/// The window in which the game deals the damage of the blow at `time`. Without one no blow passes.
+pub fn mark(s: &mut AnimSession, time: f64) {
+    call(s, "add_marker", json!({"time":time - 0.05,"end_time":time + 0.05,"name":"WeaponTrace"})).unwrap();
 }
 
 pub const IDLE: &[(&str, u32, [f32; 3])] = &[

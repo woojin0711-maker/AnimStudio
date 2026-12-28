@@ -930,6 +930,7 @@ impl AnimSession {
                 new.slash_intent.clone_from(&source.slash_intent);
                 new.production_intent.clone_from(&source.production_intent);
                 new.receipt = production::carry_receipt(source.receipt);
+                new.keep_loop();
             }
             // Undo can leave the source unlocked with a binding audit trail.
             // Keep both lineages when regenerating an existing named take.
@@ -2492,6 +2493,7 @@ impl AnimSession {
                     let dur = stitched.duration;
                     if let Some(st) = self.current_stack_mut() {
                         *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), production_intent: st.production_intent.clone(), receipt: st.receipt, lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
+                        st.keep_loop();
                     }
                     self.sync_working_pose();
                     Ok(json!({ "applied": id, "stitched": true, "duration": dur, "retargeted": !same_skel }))
@@ -3161,15 +3163,23 @@ impl AnimSession {
                     let name = m["name"].as_str().filter(|n| !n.trim().is_empty()).ok_or("마커마다 name이 필요합니다.")?;
                     let time = m["time"].as_f64().ok_or("마커마다 time(초)이 필요합니다.")?;
                     let end_time = m["end_time"].as_f64();
+                    if !time.is_finite() || end_time.is_some_and(|t| !t.is_finite()) {
+                        return Err("마커의 시각은 유한한 숫자여야 합니다.".into());
+                    }
                     add.push((time, end_time, name.to_string()));
                 }
+                let replace = params["replace"].as_bool().unwrap_or(false);
                 self.record_history("MCP Add Marker");
                 let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
                 let dur = st.duration();
+                if replace {
+                    st.markers.retain(|m| !add.iter().any(|a| a.2 == m.name));
+                }
                 for (time, end_time, name) in add {
-                    // A marker of the same name moves instead of doubling, so a re-run stays tidy.
-                    st.markers.retain(|m| m.name != name);
                     let start = time.clamp(0.0, dur);
+                    // The same event marked again stays one, so a re-run stays tidy. At another time it is another event:
+                    // two blows are both called WeaponTrace.
+                    st.markers.retain(|m| m.name != name || (m.time - start).abs() > KEY_EPS);
                     if let Some(et) = end_time {
                         st.add_range_marker(start, et.clamp(start, dur), name);
                     } else {

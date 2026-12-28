@@ -17,8 +17,8 @@ impl AnimSession {
         let name = json!(bone);
         let target = crate::overlay::Target::read(target)?.ok_or("타격 목표가 필요합니다.")?;
         let body = read_body(s);
-        let hub = crate::motion_ops::bone_for_role(s, "Hips").or(body.hub).ok_or("골반이나 몸체 중심을 찾지 못했습니다.")?;
-        let unit = crate::anatomy::metres_per_unit(s);
+        let hub = motion_samples::body_center(s).ok_or("골반이나 몸체 중심을 찾지 못했습니다.")?;
+        let unit = crate::anatomy::physical_metres_per_unit(s);
 
         let mut lines = Vec::new();
         let mut prop = None;

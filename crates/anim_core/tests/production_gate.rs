@@ -286,6 +286,39 @@ fn an_attack_stays_an_attack_under_a_stage_name_or_as_special() {
 }
 
 #[test]
+fn a_legless_body_cannot_be_submitted_as_moving_parts() {
+    for flag in ["accessory_only", "additive"] {
+        let mut s = session(plant(), "Atk_ShortBow", 90, &[]);
+        let mut f = valve_form("special", &["stem_01", "stem_02"], 5.);
+        f["style"]["rig"] = json!("nonhuman");
+        f.as_object_mut().unwrap().remove("accessory_only");
+        f[flag] = json!(true);
+        let err = call(&mut s, "submit_production_intent", f).unwrap_err();
+        assert!(err.contains("accessory_only") && err.contains("nonhuman"), "{err}");
+        key(&mut s, &[("stem_01", 48, [25., 0., 0.]), ("stem_02", 48, [20., 0., 0.])]);
+        call(&mut s, "add_marker", json!({"time":0.8,"name":"GroundSpike"})).unwrap();
+        never_leaves(&mut s, "legless_parts");
+    }
+}
+
+#[test]
+fn special_effects_cannot_cover_up_direct_blows() {
+    let mut form = gesture_form("special", "none");
+    form["effect"] = json!("ground");
+    for name in ["Atk_Maul", "Atk_Pummel"] {
+        let mut s = session(human(), name, 120, &[]);
+        assert!(call(&mut s, "submit_production_intent", form.clone()).unwrap_err().contains("직접 때리는"));
+    }
+    for name in ["Atk_BloodSpearGrand", "Atk_FurnaceBreath", "Atk_ChimneyCinders", "Atk_BoilerBurst"] {
+        let mut s = made(human(), name, 60, CHARGE, form.clone());
+        call(&mut s, "add_marker", json!({"time":0.8,"name":"GroundSpike"})).unwrap();
+        passed(&mut s);
+        call(&mut s, "add_marker", json!({"time":0.8,"name":"Hit_1"})).unwrap();
+        assert!(never_leaves(&mut s, "special_blow").contains("타격 마커"));
+    }
+}
+
+#[test]
 fn a_summoned_spear_is_not_a_blow_but_a_held_one_is() {
     let ask = |name: &str, change: &dyn Fn(&mut Value)| {
         let mut s = session(human(), name, 120, &[]);
@@ -344,6 +377,7 @@ fn only_a_receipt_of_this_process_counts() {
 fn a_finished_clip_cannot_be_given_an_intent_afterwards() {
     let mut s = session(human(), "Atk_Punch", 90, PUNCH);
     call(&mut s, "submit_production_intent", punch_form()).unwrap();
+    mark(&mut s, 0.47);
     // Things that move nothing do not make it.
     call(&mut s, "add_marker", json!({"time":0.47,"name":"초점"})).unwrap();
     call(&mut s, "add_layer", json!({"name":"empty"})).unwrap();
@@ -573,7 +607,7 @@ fn an_undo_does_not_take_back_what_was_added_to_the_form() {
 #[test]
 fn a_key_that_changes_nothing_does_not_make_a_clip() {
     let status = |s: &mut AnimSession| call(s, "run_production_checks", json!({})).unwrap()["clips"][0]["failed"].clone();
-    let late = |model| { let mut s = session(model, "Atk_Punch", 90, PUNCH); call(&mut s, "submit_production_intent", punch_form()).unwrap(); s };
+    let late = |model| { let mut s = session(model, "Atk_Punch", 90, PUNCH); call(&mut s, "submit_production_intent", punch_form()).unwrap(); mark(&mut s, 0.47); s };
     let mut s = late(human());
     for w in [0., 1.] {
         assert!(call(&mut s, "set_morph", json!({"morph":"NO_SUCH_MORPH","weight":w,"time":0.4})).unwrap_err().contains("없는 표정"));
@@ -706,4 +740,481 @@ fn a_batch_template_cannot_leave_its_folder() {
     }
     call(&mut s, "batch_export", json!({"out_dir":dir.0.join("set"),"format":"bvh","template":"first"})).unwrap();
     assert!(dir.0.join("set/first.bvh").exists() && std::fs::read(&first).unwrap() == b"old");
+}
+
+fn check_row(s: &mut AnimSession, check: &str) -> (Value, Value) {
+    let v = call(s, "run_production_checks", json!({})).unwrap();
+    let row = v["clips"][0]["checks"].as_array().unwrap().iter().find(|r| r["check"] == check).unwrap_or_else(|| panic!("{check} {v:#}")).clone();
+    (v["clips"][0].clone(), row)
+}
+fn failed(s: &mut AnimSession) -> Vec<String> {
+    let v = call(s, "run_production_checks", json!({})).unwrap();
+    v["clips"][0]["failed"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn markers_of_one_name_live_side_by_side() {
+    let mut s = session(human(), "Atk_Punch", 90, &[]);
+    let names = |s: &AnimSession| s.stacks[0].markers.iter().map(|m| (m.name.clone(), (m.time * 100.).round() as i32, m.end_time.map(|t| (t * 100.).round() as i32))).collect::<Vec<_>>();
+    call(&mut s, "add_marker", json!({"markers":[{"time":0.42,"end_time":0.52,"name":"WeaponTrace"},{"time":0.95,"end_time":1.05,"name":"WeaponTrace"}]})).unwrap();
+    call(&mut s, "add_marker", json!({"time":0.7,"name":"WeaponTrace"})).unwrap();
+    let w = "WeaponTrace".to_string();
+    assert_eq!(names(&s), [(w.clone(), 42, Some(52)), (w.clone(), 70, None), (w.clone(), 95, Some(105))]);
+    // Run again it stays the same, and a new end replaces the old one.
+    call(&mut s, "add_marker", json!({"time":0.42,"end_time":0.6,"name":"WeaponTrace"})).unwrap();
+    assert_eq!(names(&s)[0], (w.clone(), 42, Some(60)));
+    assert_eq!(names(&s).len(), 3);
+    call(&mut s, "undo", json!({})).unwrap();
+    assert_eq!(names(&s)[0].2, Some(52));
+    // Moving one is asked for.
+    call(&mut s, "add_marker", json!({"time":0.5,"name":"WeaponTrace","replace":true})).unwrap();
+    assert_eq!(names(&s), [(w, 50, None)]);
+    // Neither one shows in a saved project as less than it was.
+    let back: anim_core::LayerStack = serde_json::from_value(serde_json::to_value(&s.stacks[0]).unwrap()).unwrap();
+    assert_eq!(back.markers.len(), 1);
+}
+
+#[test]
+fn a_blow_without_a_marker_of_its_own_never_passes() {
+    let mut f = punch_form();
+    f["hits"].as_array_mut().unwrap().push(json!({"time_s":1.0,"min_speed_mps":2.0}));
+    let mut s = session(human(), "Atk_DoublePunch", 90, &[]);
+    call(&mut s, "submit_production_intent", f).unwrap();
+    // The second punch is the first one again.
+    let again: Vec<_> = PUNCH.iter().map(|&(b, f, r)| (b, if f == 80 { 90 } else { f }, r)).chain(PUNCH.iter().filter(|k| matches!(k.1, 20 | 30 | 36)).map(|&(b, f, r)| (b, f + 32, r))).collect();
+    key(&mut s, &again);
+    for (marks, state) in [(0, "unverified"), (1, "unverified"), (2, "passed")] {
+        if marks > 0 { mark(&mut s, [0.47, 1.0][marks - 1]); }
+        let (clip, row) = check_row(&mut s, "events");
+        assert_eq!((row["status"].as_str(), row["measured"]["hit_markers"].as_u64(), row["measured"]["hits"].as_u64()), (Some(state), Some(marks as u64), Some(2)), "{row:#}");
+        if marks < 2 {
+            assert_ne!(clip["status"], "passed");
+            never_leaves(&mut s, "no_marker");
+        }
+    }
+    // One blow with no marker at all is no better.
+    let mut s = made(human(), "Atk_Punch", 90, PUNCH, punch_form());
+    s.stacks[0].markers.clear();
+    assert_eq!(failed(&mut s), ["events"]);
+    mark(&mut s, 0.47);
+    passed(&mut s);
+}
+
+#[test]
+fn a_clip_accepted_as_a_loop_is_one_and_stays_one() {
+    let mut s = session(human(), "Idle", 120, &[]);
+    assert!(!s.stacks[0].base.looping);
+    call(&mut s, "submit_production_intent", idle_form("human", "none")).unwrap();
+    assert!(s.stacks[0].base.looping);
+    call(&mut s, "undo", json!({})).unwrap();
+    assert!(!s.stacks[0].base.looping && s.stacks[0].production_intent.is_none());
+    call(&mut s, "redo", json!({})).unwrap();
+    assert!(s.stacks[0].base.looping);
+    // The mark is no motion: a clip that was finished before is still late.
+    let mut late = session(human(), "Idle", 120, IDLE);
+    call(&mut late, "submit_production_intent", idle_form("human", "none")).unwrap();
+    assert_eq!(failed(&mut late), ["submission"]);
+
+    key(&mut s, IDLE);
+    passed(&mut s);
+    // What a project file holds of it.
+    assert_eq!(serde_json::to_value(&s.stacks[0]).unwrap()["base"]["looping"], true);
+    // Switched off afterwards it is not what was accepted.
+    call(&mut s, "set_interpolation", json!({"looping":false})).unwrap();
+    assert!(never_leaves(&mut s, "unlooped").contains("반복 재생이 꺼져"));
+    call(&mut s, "set_interpolation", json!({"looping":true})).unwrap();
+    passed(&mut s);
+    // The other way round stays blocked.
+    let mut once = made(human(), "Atk_Punch", 90, PUNCH, punch_form());
+    assert!(!once.stacks[0].base.looping);
+    once.stacks[0].base.looping = true;
+    assert!(never_leaves(&mut once, "looped").contains("반복 재생으로 설정"));
+}
+
+const POT_SWAY: &[(&str, u32, [f32; 3])] = &[
+    ("pot", 0, [0.; 3]), ("pot", 60, [0., 6., 0.]), ("pot", 120, [0.; 3]),
+    ("stem_01", 0, [0.; 3]), ("stem_01", 40, [0., 0., 8.]), ("stem_01", 85, [0., 0., -7.]), ("stem_01", 120, [0.; 3]),
+    ("bloom", 0, [0.; 3]), ("bloom", 50, [6., 0., 5.]), ("bloom", 90, [-3., 0., -5.]), ("bloom", 120, [0.; 3]),
+];
+/// The stem leans back and whips the bloom forwards over the rim.
+const POT_LASH: &[(&str, u32, [f32; 3])] = &[
+    ("stem_01", 0, [0.; 3]), ("stem_01", 24, [-25., 0., 0.]), ("stem_01", 36, [50., 0., 0.]), ("stem_01", 42, [54., 0., 0.]), ("stem_01", 90, [0.; 3]),
+    ("stem_02", 0, [0.; 3]), ("stem_02", 26, [-15., 0., 0.]), ("stem_02", 37, [25., 0., 0.]), ("stem_02", 43, [27., 0., 0.]), ("stem_02", 90, [0.; 3]),
+];
+fn lash_form() -> Value {
+    json!({"purpose":"가까이 온 침입자를 꽃봉오리로 앞으로 후려친다","attack_type":"strike","loop":false,"hits":[{"time_s":0.55,"min_speed_mps":2.0}],
+        "style":{"preset":"beast","action":"strike","rig":"nonhuman","weapon":"none","strike_bone":"bloom","target":{"distance":1.0,"angle":0,"height":[0.4,1.6],"radius":0.3}}})
+}
+
+#[test]
+fn a_creature_without_legs_is_checked_without_its_feet() {
+    let mut s = made(plant(), "Idle", 120, POT_SWAY, idle_form("nonhuman", "none"));
+    let (_, feet) = check_row(&mut s, "support");
+    assert_eq!(feet["status"], "not_applicable");
+    let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+    assert_eq!(v["status"], "passed", "{:#}", v["clips"][0]["checks"]);
+    for check in ["floor_contact", "check_loop", "review_motion", "analyze_dynamics"] {
+        assert_eq!(check_row(&mut s, check).1["status"], "passed", "{check}");
+    }
+    // Every bone counts as a joint. This one is on no limb.
+    key(&mut s, &[("bloom", 50, [6., 0., 5.]), ("bloom", 51, [6., 0., 70.]), ("bloom", 52, [6., 0., 5.])]);
+    let (_, spin) = check_row(&mut s, "review_motion");
+    assert_eq!(spin["status"], "failed", "{spin:#}");
+    assert!(spin["problems"][0]["message"].as_str().unwrap().contains("bloom"));
+    never_leaves(&mut s, "spin");
+    // A millimetre under the floor is under the floor.
+    let mut s = made(plant(), "Idle", 120, POT_SWAY, idle_form("nonhuman", "none"));
+    let pot = s.model.as_ref().unwrap().skeleton.find_bone_by_name("pot").unwrap();
+    let rest = s.model.as_ref().unwrap().skeleton.bones[pot].rest_local;
+    s.stacks[0].base.set_bone_key(pot, 1.0, anim_core::Transform { translation: rest.translation - glam::Vec3::Y * 0.001, ..rest }, 1e-4);
+    let (_, floor) = check_row(&mut s, "floor_contact");
+    assert_eq!(floor["status"], "failed", "{floor:#}");
+    never_leaves(&mut s, "sunk");
+    // An open loop is still an open loop.
+    let mut s = made(plant(), "Idle", 120, &[POT_SWAY, &[("stem_01", 120, [0., 0., 9.])]].concat(), idle_form("nonhuman", "none"));
+    assert!(failed(&mut s).contains(&"check_loop".to_string()));
+
+    // It strikes with the end it names, and has to reach.
+    let mut s = made(plant(), "Atk_Lash", 100, POT_LASH, lash_form());
+    let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+    assert_eq!(v["status"], "passed", "{:#}", v["clips"][0]["checks"]);
+    key(&mut s, &[("stem_01", 36, [5., 0., 0.]), ("stem_01", 42, [5., 0., 0.]), ("stem_02", 37, [0.; 3]), ("stem_02", 43, [0.; 3])]);
+    assert!(failed(&mut s).contains(&"hit_contact".to_string()));
+    never_leaves(&mut s, "short");
+}
+
+#[test]
+fn a_rig_with_legs_is_never_called_legless() {
+    let mut ask = idle_form("nonhuman", "none");
+    for (model, word) in [(human(), "thigh"), (beast(), "thigh")] {
+        let e = call(&mut session(model, "Idle", 120, &[]), "submit_production_intent", ask.clone()).unwrap_err();
+        assert!(e.contains("다리 뼈") && e.contains(word), "{e}");
+    }
+    // A single leg bone under another tool's name is enough, and so are legs whose names say nothing.
+    for (from, to) in [("stem_02", "RightUpLeg"), ("bloom", "Foot_L"), ("stem_01", "calf")] {
+        let mut m = plant();
+        m.skeleton.bones.iter_mut().find(|b| b.name == from).unwrap().name = to.into();
+        assert!(call(&mut session(m, "Idle", 120, &[]), "submit_production_intent", ask.clone()).unwrap_err().contains(to), "{to}");
+    }
+    let mut m = human();
+    for (i, b) in m.skeleton.bones.iter_mut().enumerate().filter(|(_, b)| ["thigh", "calf", "foot", "ball"].iter().any(|w| b.name.contains(w))) {
+        b.name = format!("bone_{i}");
+    }
+    assert!(call(&mut session(m, "Idle", 120, &[]), "submit_production_intent", ask.clone()).unwrap_err().contains("style.rig"));
+    // Nor does a legless one pass as a person, or walk.
+    assert!(call(&mut session(plant(), "Idle", 120, &[]), "submit_production_intent", idle_form("human", "none")).unwrap_err().contains("nonhuman"));
+    ask["style"]["action"] = json!("walk");
+    assert!(call(&mut session(plant(), "Walk", 120, &[]), "submit_production_intent", ask).is_err());
+}
+
+#[test]
+fn piston_barrage_checks_a_stomp_after_two_hand_strikes() {
+    // Two preceding strikes must never answer for a missing foot on the third marker.
+    for bone in ["foot_r", "calf_r"] {
+        let mut f = punch_form();
+        f["purpose"] = json!("두 차례 주먹을 뻗고 세 번째에 오른발을 들어 바닥을 구른다");
+        f["hits"] = json!([
+            {"time_s":0.47,"min_speed_mps":2.0},
+            {"time_s":1.97,"min_speed_mps":2.0},
+            {"time_s":3.35,"min_speed_mps":2.0,"strike_bone":bone,
+             "target":{"distance":0.14,"angle":50,"height":[0.0,0.05],"radius":0.09}}
+        ]);
+        let mut keys = PUNCH.to_vec();
+        keys.extend(PUNCH.iter().map(|&(b,i,r)| (b,i+90,r)));
+        let mut miss = made(human(), "Atk_PistonBarrage", 230, &keys, f.clone());
+        assert!(failed(&mut miss).contains(&"hit_contact".to_string()));
+        never_leaves(&mut miss, "missing_stomp");
+        for (b, bend) in [("thigh_r", -55.), ("calf_r", 110.), ("foot_r", -40.)] {
+            keys.extend([(b,170,[0.;3]),(b,195,[bend,0.,0.]),(b,204,[0.;3]),(b,230,[0.;3])]);
+        }
+        let mut s = made(human(), "Atk_PistonBarrage", 230, &keys, f);
+        let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+        let c = &v["clips"][0];
+        let rows: Vec<_> = c["checks"].as_array().unwrap().iter().filter(|r| r["check"]=="hit_contact" || r["status"]=="failed").collect();
+        assert_eq!(c["status"], "passed", "{bone} {rows:?}");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r["status"] == "passed"));
+        assert!(rows[2]["measured"]["speed_m_s"].as_f64().unwrap() >= 2.);
+        assert!(matches!(rows[2]["measured"]["part"].as_str(), Some("foot_r" | "ball_r" | "calf_r")));
+    }
+}
+
+fn both_arms(right: f32, left: f32, late: u32) -> Vec<(&'static str, u32, [f32; 3])> {
+    let mut out = Vec::new();
+    for (upper, lower, clavicle, reach, wait) in [("upperarm_r", "lowerarm_r", "clavicle_r", right, 0), ("upperarm_l", "lowerarm_l", "clavicle_l", left, late)] {
+        let forward = if clavicle == "clavicle_r" { 12. } else { -12. };
+        out.extend([(clavicle, 0, [0.; 3]), (clavicle, 20, [0.; 3]), (clavicle, 30 + wait, [0., forward * reach, 0.]), (clavicle, 80, [0.; 3]),
+            (upper, 0, [0.; 3]), (upper, 20, [25. * reach, 0., 0.]), (upper, 30 + wait, [-80. * reach, 0., 0.]), (upper, 36 + wait, [-84. * reach, 0., 0.]), (upper, 80, [0.; 3]),
+            (lower, 0, [0.; 3]), (lower, 20, [-60. * reach, 0., 0.]), (lower, 30 + wait, [-10. * reach, 0., 0.]), (lower, 36 + wait, [-4. * reach, 0., 0.]), (lower, 80, [0.; 3])]);
+    }
+    out.extend([("spine_02", 0, [0.; 3]), ("spine_02", 20, [-6., 0., 0.]), ("spine_02", 30, [8., 0., 0.]), ("spine_02", 80, [0.; 3])]);
+    out
+}
+fn both_form() -> Value {
+    let mut f = punch_form();
+    f["purpose"] = json!("앞에 선 적의 가슴을 두 주먹으로 동시에 밀어 친다");
+    f["style"]["target"] = json!({"distance":0.65,"angle":14,"height":[1.0,1.6],"radius":0.2});
+    f["hits"] = json!([{"time_s":0.47,"min_speed_mps":2.0,"simultaneous_both":true}]);
+    f
+}
+
+#[test]
+fn one_blow_of_both_fists_needs_both_of_them() {
+    let run = |right: f32, left: f32, late: u32| {
+        let mut s = made(human(), "Atk_DoublePunch", 90, &both_arms(right, left, late), both_form());
+        let v = call(&mut s, "run_production_checks", json!({})).unwrap()["clips"][0].clone();
+        (s, v)
+    };
+    let (mut s, v) = run(1., 1., 0);
+    assert_eq!(v["status"], "passed", "{:#}", v["checks"]);
+    let sides: Vec<_> = v["checks"].as_array().unwrap().iter().filter(|r| r["check"] == "hit_contact").map(|r| (r["side"].clone(), r["bone"].clone())).collect();
+    assert_eq!(sides, [(json!("strike_bone"), json!("hand_r")), (json!("other_bone"), json!("hand_l"))]);
+    let dir = Scratch::new("both");
+    call(&mut s, "export_fbx", json!({"path":dir.0.join("a.fbx")})).unwrap();
+    // The intent window alone is insufficient. The damage marker must contain the actual contacts.
+    s.stacks[0].markers[0].time = 0.51;
+    s.stacks[0].markers[0].end_time = Some(0.54);
+    assert!(failed(&mut s).contains(&"hit_contact".to_string()));
+    never_leaves(&mut s, "outside_marker");
+    // A reachable target with insufficient speed cannot borrow speed from the other hand.
+    let mut slower = both_form();
+    slower["hits"][0]["min_speed_mps"] = json!(4.4);
+    // The opposite arm takes two extra frames to cover the same arc.
+    let mut short = made(human(), "Atk_DoublePunch", 90, &both_arms(1., 1., 2), slower);
+    let check = call(&mut short, "run_production_checks", json!({})).unwrap();
+    let contacts: Vec<_> = check["clips"][0]["checks"].as_array().unwrap().iter().filter(|r| r["check"] == "hit_contact").collect();
+    assert_eq!(contacts[0]["status"], "passed", "{contacts:?}");
+    assert!(contacts[1]["problems"].as_array().unwrap().iter().any(|p| p["code"] == "first_speed_m_s"), "{contacts:?}");
+    assert_eq!(contacts[1]["problems"].as_array().unwrap().len(), 1);
+    never_leaves(&mut short, "slow_hand");
+    // One hand only, whichever: the clip stays inside.
+    for (right, left, late, what) in [(1., 0., 0, "right"), (0., 1., 0, "left"), (1., 0.55, 0, "short"), (1., 1., 12, "late")] {
+        let (mut s, v) = run(right, left, late);
+        let failed = v["failed"].as_array().unwrap();
+        assert!(failed.contains(&json!("hit_contact")) || failed.contains(&json!("simultaneous")), "{what}: {failed:?}");
+        if left == 0. || right == 0. {
+            assert!(failed.contains(&json!("hit_contact")) && failed.contains(&json!("simultaneous")), "{what}: {failed:?}");
+        }
+        never_leaves(&mut s, what);
+    }
+    // Both arrive, one of them slower than asked.
+    let mut hard = both_form();
+    hard["hits"][0]["min_speed_mps"] = json!(30.);
+    let mut s = made(human(), "Atk_DoublePunch", 90, &both_arms(1., 1., 0), hard);
+    let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+    let slow = v["clips"][0]["checks"].as_array().unwrap().iter().filter(|r| r["check"] == "hit_contact" && r["status"] == "failed").count();
+    assert_eq!(slow, 2);
+
+    let ask = |name: &str, change: &dyn Fn(&mut Value)| { let mut f = both_form(); change(&mut f); call(&mut session(human(), name, 90, &[]), "submit_production_intent", f) };
+    // The name still counts blows, and only a pair can be one blow.
+    assert!(ask("Atk_DoublePunch", &|f| { f["hits"][0].as_object_mut().unwrap().remove("simultaneous_both"); }).unwrap_err().contains("2번 때리는"));
+    for name in ["Atk_TriplePunch", "Atk_DoubleCombo", "Atk_Combo_3", "Atk_PunchTwice"] {
+        assert!(ask(name, &|_| ()).unwrap_err().contains("번 때리는"), "{name}");
+    }
+    for bone in ["hand_r", "lowerarm_r", "upperarm_r", "spine_02", "head", "nothing"] {
+        assert!(ask("Atk_DoublePunch", &|f| f["hits"][0]["other_bone"] = json!(bone)).unwrap_err().contains("other_bone"), "{bone}");
+    }
+    assert!(ask("Atk_DoublePunch", &|f| f["hits"][0]["other_target"] = json!({"distance":3,"radius":2.5})).unwrap_err().contains("other_target"));
+    assert!(ask("Atk_DoublePunch", &|f| f["style"]["strike_bone"] = json!("head")).unwrap_err().contains("other_bone"));
+    assert!(ask("Atk_Punch", &|f| { f["hits"][0] = json!({"time_s":0.47,"min_speed_mps":2,"other_bone":"hand_l"}); }).unwrap_err().contains("simultaneous_both"));
+    // Accepted for both hands, it is not taken back to one.
+    let mut s = session(human(), "Atk_Punch", 90, &[]);
+    call(&mut s, "submit_production_intent", both_form()).unwrap();
+    let mut one = both_form();
+    one["hits"][0].as_object_mut().unwrap().remove("simultaneous_both");
+    one["change_reason"] = json!("한 손으로만 때리도록 조건을 바꾸고 싶다");
+    assert!(call(&mut s, "submit_production_intent", one).unwrap_err().contains("타격 조건을 낮추"));
+}
+
+fn setup_form(looping: bool) -> Value {
+    json!({"purpose":"적에게 닿기 전까지 어깨를 앞세우고 달려드는 반복 이동","attack_type":"setup","loop":looping,"reason":"부딪치는 순간은 End 클립에 따로 있고 여기서는 피해가 없다",
+        "style":{"preset":"golem","action":"gesture","rig":"human","weapon":"none","loop_required":looping}})
+}
+const CHARGE: &[(&str, u32, [f32; 3])] = &[
+    ("upperarm_r", 0, [10., 0., 0.]), ("upperarm_r", 30, [-14., 0., 0.]), ("upperarm_r", 60, [10., 0., 0.]),
+    ("upperarm_l", 0, [-14., 0., 0.]), ("upperarm_l", 30, [10., 0., 0.]), ("upperarm_l", 60, [-14., 0., 0.]),
+    ("spine_02", 0, [12., 0., 0.]), ("spine_02", 30, [16., 0., 0.]), ("spine_02", 60, [12., 0., 0.]),
+];
+
+#[test]
+fn only_the_quiet_run_of_a_charge_is_a_setup() {
+    for name in ["Atk_Move_Loop", "Atk_BoilerCharge_Loop", "Atk_Rush_Loop", "돌진_반복", "Atk_Charge_Ready", "Atk_BowAimIdle"] {
+        let mut s = made(human(), name, 60, CHARGE, setup_form(true));
+        let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+        assert_eq!(v["status"], "passed", "{name} {:#}", v["clips"][0]["checks"]);
+    }
+    let ask = |name: &str, looping: bool, marks: &[&str]| {
+        let mut s = session(human(), name, 60, &[]);
+        for m in marks { call(&mut s, "add_marker", json!({"time":0.4,"name":m})).unwrap(); }
+        call(&mut s, "submit_production_intent", setup_form(looping))
+    };
+    // Not a loop, or a blow, a weapon or a shot in the name.
+    assert!(ask("Atk_BoilerCharge_Loop", false, &[]).is_err());
+    for name in ["Atk_Mystery", "Atk_Ready_Mystery", "Atk_Chargeattack_Loop", "Atk_BoilerCharge", "Atk_Charge_Hit", "Atk_Charge_End_Slam", "Atk_Slam_Loop", "Atk_ChargeSlash_Loop", "Atk_Combo_Loop", "Atk_HammerCharge_Loop", "Atk_ChargeRam_Loop", "Atk_Shove_Loop", "Atk_Charge_LoopSlam"] {
+        assert!(ask(name, true, &[]).unwrap_err().contains("공격 이름"), "{name}");
+    }
+    for mark in ["WeaponTrace", "Hit", "Hit_1", "Throw", "Fire", "GroundSpike", "WeaponTrace_End", "Fire_End",
+        "Damage", "AttackHit", "H_i_t", "MeleeTrace", "피해 구간", "공격 판정", "AttackHit_End", "Damage_End", "MeleeTrace_End"] {
+        assert!(ask("Atk_BoilerCharge_Loop", true, &[mark]).is_err(), "{mark}");
+        // Written after the form it stops the export.
+        let mut s = made(human(), "Atk_BoilerCharge_Loop", 60, CHARGE, setup_form(true));
+        call(&mut s, "add_marker", json!({"time":0.4,"name":mark})).unwrap();
+        never_leaves(&mut s, "charge_mark");
+    }
+    // Under a name it got for the purpose.
+    let mut s = session(human(), "Atk_BoilerCharge", 60, &[]);
+    call(&mut s, "rename_clip", json!({"index":0,"name":"Atk_BoilerCharge_Loop"})).unwrap();
+    assert!(call(&mut s, "submit_production_intent", setup_form(true)).unwrap_err().contains("Atk_BoilerCharge"));
+    // A plain preparation with a hit on its timeline.
+    assert!(ask("Atk_Charge_Ready", true, &["Hit"]).unwrap_err().contains("타격 마커"));
+}
+
+fn pose_form(name_action: &str) -> Value {
+    json!({"purpose":"쓰러진 뒤 그대로 누워 있는 마지막 자세를 담는다","attack_type":"none","loop":false,"static_pose":true,
+        "style":{"preset":"knight","action":name_action,"rig":"human","weapon":"none"}})
+}
+const SLUMP: &[(&str, u32, [f32; 3])] = &[("spine_02", 0, [18., 0., 0.]), ("head", 0, [20., 5., 0.]), ("upperarm_r", 0, [-12., 0., 0.])];
+
+#[test]
+fn a_held_pose_is_one_picture_and_nothing_else() {
+    for frames in [1, 3] {
+        let mut s = made(human(), "Death_Pose", frames, SLUMP, pose_form("death"));
+        let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+        assert_eq!(v["status"], "passed", "{frames} {:#}", v["clips"][0]["checks"]);
+        let state = |c: &str| v["clips"][0]["checks"].as_array().unwrap().iter().find(|r| r["check"] == c).unwrap()["status"].clone();
+        assert_eq!([state("joint_limits"), state("review_motion"), state("analyze_dynamics")], ["passed", "not_applicable", "not_applicable"]);
+        assert_eq!([state("body_motion"), state("floor_contact"), state("check_body_limits"), state("static_pose")], ["not_applicable", "passed", "passed", "passed"]);
+        let dir = Scratch::new("pose");
+        call(&mut s, "export_fbx", json!({"path":dir.0.join("a.fbx")})).unwrap();
+    }
+    // Only a short clip that says it is a pose, is no attack and fires nothing.
+    let ask = |name: &str, frames: u32, change: &dyn Fn(&mut Value)| { let mut f = pose_form("death"); change(&mut f); call(&mut session(human(), name, frames, &[]), "submit_production_intent", f) };
+    ask("Death_Pose", 1, &|_| ()).unwrap();
+    for (name, frames) in [("Death", 1), ("Pose_Death", 1), ("Death_Pose", 4), ("Death_Pose", 60), ("Atk_Slam_Pose", 1), ("Atk_Pose", 1), ("Death_Poser", 1)] {
+        assert!(ask(name, frames, &|_| ()).unwrap_err().contains("static_pose"), "{name} {frames}");
+    }
+    for (key, value) in [("loop", json!(true)), ("accessory_only", json!(true)), ("shots", json!([])), ("hits", json!([]))] {
+        assert!(ask("Death_Pose", 1, &|f| f[key] = value.clone()).is_err(), "{key}");
+    }
+    for action in ["walk", "jump", "dodge"] {
+        assert!(ask("Death_Pose", 1, &|f| f["style"]["action"] = json!(action)).is_err(), "{action}");
+    }
+    let mut strike = punch_form();
+    strike["static_pose"] = json!(true);
+    assert!(call(&mut session(human(), "Atk_Punch", 3, &[]), "submit_production_intent", strike).unwrap_err().contains("static_pose"));
+    // Without the flag one frame is still too short to check.
+    let mut plain = pose_form("death");
+    plain.as_object_mut().unwrap().remove("static_pose");
+    let mut s = made(human(), "Death_Pose", 1, SLUMP, plain);
+    never_leaves(&mut s, "unflagged");
+    // Not a pose that was made, one that moves, one that sinks, one no body can hold.
+    let mut s = made(human(), "Death_Pose", 1, &[], pose_form("death"));
+    assert!(failed(&mut s).contains(&"submission".to_string()));
+    let mut s = made(human(), "Death_Pose", 1, &[("head", 0, [0.3, 0., 0.])], pose_form("death"));
+    assert!(failed(&mut s).contains(&"static_pose".to_string()));
+    never_leaves(&mut s, "rest");
+    let mut s = made(human(), "Death_Pose", 3, &[SLUMP, &[("spine_02", 3, [40., 0., 0.])]].concat(), pose_form("death"));
+    assert!(failed(&mut s).contains(&"pose_held".to_string()));
+    let mut s = made(human(), "Death_Pose", 1, SLUMP, pose_form("death"));
+    let hip = s.model.as_ref().unwrap().skeleton.find_bone_by_name("pelvis").unwrap();
+    let rest = s.model.as_ref().unwrap().skeleton.bones[hip].rest_local;
+    s.stacks[0].base.set_bone_key(hip, 0., anim_core::Transform { translation: rest.translation - glam::Vec3::Y * 0.004, ..rest }, 1e-4);
+    assert!(failed(&mut s).contains(&"floor_contact".to_string()));
+    let mut s = made(human(), "Death_Pose", 1, &[SLUMP, &[("lowerarm_r", 0, [80., 0., 0.]), ("calf_l", 0, [-70., 0., 0.])]].concat(), pose_form("death"));
+    assert!(failed(&mut s).contains(&"check_body_limits".to_string()), "{:?}", failed(&mut s));
+    assert!(failed(&mut s).contains(&"joint_limits".to_string()));
+    let mut fractional = session(human(), "Death_Pose", 3, &[]);
+    fractional.stacks[0].base.duration = 3.2 / 60.;
+    assert!(call(&mut fractional, "submit_production_intent", pose_form("death")).is_err());
+    // Made longer after it was accepted.
+    let mut s = made(human(), "Death_Pose", 1, SLUMP, pose_form("death"));
+    s.stacks[0].base.duration = 0.5;
+    assert!(never_leaves(&mut s, "longer").contains("프레임"));
+}
+
+fn valve_form(kind: &str, bones: &[&str], turn: f32) -> Value {
+    let mut f = json!({"purpose":"몸은 그대로 서 있고 등의 밸브만 돌아가는 덧붙임 동작","attack_type":kind,"loop":false,"accessory_only":true,"target_bones":bones,"min_turn_deg":turn,
+        "style":{"preset":"golem","action":if kind == "special" { "gesture" } else { "hit" },"rig":"human","weapon":"none"}});
+    if kind == "special" { (f["effect"], f["reason"]) = (json!("ground"), json!("몸으로 때리지 않고 땅에서 증기가 솟는 공격이다")); }
+    f
+}
+const VALVE: &[(&str, u32, [f32; 3])] = &[("valve", 0, [0.; 3]), ("valve", 30, [0.; 3]), ("valve", 45, [0., 90., 0.]), ("valve", 60, [0., 180., 0.]), ("valve", 75, [0., -90., 0.]), ("valve", 90, [0.; 3]), ("valve", 120, [0.; 3])];
+const LANTERN: &[(&str, u32, [f32; 3])] = &[("lantern", 0, [0.; 3]), ("lantern", 5, [14., 0., 0.]), ("lantern", 15, [-8., 0., 0.]), ("lantern", 24, [0.; 3])];
+
+#[test]
+fn parts_that_hang_from_a_still_body_are_measured_themselves() {
+    let burst = |s: &mut AnimSession| { call(s, "add_marker", json!({"time":1.5,"name":"GroundSpike"})).unwrap(); };
+    let mut s = made(boiler(), "Atk_RearVent", 120, VALVE, valve_form("special", &["valve"], 360.));
+    burst(&mut s);
+    let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+    assert_eq!(v["status"], "passed", "{:#}", v["clips"][0]["checks"]);
+    let (_, turn) = check_row(&mut s, "accessory");
+    assert!((turn["measured"]["turned_deg"].as_f64().unwrap() - 360.).abs() < 1., "{turn:#}");
+    let mut s = made(boiler(), "Hit_Add", 24, LANTERN, valve_form("none", &["lantern"], 20.));
+    let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+    assert_eq!(v["status"], "passed", "{:#}", v["clips"][0]["checks"]);
+    let dir = Scratch::new("accessory");
+    call(&mut s, "export_fbx", json!({"path":dir.0.join("a.fbx")})).unwrap();
+
+    // Not a way out for an attack, and not for the body.
+    let ask = |name: &str, f: Value| call(&mut session(boiler(), name, 120, &[]), "submit_production_intent", f);
+    for name in ["Atk_LowSlash", "Atk_DoubleSlam", "Atk_BoilerCharge", "Atk_Shoot"] {
+        for kind in ["special", "none"] {
+            ask(name, valve_form(kind, &["valve"], 90.)).expect_err(name);
+        }
+    }
+    for kind in ["slash", "thrust", "strike"] {
+        let mut f = punch_form();
+        (f["attack_type"], f["accessory_only"], f["target_bones"]) = (json!(kind), json!(true), json!(["valve"]));
+        assert!(ask("Atk_LowSlash", f).unwrap_err().contains("accessory_only"), "{kind}");
+    }
+    for kind in ["ranged", "setup"] {
+        let mut f = valve_form("special", &["valve"], 90.);
+        f["attack_type"] = json!(kind);
+        f.as_object_mut().unwrap().remove("effect");
+        assert!(ask("Atk_RearVent", f).unwrap_err().contains("accessory_only"), "{kind}");
+    }
+    for bone in ["hand_r", "head", "spine_02", "pelvis", "lowerarm_l", "foot_l", "root", "clavicle_r", "nothing", "socket_vent"] {
+        assert!(ask("Hit_Add", valve_form("none", &[bone], 20.)).unwrap_err().contains("target_bones"), "{bone}");
+    }
+    for change in [json!({"target_bones":[]}), json!({"target_bones":null}), json!({"min_turn_deg":1.0}), json!({"hits":[]}), json!({"style":{"preset":"golem","action":"walk","rig":"human","weapon":"none"}})] {
+        let mut f = valve_form("none", &["lantern"], 20.);
+        for (k, v) in change.as_object().unwrap() { f[k] = v.clone(); }
+        assert!(ask("Hit_Add", f).is_err(), "{change}");
+    }
+    let mut loose = valve_form("none", &["lantern"], 20.);
+    loose.as_object_mut().unwrap().remove("accessory_only");
+    assert!(ask("Hit_Add", loose).unwrap_err().contains("accessory_only"));
+    // The other word for it.
+    let mut f = valve_form("none", &["lantern"], 20.);
+    f.as_object_mut().unwrap().remove("accessory_only");
+    f["additive"] = json!(true);
+    ask("Hit_Add", f).unwrap();
+    // A sword that hangs on the part.
+    let mut s = session(boiler(), "Hit_Add", 24, &[]);
+    call(&mut s, "attach_prop", json!({"bone":"lantern","builtin":"sword"})).unwrap();
+    assert!(call(&mut s, "submit_production_intent", valve_form("none", &["lantern"], 20.)).unwrap_err().contains("무기나 소품"));
+
+    // The body moves, the part does not, jumps, sweeps like a weapon, or a blow is marked.
+    let spoilt = |frames: u32, keys: &[(&str, u32, [f32; 3])], turn: f32| failed(&mut made(boiler(), "Hit_Add", frames, keys, valve_form("none", &["lantern"], turn)));
+    assert!(spoilt(24, &[LANTERN, &[("head", 0, [0.; 3]), ("head", 12, [3., 0., 0.])]].concat(), 20.).contains(&"body_still".to_string()));
+    assert!(spoilt(24, &[LANTERN, &[("valve", 0, [0.; 3]), ("valve", 12, [0., 9., 0.])]].concat(), 20.).contains(&"body_still".to_string()));
+    assert!(spoilt(24, LANTERN, 90.).contains(&"accessory".to_string()));
+    assert!(spoilt(24, &[("lantern", 0, [0.; 3]), ("lantern", 12, [2., 0., 0.]), ("lantern", 24, [0.; 3])], 5.).contains(&"accessory".to_string()));
+    assert!(spoilt(24, &[("lantern", 0, [0.; 3]), ("lantern", 12, [0.; 3]), ("lantern", 13, [60., 0., 0.]), ("lantern", 14, [0.; 3]), ("lantern", 24, [0.; 3])], 20.).contains(&"accessory".to_string()));
+    let mut s = made(boiler(), "Hit_Add", 24, LANTERN, valve_form("none", &["lantern"], 20.));
+    mark(&mut s, 0.2);
+    assert!(never_leaves(&mut s, "accessory_blow").contains("WeaponTrace"));
+    // A form that was accepted for the whole body does not turn into one for a part, nor does a part drop out.
+    let mut s = session(boiler(), "Hit_Add", 24, &[]);
+    let mut f = valve_form("none", &["lantern", "valve"], 20.);
+    call(&mut s, "submit_production_intent", f.clone()).unwrap();
+    (f["target_bones"], f["change_reason"]) = (json!(["lantern"]), json!("밸브는 움직이지 않기로 해서 뺀다"));
+    assert!(call(&mut s, "submit_production_intent", f.clone()).unwrap_err().contains("부속 움직임"));
+    let mut s = session(boiler(), "Hit_Add", 24, &[]);
+    for k in ["accessory_only", "target_bones", "min_turn_deg"] { f.as_object_mut().unwrap().remove(k); }
+    call(&mut s, "submit_production_intent", f).unwrap();
+    let mut f = valve_form("none", &["lantern"], 20.);
+    f["change_reason"] = json!("몸은 움직이지 않는 것으로 바꾼다");
+    assert!(call(&mut s, "submit_production_intent", f).unwrap_err().contains("부속 움직임"));
 }

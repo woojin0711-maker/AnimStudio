@@ -159,6 +159,7 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 - **AI가 마커가 없다고 합니다.** 마커는 클립마다 따로 있습니다. 마커를 찍은 클립을 골라 두세요.
 - **편집 후 마커 시간이 달라졌습니다.** `trim_clip`은 범위 밖 마커를 지우고 걸친 구간 마커는 범위 안쪽만 남긴 뒤, 남긴 구간의 시작을 0초로 맞춥니다. `retime_segments`는 키와 같은 방식으로 마커의 시작과 끝을 새 시간에 맞춥니다.
+- **같은 이름의 마커를 옮기고 싶습니다.** `add_marker`는 이름이 같아도 시각이 다르면 둘 다 남깁니다. 두 번 때리는 공격의 `WeaponTrace`를 지키기 위해서입니다. 0.8초의 `타격`을 0.9초로 옮기려면 `{"time":0.9,"name":"타격","replace":true}`로 부릅니다. 그 이름의 다른 마커도 함께 지워집니다.
 
 ## 커브와 레이어를 묶어서 고치기
 
@@ -175,7 +176,7 @@ AI가 쓰는 명령은 129개입니다. 이름을 외울 필요는 없고 하고
 | 커브 일괄 적용과 단독 보기 | 선택한 본·시각·레이어에 적용, 레이어·제약 켜짐 상태 비교 | `edit_curves`, `isolate_items` |
 | 작업실 | 목록 확인, 복제, 클립 가져오기, 닫기 | `list_rooms`, `create_room`, `merge_room_clips`, `close_room` |
 | 파일과 내보내기 | 모델·동작·프로젝트 열기, 저장, IK 리타겟, GLB·FBX·BVH·OpenUSD·일괄 내보내기, 노티파이 | `load_model`, `load_anim`, `retarget_anim`, `export_glb`, `export_fbx`, `export_bvh`, `export_usda`, `batch_export`, `export_notifies` |
-| 제작 의도와 내보내기 검사 | 동작을 만들기 전에 목적과 타격을 제출하고, 뜻에 맞는 검사를 한 번에 돌려 통과한 클립만 내보내기([양식과 합격선](내보내기검사.md)) | `submit_production_intent`, `run_production_checks`, `get_production_status` |
+| 제작 의도와 내보내기 검사 | 동작을 만들기 전에 목적과 타격을 제출하고, 뜻에 맞는 검사를 한 번에 돌려 통과한 클립만 내보내기. 양손 동시 타격, 피해 없는 돌진 반복, 멈춘 자세, 부속만 움직이는 동작, 다리 없는 몬스터도 됩니다([양식과 합격선](내보내기검사.md)) | `submit_production_intent`, `run_production_checks`, `get_production_status` |
 | 클립 | 고르기, 복제, 이름 바꾸기, 지우기, 자르기, 잇기, 구간 복사 | `select_clip`, `duplicate_clip`, `rename_clip`, `delete_clip`, `trim_clip`, `stitch_clips`, `copy_range` |
 | 포즈와 커브 | 본 움직이기, 점 표시(주요 관절 지정), IK, 좌우 뒤집기, 손가락 그립, 체인 커브, 키 이징, 역경직, 체인 오프셋, 과장·완화 | `set_bone_pose`, `set_main_joint`, `get_main_joints`, `solve_ik`, `apply_finger_grip`, `apply_chain_curve`, `set_key_ease`, `apply_hitstop`, `offset_chain_keys`, `push_pull_pose` |
 | 성긴 키 동작 | 골든 키 속도 맞추기, 키 기울기, 정해진 구간만 발·손 고정, 본마다 시간차, 움직임 수치로 재기 | `fit_speed_bezier`, `set_key_tangent`, `get_key_tangent`, `set_key_ease`, `add_constraint`, `offset_chain_keys`, `analyze_dynamics` |
@@ -667,7 +668,7 @@ animation_guide에 {"topic":"upper_body"}를 주면 제작 순서를 읽습니�
 {"name":"lock_slash","arguments":{"target":{"distance":1.5,"angle":0,"height":[0.9,1.5]},"min_speed_mps":10,"direction":"any","cut_edge":"outer"}}
 ```
 
-`direction`은 any, left, right, up, down 중에서 정합니다. `cut_edge`는 outer 또는 양날검의 inner입니다. 잠근 뒤 `compose_motion`과 `refine_motion`의 `slash_validation`에서 상태와 차단 수를 확인하고 `motion_validation.issues`에서 미충족 조건을 읽습니다. 합성 당시의 문자열 경고는 참고로 덧붙이며 수동 편집 후에는 현재 클립에서 다시 측정한 결과를 사용합니다.
+`direction`은 any, left, right, up, down 중에서 정합니다. `cut_edge`는 `outer` 또는 `inner`입니다. 안쪽을 향한 낫은 소품에 실제 날 축(예: `"blade_edge":"-x"`)과 `"double_edged":false`를 지정하고 `grip_edge_side`가 `inner`인지 확인한 뒤 `"cut_edge":"inner"`로 제출합니다. 외날의 반대편은 계속 `back_spine`으로 차단됩니다. 잠근 뒤 `compose_motion`과 `refine_motion`의 `slash_validation`에서 상태와 차단 수를 확인하고 `motion_validation.issues`에서 미충족 조건을 읽습니다. 합성 당시의 문자열 경고는 참고로 덧붙이며 수동 편집 후에는 현재 클립에서 다시 측정한 결과를 사용합니다.
 
 ```json
 {"name":"validate_slash","arguments":{}}
@@ -696,6 +697,16 @@ animation_guide에 {"topic":"upper_body"}를 주면 제작 순서를 읽습니�
 {"name":"validate_motion","arguments":{}}
 {"name":"finalize_motion","arguments":{}}
 ```
+
+예를 들어 `new_clip`으로 60fps, 0.4초짜리 `Hit_Add`를 만든 직후 `submit_production_intent`에 다음 값을 보냅니다.
+
+```json
+{"purpose":"맞은 충격으로 등불과 갈고리만 흔들린다","attack_type":"none","loop":false,
+ "accessory_only":true,"target_bones":["lantern_l","hook_r"],"min_turn_deg":10,
+ "style":{"preset":"golem","action":"hit","rig":"human","weapon":"none","loop_required":false}}
+```
+
+0·12·24프레임에서 두 부속을 각각 0° → 15° → 0°로 움직입니다. `save_project` 후 같은 세션에서 `run_production_checks`를 호출해 `accessory` 두 줄, `joint_limits`, `floor_contact`를 확인합니다. 등불이나 갈고리 하나만 움직이면 실패합니다. 정지 자세는 `static_pose`, 다리 없는 뼈대는 `style.rig="nonhuman"`, 두 손이 한 구간에 닿는 타격은 `hits` 안의 `simultaneous_both`를 사용합니다. 2타라면 `add_marker`에 `{"markers":[{"name":"WeaponTrace","time":0.4,"end_time":0.5},{"name":"WeaponTrace","time":0.9,"end_time":1.0}]}`를 보내고 `events`에서 마커와 타격 수가 둘 다 2인지 확인하세요.
 
 내보낼 클립이면 `lock_motion_style` 대신 같은 조합을 `submit_production_intent`의 `style`에 넣어 목적과 함께 제출하고, 마지막에 `run_production_checks`를 부릅니다. 자세한 양식은 [제작 의도와 내보내기 검사](내보내기검사.md)에 있습니다.
 

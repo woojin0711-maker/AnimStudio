@@ -83,6 +83,12 @@ impl Body {
             || skeleton.bones[bone].parent.is_none() && self.limb_of(bone).is_none()
     }
 
+    /// True for a bone of the body itself. A valve, a lantern or a hook that hangs from it is not.
+    pub(crate) fn is_flesh(&self, skeleton: &Skeleton, bone: usize) -> bool {
+        self.carries(skeleton, bone) || self.limb_of(bone).is_some() || self.parts[bone] == BodyPartGroup::Fingers
+            || named_part(&tokenize_bone_name(&skeleton.bones[bone].name)) != BodyPartGroup::Other
+    }
+
     /// The limbs that carry the body.
     pub fn feet(&self) -> impl Iterator<Item = &Limb> {
         self.limbs.iter().filter(|l| l.stands)

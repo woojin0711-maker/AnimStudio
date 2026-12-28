@@ -258,7 +258,7 @@ impl View {
             let frame = h.saturating_add_signed(step).clamp(a, b);
             frames.push(frame);
         }
-        frames.extend([h - 1, h + 1]);
+        frames.extend([h.saturating_sub(1).max(a), (h + 1).min(b)]);
         frames.sort_unstable();
         frames.dedup();
         for frame in frames {

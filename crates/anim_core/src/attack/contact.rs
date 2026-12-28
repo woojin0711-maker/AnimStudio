@@ -95,6 +95,8 @@ pub(super) struct Pose {
     pub butt_m: Vec3,
     pub edge: Option<Vec3>,
     pub double: bool,
+    /// The marked sharp vector itself points inward in the fitted grip. Its opposite is still the spine.
+    pub single_inner: bool,
 }
 
 struct Reading {
@@ -130,7 +132,8 @@ impl Reading {
         let edge = self.pose.edge?.reject_from_normalized(axis).try_normalize()?;
         let face = match self.facing()? {
             "outer" => edge,
-            "inner" => -edge,
+            "inner" if self.pose.double => -edge,
+            "inner" if self.pose.single_inner => edge,
             _ => return None,
         };
         Some(face.angle_between(across).to_degrees())
@@ -152,7 +155,7 @@ impl Reading {
         let toward = direction.reject_from_normalized(axis).try_normalize()?;
         let d = edge.dot(toward);
         Some(if d > 0.5 {
-            "outer"
+            if self.pose.single_inner { "inner" } else { "outer" }
         } else if d >= -0.5 {
             "flat"
         } else if self.pose.double {
@@ -500,6 +503,7 @@ mod tests {
                 butt_m: origin,
                 edge: None,
                 double: false,
+                single_inner: false,
             }
         };
         let r = surface.contact(cap, 0.5, 0.4, 0.6, 0.65, pose).unwrap();
@@ -562,6 +566,7 @@ mod tests {
                     butt_m: origin,
                     edge: Some(Vec3::Z),
                     double: false,
+                    single_inner: false,
                 }
             }).unwrap()
         };
@@ -597,6 +602,7 @@ mod tests {
                 butt_m: Vec3::ZERO,
                 edge: Some(Vec3::X),
                 double: false,
+                single_inner: false,
             },
             close: Witness {
                 point: Vec3::new(0., 0.73, 0.),
@@ -625,6 +631,7 @@ mod tests {
                 butt_m: Vec3::ZERO,
                 edge: Some(Vec3::X),
                 double: false,
+                single_inner: false,
             },
             close: Witness {
                 point: Vec3::ZERO,
@@ -642,6 +649,15 @@ mod tests {
             sample.close.axis = axis;
             assert_eq!(sample.facing(), Some(expected));
         }
+        sample.close.axis = -Vec3::X;
+        sample.pose.single_inner = true;
+        assert_eq!(sample.facing(), Some("back_spine"));
+        assert_eq!(sample.edge_error(-Vec3::X), None);
+        sample.close.axis = Vec3::X;
+        assert_eq!(sample.facing(), Some("inner"));
+        assert!(sample.edge_error(Vec3::X).unwrap() < 0.1);
+        assert!(sample.edge_error(-Vec3::X).unwrap() > 179.);
+        sample.pose.single_inner = false;
         sample.close.axis = -Vec3::X;
         sample.pose.double = true;
         assert_eq!(sample.facing(), Some("inner"));

@@ -544,7 +544,11 @@ fn measure(
     // curves at subframes. A straight chord would shorten a fast swing.
     let surface_contact = target.and_then(|target| {
         let (surface, pr, w) = (surface?, prop?, weapon?);
-        let unit = crate::anatomy::metres_per_unit(s);
+        // The socket, never the requested cut, determines which side is sharp.
+        // Use the fitted grip before removing the offset for a tracked weapon.
+        let single_inner = pr.double_edged == Some(false) && pr.blade_edge_local.is_some()
+            && w.grip_edge_side(s) == Some("inner");
+        let unit = crate::anatomy::physical_metres_per_unit(s);
         let pose0 = st.evaluate(s, 0.);
         let origin = pos(
             &s.compute_world_matrices(&pose0),
@@ -575,6 +579,7 @@ fn measure(
                     .edge
                     .and_then(|u| space.transform_vector3(u).try_normalize()),
                 double: x.double_edged,
+                single_inner,
             }
         };
         // For final validation the first entry anywhere in the requested
@@ -888,7 +893,7 @@ fn measure(
         let low = (a..=last_check)
             .min_by(|&i, &j| clearances[i].total_cmp(&clearances[j]))
             .unwrap_or(a);
-        if clearances[low] * crate::anatomy::metres_per_unit(s) < -0.005 {
+        if clearances[low] * crate::anatomy::physical_metres_per_unit(s) < -0.005 {
             flag("prop_below_floor", low, "무기 메시가 추정 지면보다 낮습니다. 표시된 프레임에서 실제 바닥 높이와 날·자루 방향을 확인하세요.");
         }
         json!({"floor_y":surface.floor, "min":clearances[low], "at_hit":clearances[h],
