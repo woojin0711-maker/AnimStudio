@@ -209,6 +209,8 @@ fn active_ancestor_count(skeleton: &Skeleton, bone: usize, active: &BTreeSet<usi
 struct SpringParticle {
     pos: Vec3,
     vel: Vec3,
+    swing: Quat,
+    in_contact: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -235,6 +237,8 @@ impl SpringLiveState {
         time_sec: f64,
         dt: f32,
     ) -> Vec<Transform> {
+        // At most 13 degrees per input frame, shared by all interpolated body steps.
+        let max_turn = 13.0_f32.to_radians() * (dt * 60.0).clamp(0.0, 1.0);
         let last = std::mem::take(&mut self.last_pose);
         if cfg.use_colliders && cfg.cloth_width_m > 0.0 {
             self.last_pose = anim_pose.to_vec();
@@ -247,13 +251,13 @@ impl SpringLiveState {
                     let between: Vec<Transform> =
                         last.iter().zip(anim_pose).map(|(&a, &b)| blend_transform(a, b, u)).collect();
                     let t = time_sec + dt as f64 * (k - 1) as f64 / steps as f64;
-                    self.advance(skeleton, &between, selected_bones, cfg, colliders, t, dt / steps as f32);
+                    self.advance(skeleton, &between, selected_bones, cfg, colliders, t, dt / steps as f32, max_turn / steps as f32);
                 }
                 let t = time_sec + dt as f64 * (steps - 1) as f64 / steps as f64;
-                return self.advance(skeleton, anim_pose, selected_bones, cfg, colliders, t, dt / steps as f32);
+                return self.advance(skeleton, anim_pose, selected_bones, cfg, colliders, t, dt / steps as f32, max_turn / steps as f32);
             }
         }
-        self.advance(skeleton, anim_pose, selected_bones, cfg, colliders, time_sec, dt)
+        self.advance(skeleton, anim_pose, selected_bones, cfg, colliders, time_sec, dt, max_turn)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -266,6 +270,7 @@ impl SpringLiveState {
         colliders: &[BodyCollider],
         time_sec: f64,
         dt: f32,
+        max_turn: f32,
     ) -> Vec<Transform> {
         let mut out = anim_pose.to_vec();
         let n = skeleton.bones.len().min(out.len());
@@ -354,20 +359,40 @@ impl SpringLiveState {
             // A tail was modelled and posed under gravity, so what holds it up is already in the pose and turns with
             // the body the chain hangs from. It only takes away from gravity: standing, nothing sags, and a body on
             // its side lets its tail down.
-            let body_turn = std::iter::successors(skeleton.bones[b].parent, |&p| skeleton.bones[p].parent)
-                .find(|p| !active_set.contains(p))
-                .map_or(Quat::IDENTITY, |p| world_rot_of(anim_world[p]) * world_rot_of(rest_world[p]).inverse());
+            let chain_root = std::iter::successors(Some(b), |&p| skeleton.bones[p].parent)
+                .take_while(|p| active_set.contains(p))
+                .last()
+                .unwrap_or(b);
+            let chain_parent = skeleton.bones[chain_root].parent;
+            let body_turn = chain_parent.map_or(Quat::IDENTITY, |p| {
+                world_rot_of(anim_world[p]) * world_rot_of(rest_world[p]).inverse()
+            });
             let held_up = (anim_tip_vec / bone_len).cross(body_turn * Vec3::new(0.0, gravity_y.clamp(-9.81, 0.0), 0.0));
 
+            // Use the original animated tip, including the virtual tip of a leaf.
+            let original_y = anim_world[b].w_axis.y + anim_tip_vec.y;
+            let floor = cfg.floor_y.map(|y| {
+                // The parent may already have sagged. Do not lever the tip back up against it.
+                // Even when the character falls, keep the ground (or an explicit lower floor).
+                if original_y < y {
+                    original_y.min(pivot.y + anim_tip_vec.y).max(y.min(0.0))
+                } else {
+                    y
+                }
+            });
+            let contact = SpringContact {
+                chain_root,
+                rest_tip: rest_world[b].transform_point3(cur_world[b].inverse().transform_point3(cur_tip_world)),
+                rest_world: &rest_world,
+            };
             let cloth = (cfg.use_colliders && cfg.cloth_width_m > 0.0).then(|| {
                 ClothSpan::of(
                     skeleton,
-                    &rest_world,
+                    &contact,
                     &anim_world,
                     &cur_world,
                     b,
                     primary_child.unwrap_or(b),
-                    cur_tip_world,
                     cfg.cloth_width_m,
                     COLLIDER_PUSH_MARGIN_M * scale.body,
                     &colliders,
@@ -376,9 +401,15 @@ impl SpringLiveState {
             });
 
             let goal_pos = pivot + anim_tip_vec;
+            let mut contact_step = skeleton.bones[b].parent
+                .filter(|p| active_set.contains(p))
+                .and_then(|p| self.particles.get(&p))
+                .is_some_and(|p| p.in_contact);
             let particle = self.particles.entry(b).or_insert(SpringParticle {
                 pos: goal_pos,
                 vel: Vec3::ZERO,
+                swing: Quat::IDENTITY,
+                in_contact: false,
             });
             if !particle.pos.is_finite() || !particle.vel.is_finite() {
                 particle.pos = goal_pos;
@@ -414,7 +445,7 @@ impl SpringLiveState {
                     vel *= (-damp_rate * sub_dt).exp();
                     pos += vel * sub_dt;
 
-                    if let Some(fy) = cfg.floor_y {
+                    if let Some(fy) = floor {
                         if pos.y < fy {
                             pos.y = fy;
                             if vel.y < 0.0 {
@@ -424,6 +455,7 @@ impl SpringLiveState {
                     }
 
                     if cfg.use_colliders && !colliders.is_empty() {
+                        let before = pos;
                         if let Some(cloth) = &cloth {
                             cloth.push_out(&mut pos, &mut vel, pivot, bone_len);
                         } else {
@@ -436,8 +468,10 @@ impl SpringLiveState {
                                 skeleton,
                                 &cur_world,
                                 &colliders,
+                                Some(&contact),
                             );
                         }
+                        contact_step |= pos != before;
                     }
 
                     // Enforce exact bone length from pivot.
@@ -457,8 +491,22 @@ impl SpringLiveState {
             let new_dir = (particle.pos - pivot).normalize_or(cur_dir);
             let dq_world = safe_rotation_arc(cur_dir, new_dir);
             let p_rot = parent_world_rot(skeleton, &cur_world, b);
-            out[b].rotation =
-                (p_rot.inverse() * dq_world * p_rot * out[b].rotation).normalize();
+            let mut swing = (p_rot.inverse() * dq_world * p_rot).normalize();
+            // A correction at the root can whip a tip that never touches the body itself.
+            // Limit the change in local spring rotation over the whole step (including release),
+            // keeping authored animation and free motion independent of the contact budget.
+            if safe_dt > 0.0 && cfg.use_colliders && (contact_step || particle.in_contact) {
+                let angle = particle.swing.angle_between(swing);
+                if angle > max_turn {
+                    swing = slerp_shortest(particle.swing, swing, max_turn / angle);
+                    let dir = (p_rot * swing * p_rot.inverse()) * cur_dir;
+                    particle.pos = pivot + dir * bone_len;
+                    particle.vel -= dir * particle.vel.dot(dir);
+                }
+            }
+            particle.swing = swing;
+            particle.in_contact = contact_step;
+            out[b].rotation = (swing * out[b].rotation).normalize();
         }
 
         out
@@ -568,7 +616,10 @@ impl Default for WeaponInertiaConfig {
 
 fn is_physics_helper(name: &str) -> bool {
     let lower = name.rsplit([':', '|']).next().unwrap_or(name).to_ascii_lowercase();
-    ["phys_", "cape", "tabard", "cloth", "skirt"].iter().any(|prefix| lower.starts_with(prefix))
+    let token = lower.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    ["phys_", "cape", "tabard", "cloth", "skirt", "tent_", "ear_", "sac_"]
+        .iter().any(|prefix| lower.starts_with(prefix))
+        || matches!(token, "tail" | "chain" | "jess" | "bag" | "bell" | "coat" | "hair" | "apron" | "scarf")
 }
 
 /// Automatically generates capsule/sphere body colliders from skeleton hierarchy and the skin of each
@@ -651,15 +702,33 @@ pub fn auto_generate_colliders(skeleton: &Skeleton, bone_skin: &[Vec<Vec3>]) -> 
                 capsule_endpoints_from_aabb(center, extent)
             };
 
-            // As thick as most of the skin: one armour plate or spike that sticks out would make the
-            // capsule swallow the limbs beside it.
-            let mut dist: Vec<f32> = pts
-                .iter()
-                .filter(|p| p.is_finite())
-                .map(|&p| p.distance(closest_point_on_segment(p, offset, end_offset)))
-                .collect();
+            // A distant blade end measures length, not thickness. Keep the old fallback for
+            // sparse meshes and spheres, where the side of the segment has too few samples.
+            let axis = end_offset - offset;
+            let len_sq = axis.length_squared();
+            let mut dist = Vec::new();
+            if len_sq > 1e-10 {
+                for &p in pts {
+                    let t = (p - offset).dot(axis) / len_sq;
+                    if (0.0..=1.0).contains(&t) {
+                        dist.push(p.distance(offset + axis * t));
+                    }
+                }
+            }
+            if dist.len() < 8 {
+                dist.clear();
+                dist.extend(pts.iter().filter(|p| p.is_finite())
+                    .map(|&p| p.distance(closest_point_on_segment(p, offset, end_offset))));
+            }
             dist.sort_by(f32::total_cmp);
-            let radius = dist[(dist.len() - 1) * 6 / 10].clamp(0.025 * k, 0.35 * k);
+            let percentile = |p: usize| dist[(dist.len() - 1) * p / 100];
+            // Coats and skirts can dominate the leg weights. Let the inner skin raise the
+            // scale-based cap on genuinely thick legs, e.g. armoured or oversized creatures.
+            let radius = match name_l.rsplit([':', '|']).next().unwrap_or_default() {
+                name if name.starts_with("calf") => percentile(40).min((0.08 * k).max(percentile(10))),
+                name if name.starts_with("thigh") => percentile(40).min((0.13 * k).max(percentile(20))),
+                _ => percentile(60),
+            }.clamp(0.025 * k, 0.35 * k);
             colliders.push(BodyCollider {
                 bone_index: i,
                 offset,
@@ -1437,6 +1506,7 @@ pub fn bake_partial_ragdoll_to_layer(
                             skeleton,
                             &col_world,
                             colliders,
+                            None,
                         );
                     }
                 }
@@ -2079,6 +2149,29 @@ fn is_collider_self_or_adjacent(skeleton: &Skeleton, bone_idx: usize, col_bone: 
         || a.and_then(parent) == Some(col_bone) || b.and_then(parent) == Some(bone_idx)
 }
 
+struct SpringContact<'a> {
+    chain_root: usize,
+    rest_tip: Vec3,
+    rest_world: &'a [Mat4],
+}
+
+impl SpringContact<'_> {
+    // A sibling is part of the attachment only if the chain starts inside it at rest.
+    // An apron and a kicking thigh may share the pelvis without sharing an attachment.
+    fn attached_sibling(&self, skeleton: &Skeleton, col: &BodyCollider, margin: f32) -> bool {
+        let parent = skeleton.bones[self.chain_root].parent;
+        if parent.is_none() || skeleton.bones[col.bone_index].parent != parent {
+            return false;
+        }
+        let root = self.rest_world[self.chain_root].w_axis.truncate();
+        let rest = self.rest_world[col.bone_index];
+        let a = rest.transform_point3(col.offset);
+        let b = rest.transform_point3(col.end_offset);
+        root.distance(closest_point_on_segment(root, a, b)) < col.radius + margin
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_point_out_of_colliders(
     pos: &mut Vec3,
     mut vel: Option<&mut Vec3>,
@@ -2087,12 +2180,15 @@ fn push_point_out_of_colliders(
     skeleton: &Skeleton,
     world_mats: &[Mat4],
     colliders: &[BodyCollider],
+    spring: Option<&SpringContact<'_>>,
 ) {
     for col in colliders {
         if !col.enabled || col.radius <= 1e-4 || col.bone_index >= world_mats.len() {
             continue;
         }
-        if shares_joint(skeleton, bone_idx, col.bone_index) {
+        if shares_joint(skeleton, bone_idx, col.bone_index)
+            || spring.is_some_and(|s| s.attached_sibling(skeleton, col, radius_margin))
+        {
             continue;
         }
         let wm = world_mats[col.bone_index];
@@ -2101,7 +2197,19 @@ fn push_point_out_of_colliders(
         let closest = closest_point_on_segment(*pos, a, b);
         let diff = *pos - closest;
         let dist = diff.length();
-        let min_d = col.radius + radius_margin;
+        let mut min_d = col.radius + radius_margin;
+        if let Some(s) = spring.filter(|_| dist < min_d) {
+            let rest = s.rest_world[col.bone_index];
+            let a = rest.transform_point3(col.offset);
+            let b = rest.transform_point3(col.end_offset);
+            let rest_dist = s.rest_tip.distance(closest_point_on_segment(s.rest_tip, a, b));
+            if rest_dist < min_d {
+                // Stop at the allowance boundary. Snapping all the way back to rest
+                // makes a stationary spring repeatedly sink and rebound.
+                let allowance = (0.25 * col.radius).min(0.03);
+                min_d = (rest_dist - allowance).max(0.0);
+            }
+        }
         if dist < min_d {
             let n = if dist > 1e-5 {
                 diff / dist
@@ -2176,19 +2284,19 @@ impl ClothSpan {
     #[allow(clippy::too_many_arguments)]
     fn of(
         skeleton: &Skeleton,
-        rest_world: &[Mat4],
+        contact: &SpringContact<'_>,
         anim_world: &[Mat4],
         cur_world: &[Mat4],
         bone: usize,
         check_bone: usize,
-        tip_world: Vec3,
         width: f32,
         margin: f32,
         colliders: &[BodyCollider],
         active: &BTreeSet<usize>,
     ) -> Self {
+        let rest_world = contact.rest_world;
+        let rest_tip = contact.rest_tip;
         let turn = |world: &[Mat4], b: usize| world_rot_of(world[b]) * world_rot_of(rest_world[b]).inverse();
-        let rest_tip = rest_world[bone].transform_point3(cur_world[bone].inverse().transform_point3(tip_world));
         let dir = (rest_tip - rest_world[bone].w_axis.truncate()).normalize_or(Vec3::NEG_Y);
         // Read from the rest pose, not from the bone's axes, which every rig lays out its own way.
         // A chain that itself runs sideways takes its width front to back.
@@ -2206,7 +2314,7 @@ impl ClothSpan {
         let colliders = colliders
             .iter()
             .filter(|c| c.enabled && c.radius > 1e-4 && c.bone_index < cur_world.len())
-            .filter(|c| !shares_joint(skeleton, check_bone, c.bone_index))
+            .filter(|c| !shares_joint(skeleton, check_bone, c.bone_index) && !contact.attached_sibling(skeleton, c, margin))
             .map(|c| {
                 let at = |world: &[Mat4], p: Vec3| world[c.bone_index].transform_point3(p);
                 let (ra, rb) = (at(rest_world, c.offset), at(rest_world, c.end_offset));
@@ -2500,6 +2608,156 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn capsule_counts_side_samples_and_falls_back_when_sparse() {
+        let mut skel = make_chain_skeleton();
+        skel.bones[1].name = "weapon_r".into();
+        skel.bones[2].name = "weapon_tip".into();
+        let radius = |n| {
+            let mut points = vec![Vec3::new(0.1, 0.04, 0.0); n];
+            points.extend([Vec3::X; 20]);
+            points.push(Vec3::NAN);
+            auto_generate_colliders(&skel, &[vec![], points])
+                .into_iter().find(|c| c.bone_index == 1).unwrap().radius
+        };
+        assert!((radius(8) - 0.04).abs() < 1e-5);
+        assert!(radius(7) > 0.2);
+    }
+
+    #[test]
+    fn skirt_vertices_do_not_set_leg_thickness() {
+        let skel = make_humanoid_skeleton();
+        let k = char_scale(&skel);
+        let mut skin = vec![vec![]; skel.bones.len()];
+        for i in [6, 7] {
+            skin[i] = vec![Vec3::new(0.06 * k, -0.2, 0.0); 30];
+            skin[i].extend([Vec3::new(0.25 * k, -0.2, 0.0); 70]);
+        }
+        let cols = auto_generate_colliders(&skel, &skin);
+        for (i, cap) in [(6, 0.13), (7, 0.08)] {
+            let r = cols.iter().find(|c| c.bone_index == i).unwrap().radius;
+            assert!((r - cap * k).abs() < 1e-5);
+        }
+        skin[6].fill(Vec3::new(0.21 * k, -0.2, 0.0));
+        let thick = auto_generate_colliders(&skel, &skin);
+        assert!(thick.iter().any(|c| c.bone_index == 6 && c.radius > 0.2 * k));
+    }
+
+    #[test]
+    fn named_accessories_are_not_body_capsules() {
+        for name in ["Rig:Tail_01", "tent_a", "chain", "jess_l", "bag_02", "bell", "ear_r",
+            "sac_a", "coat_03", "Hair01", "apron", "rig|scarf_1"]
+        {
+            assert!(is_physics_helper(name), "{name}");
+        }
+        for name in ["body", "spine", "pelvis", "thigh", "calf", "upperarm", "lowerarm",
+            "head", "neck", "clavicle", "belly", "forearm_l", "gear_a", "tailRig:spine_01"]
+        {
+            assert!(!is_physics_helper(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn high_floor_does_not_lift_an_authored_tip() {
+        let skel = make_chain_skeleton();
+        let mut pose = skel.rest_pose();
+        pose[0].translation.y = -0.12;
+        let cfg = SpringChainConfig { floor_y: Some(0.24), ..Default::default() };
+        let mut live = SpringLiveState::default();
+        for f in 0..60 {
+            let out = live.step(&skel, &pose, &[1], &cfg, &[], f as f64 / 60.0, 1.0 / 60.0);
+            assert!(out[1].rotation.angle_between(pose[1].rotation) < 1e-4);
+        }
+    }
+
+    #[test]
+    fn fallen_cape_keeps_ground_contact_even_when_the_animated_tip_is_underground() {
+        let skel = make_chain_skeleton();
+        let mut pose = skel.rest_pose();
+        pose[0].translation.y = -0.2;
+        pose[1].rotation = Quat::from_rotation_z(-0.8);
+        let tip_y = |p: &[Transform]| skel.compute_world_matrices(p)[2].w_axis.y;
+        assert!(tip_y(&pose) < -0.07);
+        for floor_y in [0.0, 0.24, -0.04] {
+            let cfg = SpringChainConfig { floor_y: Some(floor_y), gravity_scale: 0.0, ..Default::default() };
+            let mut live = SpringLiveState::default();
+            for f in 0..60 {
+                let out = live.step(&skel, &pose, &[1], &cfg, &[], f as f64 / 60.0, 1.0 / 60.0);
+                if f >= 30 {
+                    assert!((tip_y(&out) - floor_y.min(0.0)).abs() < 0.001, "tip y = {}", tip_y(&out));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_point_spring_settles_without_repeated_snaps() {
+        let skel = make_chain_skeleton();
+        let mut pose = skel.rest_pose();
+        // The tip rests 30 cm from the capsule axis, but its animated goal is deeper.
+        pose[1].translation.y = 0.2;
+        let col = BodyCollider { bone_index: 0, offset: Vec3::ZERO, end_offset: Vec3::X, radius: 0.32, enabled: true };
+        let cfg = SpringChainConfig { floor_y: None, gravity_scale: 0.0, ..Default::default() };
+        let mut live = SpringLiveState::default();
+        let mut previous = 0.0;
+        let mut snaps = 0;
+        for f in 0..600 {
+            let out = live.step(&skel, &pose, &[1], &cfg, std::slice::from_ref(&col), f as f64 / 60.0, 1.0 / 60.0);
+            let tip = skel.compute_world_matrices(&out)[2].w_axis.y - pose[0].translation.y;
+            if f >= 300 && tip - previous > 0.01 {
+                snaps += 1;
+            }
+            previous = tip;
+        }
+        assert_eq!(snaps, 0);
+        assert!((previous - 0.27).abs() < 0.001, "settled at {previous}");
+    }
+
+    #[test]
+    fn point_spring_allows_bind_overlap_but_stops_deeper_intrusion() {
+        let skel = make_chain_skeleton();
+        let rest = skel.compute_world_matrices(&skel.rest_pose());
+        let origin = rest[0].w_axis.truncate();
+        let contact = SpringContact { chain_root: 1, rest_tip: origin + Vec3::X * 0.2, rest_world: &rest };
+        let col = BodyCollider { bone_index: 0, offset: Vec3::ZERO, end_offset: Vec3::ZERO, radius: 0.3, enabled: true };
+        for (d, expected) in [(0.2, 0.2), (0.18, 0.18), (0.05, 0.17)] {
+            let mut pos = origin + Vec3::X * d;
+            push_point_out_of_colliders(&mut pos, None, 0.015, 2, &skel, &rest, std::slice::from_ref(&col), Some(&contact));
+            assert!(pos.distance(origin + Vec3::X * expected) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn sibling_exclusion_and_collision_turn_limit_apply_to_the_whole_chain() {
+        let mut skel = make_chain_skeleton();
+        let mut arm = skel.bones[0].clone();
+        arm.name = "upperarm_l".into();
+        arm.rest_local.translation = Vec3::Z;
+        skel.bones.push(arm);
+        let col = BodyCollider { bone_index: 4, offset: Vec3::ZERO, end_offset: Vec3::X, radius: 0.26, enabled: true };
+        for width in [0.0, 0.1] {
+            for (sibling, embedded) in [(true, true), (true, false), (false, false)] {
+                skel.bones[4].parent = sibling.then_some(0);
+                skel.bones[4].rest_local.translation = if embedded { Vec3::Y * 0.03 } else { Vec3::Z };
+                let cfg = SpringChainConfig { cloth_width_m: width, gravity_scale: 0.0, ..Default::default() };
+                let mut pose = skel.rest_pose();
+                pose[4].translation = Vec3::new(0.0, if sibling { 0.29 } else { 1.29 }, 0.0);
+                let mut live = SpringLiveState::default();
+                let out = live.step(&skel, &pose, &[1, 2, 3], &cfg, std::slice::from_ref(&col), 0.0, 1.0 / 60.0);
+                for i in 1..=3 {
+                    let deg = pose[i].rotation.angle_between(out[i].rotation).to_degrees();
+                    assert!(deg < 15.0, "{deg}");
+                    if embedded {
+                        assert!(deg < 0.001);
+                    } else if i == 1 {
+                        assert!(deg > 1.0);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn automatic_colliders_exclude_cloth_even_with_skin_and_skip_two_hops() {
         let mut skel = crate::ik::tests::humanoid_skeleton();
@@ -2788,12 +3046,15 @@ mod tests {
             radius: 0.3,
             enabled: true,
         };
-        let run = |cols: &[BodyCollider]| {
+        let run = |pose: &[Transform], cols: &[BodyCollider]| {
             let mut live = SpringLiveState::default();
-            (0..60).map(|f| live.step(&skel, &rest, &[1, 2, 3], &cfg, cols, f as f64 / 60.0, 1.0 / 60.0)).last()
+            (0..60).map(|f| live.step(&skel, pose, &[1, 2, 3], &cfg, cols, f as f64 / 60.0, 1.0 / 60.0)).last()
         };
-        assert_eq!(run(&[capsule(1), capsule(2), capsule(3)]), run(&[]));
-        assert_ne!(run(&[capsule(0)]), run(&[]), "the body must still push the chain");
+        assert_eq!(run(&rest, &[capsule(1), capsule(2), capsule(3)]), run(&rest, &[]));
+        assert_eq!(run(&rest, &[capsule(0)]), run(&rest, &[]), "allow the overlap at rest");
+        let mut inside = rest;
+        inside[1].translation.y -= 0.15;
+        assert_ne!(run(&inside, &[capsule(0)]), run(&inside, &[]), "the body must still push the chain");
     }
 
     /// An apron hanging from a pelvis at x = 0, its bones laid out along `axis`, with a vertical leg

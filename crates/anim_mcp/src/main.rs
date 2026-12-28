@@ -2734,7 +2734,7 @@ mod tests {
             rest_local: Transform::new(Vec3::from_array(at), Quat::IDENTITY, Vec3::ONE),
             inverse_bind: Mat4::IDENTITY,
         };
-        // An apron whose hem hangs below the floor, in front of a leg that kicks past its edge.
+        // The angled hem can swing down below its authored height as the pelvis moves.
         let skel = Skeleton {
             fbx_frames: false,
             bones: vec![
@@ -2742,7 +2742,7 @@ mod tests {
                 bone("leg_l", Some(0), [0.15, 0.0, 0.0]),
                 bone("apron_01", Some(0), [0.0, 0.0, 0.12]),
                 bone("apron_02", Some(2), [0.0, -0.2, 0.0]),
-                bone("apron_03", Some(3), [0.0, -0.2, 0.0]),
+                bone("apron_03", Some(3), [-0.10, -0.2, 0.0]),
             ],
         };
         let mut clip = Clip::new_empty("Kick", 1.0, 30.0);
