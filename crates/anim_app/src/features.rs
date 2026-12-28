@@ -32,6 +32,7 @@ pub enum Feature {
     GenreScore,
     SlashReview,
     MotionReview,
+    ProductionGate,
 }
 
 /// 일반 모드(핵심만 보임) / 전문가 모드(모든 기능, 숨김 목록을 따름).
@@ -65,6 +66,7 @@ impl Feature {
                 | Feature::PropGrip
                 | Feature::SlashReview
                 | Feature::MotionReview
+                | Feature::ProductionGate
         )
     }
 }
@@ -86,6 +88,7 @@ const GROUPS: &[(&str, &[(Feature, &str)])] = &[
             (Feature::FingerGrip, "포즈 탭: 손 모양"),
             (Feature::ChainPoser, "포즈 탭: 등·꼬리 굽히기"),
             (Feature::MotionReview, "검수 탭: 동작 스타일과 완성도"),
+            (Feature::ProductionGate, "검수 탭: 제작 의도와 전체 검사"),
             (Feature::SlashReview, "검수 탭: 검격 완성 조건"),
             (Feature::GenreScore, "검수 탭: 장르별 품질 진단"),
             (Feature::LiveConstraints, "고정 탭: 실시간 따라가기·고정"),
@@ -128,6 +131,7 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
             let label = match *f {
                 Feature::Rooms => crate::lang::t("작업실 탭", "Room tabs"),
                 Feature::MotionReview => crate::lang::t("검수 탭: 동작 스타일과 완성도", "Review: Style and quality"),
+                Feature::ProductionGate => crate::lang::t("검수 탭: 제작 의도와 전체 검사", "Review: Intent and full check"),
                 Feature::SlashReview => crate::lang::t("검수 탭: 검격 완성 조건", "Review: Slash requirements"),
                 _ => *label,
             };
@@ -137,6 +141,9 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
             }
             if *f == Feature::MotionReview {
                 r = r.on_hover_text(crate::lang::t("스타일을 고르고 동작이 조건을 지켰는지 확인하는 칸을 보이거나 숨깁니다.", "Show or hide style and quality checks."));
+            }
+            if *f == Feature::ProductionGate {
+                r = r.on_hover_text(crate::lang::t("동작을 만드는 이유를 적고 모든 검사를 한 번에 돌리는 칸과 내보내기 메뉴의 통과 표시를 보이거나 숨깁니다. 숨겨도 AI가 내보낼 때의 검사는 그대로입니다.", "Show or hide the intent form, the full check and the export status. AI exports are still checked when hidden."));
             }
             if *f == Feature::SlashReview {
                 r = r.on_hover_text(crate::lang::t("검수 탭에서 검격 완성 조건을 정하고 검사하는 칸을 보이거나 숨깁니다.", "Show or hide slash checks in Review."));
@@ -176,6 +183,15 @@ mod tests {
         assert!(is_feature_shown(UiMode::Simple,&[],f));
         assert!(is_feature_shown(UiMode::Expert,&[],f));
         assert!(!is_feature_shown(UiMode::Expert,&[f],f));
+    }
+
+    #[test]
+    fn production_gate_is_shown_in_both_modes_and_optional_in_expert() {
+        let f = Feature::ProductionGate;
+        assert!(GROUPS.iter().any(|(_, items)| items.iter().any(|(id, _)| *id == f)));
+        assert!(is_feature_shown(UiMode::Simple, &[], f));
+        assert!(is_feature_shown(UiMode::Expert, &[], f));
+        assert!(!is_feature_shown(UiMode::Expert, &[f], f));
     }
 
     #[test]

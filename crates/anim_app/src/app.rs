@@ -49,6 +49,8 @@ use crate::features::{UiMode, resolve_initial_mode, is_feature_shown, feature_ch
 use crate::renderer::prop_skins;
 #[path = "prop_gizmo.rs"]
 mod prop_gizmo;
+#[path = "production_panel.rs"]
+mod production_panel;
 #[path = "slash_review.rs"]
 mod slash_review;
 #[path = "motion_review_ui.rs"]
@@ -531,6 +533,7 @@ struct TreeClicks {
 struct ReviewState {
     slash: slash_review::SlashReview,
     motion: motion_review_ui::MotionPanel,
+    production: production_panel::ProductionPanel,
     /// A stand-in enemy is drawn, and the attack is judged against it.
     target_on: bool,
     /// Metres from where the character starts.
@@ -558,6 +561,7 @@ impl Default for ReviewState {
         Self {
             slash: Default::default(),
             motion: Default::default(),
+            production: Default::default(),
             target_on: false,
             distance: 1.5,
             angle: 0.0,
@@ -2636,6 +2640,7 @@ impl AnimApp {
                     let has_clip = has_model && self.active_stack.is_some();
                     let busy = self.async_export_rx.is_some();
                     let mut pick = None;
+                    self.export_status_line(ui);
                     if ui
                         .add_enabled(has_model && !busy, egui::Button::new("GLB..."))
                         .on_hover_text("캐릭터 모델과 모든 동작, 표정을 GLB 파일 하나로 저장합니다. 레이어와 보정은 결과대로 합쳐져 들어갑니다.")
@@ -2881,21 +2886,34 @@ impl AnimApp {
         else {
             return;
         };
+        self.export_to(path, preset);
+    }
+
+    fn export_to(&mut self, path: PathBuf, preset: Option<FbxPreset>) {
+        let label = match preset {
+            None => "GLB",
+            Some(FbxPreset::Unreal) => "FBX(UE)",
+            Some(FbxPreset::Unity) => "FBX(Unity)",
+        };
+        let note = self.export_note(false);
         let Some(model) = self.model.clone() else {
             return;
         };
         let (stacks, twist) = (self.stacks.clone(), self.auto_twist);
         match preset {
             None => {
-                self.status_msg = match export_glb(&path, &model, &as_shown(&model, &stacks, twist)) {
-                    Ok(()) => format!("{label} 내보내기 완료: {}", path.display()),
+                let (shown, twisted) = as_shown(&model, &stacks, twist);
+                self.status_msg = match export_glb(&path, &model, &shown) {
+                    // Before the path: the status bar cuts a long message short.
+                    Ok(()) => format!("{label} 내보내기 완료{note}{twisted}: {}", path.display()),
                     Err(e) => format!("{label} 내보내기 실패: {e}"),
                 };
             }
             Some(p) => {
                 self.spawn_async_export(format!("{label} 내보내는 중..."), move || {
-                    export_fbx(&path, &model, &as_shown(&model, &stacks, twist), p)
-                        .map(|()| format!("{label} 내보내기 완료: {}", path.display()))
+                    let (shown, twisted) = as_shown(&model, &stacks, twist);
+                    export_fbx(&path, &model, &shown, p)
+                        .map(|()| format!("{label} 내보내기 완료{note}{twisted}: {}", path.display()))
                         .map_err(|e| format!("{label} 내보내기 실패: {e}"))
                 });
             }
@@ -2953,10 +2971,12 @@ impl AnimApp {
         else {
             return;
         };
+        let note = self.export_note(false);
         let Some(model) = &self.model else { return };
         let stripped = anim_only_model(model, &self.stacks);
-        self.status_msg = match export_glb(&path, &stripped, &as_shown(model, &self.stacks, self.auto_twist)) {
-            Ok(()) => format!("GLB (애니메이션 전용) 내보내기 완료: {}", path.display()),
+        let (shown, twisted) = as_shown(model, &self.stacks, self.auto_twist);
+        self.status_msg = match export_glb(&path, &stripped, &shown) {
+            Ok(()) => format!("GLB (애니메이션 전용) 내보내기 완료{note}{twisted}: {}", path.display()),
             Err(e) => format!("GLB 내보내기 실패: {e}"),
         };
     }
@@ -2971,9 +2991,11 @@ impl AnimApp {
         else {
             return;
         };
-        let Some(model) = &self.model else { return };
-        self.status_msg = match export_bvh(&path, &model.skeleton, &as_shown(model, std::slice::from_ref(st), self.auto_twist)[0]) {
-            Ok(()) => format!("BVH 내보내기 완료: {}", path.display()),
+        let note = self.export_note(true);
+        let (Some(model), Some(st)) = (&self.model, self.current_stack()) else { return };
+        let (shown, twisted) = as_shown(model, std::slice::from_ref(st), self.auto_twist);
+        self.status_msg = match export_bvh(&path, &model.skeleton, &shown[0]) {
+            Ok(()) => format!("BVH 내보내기 완료{note}{twisted}: {}", path.display()),
             Err(e) => format!("BVH 내보내기 실패: {e}"),
         };
     }
@@ -2988,9 +3010,11 @@ impl AnimApp {
         else {
             return;
         };
-        let Some(model) = &self.model else { return };
-        self.status_msg = match export_usda(&path, model, &as_shown(model, std::slice::from_ref(st), self.auto_twist)[0], false) {
-            Ok(()) => format!("USDA 내보내기 완료: {}", path.display()),
+        let note = self.export_note(true);
+        let (Some(model), Some(st)) = (&self.model, self.current_stack()) else { return };
+        let (shown, twisted) = as_shown(model, std::slice::from_ref(st), self.auto_twist);
+        self.status_msg = match export_usda(&path, model, &shown[0], false) {
+            Ok(()) => format!("USDA 내보내기 완료{note}{twisted}: {}", path.display()),
             Err(e) => format!("USDA 내보내기 실패: {e}"),
         };
     }
@@ -3003,9 +3027,10 @@ impl AnimApp {
         else {
             return;
         };
+        let note = self.export_note(false);
         let json = export_engine_notifies_json(&self.stacks);
         self.status_msg = match std::fs::write(&path, json) {
-            Ok(()) => format!("엔진 노티파이 JSON 저장 완료: {}", path.display()),
+            Ok(()) => format!("엔진 노티파이 JSON 저장 완료{note}: {}", path.display()),
             Err(e) => format!("노티파이 저장 실패: {e}"),
         };
     }
@@ -3095,6 +3120,7 @@ impl AnimApp {
         let Some(dir) = rfd::FileDialog::new().pick_folder() else {
             return;
         };
+        let note = self.export_note(false);
         let Some(model) = self.model.clone() else { return };
         let (stacks, twist) = (self.stacks.clone(), self.auto_twist);
         let cfg = BatchExportConfig {
@@ -3104,8 +3130,9 @@ impl AnimApp {
         };
         let lbl = format!("배치 내보내기 중 ({}개 클립, {})...", stacks.len(), format.label());
         self.spawn_async_export(lbl, move || {
-            batch_export_clips(&dir, &model, &as_shown(&model, &stacks, twist), &cfg)
-                .map(|files| format!("배치 내보내기 완료: {}개 파일 → {}", files.len(), dir.display()))
+            let (shown, twisted) = as_shown(&model, &stacks, twist);
+            batch_export_clips(&dir, &model, &shown, &cfg)
+                .map(|files| format!("배치 내보내기 완료{note}{twisted}: {}개 파일 → {}", files.len(), dir.display()))
                 .map_err(|e| format!("배치 내보내기 실패: {e}"))
         });
     }
@@ -4054,7 +4081,7 @@ impl AnimApp {
                     // What came after the drop point is cut away, and its markers with it.
                     markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
+                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), production_intent: st.production_intent.clone(), receipt: st.receipt, lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
                     }
                     self.reset_clip_view();
                     self.sync_working_pose();
@@ -5962,6 +5989,7 @@ impl AnimApp {
         self.draw_slash_target(ui);
         ui.separator();
         self.motion_review_panel(ui);
+        self.production_panel(ui);
         if self.shown(Feature::SlashReview) {
             self.draw_slash_review(ui, has_clip);
             ui.separator();
@@ -6334,6 +6362,7 @@ impl AnimApp {
                     | "analyze_upper_body"
                     | "list_motion_styles" | "preview_motion_style" | "validate_motion" | "finalize_motion"
                     | "review_intent" | "validate_slash" | "finalize_slash"
+                    | "run_production_checks" | "get_production_status"
                     | "attack_profile" | "preview_attack" | "review_attack" | "review_motion"
                     | "read_pose_as_plan"
                     | "list_markers"
@@ -6384,6 +6413,9 @@ impl AnimApp {
             let before = matches!(method, "delete_clip" | "rename_clip")
                 .then(|| sess.stacks.clone());
             let rpc_res = sess.execute_rpc_in_mode(&req.method, &req.params, !self.basic());
+            if req.method == "run_production_checks" {
+                self.review.production.forget();
+            }
             let new_props = sess.props.clone();
             let reload_gpu = rpc_res.is_ok()
                 && matches!(req.method.as_str(), "load_model" | "open_project");
@@ -10381,7 +10413,7 @@ impl AnimApp {
                         if ui.add(egui::TextEdit::singleline(&mut name).desired_width(150.0)).changed() {
                             self.record_run("clip name", "클립 이름");
                             if let Some(st) = self.current_stack_mut() {
-                                st.base.name = name;
+                                st.rename(&name);
                             }
                         }
                     });
@@ -10463,6 +10495,8 @@ impl AnimApp {
                     self.abandon_clip_edits(self.active_stack);
                     if let Some(mut dup) = self.current_stack().cloned() {
                         dup.base.name = format!("{}_copy", dup.base.name);
+                        // The copy is another clip: its intent and checks start over.
+                        dup.receipt = 0;
                         let source = self.active_stack;
                         let dest = self.stacks.len();
                         self.add_clips("클립 복제", vec![dup]);
@@ -16239,6 +16273,7 @@ impl AnimApp {
 
     fn simple_review(&mut self, ui: &mut egui::Ui, idx: usize) {
         self.motion_review_panel(ui);
+        self.production_panel(ui);
         if self.shown(Feature::SlashReview) {
             egui::CollapsingHeader::new(t("검격 검사", "Check slash")).show(ui, |ui| {
                 self.draw_slash_target(ui);
@@ -16518,10 +16553,15 @@ impl AnimApp {
     }
 }
 
-/// `stacks` for a file: with the twist bones turned as the window shows them when `twist` is on.
-fn as_shown(model: &Model, stacks: &[LayerStack], twist: bool) -> Vec<LayerStack> {
+/// `stacks` for a file: with the twist bones turned as the window shows them when `twist` is on. The words say so when
+/// that turned any, because the checks measured the clips without it.
+fn as_shown(model: &Model, stacks: &[LayerStack], twist: bool) -> (Vec<LayerStack>, &'static str) {
     let one = |s: &LayerStack| if twist { anim_core::with_auto_twist(&model.skeleton, s) } else { s.clone() };
-    stacks.iter().map(one).collect()
+    let shown: Vec<_> = stacks.iter().map(one).collect();
+    let words = if shown == stacks { "" } else {
+        t(" · 미측정 변환 적용됨(팔 비틀림 나누기가 더해진 부분은 검사하지 않았습니다)", " · Unmeasured change applied (what Auto Twist added was not checked)")
+    };
+    (shown, words)
 }
 
 #[cfg(test)]

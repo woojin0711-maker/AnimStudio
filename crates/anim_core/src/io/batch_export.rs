@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +108,30 @@ pub fn anim_only_model(model: &Model, stacks: &[LayerStack]) -> Model {
     out
 }
 
+/// Where a batch puts each clip, worked out before anything is written. The template names files and never a place:
+/// joined to `out_dir`, an absolute path or a drive would replace it and `..` would climb out of it.
+pub fn batch_files<'a>(out_dir: &Path, character: &str, clips: impl Iterator<Item = &'a str>, cfg: &BatchExportConfig) -> Result<Vec<PathBuf>, LoadError> {
+    let char_name = sanitize_filename(character);
+    let mut used = HashSet::new();
+    clips.enumerate().map(|(idx, clip)| {
+        let stem = cfg.template.replace("{char}", &char_name).replace("{clip}", &sanitize_filename(clip));
+        let stem = if stem.trim().is_empty() { format!("clip_{idx}") } else { stem };
+        let mut parts = Path::new(&stem).components();
+        if stem.contains(['/', '\\', ':']) || !matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                format!("template에는 파일 이름만 쓸 수 있습니다. 드라이브나 폴더(/, \\, ..)는 out_dir에 적으세요: {stem}")).into());
+        }
+        // Clips of the same name each get a file. Windows does not tell upper from lower case.
+        let mut name = stem.clone();
+        let mut n = 2;
+        while !used.insert(name.to_lowercase()) {
+            name = format!("{stem}_{n}");
+            n += 1;
+        }
+        Ok(out_dir.join(format!("{name}.{}", cfg.format.ext())))
+    }).collect()
+}
+
 /// Exports each non-empty `LayerStack` as its own individual file inside `out_dir`.
 /// Returns the list of written file paths.
 pub fn batch_export_clips(
@@ -116,46 +140,41 @@ pub fn batch_export_clips(
     stacks: &[LayerStack],
     cfg: &BatchExportConfig,
 ) -> Result<Vec<PathBuf>, LoadError> {
+    let files = batch_files(out_dir, &model.name, stacks.iter().map(|s| s.base.name.as_str()), cfg)?;
     std::fs::create_dir_all(out_dir)?;
-    let char_name = sanitize_filename(&model.name);
-    let mut written = Vec::new();
-    let mut used = HashSet::new();
 
-    for (idx, st) in stacks.iter().enumerate() {
-        let clip_name = sanitize_filename(&st.base.name);
-        let stem = cfg
-            .template
-            .replace("{char}", &char_name)
-            .replace("{clip}", &clip_name);
-        let stem = if stem.trim().is_empty() {
-            format!("clip_{idx}")
-        } else {
-            stem
-        };
-        // Clips of the same name each get a file. Windows does not tell upper from lower case.
-        let mut name = stem.clone();
-        let mut n = 2;
-        while !used.insert(name.to_lowercase()) {
-            name = format!("{stem}_{n}");
-            n += 1;
-        }
+    for (st, file) in stacks.iter().zip(&files) {
         let exp_model = match cfg.anim_only {
             true => Cow::Owned(anim_only_model(model, std::slice::from_ref(st))),
             false => Cow::Borrowed(model),
         };
-        let file = out_dir.join(format!("{name}.{}", cfg.format.ext()));
         match cfg.format {
-            BatchExportFormat::Glb => export_glb(&file, &exp_model, std::slice::from_ref(st))?,
+            BatchExportFormat::Glb => export_glb(file, &exp_model, std::slice::from_ref(st))?,
             BatchExportFormat::FbxUnreal => {
-                export_fbx(&file, &exp_model, std::slice::from_ref(st), FbxPreset::Unreal)?
+                export_fbx(file, &exp_model, std::slice::from_ref(st), FbxPreset::Unreal)?
             }
             BatchExportFormat::FbxUnity => {
-                export_fbx(&file, &exp_model, std::slice::from_ref(st), FbxPreset::Unity)?
+                export_fbx(file, &exp_model, std::slice::from_ref(st), FbxPreset::Unity)?
             }
-            BatchExportFormat::Bvh => export_bvh(&file, &exp_model.skeleton, st)?,
-            BatchExportFormat::Usda => export_usda(&file, &exp_model, st, cfg.anim_only)?,
+            BatchExportFormat::Bvh => export_bvh(file, &exp_model.skeleton, st)?,
+            BatchExportFormat::Usda => export_usda(file, &exp_model, st, cfg.anim_only)?,
         }
-        written.push(file);
     }
-    Ok(written)
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_template_names_a_file_and_never_a_place() {
+        let files = |template: &str| batch_files(Path::new("out"), "Hero", ["Idle", "idle", ".."].into_iter(),
+            &BatchExportConfig { format: BatchExportFormat::Bvh, template: template.into(), anim_only: false });
+        assert_eq!(files("{char}_{clip}").unwrap(), ["Hero_Idle.bvh", "Hero_idle_2.bvh", "Hero_...bvh"].map(|n| Path::new("out").join(n)));
+        assert_eq!(files("").unwrap()[2], Path::new("out").join("clip_2.bvh"));
+        for bad in ["C:/x/{clip}", "C:\\x\\{clip}", "C:{clip}", "/x", "\\x", "\\\\server\\share\\x", "../{clip}", "a/{clip}", "a\\b", "./a", "a/", "..", ".", "{clip}", "a:b"] {
+            assert!(files(bad).unwrap_err().to_string().contains("template"), "{bad}");
+        }
+    }
 }

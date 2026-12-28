@@ -110,6 +110,13 @@ pub struct LayerStack {
     pub slash_intent: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_style: Option<serde_json::Value>,
+    /// The production form an automated caller submitted. Its verdict is never saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub production_intent: Option<serde_json::Value>,
+    /// Which receipt of `session::production` this clip was made under. Never saved or read from a file: a project
+    /// that claims an intent has no receipt until the intent is submitted in this process.
+    #[serde(skip)]
+    pub receipt: u64,
     /// The clip state is undoable. The record of previous lock decisions is not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lock_history: Vec<serde_json::Value>,
@@ -229,6 +236,8 @@ impl LayerStack {
             auto_fix: AutoFixConfig::default(),
             slash_intent: None,
             motion_style: None,
+            production_intent: None,
+            receipt: 0,
             lock_history: Vec::new(),
         }
     }

@@ -184,6 +184,13 @@ impl Gate {
     }
 }
 
+/// The same contact rules for one blow of a combo.
+pub(super) fn judge_contact(contact: &Value, brief: &Value) -> Vec<Value> {
+    let mut g = Gate::default();
+    g.contact(contact, brief);
+    g.issues
+}
+
 impl AnimSession {
     pub(super) fn lock_slash(&mut self, p: &Value) -> Result<Value, String> {
         if self.model.as_ref().is_some_and(|m| motion_samples::review_rig(&m.skeleton).kind != "human") {
@@ -329,10 +336,12 @@ impl AnimSession {
             } else if tool == "analyze_upper_body" {
                 grip.map_or_else(|| json!({}), |both| json!({"two_handed":both}))
             } else { json!({"show_rig":true}) };
+            let first = g.issues.len();
             let report = match self.run_tool(tool, &args) {
                 Ok(v) => v,
                 Err(e) => {
                     g.add(tool, "UNVERIFIED", &e, &Value::Null);
+                    g.issues[first]["source"] = json!(tool);
                     continue;
                 }
             };
@@ -393,6 +402,9 @@ impl AnimSession {
                         }
                     }
                 }
+            }
+            for issue in &mut g.issues[first..] {
+                issue["source"] = json!(tool);
             }
         }
         Ok(())

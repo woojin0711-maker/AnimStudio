@@ -449,14 +449,14 @@ fn matching_slash(q: &Request, existing: Option<&Value>) -> Result<Option<Value>
 
 impl LayerStack {
     fn lock_state(&self) -> Value {
-        json!({"request":self.motion_style.as_ref().map(|b| &b["request"]), "slash":self.slash_intent})
+        json!({"request":self.motion_style.as_ref().map(|b| &b["request"]), "slash":self.slash_intent, "intent":self.production_intent})
     }
 
     pub fn retain_lock_history(&mut self, previous: &Self, label: &str, undo: bool, mcp: bool) {
         if previous.lock_history.len() > self.lock_history.len() {
             self.lock_history.clone_from(&previous.lock_history);
         }
-        if matches!(label, "MCP lock_motion_style" | "MCP lock_slash") {
+        if matches!(label, "MCP lock_motion_style" | "MCP lock_slash" | "MCP submit_production_intent") {
             let action = if undo { "unlock" } else { "redo" };
             self.lock_history.push(json!({"event":action,"mcp":mcp,"before":previous.lock_state(),"after":self.lock_state()}));
         }
@@ -486,7 +486,7 @@ impl LayerStack {
 
 // Compare resolved bands as well as explicit requirements. A different target
 // or action cannot be proven stricter, so it requires a separate clip.
-fn weaker(old: &Value, new: &Value) -> bool {
+pub(super) fn weaker(old: &Value, new: &Value) -> bool {
     let lower = |a:&Value,b:&Value,key:&str| a[key].as_f64().unwrap_or(0.) > b[key].as_f64().unwrap_or(0.);
     for key in ["slash", "request"] {
         let (a, b) = (&old[key], &new[key]);
@@ -517,7 +517,7 @@ fn weaker(old: &Value, new: &Value) -> bool {
         || lower(a,b,"min_score") || lower(a,b,"min_speed_mps")
         || (a["loop_required"] == true && b["loop_required"] != true)
         || ["action","rig","duration_s","travel_m","travel_angle","event_s","ground_speed_mps",
-            "ground_angle","floor_y","target","view"].iter().any(|&k| !a[k].is_null() && a[k] != b[k])
+            "ground_angle","floor_y","target","strike_bone","view"].iter().any(|&k| !a[k].is_null() && !production::alike(&a[k], &b[k]))
         || (before.request.weapon() != "auto" && before.request.weapon() != after.request.weapon())
         || before.request.hit_window.is_some_and(|x| after.request.hit_window.is_none_or(|y| y[0]<x[0] || y[1]>x[1])) {
         return true;
@@ -536,6 +536,9 @@ impl AnimSession {
         if matches!(q.action.as_str(), "slash" | "thrust" | "guard")
             && self.model.as_ref().is_some_and(|m| motion_samples::review_rig(&m.skeleton).kind != "human") {
             return Err("검격·찌르기·방어는 현재 사람형의 손과 무기만 지원합니다. / Human rig required.".into());
+        }
+        if let Some(bone) = &q.strike_bone {
+            self.resolve_moving_point(&json!(bone))?;
         }
         let st = self
             .current_stack()
@@ -630,6 +633,16 @@ impl AnimSession {
                 Ok(v) => {
                     base["contact"] = v["surface_contact"].clone();
                     base["speed_mps"] = base["contact"]["first_speed_m_s"].clone();
+                }
+                Err(err) => return Ok(unable(&err)),
+            }
+        }
+        let strike = q.action == "strike";
+        if strike {
+            match self.strike_contact(q.strike_bone.as_deref().unwrap_or_default(), &json!(q.target), None) {
+                Ok(v) => {
+                    base["speed_mps"] = v["first_speed_m_s"].clone();
+                    base["contact"] = v;
                 }
                 Err(err) => return Ok(unable(&err)),
             }
@@ -779,6 +792,22 @@ impl AnimSession {
                 "P1",
                 "목표를 향해 뻗는지 확인하세요.",
             );
+        }
+        if strike {
+            let number = |key: &str| c[key].as_f64().map(|x| x as f32);
+            e.check("intent", "strike_gap_m", number("min_gap_m"), [0., 0.001], "P0",
+                "때리는 부위가 목표에 닿지 않습니다. 디딤 거리와 부위의 경로를 확인하세요.");
+            if c["any"] == true {
+                e.check("intent", "strike_start_overlap", Some(u8::from(c["touching_at_start"] == true) as f32), [0., 0.], "P0",
+                    "시작할 때 이미 목표에 닿아 있습니다.");
+                e.check("intent", "strike_speed", number("first_speed_m_s"),
+                    [q.min_speed_mps.unwrap_or(production::MIN_STRIKE_MPS), 10000.], "P1", "닿는 순간의 속도가 부족합니다.");
+                e.check("intent", "strike_closing_m_s", number("closing_speed_m_s"), [0.01, 10000.], "P1",
+                    "닿는 순간 목표 쪽으로 움직이지 않습니다.");
+                if let Some(w) = q.hit_window {
+                    e.check("timing", "hit_window", impact, w, "P1", "첫 접촉 시각이 지정 구간 안에 있어야 합니다.");
+                }
+            }
         }
         if slash || thrust {
             let f = (impact.unwrap_or_default() * fps) as usize;
@@ -1070,14 +1099,17 @@ impl AnimSession {
                 "P2",
                 "팔다리 주요 관절의 움직임이 부족합니다.",
             );
-            e.check(
-                "intent",
-                "motion",
-                m.max("joint_motion"),
-                [1., 180.1],
-                "P1",
-                "동작이 정지 자세와 같습니다.",
-            );
+            // This reads limbs only, and a bite moves none. A strike has to prove its speed below.
+            if q.action != "strike" {
+                e.check(
+                    "intent",
+                    "motion",
+                    m.max("joint_motion"),
+                    [1., 180.1],
+                    "P1",
+                    "동작이 정지 자세와 같습니다.",
+                );
+            }
         }
         match q.action.as_str() {
             "jump" => {
@@ -1117,7 +1149,7 @@ impl AnimSession {
                 "P1",
                 "정면 방어에서 한 손 이상이 골반 앞과 위를 막는지 확인하세요.",
             ),
-            "gesture" => e.check(
+            "gesture" if !m.animal => e.check(
                 "intent",
                 "hand_motion_pct",
                 m.max("gesture"),
@@ -1173,7 +1205,7 @@ impl AnimSession {
             } else {
                 self.run_tool("check_loop", &json!({}))?
             };
-            for (key, limit) in [("max_pos_diff_m", 0.01), ("max_rot_diff_deg", 3.)] {
+            for (key, limit) in [("max_pos_diff_m", 0.01), ("max_rot_diff_deg", 2.)] {
                 e.check(
                     "game",
                     key,

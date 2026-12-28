@@ -977,6 +977,10 @@ pub enum PropSource {
 pub struct AttachedProp {
     pub blade_edge_local: Option<Vec3>,
     pub double_edged: Option<bool>,
+    /// The way from the grip to the end that strikes or fires, on the mesh's own axes. Guessed when absent.
+    pub tip_end: Option<Vec3>,
+    /// Where the hands hold it, as a range along that axis in the mesh's own coordinates.
+    pub grip_range: Option<[f32; 2]>,
     pub name: String,
     pub source: PropSource,
     pub socket_bone: usize,
@@ -1309,6 +1313,8 @@ pub fn create_builtin_weapon_prop(kind: BuiltinPropKind, socket_bone: usize) -> 
     AttachedProp {
         blade_edge_local: None,
         double_edged: None,
+        tip_end: None,
+        grip_range: None,
         name,
         source: PropSource::Builtin(kind),
         socket_bone,
@@ -1347,6 +1353,8 @@ pub fn attach_model_as_prop(mut model: Model, source: PropSource, socket_bone: u
     AttachedProp {
         blade_edge_local: None,
         double_edged: None,
+        tip_end: None,
+        grip_range: None,
         name,
         source,
         socket_bone,
@@ -1385,10 +1393,11 @@ pub fn pick_weapon(skel: &Skeleton, props: impl Iterator<Item = (usize, bool)>) 
 }
 
 /// The two ends of a prop along its longest axis, in the socket bone's space. The end farther
-/// from the grip comes first: the tip of a sword or spear, then its butt.
+/// from the grip comes first: the tip of a sword or spear, then its butt. `tip_end` overrules the guess, which is
+/// wrong for a pole held nearer its head than its foot.
 pub fn prop_ends(prop: &AttachedProp) -> (Vec3, Vec3) {
     let (lo, hi) = prop.model.compute_bounds();
-    let size = hi - lo;
+    let size = prop.tip_end.map_or(hi - lo, Vec3::abs);
     let axis = if size.x >= size.y && size.x >= size.z {
         Vec3::X
     } else if size.y >= size.z {
@@ -1399,7 +1408,7 @@ pub fn prop_ends(prop: &AttachedProp) -> (Vec3, Vec3) {
     let mid = (lo + hi) * 0.5;
     let flat = mid - axis * mid.dot(axis);
     let (a, b) = (hi.dot(axis), lo.dot(axis));
-    let (tip, butt) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+    let (tip, butt) = if prop.tip_end.map_or(a.abs() >= b.abs(), |d| d.dot(axis) > 0.) { (a, b) } else { (b, a) };
     let m = prop.local_offset.to_mat4();
     (m.transform_point3(flat + axis * tip), m.transform_point3(flat + axis * butt))
 }

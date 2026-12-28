@@ -1,6 +1,9 @@
 mod slash;
 mod motion_gate;
 mod motion_samples;
+mod production;
+mod strike;
+pub use production::{export_target, ATTACK_TYPES, EFFECTS};
 mod surface;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -216,6 +219,8 @@ impl ClipMerge {
         let mut names = Vec::new();
         for i in indices {
             let mut stack = src.stacks[i].clone();
+            // A copy in another room is another clip.
+            stack.receipt = 0;
             let name = &mut stack.base.name;
             let replace = dst
                 .stacks
@@ -410,6 +415,22 @@ fn to_work_on(mut quality: Value) -> Value {
         quality["metrics_fine"] = json!(fine);
     }
     quality
+}
+
+fn batch_config(params: &Value) -> Result<BatchExportConfig, String> {
+    let format = match params["format"].as_str().unwrap_or("glb").to_ascii_lowercase().as_str() {
+        "glb" => BatchExportFormat::Glb,
+        "fbx_unreal" | "unreal" => BatchExportFormat::FbxUnreal,
+        "fbx_unity" | "unity" => BatchExportFormat::FbxUnity,
+        "bvh" => BatchExportFormat::Bvh,
+        "usda" | "usd" => BatchExportFormat::Usda,
+        other => return Err(format!("지원하지 않는 format입니다: {other}")),
+    };
+    Ok(BatchExportConfig {
+        format,
+        template: params["template"].as_str().unwrap_or("{char}_{clip}").to_string(),
+        anim_only: params["anim_only"].as_bool().unwrap_or(false),
+    })
 }
 
 impl AnimSession {
@@ -809,6 +830,21 @@ impl AnimSession {
         pick.map(|i| saved_prop_weapon(&self.props[i], self.model.as_ref().map(|m| &m.skeleton))).transpose()
     }
 
+    /// The weapon as it is really held at any time, with the prop keys of the active clip.
+    fn held_weapon(&self) -> Result<Option<HeldWeapon<'_>>, String> {
+        let Some(i) = self.model.as_ref().and_then(|m| pick_weapon(&m.skeleton, self.props.iter().map(|p| (p.socket_bone, p.visible)))) else {
+            return Ok(None);
+        };
+        self.held(i).map(Some)
+    }
+
+    fn held(&self, i: usize) -> Result<HeldWeapon<'_>, String> {
+        let prop = &self.props[i];
+        let raw = saved_prop_weapon(&SavedProp { local_offset: Transform::IDENTITY, ..prop.clone() }, None)?;
+        let track = prop.tracks.iter().find(|t| Some(t.clip) == self.active_stack && t.bone.is_none());
+        Ok(HeldWeapon { prop, track, tip: raw.tip, butt: raw.butt })
+    }
+
     /// `(socket bone, tip, butt)` of the weapon.
     fn weapon_ends(&self) -> Result<Option<(usize, Vec3, Vec3)>, String> {
         Ok(self.weapon()?.map(|w| (w.bone, w.tip, w.butt)))
@@ -821,6 +857,12 @@ impl AnimSession {
 
     /// The clips an export call asks for in `clips` (index or name; all when absent), and what they are.
     fn clips_to_export(&self, params: &Value) -> Result<(Vec<LayerStack>, Vec<Value>), String> {
+        let chosen = self.chosen_clips(params)?;
+        let all = self.clip_list();
+        Ok((chosen.iter().map(|&i| self.stacks[i].clone()).collect(), chosen.iter().map(|&i| all[i].clone()).collect()))
+    }
+
+    fn chosen_clips(&self, params: &Value) -> Result<Vec<usize>, String> {
         let chosen: Vec<usize> = match params["clips"].as_array() {
             None => (0..self.stacks.len()).collect(),
             Some(list) => list
@@ -844,8 +886,7 @@ impl AnimSession {
         if chosen.is_empty() && !self.stacks.is_empty() {
             return Err("clips가 비어 있습니다. 내보낼 클립의 번호나 이름을 하나 이상 주세요.".to_string());
         }
-        let all = self.clip_list();
-        Ok((chosen.iter().map(|&i| self.stacks[i].clone()).collect(), chosen.iter().map(|&i| all[i].clone()).collect()))
+        Ok(chosen)
     }
 
     /// Adds the new length to `out` when a key went past the clip's end: usually a mistyped time.
@@ -869,7 +910,7 @@ impl AnimSession {
                 let edge = w.and_then(|w| w.edge);
                 json!({ "index": i, "source": p.source, "bone": name(p.socket_bone), "visible": p.visible,
                     "blade_edge": edge, "blade_edge_local": edge.and_then(|e| local_edge(p, e)),
-                    "double_edged": w.map(|w| w.double_edged),
+                    "double_edged": w.map(|w| w.double_edged), "tip_end": p.tip_end, "grip_range": p.grip_range,
                     "grip_edge_side": skel.and_then(|s| w.and_then(|w| w.grip_edge_side(s))) })
             })
             .collect()
@@ -887,6 +928,8 @@ impl AnimSession {
                 .find(|st| st.motion_style.is_some() || st.slash_intent.is_some()) {
                 new.motion_style.clone_from(&source.motion_style);
                 new.slash_intent.clone_from(&source.slash_intent);
+                new.production_intent.clone_from(&source.production_intent);
+                new.receipt = production::carry_receipt(source.receipt);
             }
             // Undo can leave the source unlocked with a binding audit trail.
             // Keep both lineages when regenerating an existing named take.
@@ -897,6 +940,10 @@ impl AnimSession {
                 let shared = new.lock_history.iter().zip(&target.lock_history)
                     .take_while(|(a, b)| a == b).count();
                 new.lock_history.extend_from_slice(&target.lock_history[shared..]);
+            }
+            // A refined attack is still that attack, and so is a take made under its intent.
+            if let Some(source) = base.and_then(|i| self.stacks.get(i)).filter(|_| method == "refine_motion" || new.production_intent.is_some()) {
+                new.descend_from(source);
             }
         }
         let (replaced, tail) = match same {
@@ -993,7 +1040,7 @@ impl AnimSession {
         let frame = |k: &str| params[k].as_f64().map(|t| (t * crate::quality::FPS).round() as usize);
         let hit = frame("hit_start").zip(frame("hit_end"));
         let report = score_motion(&motion, hit, &reference()).ok_or_else(|| {
-            "공격 동작으로 읽을 수 없습니다. 타격 앞에 0.2초, 뒤에 0.15초 이상이 필요합니다.".to_string()
+            "공격 동작으로 읽을 수 없습니다. 타격 앞에 0.2초, 뒤에 0.15초 이상이 필요합니다. 클립이 시작하자마자 무기가 빠르게 움직이면 앞 시간이 없는 것으로 봅니다. 느린 준비를 넣으세요.".to_string()
         })?;
         let mut out = serde_json::to_value(report).map_err(|e| e.to_string())?;
         // The clip is read at this rate, so every frame number above is counted in it.
@@ -1089,7 +1136,7 @@ impl AnimSession {
             .filter(|&i| self.stacks.get(i).is_some_and(|s| s.auto_fix.enabled))
             // These tools read the base pose and write a different clip. Never
             // refresh, remove or mute the base's own corrections in the process.
-            .filter(|_| !matches!(method, "lock_slash" | "lock_motion_style" | "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
+            .filter(|_| !matches!(method, "lock_slash" | "lock_motion_style" | "submit_production_intent" | "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
                 | "compose_motion" | "refine_motion" | "make_gait" | "new_clip"));
         // Only restore a layer this call actually hid. Bypass and solo can
         // already have disabled the correction before the RPC started.
@@ -1162,7 +1209,18 @@ impl AnimSession {
     }
 
     fn run_tool(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        // Every automated path (MCP and the window's RPC) ends here. The GUI menus call the exporters directly.
+        match self.production_export(method, params)? {
+            Some(done) => Ok(done),
+            None => self.run_method(method, params),
+        }
+    }
+
+    fn run_method(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
+            "submit_production_intent" => self.submit_production_intent(params),
+            "run_production_checks" => self.run_production_checks(params),
+            "get_production_status" => Ok(self.production_status()),
             "set_auto_fix" => {
                 let idx = self.active_stack.filter(|&i| i < self.stacks.len()).ok_or("활성 클립이 없습니다.")?;
                 self.record_history("MCP Auto Fix");
@@ -2433,7 +2491,7 @@ impl AnimSession {
                     markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     let dur = stitched.duration;
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
+                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), production_intent: st.production_intent.clone(), receipt: st.receipt, lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
                     }
                     self.sync_working_pose();
                     Ok(json!({ "applied": id, "stitched": true, "duration": dur, "retargeted": !same_skel }))
@@ -2565,7 +2623,11 @@ impl AnimSession {
                 };
                 let stitched = stitch_clips_crossfade(&skel, &stack_a.into_clip(&skel), &stack_b.into_clip(&skel), &cfg);
                 let dur = stitched.duration;
-                self.stacks.push(LayerStack::from_base(stitched));
+                let mut st = LayerStack::from_base(stitched);
+                for from in [a, b] {
+                    st.descend_from(&self.stacks[from]);
+                }
+                self.stacks.push(st);
                 self.active_stack = Some(self.stacks.len() - 1);
                 self.play_time = 0.0;
                 self.history.clear();
@@ -2820,10 +2882,12 @@ impl AnimSession {
                     .get(i)
                     .cloned()
                     .ok_or_else(|| format!("클립 인덱스 범위 초과: {i}"))?;
-                st.base.name = params["name"]
+                let name = params["name"]
                     .as_str()
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("{}_copy", st.base.name));
+                st.rename(&name);
+                st.receipt = 0;
                 self.stacks.push(st);
                 let idx = self.stacks.len() - 1;
                 for prop in &mut self.props {
@@ -2849,7 +2913,7 @@ impl AnimSession {
                     .stacks
                     .get_mut(i)
                     .ok_or_else(|| format!("클립 인덱스 범위 초과: {i}"))?;
-                st.base.name = name.to_string();
+                st.rename(name);
                 Ok(json!({ "clip_index": i, "name": name }))
             }
             "sample_bone_curve" => {
@@ -3232,7 +3296,16 @@ impl AnimSession {
                     }
                     changed = true;
                 }
-                if !changed { return Err("translation, rotation_deg, scale 또는 reset이 필요합니다.".into()); }
+                // Which end strikes belongs to the prop, not to one moment.
+                if bone.is_none() && !(params["tip_end"].is_null() && params["grip_range"].is_null()) {
+                    if let Some(d) = read_axis(&params["tip_end"], "tip_end")? { prop.tip_end = Some(d); }
+                    if let Some(r) = read_grip_range(&params["grip_range"])? { prop.grip_range = Some(r); }
+                    if !changed {
+                        self.props[index] = SavedProp::from(&prop);
+                        return Ok(json!({"index": index, "props": self.props_info()}));
+                    }
+                }
+                if !changed { return Err("translation, rotation_deg, scale, tip_end, grip_range 또는 reset이 필요합니다.".into()); }
                 let mut clamped = false;
                 if let Some(b) = bone.filter(|_| params["apply_limits"].as_bool().unwrap_or(self.ik_limits)) {
                     let mut next = pose.clone();
@@ -3268,9 +3341,11 @@ impl AnimSession {
                     _ => None,
                 };
                 let saved = crate::project::SavedProp {
-                    blade_edge_local: read_blade_edge(&params["blade_edge"])?,
+                    blade_edge_local: read_axis(&params["blade_edge"], "blade_edge")?,
                     double_edged: params.get("double_edged").filter(|v| !v.is_null())
                         .map(|v| v.as_bool().ok_or("double_edged는 true 또는 false입니다.")).transpose()?,
+                    tip_end: read_axis(&params["tip_end"], "tip_end")?,
+                    grip_range: read_grip_range(&params["grip_range"])?,
                     bone_poses: Vec::new(),
                     tracks: Vec::new(),
                     source,
@@ -3293,6 +3368,12 @@ impl AnimSession {
                         }
                         if params.get("double_edged").is_some() {
                             self.props[i].double_edged = saved.double_edged;
+                        }
+                        if params.get("tip_end").is_some() {
+                            self.props[i].tip_end = saved.tip_end;
+                        }
+                        if params.get("grip_range").is_some() {
+                            self.props[i].grip_range = saved.grip_range;
                         }
                     }
                     None => self.props.push(saved),
@@ -3887,19 +3968,7 @@ impl AnimSession {
             "batch_export" => {
                 let out_dir = params["out_dir"].as_str().ok_or("out_dir 파라미터가 필요합니다.")?;
                 let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
-                let format = match params["format"].as_str().unwrap_or("glb").to_ascii_lowercase().as_str() {
-                    "glb" => BatchExportFormat::Glb,
-                    "fbx_unreal" | "unreal" => BatchExportFormat::FbxUnreal,
-                    "fbx_unity" | "unity" => BatchExportFormat::FbxUnity,
-                    "bvh" => BatchExportFormat::Bvh,
-                    "usda" | "usd" => BatchExportFormat::Usda,
-                    other => return Err(format!("지원하지 않는 format입니다: {other}")),
-                };
-                let cfg = BatchExportConfig {
-                    format,
-                    template: params["template"].as_str().unwrap_or("{char}_{clip}").to_string(),
-                    anim_only: params["anim_only"].as_bool().unwrap_or(false),
-                };
+                let cfg = batch_config(params)?;
                 let (stacks, clips) = self.clips_to_export(params)?;
                 let paths = batch_export_clips(Path::new(out_dir), model, &stacks, &cfg)
                     .map_err(|e| e.to_string())?;
@@ -3950,6 +4019,10 @@ impl AnimSession {
                 }
                 if pairs.is_empty() {
                     return Err("morph+weight 또는 weights 객체가 필요합니다.".to_string());
+                }
+                let known = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.morph_target_names();
+                if let Some((name, _)) = pairs.iter().find(|(name, _)| !known.contains(name)) {
+                    return Err(format!("이 모델에 없는 표정입니다: {name}. list_morphs로 이름을 확인하세요."));
                 }
                 self.record_history("MCP Set Morph");
                 let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
@@ -4271,15 +4344,53 @@ fn unit_quat(a: &[Value], name: &str) -> Result<Quat, String> {
     Ok(q.normalize())
 }
 
+struct HeldWeapon<'a> {
+    prop: &'a SavedProp,
+    track: Option<&'a crate::motion_ops::PropTrack>,
+    /// In the prop's own space.
+    tip: Vec3,
+    butt: Vec3,
+}
+
+impl HeldWeapon<'_> {
+    /// `[tip, butt]` in the world, from the bone matrices at `time`.
+    fn at(&self, world: &[glam::Mat4], time: f64) -> [Vec3; 2] {
+        let offset = self.track.and_then(|t| crate::motion_ops::PropTrack::sample_keys(&t.keys, time)).unwrap_or(self.prop.local_offset);
+        let m = world[self.prop.socket_bone] * offset.to_mat4();
+        [m.transform_point3(self.tip), m.transform_point3(self.butt)]
+    }
+
+    /// The grip as a part of the way from the butt (0) to the tip (1), like `position_along_shaft`.
+    fn grip(&self) -> Option<[f32; 2]> {
+        let line = self.tip - self.butt;
+        let axis = line.abs().max_position();
+        let at = self.prop.grip_range?.map(|v| (v - self.butt[axis]) / line[axis]);
+        Some([at[0].min(at[1]), at[0].max(at[1])])
+    }
+}
+
+/// The bytes a prop is loaded from, `None` for a built-in one.
+fn prop_file(source: &PropSource) -> Result<Option<Vec<u8>>, String> {
+    let path = match source {
+        PropSource::File(path) => PathBuf::from(path),
+        PropSource::MeshPreset(id) => PresetStore::new(PresetStore::default_root_dir()).mesh_glb_path(id),
+        PropSource::Builtin(_) => return Ok(None),
+    };
+    std::fs::read(&path).map(Some).map_err(|e| format!("붙인 소품 파일을 읽지 못했습니다: {} ({e})", path.display()))
+}
+
 /// A prop as a weapon, its points in the socket bone's space.
 pub(crate) fn saved_prop_weapon(saved: &SavedProp, skel: Option<&crate::skeleton::Skeleton>) -> Result<Weapon, String> {
     // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
     static KNOWN: std::sync::Mutex<BTreeMap<String, (Vec3, Vec3, Option<(Vec3, bool)>)>> = std::sync::Mutex::new(BTreeMap::new());
-    let changed = match &saved.source {
-        PropSource::File(p) => std::fs::metadata(p).and_then(|m| m.modified()).ok(),
-        _ => None,
+    // The bytes, not the date: a mesh replaced at the same path is another weapon.
+    let mesh = {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        h.write(&prop_file(&saved.source)?.unwrap_or_default());
+        h.finish()
     };
-    let key = format!("{:?} {:?} {:?} {:?} {changed:?}", saved.source, saved.local_offset, saved.blade_edge_local, saved.double_edged);
+    let key = format!("{:?} {:?} {:?} {:?} {:?} {mesh:x}", saved.source, saved.local_offset, saved.blade_edge_local, saved.double_edged, saved.tip_end);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let (tip, butt, edge) = match known.get(&key) {
         Some(ends) => *ends,
@@ -4309,8 +4420,18 @@ fn local_edge(prop: &SavedProp, edge: Vec3) -> Option<Vec3> {
     ((prop.local_offset.rotation.inverse() * edge) / scale).try_normalize()
 }
 
-fn read_blade_edge(v: &Value) -> Result<Option<Vec3>, String> {
-    let bad = "blade_edge는 +x, -x, +y, -y, +z, -z 또는 길이가 0이 아닌 [x,y,z]입니다.";
+/// `[from, to]` in metres along the weapon.
+fn read_grip_range(v: &Value) -> Result<Option<[f32; 2]>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value::<[f32; 2]>(v.clone()).ok().filter(|r| r[0].is_finite() && r[1].is_finite() && r[0] < r[1]).map(Some)
+        .ok_or_else(|| "grip_range는 무기 긴 축 위의 [시작, 끝] 좌표(m)이고 시작이 끝보다 작아야 합니다.".to_string())
+}
+
+fn read_axis(v: &Value, name: &str) -> Result<Option<Vec3>, String> {
+    let bad = format!("{name}는 +x, -x, +y, -y, +z, -z 또는 길이가 0이 아닌 [x,y,z]입니다.");
+    let bad = bad.as_str();
     let edge = match v {
         Value::Null => return Ok(None),
         Value::String(s) => match s.as_str() {

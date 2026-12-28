@@ -268,7 +268,14 @@ impl AnimApp {
             for (i, (k, list, _, _)) in opts.iter().enumerate() {
                 input[*k] = json!(list[draft.selections[i]].0);
             }
-            let is_attack = matches!(input["action"].as_str(), Some("slash" | "thrust"));
+            let is_attack = matches!(input["action"].as_str(), Some("slash" | "thrust" | "strike"));
+            if input["action"] == "strike" {
+                let bone = self.render_opts.selected_bone.zip(self.model.as_ref()).and_then(|(b, m)| m.skeleton.bones.get(b)).map(|b| b.name.clone());
+                ui.label(format!("{}: {}", t("때리는 본", "Striking bone"), bone.as_deref().unwrap_or(t("없음", "None"))))
+                    .on_hover_text(t("뷰포트나 본 목록에서 지금 고른 본으로 때리는지 검사합니다. 주먹이면 손, 발차기면 발을 고르세요.",
+                        "The bone picked in the viewport or list. Pick the hand for a punch, the foot for a kick."));
+                input["strike_bone"] = json!(bone);
+            }
             if is_attack && !slash {
                 if !target.is_null() {
                     input["target"] = target;
@@ -439,6 +446,8 @@ fn show_result(ui: &mut egui::Ui, v: &Value) {
             Some("unlock") => t("잠금 해제", "Undo"),
             Some("redo") => t("다시 실행", "Redo"),
             Some("relock") => t("재잠금", "Relock"),
+            Some("rename") => t("이름 변경", "Renamed"),
+            Some("intent") => t("의도 제출", "Intent"),
             _ => t("잠금", "Lock"),
         }).collect::<Vec<_>>();
         ui.small(labels.join(" → "));

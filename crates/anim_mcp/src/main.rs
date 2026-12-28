@@ -58,7 +58,7 @@ fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
         return GuiForward::Appeared;
     }
     // An export of many clips can take long, and the window finishes it whether or not anyone waits.
-    let patience = if req.method.starts_with("export_") || req.method == "batch_export" { 600 }
+    let patience = if req.method.starts_with("export_") || matches!(req.method.as_str(), "batch_export" | "run_production_checks") { 600 }
         else if matches!(req.method.as_str(), "validate_motion" | "finalize_motion" | "make_gait" | "compose_motion" | "refine_motion") { 120 }
         else { 30 };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(patience)));
@@ -192,8 +192,9 @@ const REVIEW_GUIDE: &str = include_str!("../../../docs/설명서/동작시안.md
 
 /// What a client that knows nothing of the program needs before its first call.
 const INSTRUCTIONS: &str = "AnimStudio는 게임 캐릭터 애니메이션을 만들고 고치는 프로그램입니다. 좌표는 m, Y가 위, 시간은 초입니다.\n\
-제작 전 list_motion_styles로 역할과 감정을 정하고 preview_motion_style로 실측 기준을 확인하세요. load_model 뒤 새 기준 클립(new_clip)에 lock_motion_style로 먼저 잠그세요. make_gait/compose_motion/refine_motion 뒤 motion_validation과 validate_motion을 확인하세요. 조건을 낮추지 말고 애니메이션을 고친 뒤 finalize_motion이 finalized일 때만 완성입니다. 점수만 보고 통과시키지 마세요.\n\
-순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 새 체형과 무기 시안은 combat, 일반은 general, 상체는 upper_body, 시안 비교와 손의 호는 review) → pose_upper_body로 자세 설정 → analyze_upper_body로 진단 → 필요 시 polish_upper_body로 보정 → 편집 → capture_viewport로 눈 확인 → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
+제작 전 list_motion_styles로 역할과 감정을 정하고 preview_motion_style로 실측 기준을 확인하세요. load_model 뒤 새 기준 클립(new_clip)에 submit_production_intent로 제작 의도를 먼저 제출하세요(스타일도 함께 잠깁니다). make_gait/compose_motion/refine_motion 뒤 motion_validation과 validate_motion을 확인하세요. 조건을 낮추지 말고 애니메이션을 고친 뒤 finalize_motion이 finalized일 때만 완성입니다. 점수만 보고 통과시키지 마세요.\n\
+내보내기 전에 run_production_checks를 실행하세요. 의도가 없거나, 검사를 통과하지 못했거나, 통과한 뒤 바뀐 클립은 어떤 형식으로도 내보낼 수 없고 건너뛰는 옵션도 없습니다. 실패하면 알려 준 원인을 고쳐 다시 만드세요.\n\
+순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 새 체형과 무기 시안은 combat, 일반은 general, 상체는 upper_body, 시안 비교와 손의 호는 review) → pose_upper_body로 자세 설정 → analyze_upper_body로 진단 → 필요 시 polish_upper_body로 보정 → 편집 → capture_viewport로 눈 확인 → run_production_checks → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
 아끼는 법: 앞의 답이 필요 없는 호출은 batch로 묶고, get_scene_info는 두 번째부터 bones:false, 그림은 times로 한 장에, sample_bone_curve는 include와 step으로 필요한 만큼만 받으세요. 시안은 base_clip을 고정하고 plan.name을 달리하세요. review_motion으로 같은 구간을 비교한 뒤 capture_times를 capture_viewport의 times로 넘기고 clip 번호만 바꿔 의도한 움직임인지 확인하세요.\n\
 내보내기 답의 clips로 파일에 시킨 클립만 들었는지 확인하고 끝내세요.\n\
 같은 창이나 서버를 함께 쓰면 모든 호출에 scene 이름을 넣어 작업실을 나누세요. batch는 바깥에 한 번만 넣습니다.";
@@ -211,7 +212,8 @@ fn style_schema() -> Value {
         "travel_angle":{"type":"number","description":"첫 자세 기준 수평 이동 각도. travel_m과 함께 사용."},
         "hit_window":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0},"description":"첫 접촉 허용 또는 방어 구간 [시작 초, 끝 초]. 양손 무기의 기본 파지 구간입니다."},
         "grip_window":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0},"description":"두 손으로 잡아야 하는 구간 [시작 초, 끝 초]. 타격 구간보다 우선합니다. 둘 다 없으면 실제로 잡은 구간만 검사합니다."},
-        "target":{"type":"object","description":"검격·찌르기 목표 distance(m), angle(도), height, radius(m)"},
+        "target":{"type":"object","description":"검격·찌르기·타격 목표 distance(m), angle(도), height, radius(m)"},
+        "strike_bone":{"type":"string","description":"action이 strike일 때 때리는 본 이름. 날 없는 둔기를 손에 들었으면 prop_tip."},
         "min_score":{"type":"number","minimum":0,"maximum":100},"min_speed_mps":{"type":"number"},
         "direction":{"type":"string","enum":["any","left","right","up","down"]},"cut_edge":{"type":"string","enum":["outer","inner"]},
         "event_s":{"type":"number","description":"피격의 충격 시각(초). 반응 시작 전의 고요한 자세부터 검사용 클립을 잡으세요."},
@@ -712,8 +714,46 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "submit_production_intent",
+            "description": "활성 클립의 제작 의도를 양식에 맞게 제출하고 동작 스타일을 함께 잠급니다. 키를 만들기 전에 새 클립(new_clip)에서 부르세요. 무기가 있으면 attach_prop을 먼저 합니다. 접수한 뒤에 만든 동작만 내보낼 수 있고, 다시 연 프로젝트와 복사한 클립은 다시 접수한 뒤 고쳐야 합니다. 같은 클립에 다시 제출할 때는 타격·발사·속도·목표를 줄일 수 없습니다. 공격 이름(Atk_, Slash 등)을 회피·피격·몸짓으로 낮추거나, 이름·뼈대·무기와 맞지 않는 의도는 받지 않습니다. 조준 대기·장전·사격·소환처럼 직접 때리지 않는 공격은 ranged, setup, special과 이유로 제출합니다. WeaponTrace 같은 타격 마커가 있으면 이 셋으로 낼 수 없습니다.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["purpose", "attack_type", "loop", "style"],
+                "properties": {
+                    "purpose": { "type": "string", "description": "누가 왜 무엇을 하는지 10자 이상의 문장. 예: 앞에 선 기사의 목을 노려 오른쪽에서 크게 벤다" },
+                    "attack_type": { "type": "string", "enum": anim_core::session::ATTACK_TYPES.iter().map(|c| c.0).collect::<Vec<_>>(), "description": "slash 날로 베기, thrust 끝으로 찌르기, strike 맨손·발·몸통·물기·발톱·둔기, ranged 사격·투척(shots 필수), setup 쏘거나 때리지 않는 예고·조준 대기·장전·마무리, special 소환·분사, none 공격 아님" },
+                    "loop": { "type": "boolean", "description": "반복해서 재생할 동작인가. style.loop_required와 같아야 하며, 생략하면 그 값이 자동으로 들어갑니다." },
+                    "hits": { "type": "array", "description": "slash, thrust, strike에 필수. 때리는 순간마다 하나씩 시각 순서로 적습니다. 연타와 사격 뒤 총검은 모든 타격을 적으세요. 타임라인에 WeaponTrace, HitBox, Hit_1 같은 타격 마커가 있으면 마커마다 하나씩 있어야 합니다.", "items": { "type": "object", "properties": {
+                        "time_s": { "type": "number", "description": "처음 닿을 시각(초). 앞뒤 0.1초 안에 닿아야 합니다." },
+                        "type": { "type": "string", "enum": ["slash", "thrust", "strike"], "description": "생략하면 attack_type" },
+                        "target": { "type": "object", "description": "생략하면 style.target" },
+                        "strike_bone": { "type": "string", "description": "때리는 본 이름 또는 prop_tip" }, "min_speed_mps": { "type": "number" }, "direction": { "type": "string" },
+                        "weapon_end": { "type": "string", "enum": ["tip", "butt"], "description": "prop_tip으로 때릴 때 먼저 닿을 쪽. 생략하면 tip, 자루나 개머리판이면 butt" } } } },
+                    "shots": { "type": "array", "description": "쏘거나 던지는 순간의 time_s와 겨눈 target. ranged와, 사격과 근접 타격을 함께 하는 공격에 필수입니다. 그 순간 총구의 앞쪽이 목표에서 15도 안을 향해야 합니다. Fire, Throw 같은 발사 마커가 있으면 마커마다 하나씩, 마커와 같은 시각(2프레임 안)에 적습니다.", "items": { "type": "object", "properties": {
+                        "time_s": { "type": "number" }, "target": { "type": "object" },
+                        "type": { "type": "string", "enum": ["fire", "throw"], "description": "생략하면 fire(든 무기로 쏨). 손으로 던지면 throw" },
+                        "bone": { "type": "string", "description": "throw에 필수. 던지는 손의 본" } } } },
+                    "effect": { "type": "string", "enum": anim_core::session::EFFECTS.iter().map(|c| c.0).collect::<Vec<_>>(), "description": "special의 효과 종류. BloodSpear처럼 이름에 무기가 있지만 손으로 때리지 않는 공격에 필수이며, 효과가 나오는 시각에 GroundSpike 같은 마커가 있어야 합니다." },
+                    "change_reason": { "type": "string", "description": "같은 클립에 조건을 바꿔 다시 제출할 때 필수(10자 이상)" },
+                    "reason": { "type": "string", "description": "ranged, setup, special이거나, 대기·이동·Loop 동작을 반복하지 않게 만들 때 필수(10자 이상)" },
+                    "style": style_schema()
+                }
+            }
+        },
+        {
+            "name": "run_production_checks",
+            "description": "제출한 의도에 맞는 검사를 한 번에 모두 실행합니다. 공통 검사(동작 완성 판정, 신체 한계, 연속성, 상체, 관절 속도, 장르, 품질 점수)에 더해 반복 동작은 이음매를, 공격은 타격마다 접촉과 속도를 봅니다. 불합격이면 실측값, 기준, 프레임과 다시 만들 방법을 알려 줍니다. 통과한 상태 그대로만 내보낼 수 있고, 키 하나라도 바뀌면 다시 검사해야 합니다. clips를 생략하면 활성 클립만 봅니다.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "clips": { "type": "array" } } }
+        },
+        {
+            "name": "get_production_status",
+            "description": "모든 클립의 내보내기 가능 여부를 조회합니다(읽기 전용). no_intent 의도 없음, unverified 접수 기록이 없거나 잴 수 없음, not_checked 검사 안 함 또는 통과 뒤 바뀜, failed 불합격, passed 통과.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "export_glb",
-            "description": "현재 모델과 애니메이션(레이어를 합친 결과)을 GLB 파일로 내보냅니다. clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립입니다.",
+            "description": "현재 모델과 애니메이션(레이어를 합친 결과)을 GLB 파일로 내보냅니다. clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립입니다. run_production_checks를 통과한 클립만 내보냅니다. 하나라도 통과하지 못하면 아무 파일도 만들지 않습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" }, "clips": { "type": "array" } },
@@ -722,7 +762,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_fbx",
-            "description": "UE/Unity 프리셋 FBX 파일로 내보냅니다. Blender 설치 없이 AnimStudio 자체적으로 FBX 7.4 바이너리를 내보냅니다(보통 1초 안). 메시·재질·본·동작과 함께 모프 타겟(블렌드셰이프)과 그 키(DeformPercent)도 들어갑니다. clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립이니, 시킨 것만 들었는지 확인하세요.",
+            "description": "UE/Unity 프리셋 FBX 파일로 내보냅니다. Blender 설치 없이 AnimStudio 자체적으로 FBX 7.4 바이너리를 내보냅니다(보통 1초 안). 메시·재질·본·동작과 함께 모프 타겟(블렌드셰이프)과 그 키(DeformPercent)도 들어갑니다. clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립이니, 시킨 것만 들었는지 확인하세요. run_production_checks를 통과한 클립만 내보냅니다. 하나라도 통과하지 못하면 아무 파일도 만들지 않습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1082,7 +1122,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_prop_transform",
-            "description": "붙인 본 기준 소품 변환을 바꿉니다. time(초)을 주면 활성 클립에 키를 찍고 생략하면 기본값을 고칩니다. 위치는 m, 회전은 XYZ도, 크기는 배율입니다. reset은 원래 자세로 돌립니다. clear_keys만 주면 이 대상의 활성 클립 키를 삭제합니다.",
+            "description": "붙인 본 기준 소품 변환을 바꿉니다. time(초)을 주면 활성 클립에 키를 찍고 생략하면 기본값을 고칩니다. 위치는 m, 회전은 XYZ도, 크기는 배율입니다. reset은 원래 자세로 돌립니다. clear_keys만 주면 이 대상의 활성 클립 키를 삭제합니다. tip_end와 grip_range는 무기의 때리는 끝과 잡는 구간이며 시각과 상관없습니다.",
             "inputSchema": {"type": "object", "properties": {
                 "index": {"type": "integer", "minimum": 0},
                 "time": {"type": "number", "minimum": 0},
@@ -1090,7 +1130,9 @@ fn tool_definitions() -> Value {
                 "clear_keys": {"type": "boolean"},
                 "translation": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                 "rotation_deg": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "scale": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+                "scale": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "tip_end": tip_end_schema(),
+                "grip_range": grip_range_schema()
             }, "required": ["index"]}
         },
         {
@@ -1122,6 +1164,8 @@ fn tool_definitions() -> Value {
                         { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                     ] },
                     "double_edged": { "type": "boolean" },
+                    "tip_end": tip_end_schema(),
+                    "grip_range": grip_range_schema(),
                     "visible": { "type": "boolean" },
                     "offset_translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "offset_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1434,7 +1478,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_bvh",
-            "description": "활성 클립을 표준 모션캡처 BVH(.bvh) 파일로 내보냅니다.",
+            "description": "활성 클립을 표준 모션캡처 BVH(.bvh) 파일로 내보냅니다. run_production_checks를 통과한 클립만 내보냅니다. 하나라도 통과하지 못하면 아무 파일도 만들지 않습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -1443,7 +1487,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_usda",
-            "description": "모델과 활성 클립을 OpenUSD ASCII(.usda) 파일로 내보냅니다. anim_only:true면 메시를 제외하고 뼈대·애니메이션만 담습니다.",
+            "description": "모델과 활성 클립을 OpenUSD ASCII(.usda) 파일로 내보냅니다. anim_only:true면 메시를 제외하고 뼈대·애니메이션만 담습니다. run_production_checks를 통과한 클립만 내보냅니다. 하나라도 통과하지 못하면 아무 파일도 만들지 않습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1455,13 +1499,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "batch_export",
-            "description": "여러 클립(기본 전체, clips로 선택 가능)을 out_dir에 개별 파일로 일괄 내보냅니다. format: glb, fbx_unreal, fbx_unity, bvh, usda. template 기본값은 {char}_{clip}입니다. 파일 이름이 겹치면 뒤의 것에 _2, _3이 붙습니다. anim_only:true면 뼈대와 동작만 담고, 표정 키가 있는 GLB·FBX에는 표정이 움직이는 얼굴 메시도 남깁니다.",
+            "description": "여러 클립(기본 전체, clips로 선택 가능)을 out_dir에 개별 파일로 일괄 내보냅니다. format: glb, fbx_unreal, fbx_unity, bvh, usda. template은 파일 이름만 정하며 기본값은 {char}_{clip}입니다. 파일 이름이 겹치면 뒤의 것에 _2, _3이 붙습니다. anim_only:true면 뼈대와 동작만 담고, 표정 키가 있는 GLB·FBX에는 표정이 움직이는 얼굴 메시도 남깁니다. run_production_checks를 통과한 클립만 내보냅니다. 하나라도 통과하지 못하면 아무 파일도 만들지 않습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "out_dir": { "type": "string" },
                     "format": { "type": "string", "enum": ["glb", "fbx_unreal", "fbx_unity", "bvh", "usda"] },
-                    "template": { "type": "string" },
+                    "template": { "type": "string", "description": "파일 이름 틀. {char}와 {clip}을 쓸 수 있고 확장자는 붙이지 않습니다. 폴더나 드라이브(/, \\, :, ..)는 쓸 수 없으니 out_dir에 적으세요." },
                     "anim_only": { "type": "boolean" },
                     "clips": { "type": "array" }
                 },
@@ -1470,7 +1514,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_notifies",
-            "description": "타임라인의 점·구간 마커를 언리얼/유니티용 AnimNotify/AnimationEvent JSON으로 내보냅니다. path를 주면 파일로 저장하고, 생략하면 JSON을 바로 돌려줍니다.",
+            "description": "타임라인의 점·구간 마커를 언리얼/유니티용 AnimNotify/AnimationEvent JSON으로 내보냅니다. path를 주면 파일로 저장하고, 생략하면 JSON을 바로 돌려줍니다. 파일로 저장할 때는 run_production_checks를 통과한 클립만 됩니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1489,7 +1533,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "set_morph",
-            "description": "활성 클립의 모프 타겟(블렌드셰이프) 키를 찍습니다. 단일(morph + weight) 또는 여러 개(weights: {이름: 가중치})를 지원합니다. 가중치는 0~1이고, export_fbx와 export_glb에 그대로 들어갑니다.",
+            "description": "활성 클립의 모프 타겟(블렌드셰이프) 키를 찍습니다. 단일(morph + weight) 또는 여러 개(weights: {이름: 가중치})를 지원합니다. 가중치는 0~1이고, export_fbx와 export_glb에 그대로 들어갑니다. list_morphs에 없는 이름은 거절합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1656,7 +1700,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "batch",
-            "description": "여러 도구를 차례로 한 번에 부릅니다. calls: [{name, arguments}]. 다음 호출이 앞의 답을 봐야 정해지는 것이 아니면 하나씩 부르지 말고 묶으세요(예: solve_ik 키 여러 개, 불러오기와 붙이기와 확인). 하나가 실패하면 거기서 멈춥니다. quiet:true면 마지막 결과와 실패만 돌려줍니다.",
+            "description": "여러 도구를 차례로 한 번에 부릅니다. calls: [{name, arguments}]. 다음 호출이 앞의 답을 봐야 정해지는 것이 아니면 하나씩 부르지 말고 묶으세요(예: solve_ik 키 여러 개, 불러오기와 붙이기와 확인). 하나가 실패하면 거기서 멈춥니다. quiet:true면 마지막 결과와 실패만 돌려줍니다. 내보내기는 모든 호출이 성공한 뒤 한꺼번에 파일이 생기고, 하나라도 실패하면 아무 파일도 남지 않습니다. 그래서 내보낸 파일을 읽는 호출은 다음 batch로 나누세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1667,6 +1711,17 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+fn tip_end_schema() -> Value {
+    json!({ "description": "때리거나 쏘는 끝의 방향(무기 로컬 축). 생략하면 원점에서 더 먼 끝으로 추정하므로, 가운데를 잡는 장대나 활은 지정하세요.", "oneOf": [
+        { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"] },
+        { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+    ] })
+}
+
+fn grip_range_schema() -> Value {
+    json!({ "description": "손으로 잡는 구간. 무기 긴 축의 로컬 좌표 [시작, 끝](m). 지정하면 이 구간이 먼저 닿은 타격은 불합격입니다.", "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 })
 }
 
 /// The first thing wrong with `args` against a tool's schema. A misspelt or misshapen argument would
@@ -1835,7 +1890,11 @@ impl RoomStore for Server {
 }
 
 fn completion_rejected(name: &str, result: &Value) -> bool {
-    matches!(name, "finalize_slash" | "finalize_motion") && result["status"] != "finalized"
+    match name {
+        "finalize_slash" | "finalize_motion" => result["status"] != "finalized",
+        "run_production_checks" => result["status"] != "passed",
+        _ => false,
+    }
 }
 
 impl Server {
@@ -1968,9 +2027,16 @@ impl Server {
         let calls = args["calls"].as_array().cloned().unwrap_or_default();
         let quiet = args["quiet"] == true;
         let mut results = Vec::new();
+        // Exported files wait beside their places until every call is through, so a batch never leaves half a set.
+        let mut staged = anim_core::io::staged::Staged::default();
         for (i, c) in calls.iter().enumerate() {
             let name = c["name"].as_str().unwrap_or("");
-            let given = if c["arguments"].is_null() { json!({}) } else { c["arguments"].clone() };
+            let mut given = if c["arguments"].is_null() { json!({}) } else { c["arguments"].clone() };
+            if let Some(key) = anim_core::session::export_target(name, &given) {
+                let place = staged.place(given[key].as_str().unwrap_or_default())
+                    .map_err(|e| format!("{}번째 호출({name})의 저장 자리를 준비하지 못했습니다. 파일은 하나도 만들지 않았습니다: {e}", i + 1))?;
+                given[key] = json!(place);
+            }
             let done = if name == "batch" { Err("batch 안에 batch는 넣을 수 없습니다.".to_string()) } else { self.call_tool(name, &given, scene) };
             let done = match done {
                 Ok(mut r) if completion_rejected(name, &r) => {
@@ -1981,15 +2047,19 @@ impl Server {
                 other => other,
             };
             match done {
-                Ok(r) if !quiet || i + 1 == calls.len() => results.push(json!({ "name": name, "result": r })),
+                Ok(mut r) if !quiet || i + 1 == calls.len() => {
+                    staged.restore(&mut r);
+                    results.push(json!({ "name": name, "result": r }));
+                }
                 Ok(_) => {}
                 Err(e) => {
                     let mut before = json!(results);
                     round_numbers(&mut before);
-                    return Err(format!("{}번째 호출({name})에서 멈췄습니다. 앞의 {i}개는 실행됐습니다. {e}\n앞의 결과: {before}", i + 1));
+                    return Err(format!("{}번째 호출({name})에서 멈췄습니다. 앞의 {i}개는 실행됐지만 내보내기는 하나도 파일로 남기지 않았습니다. {e}\n앞의 결과: {before}", i + 1));
                 }
             }
         }
+        staged.commit().map_err(|e| format!("호출은 모두 끝났지만 파일을 제자리에 놓지 못해 내보내기를 모두 되돌렸습니다: {e}"))?;
         Ok(json!({ "ran": calls.len(), "results": results }))
     }
 
@@ -2538,6 +2608,20 @@ mod tests {
         let usda_path = tmp_dir.join("out.usda");
         let batch_dir = tmp_dir.join("batch");
         let notifies_path = tmp_dir.join("notifies.json");
+        // This clip was thrown together above and states no intent, so none of its exports may leave.
+        for (name, args) in [
+            ("export_bvh", json!({ "path": bvh_path.display().to_string() })),
+            ("export_usda", json!({ "path": usda_path.display().to_string(), "anim_only": true })),
+            ("export_notifies", json!({ "path": notifies_path.display().to_string() })),
+            ("batch_export", json!({ "out_dir": batch_dir.display().to_string(), "format": "glb", "anim_only": true })),
+        ] {
+            assert!(tool(&mut server, name, args).unwrap_err().contains("v1_test_clip"), "{name}");
+        }
+        assert!(!bvh_path.exists() && !usda_path.exists() && !notifies_path.exists() && !batch_dir.exists());
+
+        server.session = production_fixture::made(production_fixture::human(), "Idle", 120, production_fixture::IDLE, production_fixture::idle_form("human", "none"));
+        let mut call_ok = |name: &str, args: Value| tool(&mut server, name, args).unwrap_or_else(|e| panic!("{name} failed: {e}"));
+        call_ok("run_production_checks", json!({}));
         call_ok("export_bvh", json!({ "path": bvh_path.display().to_string() }));
         call_ok("export_usda", json!({ "path": usda_path.display().to_string(), "anim_only": true }));
         call_ok("export_notifies", json!({ "path": notifies_path.display().to_string() }));
@@ -2545,11 +2629,143 @@ mod tests {
         assert_eq!(batch["exported_count"].as_u64().unwrap(), 1);
         assert!(bvh_path.exists() && usda_path.exists() && notifies_path.exists());
 
+        // The file really holds the clip that was made after its intent: read back, the head still turns.
+        let bones = json!(["head", "spine_02"]);
+        let read = |v: &Value| -> Vec<glam::DQuat> { ["head", "spine_02"].iter().flat_map(|b| v["bones"][b]["world_rotation_quat"].as_array().unwrap().iter()
+            .map(|q| { let x = |i: usize| q[i].as_f64().unwrap(); glam::DQuat::from_xyzw(x(0), x(1), x(2), x(3)).normalize() })).collect() };
+        // `q` and `-q` are one turn; a turn the other way is not.
+        let apart = |a: &glam::DQuat, b: &glam::DQuat| (2. * a.dot(*b).abs().min(1.).acos()).to_degrees();
+        assert!(apart(&glam::DQuat::from_rotation_x(0.05), &glam::DQuat::from_rotation_x(-0.05)) > 5.);
+        let ask = json!({ "bones": bones, "step": 0.5, "include": ["world_rotation_quat"] });
+        let sent = read(&call_ok("sample_bone_curve", ask.clone()));
+        call_ok("load_anim", json!({ "path": bvh_path.display().to_string() }));
+        let back = read(&call_ok("sample_bone_curve", ask));
+        // Two bones at 0, 0.5, 1, 1.5 and 2 seconds.
+        assert_eq!((sent.len(), back.len()), (10, 10));
+        assert!(sent.iter().zip(&back).all(|(a, b)| apart(a, b) < 0.5), "{sent:?} {back:?}");
+        assert!(apart(&sent[0], &sent[2]) > 1.);
+        // What came back from a file is another clip and has no pass of its own.
+        assert!(tool(&mut server, "export_bvh", json!({ "path": bvh_path.display().to_string() })).unwrap_err().contains("제작 의도를 제출하지 않았습니다"));
+        let mut call_ok = |name: &str, args: Value| tool(&mut server, name, args).unwrap_or_else(|e| panic!("{name} failed: {e}"));
+
         // Test retarget_anim with ik_blend from the exported BVH
         let rt = call_ok("retarget_anim", json!({ "path": bvh_path.display().to_string(), "ik_blend": 0.5 }));
         assert_eq!(rt["loaded_clips"].as_u64().unwrap(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[path = "../../../anim_core/tests/common/production_fixture.rs"]
+    #[allow(dead_code)]
+    mod production_fixture;
+
+    /// One tools/call as a client sees it: the parsed answer, or the text of an error.
+    fn tool(server: &mut Server, name: &str, args: Value) -> Result<Value, String> {
+        let resp = server.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        if resp["result"]["isError"] == false { Ok(serde_json::from_str(&text).unwrap_or(json!(text))) } else { Err(text) }
+    }
+
+    #[test]
+    fn mcp_exports_only_what_passed_its_production_checks() {
+        use production_fixture::*;
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let dir = Scratch::new("mcp");
+        let mut server = Server { session: session(human(), "Atk_Punch", 90, PUNCH), ..Default::default() };
+        let blocked = |server: &mut Server, why: &str| {
+            for (name, args, out) in exports(&dir.0) {
+                let e = tool(server, name, args.clone()).expect_err(name);
+                assert!(e.contains(why), "{name}: {e}");
+                // A batch goes through the same gate for each of its calls.
+                let batch = tool(server, "batch", json!({"calls":[{"name":name,"arguments":args.clone()}]}));
+                assert!(batch.map_or_else(|e| e, |v| v.to_string()).contains("내보내지 않았습니다"), "batch {name}");
+                for key in ["force", "skip_checks", "allow_unverified"] {
+                    let mut args = args.clone();
+                    args[key] = json!(true);
+                    assert!(tool(server, name, args).is_err(), "{name} {key}");
+                }
+                assert!(!out.exists(), "{name}");
+            }
+            assert!(dir.empty());
+        };
+        blocked(&mut server, "제작 의도를 제출하지 않았습니다");
+        // Schema: the two forms an agent is told to use.
+        let mut dodge = punch_form();
+        dodge["attack_type"] = json!("none");
+        dodge["style"] = json!({"preset":"knight","action":"dodge","rig":"human","weapon":"none"});
+        dodge.as_object_mut().unwrap().remove("hits");
+        assert!(tool(&mut server, "submit_production_intent", dodge).unwrap_err().contains("Atk_Punch"));
+        // The finished punch from above gets no pass for an intent handed in afterwards.
+        tool(&mut server, "submit_production_intent", punch_form()).unwrap();
+        assert!(tool(&mut server, "run_production_checks", json!({})).unwrap_err().contains("submission"));
+        blocked(&mut server, "접수한 뒤로 동작이 바뀌지 않았습니다");
+        server.session = session(human(), "Atk_Punch", 90, &[]);
+        tool(&mut server, "submit_production_intent", punch_form()).unwrap();
+        key(&mut server.session, PUNCH);
+        blocked(&mut server, "run_production_checks");
+        let report = tool(&mut server, "run_production_checks", json!({})).unwrap();
+        assert_eq!(report["status"], "passed");
+        let good = server.session.stacks[0].clone();
+        key(&mut server.session, &[("head", 60, [0., 1., 0.])]);
+        blocked(&mut server, "바뀌었습니다");
+        // A punch that no longer arrives fails, says so as an error, and stays inside.
+        key(&mut server.session, &[("upperarm_r", 30, [20., 0., 0.]), ("upperarm_r", 36, [20., 0., 0.])]);
+        assert!(tool(&mut server, "run_production_checks", json!({})).unwrap_err().contains("hit_contact"));
+        blocked(&mut server, "hit_contact");
+        server.session.stacks[0] = good;
+        for (name, args, out) in exports(&dir.0) {
+            tool(&mut server, name, args).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(out.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_batch_leaves_every_file_or_none() {
+        use production_fixture::*;
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let dir = Scratch::new("batch");
+        let mut server = Server { session: made(human(), "Idle", 120, IDLE, idle_form("human", "none")), ..Default::default() };
+        tool(&mut server, "run_production_checks", json!({})).unwrap();
+        server.session.stacks.push(session(human(), "Atk_Punch", 90, PUNCH).stacks.remove(0));
+        let at = |n: &str| dir.0.join(n);
+        std::fs::write(at("a.fbx"), b"delivered").unwrap();
+        let untouched = || {
+            let left: Vec<_> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, ["a.fbx"]);
+            assert_eq!(std::fs::read(at("a.fbx")).unwrap(), b"delivered");
+        };
+        let run = |server: &mut Server, calls: Value| tool(server, "batch", json!({"calls":calls}));
+        let good = [json!({"name":"export_fbx","arguments":{"path":at("a.fbx"),"clips":["Idle"]}}), json!({"name":"batch_export","arguments":{"out_dir":at("all"),"clips":["Idle"],"format":"glb"}})];
+        // The clip that fails comes last, after two that are fine. So does a call that has nothing to do with files.
+        for last in [json!({"name":"export_glb","arguments":{"path":at("b.glb"),"clips":["Atk_Punch"]}}), json!({"name":"select_clip","arguments":{"index":99}}),
+            json!({"name":"export_glb","arguments":{"path":"","clips":["Idle"]}})] {
+            let e = run(&mut server, json!([good[0], good[1], last])).unwrap_err();
+            assert!(e.contains("하나도"), "{e}");
+            untouched();
+        }
+        // A template that is really a path would write past the hidden folder, where nothing can be taken back.
+        for template in [at("a").display().to_string(), "../a".into(), "sub/a".into(), "sub\\a".into(), "C:a".into(), "..".into()] {
+            let away = json!({"name":"batch_export","arguments":{"out_dir":at("all"),"clips":["Idle"],"format":"fbx_unreal","template":template}});
+            for calls in [json!([away]), json!([away, {"name":"export_glb","arguments":{"path":at("b.glb"),"clips":["Atk_Punch"]}}])] {
+                assert!(run(&mut server, calls).unwrap_err().contains("template"), "{template}");
+                untouched();
+            }
+            assert!(tool(&mut server, "batch_export", away["arguments"].clone()).unwrap_err().contains("template"), "{template}");
+            untouched();
+        }
+        // Every call succeeds and the last file cannot take its place.
+        std::fs::create_dir(at("c.glb")).unwrap();
+        let e = run(&mut server, json!([good[0], good[1], {"name":"export_glb","arguments":{"path":at("c.glb"),"clips":["Idle"]}}])).unwrap_err();
+        assert!(e.contains("되돌렸습니다"), "{e}");
+        std::fs::remove_dir(at("c.glb")).unwrap();
+        untouched();
+        let v = run(&mut server, json!([good[0], good[1]])).unwrap();
+        assert_eq!(v["results"][0]["result"]["exported"], json!(at("a.fbx")));
+        assert_eq!(v["results"][1]["result"]["files"], json!([at("all").join("Hero_Idle.glb")]));
+        assert!(std::fs::read(at("a.fbx")).unwrap() != b"delivered" && at("all").join("Hero_Idle.glb").exists());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 
     /// Drives the sparse-key workflow the way an agent does: a few golden keys, speeds, a planted foot, a check.
@@ -3134,7 +3350,7 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 126, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 129, "unexpected MCP tool count: {}", arr.len());
         let names: std::collections::BTreeSet<_> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names.len(), arr.len(), "duplicate MCP tool name");
         assert!(names.contains("preview_attack"));

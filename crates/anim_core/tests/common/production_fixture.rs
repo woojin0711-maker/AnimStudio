@@ -1,0 +1,162 @@
+//! Clips that really pass the production checks, shared by the tests of the core, the MCP server and the editor.
+use anim_core::{rig, AnimSession, Clip, LayerStack, MeshPrimitive, Model, SkinnedVertex, Transform};
+use glam::{EulerRot, Quat, Vec3};
+use serde_json::{json, Value};
+
+/// A body of boxes, one per bone, so contacts and floor checks have a surface to measure.
+fn boxes(draft: &rig::RigDraft, name: &str) -> Model {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let height = draft.joints.iter().map(|j| j.pos.y).fold(0f32, f32::max);
+    for (i, joint) in draft.joints.iter().enumerate().skip(1) {
+        let from = joint.pos;
+        let to = draft.joints.iter().find(|c| c.parent == Some(i)).map_or_else(|| {
+            let along = joint.parent.map_or(Vec3::Y, |p| (from - draft.joints[p].pos).normalize_or(Vec3::Y));
+            from + along * 0.05 * height
+        }, |c| c.pos);
+        let axis = (to - from).normalize_or(Vec3::Y);
+        let side = axis.any_orthonormal_vector();
+        let up = axis.cross(side);
+        let r = if joint.name.contains("spine") || joint.name.contains("pelvis") { 0.05 } else { 0.02 } * height;
+        let start = vertices.len() as u32;
+        for end in [from, to] {
+            for (a, b) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+                let mut p = end + (side * a + up * b) * r;
+                p.y = p.y.max(0.);
+                vertices.push(SkinnedVertex { position: p.to_array(), normal: (side * a + up * b).normalize().to_array(), uv: [0.; 2], joints: [i as u32, 0, 0, 0], weights: [1., 0., 0., 0.] });
+            }
+        }
+        for q in [[0, 1, 2, 3], [7, 6, 5, 4], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]] {
+            indices.extend([q[0], q[1], q[2], q[0], q[2], q[3]].map(|k| k + start));
+        }
+    }
+    let mut model = Model {
+        name: name.into(),
+        skeleton: anim_core::Skeleton { fbx_frames: false, bones: vec![] },
+        primitives: vec![MeshPrimitive { name: "Body".into(), vertices: vertices.clone(), indices, material_index: None, morph_targets: vec![] }],
+        materials: vec![],
+        clips: vec![],
+        bounds_min: Vec3::ZERO,
+        bounds_max: Vec3::ONE,
+    };
+    rig::apply_rig(&mut model, draft).unwrap();
+    // `apply_rig` spreads weights by distance. A rigid box follows its own bone only.
+    model.primitives[0].vertices = vertices;
+    (model.bounds_min, model.bounds_max) = model.compute_bounds();
+    model
+}
+
+pub fn human() -> Model {
+    boxes(&rig::humanoid_template(Vec3::new(-0.3, 0., -0.2), Vec3::new(0.3, 1.75, 0.2)), "Hero")
+}
+
+pub fn beast() -> Model {
+    let mut draft = rig::quadruped_template(Vec3::new(-0.3, 0., -0.7), Vec3::new(0.3, 1.0, 0.7));
+    // The template names forelegs like arms, which reads as a person.
+    for j in &mut draft.joints {
+        j.name = j.name.replace("upperarm", "front_thigh").replace("lowerarm", "front_calf").replace("hand", "front_foot");
+    }
+    boxes(&draft, "Hound")
+}
+
+/// Keys as `(bone, frame, turn in degrees about world X, Y, Z)` added to the rest pose at 60 fps.
+pub fn session(model: Model, name: &str, frames: u32, keys: &[(&str, u32, [f32; 3])]) -> AnimSession {
+    let mut s = AnimSession { model: Some(model), ..Default::default() };
+    s.stacks = vec![LayerStack::from_base(Clip::new_empty(name, f64::from(frames) / 60., 60.))];
+    s.active_stack = Some(0);
+    s.working_pose = s.model.as_ref().unwrap().skeleton.rest_pose();
+    key(&mut s, keys);
+    s
+}
+
+pub fn key(s: &mut AnimSession, keys: &[(&str, u32, [f32; 3])]) {
+    let skeleton = s.model.as_ref().unwrap().skeleton.clone();
+    let world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    for (bone, frame, d) in keys {
+        let b = skeleton.find_bone_by_name(bone).unwrap();
+        let rest = skeleton.bones[b].rest_local;
+        let own = Quat::from_mat4(&world[b]);
+        let turn = Quat::from_euler(EulerRot::YXZ, d[1].to_radians(), d[0].to_radians(), d[2].to_radians());
+        let rotation = (rest.rotation * own.inverse() * turn * own).normalize();
+        s.stacks[0].base.set_bone_key(b, f64::from(*frame) / 60., Transform { rotation, ..rest }, 1e-4);
+    }
+}
+
+pub fn call(s: &mut AnimSession, method: &str, params: Value) -> Result<Value, String> {
+    s.execute_rpc(method, &params)
+}
+
+/// The order an automated caller has to follow: an empty clip, its intent, then the motion.
+pub fn made(model: Model, name: &str, frames: u32, keys: &[(&str, u32, [f32; 3])], form: Value) -> AnimSession {
+    let mut s = session(model, name, frames, &[]);
+    call(&mut s, "submit_production_intent", form).unwrap_or_else(|e| panic!("{name}: {e}"));
+    key(&mut s, keys);
+    s
+}
+
+pub const IDLE: &[(&str, u32, [f32; 3])] = &[
+    ("spine_02", 0, [0., 0., 0.]), ("spine_02", 60, [2., 0., 0.]), ("spine_02", 120, [0., 0., 0.]),
+    ("head", 0, [0., 0., 0.]), ("head", 60, [-1., 3., 0.]), ("head", 120, [0., 0., 0.]),
+];
+
+pub fn idle_form(rig: &str, weapon: &str) -> Value {
+    json!({"purpose":"적이 없는 동안 숨을 고르며 주위를 살피는 대기 동작","attack_type":"none","loop":true,
+        "style":{"preset":if rig == "human" { "knight" } else { "beast" },"action":"idle","rig":rig,"weapon":weapon}})
+}
+
+pub const PUNCH: &[(&str, u32, [f32; 3])] = &[
+    ("upperarm_r", 0, [0.; 3]), ("upperarm_r", 20, [25., 0., 0.]), ("upperarm_r", 30, [-80., 0., 0.]), ("upperarm_r", 36, [-84., 0., 0.]), ("upperarm_r", 80, [0.; 3]),
+    ("lowerarm_r", 0, [0.; 3]), ("lowerarm_r", 20, [-60., 0., 0.]), ("lowerarm_r", 30, [-10., 0., 0.]), ("lowerarm_r", 36, [-4., 0., 0.]), ("lowerarm_r", 80, [0.; 3]),
+    ("clavicle_r", 0, [0.; 3]), ("clavicle_r", 20, [0., -4., 0.]), ("clavicle_r", 30, [0., 12., 0.]), ("clavicle_r", 80, [0.; 3]),
+    ("spine_02", 0, [0.; 3]), ("spine_02", 20, [0., -15., 0.]), ("spine_02", 30, [4., 12., 0.]), ("spine_02", 80, [0.; 3]),
+    ("head", 0, [0.; 3]), ("head", 14, [0., 4., 0.]), ("head", 80, [0.; 3]),
+];
+
+pub fn punch_form() -> Value {
+    json!({"purpose":"앞에 선 적의 가슴을 오른주먹으로 짧게 친다","attack_type":"strike","loop":false,"hits":[{"time_s":0.47,"min_speed_mps":2.0}],
+        "style":{"preset":"knight","action":"strike","rig":"human","weapon":"none","strike_bone":"hand_r","target":{"distance":0.7,"angle":0,"height":[1.1,1.6],"radius":0.2}}})
+}
+
+/// A side snap of the jaws: the head arrives from the left.
+pub const BITE: &[(&str, u32, [f32; 3])] = &[
+    ("neck_01", 0, [0.; 3]), ("neck_01", 24, [0., 45., 0.]), ("neck_01", 33, [4., -25., 0.]), ("neck_01", 38, [4., -28., 0.]), ("neck_01", 80, [0.; 3]),
+    ("spine_02", 0, [0.; 3]), ("spine_02", 24, [0., 3., 0.]), ("spine_02", 34, [0., -3., 0.]), ("spine_02", 80, [0.; 3]),
+];
+
+pub fn bite_form() -> Value {
+    json!({"purpose":"옆으로 피한 사냥감의 다리를 고개를 꺾어 문다","attack_type":"strike","loop":false,"hits":[{"time_s":0.53,"min_speed_mps":2.0}],
+        "style":{"preset":"beast","action":"strike","rig":"quadruped","weapon":"none","strike_bone":"head","target":{"distance":0.98,"angle":12,"height":[0.5,1.1],"radius":0.1}}})
+}
+
+/// Every way a file can leave: `(tool, arguments, what it writes)`.
+pub fn exports(dir: &std::path::Path) -> Vec<(&'static str, Value, std::path::PathBuf)> {
+    let file = |name: &str| dir.join(name);
+    let to = |name: &str| json!({"path":file(name)});
+    vec![
+        ("export_fbx", to("a.fbx"), file("a.fbx")),
+        ("export_glb", to("a.glb"), file("a.glb")),
+        ("export_bvh", to("a.bvh"), file("a.bvh")),
+        ("export_usda", to("a.usda"), file("a.usda")),
+        ("batch_export", json!({"out_dir":file("all"),"format":"fbx_unreal"}), file("all")),
+        ("export_notifies", to("a.json"), file("a.json")),
+    ]
+}
+
+/// An empty folder of its own, removed when the test ends.
+pub struct Scratch(pub std::path::PathBuf);
+impl Scratch {
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("animstudio_gate_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    pub fn empty(&self) -> bool {
+        std::fs::read_dir(&self.0).unwrap().next().is_none()
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

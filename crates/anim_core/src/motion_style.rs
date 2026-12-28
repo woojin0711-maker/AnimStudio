@@ -26,6 +26,7 @@ pub const ACTIONS: &[Choice] = &[
     ("idle", "대기", "Idle"),
     ("slash", "검격", "Slash"),
     ("thrust", "찌르기", "Thrust"),
+    ("strike", "몸·둔기 타격", "Body or blunt strike"),
     ("jump", "도약과 착지", "Jump and land"),
     ("dodge", "회피", "Dodge"),
     ("guard", "방어", "Guard"),
@@ -295,6 +296,9 @@ pub struct Request {
     pub min_speed_mps: Option<f32>,
     pub cut_edge: Option<String>,
     pub direction: Option<String>,
+    /// The bone that hits, or `prop_tip` for a blunt held weapon. Only for `strike`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike_bone: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Brief {
@@ -396,11 +400,15 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
         );
     }
     let attack = matches!(q.action.as_str(), "slash" | "thrust");
+    let strike = q.action == "strike";
+    if q.strike_bone.as_deref().is_some_and(|b| b.trim().is_empty()) || q.strike_bone.is_some() != strike {
+        return Err("몸·둔기 타격에는 strike_bone(때리는 본 이름, 둔기는 prop_tip)이 필요하고 다른 동작에는 쓸 수 없습니다. / strike_bone belongs to strike.".into());
+    }
     if q.animal() && (attack || q.action == "guard") {
         return Err("검격·찌르기·방어는 현재 사람형의 손과 무기만 지원합니다. / Slash, thrust and guard require a human rig.".into());
     }
-    if (!attack && (q.target.is_some() || q.min_speed_mps.is_some()))
-        || (!attack && q.action != "guard" && q.hit_window.is_some())
+    if (!attack && !strike && (q.target.is_some() || q.min_speed_mps.is_some()))
+        || (!attack && !strike && q.action != "guard" && q.hit_window.is_some())
         || (q.grip_window.is_some() && q.weapon() != "two_hand")
         || (q.action != "slash"
             && (q.cut_edge.is_some()
@@ -409,7 +417,7 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
         || (attack && q.weapon() == "none")
         || (q.animal()
             && (attack
-                || matches!(q.action.as_str(), "side_step" | "guard" | "gesture")
+                || matches!(q.action.as_str(), "side_step" | "guard")
                 || !matches!(q.weapon(), "auto" | "none")))
         || (matches!(q.preset.as_str(), "wolf" | "warhorse")
             && q.rig.as_deref() != Some("quadruped"))
@@ -436,6 +444,9 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
     }
     if q.action == "thrust" && q.target.is_none() {
         return Err("찌르기 목표 필요 / Thrust target required".into());
+    }
+    if strike && q.target.is_none() {
+        return Err("타격 목표 필요 / Strike target required".into());
     }
     if q.min_speed_mps.is_some_and(|v| !(0.1..=100.).contains(&v))
         || q.cut_edge

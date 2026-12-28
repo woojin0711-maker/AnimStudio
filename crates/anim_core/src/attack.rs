@@ -281,6 +281,11 @@ fn pos(w: &[Mat4], b: usize) -> Vec3 {
     w[b].w_axis.truncate()
 }
 
+/// What a kind of attack is compared with. `profile` also searches for a draft plan, which takes seconds.
+pub(crate) fn reference(kind: &str) -> Result<Value, String> {
+    Ok(json!(pattern(kind)?.reference))
+}
+
 pub(crate) fn profile(session: &AnimSession, params: &Value) -> Result<Value, String> {
     let skel = &session
         .model

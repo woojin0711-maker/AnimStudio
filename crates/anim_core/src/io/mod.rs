@@ -5,9 +5,10 @@ pub mod fbx_loader;
 mod fbx_writer;
 pub mod glb_exporter;
 pub mod gltf_loader;
+pub mod staged;
 pub mod usd_exporter;
 
-pub use batch_export::{anim_only_model, batch_export_clips, model_for_export, BatchExportConfig, BatchExportFormat};
+pub use batch_export::{anim_only_model, batch_export_clips, batch_files, model_for_export, BatchExportConfig, BatchExportFormat};
 pub use bvh_io::{export_bvh, load_bvh};
 pub use fbx_exporter::{export_fbx, FbxPreset};
 pub use glb_exporter::export_glb;

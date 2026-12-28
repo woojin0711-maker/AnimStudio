@@ -106,11 +106,13 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 1. AI에게 이렇게 말합니다. "`D:\Work\Hero.fbx`를 열어 표정 이름을 알려 주고, 0초에는 무표정, 0.5초에는 `jawOpen` 0.8과 `mouthSmile` 0.4가 되게 해서 `D:\Work\out\Hero_Talk.fbx`(언리얼용)로 저장해 줘."
 2. AI가 부르는 순서는 이렇습니다.
    - `load_model {"path":"D:\\Work\\Hero.fbx"}`
+   - `new_clip {"name":"Hero_Talk","duration":1}`와 `submit_production_intent`: 왜 만드는 표정인지 먼저 적습니다. `attack_type`은 `none`, `style.action`은 `gesture`입니다.
    - `list_morphs {"time":0}`: 표정 이름과 그 시각의 값이 나옵니다. 파일에 있던 표정 키도 이미 들어와 있습니다.
    - `set_morph {"time":0,"weights":{"jawOpen":0,"mouthSmile":0}}`
    - `set_morph {"time":0.5,"weights":{"jawOpen":0.8,"mouthSmile":0.4}}`
    - `capture_viewport {"times":[0,0.5]}`: 얼굴이 달라지는지 그림으로 봅니다.
-   - `export_fbx {"path":"D:\\Work\\out\\Hero_Talk.fbx","preset":"unreal"}`
+   - `run_production_checks {}`: 통과해야 다음 명령이 파일을 만듭니다.
+   - `export_fbx {"path":"D:\\Work\\out\\Hero_Talk.fbx","preset":"unreal","clips":["Hero_Talk"]}`
 3. 표정 키만 담긴 파일은 `load_anim`으로 얹습니다. 답의 `morphs`가 들어온 표정이고, `morphs_not_on_model`이 있으면 이 모델에 없는 이름이라 화면에 나타나지 않습니다.
 
 ### 여러 AI에게 동시에 맡기기: `scene`
@@ -166,13 +168,14 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 113개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다. 동작을 처음부터 만들거나 시안 둘을 비교할 때는 F1의 **AI 동작 시안** 또는 `animation_guide {"topic":"review"}`에서 실행 예시를 볼 수 있습니다.
+AI가 쓰는 명령은 129개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다. 동작을 처음부터 만들거나 시안 둘을 비교할 때는 F1의 **AI 동작 시안** 또는 `animation_guide {"topic":"review"}`에서 실행 예시를 볼 수 있습니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
 | 커브 일괄 적용과 단독 보기 | 선택한 본·시각·레이어에 적용, 레이어·제약 켜짐 상태 비교 | `edit_curves`, `isolate_items` |
 | 작업실 | 목록 확인, 복제, 클립 가져오기, 닫기 | `list_rooms`, `create_room`, `merge_room_clips`, `close_room` |
 | 파일과 내보내기 | 모델·동작·프로젝트 열기, 저장, IK 리타겟, GLB·FBX·BVH·OpenUSD·일괄 내보내기, 노티파이 | `load_model`, `load_anim`, `retarget_anim`, `export_glb`, `export_fbx`, `export_bvh`, `export_usda`, `batch_export`, `export_notifies` |
+| 제작 의도와 내보내기 검사 | 동작을 만들기 전에 목적과 타격을 제출하고, 뜻에 맞는 검사를 한 번에 돌려 통과한 클립만 내보내기([양식과 합격선](내보내기검사.md)) | `submit_production_intent`, `run_production_checks`, `get_production_status` |
 | 클립 | 고르기, 복제, 이름 바꾸기, 지우기, 자르기, 잇기, 구간 복사 | `select_clip`, `duplicate_clip`, `rename_clip`, `delete_clip`, `trim_clip`, `stitch_clips`, `copy_range` |
 | 포즈와 커브 | 본 움직이기, 점 표시(주요 관절 지정), IK, 좌우 뒤집기, 손가락 그립, 체인 커브, 키 이징, 역경직, 체인 오프셋, 과장·완화 | `set_bone_pose`, `set_main_joint`, `get_main_joints`, `solve_ik`, `apply_finger_grip`, `apply_chain_curve`, `set_key_ease`, `apply_hitstop`, `offset_chain_keys`, `push_pull_pose` |
 | 성긴 키 동작 | 골든 키 속도 맞추기, 키 기울기, 정해진 구간만 발·손 고정, 본마다 시간차, 움직임 수치로 재기 | `fit_speed_bezier`, `set_key_tangent`, `get_key_tangent`, `set_key_ease`, `add_constraint`, `offset_chain_keys`, `analyze_dynamics` |
@@ -193,9 +196,11 @@ AI가 쓰는 명령은 113개입니다. 이름을 외울 필요는 없고 하고
 
 1. 모델과 동작을 엽니다.
 2. 만드는 법 안내(`animation_guide`)를 읽습니다.
-3. 동작을 만들거나 고칩니다.
-4. 여러 시간의 그림을 찍어 눈으로 확인합니다.
-5. 저장하거나 내보냅니다.
+3. 무기가 있으면 붙이고, 새 클립에서 왜 만드는 동작인지 제작 의도를 제출합니다(`submit_production_intent`). 제출한 뒤에 만든 동작만 내보낼 수 있습니다.
+4. 동작을 만들거나 고칩니다.
+5. 여러 시간의 그림을 찍어 눈으로 확인합니다.
+6. 의도에 맞는 검사를 모두 통과할 때까지 고쳐 다시 만듭니다(`run_production_checks`).
+7. 저장하거나 내보냅니다. 통과하지 못한 클립은 내보내지지 않습니다. `batch`에 내보내기를 여러 개 넣으면 모두 성공했을 때만 파일이 생깁니다.
 
 ### 따라 하기: 새 공격 맡기기
 
@@ -256,6 +261,7 @@ AI가 쓰는 명령은 113개입니다. 이름을 외울 필요는 없고 하고
 1. `blade_edge`는 무기 로컬 방향입니다. `"+x"`처럼 부호 있는 축도 됩니다. `double_edged`를 false로 주면 외날입니다. 생략 시 단면에서 추정합니다. `get_scene_info`의 `props`와 `compose_motion`의 `report.start_pose`에서 `blade_edge_local`(무기), `blade_edge`(손), `grip_edge_side`(바깥은 `outer`, 안쪽은 `inner`, 손가락 본이 없으면 `unknown`)를 확인하세요.
 2. 0.90초에 정베기를 하려면 계획의 `cut_edge`를 `outer`로, 양날의 반대날로 역베기를 하려면 `inner`로 둡니다. 기본 `auto`는 양날이면 편한 날을 씁니다. 외날은 `inner`를 지정해도 앞날만 허용하며 칼등 경고가 나옵니다.
 3. `report.weapon_double_edged`, `report.cut_edge_used`, `report.edge_off_deg`를 확인합니다. `review_intent`에도 같은 `target`과 `cut_edge`를 주고 칼날 항목과 `numbers.cut_edge_used`를 봅니다. `flat`은 옆면, `back_spine`은 칼등입니다. 지정한 날과 120° 넘게 어긋나면 파지와 진행 방향을 확인하세요.
+4. 가운데를 잡는 장대나 총처럼 때리거나 쏘는 끝을 추정하기 어려운 무기는 `attach_prop`이나 `set_prop_transform`에 `"tip_end":"+y"`와 `"grip_range":[-0.25,0.25]`(긴 축에서 잡는 구간, m)를 줍니다. 자세한 예는 [제작 의도와 내보내기 검사](내보내기검사.md)에 있습니다.
 
 ## 공격의 발·손 동기화와 운동사슬 확인
 
@@ -690,6 +696,8 @@ animation_guide에 {"topic":"upper_body"}를 주면 제작 순서를 읽습니�
 {"name":"validate_motion","arguments":{}}
 {"name":"finalize_motion","arguments":{}}
 ```
+
+내보낼 클립이면 `lock_motion_style` 대신 같은 조합을 `submit_production_intent`의 `style`에 넣어 목적과 함께 제출하고, 마지막에 `run_production_checks`를 부릅니다. 자세한 양식은 [제작 의도와 내보내기 검사](내보내기검사.md)에 있습니다.
 
 - 조합 축은 rig, build, preset, personality, emotion, weapon, action, state입니다. 미리보기의 rules를 확인합니다. overrides는 항목 ID별로 ideal, allowed, warning, limit의 [최소, 최대], weight(0.01~100), required를 지정합니다. 각 범위는 앞의 범위를 포함해야 합니다. 필수 항목 충돌은 오류입니다.
 - make_gait, compose_motion, refine_motion은 잠근 기준을 결과에 이어받고 motion_validation을 돌려줍니다. 같은 이름으로 이미 잠긴 시안을 교체하면 그 시안의 조건을 유지합니다. 검격에서는 slash_validation도 유지됩니다. 새 조건은 별도 시안으로 시작하세요.
