@@ -92,9 +92,13 @@ impl ReviewRig {
     }
 }
 
-/// The point a target is measured from. A legless creature without a pelvis is measured from its root.
+/// The point a target is measured from. A legless creature without a pelvis is measured from its root,
+/// a drone from its hull.
 pub(super) fn body_center(s: &crate::skeleton::Skeleton) -> Option<usize> {
-    bone_for_role(s, "Hips").or(read_body(s).hub).or_else(|| crate::pose_tools::find_pelvis_or_root_bone(s).filter(|_| review_rig(s).legless))
+    bone_for_role(s, "Hips").or(read_body(s).hub).or_else(|| {
+        let rig = review_rig(s);
+        if rig.kind == "flying" { rig.hub } else { crate::pose_tools::find_pelvis_or_root_bone(s).filter(|_| rig.legless) }
+    })
 }
 
 /// A bone named after a leg, on either side or none.
@@ -241,14 +245,19 @@ impl EmbeddedWeapon<'_> {
 }
 
 fn embedded_weapons(model: &Model) -> Vec<EmbeddedWeapon<'_>> {
+    skinned_below(model, |i| {
+        let name = model.skeleton.bones[i].name.rsplit([':', '|']).next().unwrap_or_default().to_ascii_lowercase();
+        name.starts_with("weapon") || name.starts_with("wpn_")
+    })
+}
+
+/// The skin that hangs from each topmost bone for which `starts` holds.
+fn skinned_below(model: &Model, starts: impl Fn(usize) -> bool) -> Vec<EmbeddedWeapon<'_>> {
     let bones = &model.skeleton.bones;
     let mut owner = vec![None; bones.len()];
     for (i, bone) in bones.iter().enumerate() {
-        let name = bone.name.rsplit([':', '|']).next().unwrap_or_default();
         let parent = bone.parent.and_then(|p| owner[p]);
-        let name = name.to_ascii_lowercase();
-        owner[i] = parent
-            .or_else(|| (name.starts_with("weapon") || name.starts_with("wpn_")).then_some(i));
+        owner[i] = parent.or_else(|| starts(i).then_some(i));
     }
     if owner.iter().all(Option::is_none) {
         return Vec::new();
@@ -283,7 +292,8 @@ fn embedded_weapons(model: &Model) -> Vec<EmbeddedWeapon<'_>> {
 }
 
 // Some skinned weapons expose two authored shaft endpoints below the
-// hand socket. Never treat an empty helper bone or a worn prop as a grip.
+// hand socket: `_a` is the butt or stock, `_b` the tip or muzzle.
+// Never treat an empty helper bone or a worn prop as a grip.
 fn shaft(model: &Model, weapons: &[EmbeddedWeapon<'_>]) -> Option<Weapon> {
     let s = &model.skeleton;
     let (right, left) = crate::motion_ops::find_hand_pair(s)?;
@@ -292,16 +302,61 @@ fn shaft(model: &Model, weapons: &[EmbeddedWeapon<'_>]) -> Option<Weapon> {
         if ![right, left].iter().any(|&h| crate::anatomy::under(s, bone, h)) {
             return None;
         }
-        let end = |suffix: &str| {
-            let name = format!("{}{suffix}", s.bones[bone].name);
-            s.bones.iter().find(|b| b.parent == Some(bone) && b.name.eq_ignore_ascii_case(&name))
-                .map(|b| b.rest_local.translation)
-        };
-        let (tip, butt) = (end("_a")?, end("_b")?);
-        (tip.distance_squared(butt) > 1e-8).then_some(Weapon {
-            bone, tip, butt, edge: None, double_edged: false,
-        })
+        authored_ends(s, bone)
     })
+}
+
+fn authored_ends(s: &crate::skeleton::Skeleton, bone: usize) -> Option<Weapon> {
+    let end = |suffix: &str| {
+        let name = format!("{}{suffix}", s.bones[bone].name);
+        s.bones.iter().find(|b| b.parent == Some(bone) && b.name.eq_ignore_ascii_case(&name))
+            .map(|b| b.rest_local.translation)
+    };
+    let (butt, tip) = (end("_a")?, end("_b")?);
+    (tip.distance_squared(butt) > 1e-8).then_some(Weapon {
+        bone, tip, butt, edge: None, double_edged: false,
+    })
+}
+
+const GUN: &[&str] = &["barrel", "gun", "cannon", "gatling", "rifle", "turret", "muzzle"];
+
+/// Bones of guns that are part of the body: a barrel for a forearm, a turret under a hull. They fill no hand,
+/// so such a body still counts as empty-handed. The snout of an animal and the barrel of a horse are flesh.
+pub(super) fn gun_bones(model: &Model) -> Vec<usize> {
+    let s = &model.skeleton;
+    let body = crate::limbs::read_body(s);
+    skinned_below(model, |i| {
+        let tokens = crate::ik::tokenize_bone_name(&s.bones[i].name);
+        let named = |w: &str| tokens.iter().any(|t| t == w);
+        GUN.iter().any(|w| named(w)) && !(named("muzzle") && body.parts[i] == Part::Head)
+            && !(0..s.bones.len()).any(|b| crate::anatomy::under(s, b, i) && body.is_flesh(s, b))
+    }).iter().map(|g| g.bone).collect()
+}
+
+/// The line of fire of each of those guns, from its back to its muzzle: between the ends named `_a` and `_b`,
+/// else along the skin of its outermost part. A gun as wide as it is long has no line to read.
+pub(super) fn gun_lines(model: &Model) -> Vec<Weapon> {
+    let s = &model.skeleton;
+    let skin = model.compute_bone_local_hulls();
+    gun_bones(model).into_iter().filter_map(|gun| {
+        let parts: Vec<usize> = (0..s.bones.len()).filter(|&b| crate::anatomy::under(s, b, gun)).collect();
+        if let Some(w) = parts.iter().find_map(|&b| authored_ends(s, b)) {
+            return Some(w);
+        }
+        let depth = |b: usize| std::iter::successors(Some(b), |&b| s.bones[b].parent).count();
+        let bone = parts.into_iter().filter(|&b| skin.get(b).is_some_and(|h| !h.is_empty())).max_by_key(|&b| depth(b))?;
+        let (lo, hi) = skin[bone].iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), &p| (a.min(p), b.max(p)));
+        let long = (hi - lo).max_position();
+        let mut across = hi - lo;
+        across[long] = 0.;
+        if (hi - lo)[long] < 1.2 * across.max_element() {
+            return None;
+        }
+        let (mut tip, mut butt) = ((lo + hi) * 0.5, (lo + hi) * 0.5);
+        // The joint sits at the back.
+        (butt[long], tip[long]) = if hi[long].abs() >= lo[long].abs() { (lo[long], hi[long]) } else { (hi[long], lo[long]) };
+        Some(Weapon { bone, tip, butt, edge: None, double_edged: false })
+    }).collect()
 }
 
 pub(super) fn weapon_bones(model: &Model) -> Vec<usize> {
@@ -320,6 +375,29 @@ pub(super) struct FloorGap {
 }
 
 impl AnimSession {
+    /// The weapon in the skin that has marks at both ends, with its vertices in the space of its bone and its faces.
+    pub(crate) fn skinned_weapon(&self) -> Option<(Weapon, Vec<Vec3>, Vec<[usize; 3]>)> {
+        let model = self.model.as_ref()?;
+        let weapon = embedded_grip(model)?;
+        let s = &model.skeleton;
+        let (mut vertices, mut faces) = (Vec::new(), Vec::new());
+        for mesh in &model.primitives {
+            let own: Vec<Option<usize>> = mesh.vertices.iter().map(|v| {
+                let k = (0..4).max_by(|&a, &b| v.weights[a].total_cmp(&v.weights[b]))?;
+                let b = v.joints[k] as usize;
+                (b < s.bones.len() && crate::anatomy::under(s, b, weapon.bone)).then(|| {
+                    vertices.push(s.bones[weapon.bone].inverse_bind.transform_point3(Vec3::from(v.position)));
+                    vertices.len() - 1
+                })
+            }).collect();
+            faces.extend(mesh.indices.chunks_exact(3).filter_map(|t| {
+                let at = |i: u32| own.get(i as usize).copied().flatten();
+                Some([at(t[0])?, at(t[1])?, at(t[2])?])
+            }));
+        }
+        Some((weapon, vertices, faces))
+    }
+
     pub(super) fn floor_gap(&self) -> Result<FloorGap, String> {
         let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
         let s = &model.skeleton;
@@ -469,10 +547,20 @@ impl AnimSession {
         }).min_by_key(|&(_, is_left)| is_left != (q.weapon() == "left")).map(|x| x.0)
             .or_else(|| out.prop_indices.first().copied());
         let prop = prop_idx.map(|i| &self.props[i]);
+        let reach = match prop.filter(|_| q.weapon() == "two_hand") {
+            Some(p) => crate::motion_ops::support_reach(&p.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?),
+            None => 1.,
+        };
         let built_in = if q.weapon() == "two_hand" && prop.is_none_or(|p| hand(p.socket_bone).is_none()) {
             shaft(model, &embedded)
         } else { None };
-        let held = built_in.and_then(|w| hand(w.bone)).or_else(|| prop.and_then(|p| hand(p.socket_bone)));
+        // One hand needs no shaft: skin on a weapon bone below it is what it holds. The side asked for is read
+        // first, as with props, and never made up. Two hands still need the shaft.
+        let guns = if matches!(q.weapon(), "left" | "right") { gun_bones(model) } else { Vec::new() };
+        let skinned = embedded.iter().filter(|_| q.weapon() != "two_hand").map(|w| w.bone).chain(guns).filter_map(hand);
+        let held = built_in.and_then(|w| hand(w.bone)).or_else(|| {
+            prop.and_then(|p| hand(p.socket_bone)).into_iter().chain(skinned).min_by_key(|l| left(l.part) != (q.weapon() == "left"))
+        });
         out.weapon = held.map(|l| if left(l.part) { "left" } else { "right" });
         let fingers: Vec<Vec<_>> = arms
             .iter()
@@ -870,7 +958,7 @@ impl AnimSession {
                     let tip = m.transform_point3(raw.tip) * unit;
                     let butt = m.transform_point3(raw.butt) * unit;
                     if primary && built_in.is_none() {
-                        record_grip(m, butt, tip, 0.45);
+                        record_grip(m, butt, tip, reach);
                     }
                     out.push(
                         "weapon_floor",

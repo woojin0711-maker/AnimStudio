@@ -1435,15 +1435,23 @@ pub fn blade_edge_spec(prop: &AttachedProp) -> Option<(Vec3, bool)> {
     Some((edge, double))
 }
 
-fn mesh_edge(model: &Model) -> Option<(Vec3, bool)> {
-    let (lo, hi) = model.compute_bounds();
-    let long = (hi - lo).max_position();
-    let (u, v) = ((long + 1) % 3, (long + 2) % 3);
-    let tip = if hi[long].abs() >= lo[long].abs() { hi[long] } else { lo[long] };
-    let mut votes = [0_i32; 3];
-    let mut asymmetric = [[0_u8; 2]; 3];
-    for part in [0.4, 0.55, 0.7, 0.85] {
-        let at = tip * part;
+/// The cut through a prop across its long axis at `at`.
+struct Section {
+    /// The wide axis of the cut, its two margins along it, and the size both ways.
+    wide: usize,
+    sides: [f32; 2],
+    width: f32,
+    thin: f32,
+    /// How thick it is at each margin.
+    margins: [f32; 2],
+    /// The whole length of the prop.
+    length: f32,
+}
+
+impl Section {
+    fn read(model: &Model, long: usize, at: f32) -> Option<Self> {
+        let (u, v) = ((long + 1) % 3, (long + 2) % 3);
+        let bounds = model.compute_bounds();
         let mut points = Vec::new();
         let (mut a, mut b) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         for prim in &model.primitives {
@@ -1460,12 +1468,7 @@ fn mesh_edge(model: &Model) -> Option<(Vec3, bool)> {
         }
         let size = b - a;
         let (wide, thin) = if size[u] >= size[v] { (u, v) } else { (v, u) };
-        if size[wide] <= 0.0 || size[wide] < 2.0 * size[thin] {
-            continue;
-        }
-        votes[wide] += 1;
-        // Compare thickness at the two margins, then extension from the grip axis.
-        let thickness = |side: f32| {
+        let margins = [a[wide], b[wide]].map(|side| {
             let mut range = (f32::INFINITY, f32::NEG_INFINITY);
             for p in &points {
                 if (p[wide] - side).abs() <= 0.08 * size[wide] {
@@ -1473,17 +1476,108 @@ fn mesh_edge(model: &Model) -> Option<(Vec3, bool)> {
                 }
             }
             range.1 - range.0
-        };
-        let taper = thickness(a[wide]) - thickness(b[wide]);
-        let shift = a[wide] + b[wide];
-        let direction = if taper.abs() > 0.35 * size[thin] {
-            taper
-        } else if shift.abs() > 0.2 * size[wide] {
+        });
+        (size[wide] > 0.0).then_some(Self { wide, sides: [a[wide], b[wide]], width: size[wide], thin: size[thin], margins, length: (bounds.1 - bounds.0)[long] })
+    }
+
+    /// Flat like a blade. A thick block that is square on both sides is not one, like the lock of an iron bar:
+    /// that one is 6 % of its length thick, and square blades are at most 2 %.
+    fn flat(&self) -> bool {
+        let square = self.margins[0].min(self.margins[1]) >= 0.75 * self.thin;
+        let block = square && self.width < 4.0 * self.thin && self.thin > 0.04 * self.length;
+        self.width >= 2.0 * self.thin && !block
+    }
+
+    fn taper(&self) -> f32 {
+        self.margins[0] - self.margins[1]
+    }
+
+    /// A thick back that runs out into an edge, like a sabre, whatever the width.
+    fn wedge(&self) -> bool {
+        self.taper().abs() > 0.6 * self.thin
+    }
+}
+
+/// How far from the butt (0) towards the tip (1) the second hand may hold a prop: up to where the blade begins.
+/// Never less than the rear 45 %, which is where the handle of a sword ends, and never the last tenth.
+pub(crate) fn support_reach(prop: &AttachedProp) -> f32 {
+    const HANDLE: f32 = 0.45;
+    const TIP: f32 = 0.9;
+    let (lo, hi) = prop.model.compute_bounds();
+    let (tip, butt) = prop_ends(&AttachedProp { local_offset: Transform::IDENTITY, ..prop.clone() });
+    let long = (tip - butt).abs().max_position();
+    let blade = |k: f32| Section::read(&prop.model, long, butt[long] + (tip[long] - butt[long]) * k)
+        .is_some_and(|s| s.flat() || s.wedge());
+    if (hi - lo)[long] <= 0.0 {
+        return HANDLE;
+    }
+    match (0..=22).map(|i| HANDLE + 0.02 * i as f32).find(|&k| blade(k)) {
+        Some(k) => k.min(TIP),
+        // The edge was declared by hand, and the shape does not tell where it begins.
+        None if prop.blade_edge_local.is_some() => HANDLE,
+        None => TIP,
+    }
+}
+
+/// The way to the end of a prop that has the blade, and how far from the other end (0) towards it (1) the blade
+/// begins. Read from the mesh alone, so it holds whatever `tip_end` says. Like `mesh_edge` it takes a weapon to be
+/// modelled around its grip: the blade is on the longer side. `None` when neither side is clearly longer or no
+/// slice of that side is a blade.
+pub(crate) fn blade_span(model: &Model) -> Option<(Vec3, f32)> {
+    const SLICES: usize = 20;
+    let (lo, hi) = model.compute_bounds();
+    let long = (hi - lo).max_position();
+    let (tip, butt) = if hi[long].abs() >= lo[long].abs() { (hi[long], lo[long]) } else { (lo[long], hi[long]) };
+    if tip.abs() < 1.1 * butt.abs() {
+        return None;
+    }
+    let mut begins = None;
+    for i in (0..SLICES).rev() {
+        // Further down only a guard, a pommel or a butt cap is flat.
+        if begins.is_some_and(|b| b > i + 2) {
+            break;
+        }
+        let at = butt + (tip - butt) * (i as f32 + 0.5) / SLICES as f32;
+        if Section::read(model, long, at).is_some_and(|s| s.flat() || s.wedge()) {
+            begins = Some(i);
+        }
+    }
+    let mut way = Vec3::ZERO;
+    way[long] = (tip - butt).signum();
+    begins.map(|i| (way, i as f32 / SLICES as f32))
+}
+
+fn mesh_edge(model: &Model) -> Option<(Vec3, bool)> {
+    let (lo, hi) = model.compute_bounds();
+    let long = (hi - lo).max_position();
+    let (u, v) = ((long + 1) % 3, (long + 2) % 3);
+    let tip = if hi[long].abs() >= lo[long].abs() { hi[long] } else { lo[long] };
+    let mut votes = [0_i32; 3];
+    let mut asymmetric = [[0_u8; 2]; 3];
+    let mut wedges = [[0_u8; 2]; 3];
+    for part in [0.4, 0.55, 0.7, 0.85] {
+        let Some(cut) = Section::read(model, long, tip * part) else { continue };
+        if !cut.flat() {
+            wedges[cut.wide][usize::from(cut.taper() > 0.0)] += u8::from(cut.wedge());
+            continue;
+        }
+        votes[cut.wide] += 1;
+        // Compare thickness at the two margins, then extension from the grip axis.
+        let shift = cut.sides[0] + cut.sides[1];
+        let direction = if cut.taper().abs() > 0.35 * cut.thin {
+            cut.taper()
+        } else if shift.abs() > 0.2 * cut.width {
             shift
         } else {
             continue;
         };
-        asymmetric[wide][usize::from(direction > 0.0)] += 1;
+        asymmetric[cut.wide][usize::from(direction > 0.0)] += 1;
+    }
+    // Too thick to be flat, but nearly all of it thins towards the same side. One such slice may be a fitting.
+    if let Some((axis, side)) = [u, v].into_iter().flat_map(|a| [(a, 0), (a, 1)]).find(|&(a, side)| wedges[a][side] >= 3) {
+        let mut edge = Vec3::ZERO;
+        edge[axis] = if side == 0 { -1.0 } else { 1.0 };
+        return Some((edge, false));
     }
     // Neutral slices establish the broad axis but do not outvote a projecting axe head.
     // Conflicting signs with no majority are inconclusive, not evidence for a second edge.
@@ -2386,6 +2480,82 @@ mod tests {
             prop.model.primitives = vec![handle.into_primitive("handle", 0), head.into_primitive("axe", 1)];
             assert_eq!(blade_edge_spec(&prop), Some((sign * Vec3::X, false)));
         }
+    }
+
+    #[test]
+    fn a_square_iron_bar_has_no_edge_and_a_flat_or_wedged_blade_keeps_its_own() {
+        // A box `width` by `thin` metres, 2 m long. `wedge` thins one side to nothing.
+        let made = |parts: &[(f32, f32, f32, f32)], wedge: bool| {
+            let mut prop = create_builtin_weapon_prop(BuiltinPropKind::Sword, 0);
+            let mut b = RigidMeshBuilder::new();
+            for &(from, to, width, thin) in parts { b.add_tapered_box(from, to, width / 2., thin / 2., width / 2., thin / 2.); }
+            let mut mesh = b.into_primitive("bar", 0);
+            if wedge { for v in mesh.vertices.iter_mut().filter(|v| v.position[0] > 0.) { v.position[2] *= 0.1; } }
+            prop.model.primitives = vec![mesh];
+            prop
+        };
+        // The bar of the gate warden: 5 cm square, with a lock of 33 by 12 cm on its end.
+        let bar = made(&[(-0.3, 1.45, 0.05, 0.05), (1.45, 1.7, 0.332, 0.123)], false);
+        assert_eq!(blade_edge_spec(&bar), None);
+        assert_eq!(support_reach(&bar), 0.9);
+        assert_eq!(blade_edge_spec(&made(&[(-0.3, 1.7, 0.3, 0.12)], false)), None, "a beam");
+        // Just as square, but thin: the plate of a sword.
+        for (width, thin) in [(0.06, 0.02), (0.08, 0.03), (0.3, 0.02)] {
+            assert!(blade_edge_spec(&made(&[(-0.3, 1.7, width, thin)], false)).is_some(), "{width} {thin}");
+        }
+        // As thick as the bar, but it runs out into an edge like an axe.
+        assert_eq!(blade_edge_spec(&made(&[(-0.3, 1.7, 0.33, 0.12)], true)), Some((Vec3::X, false)));
+        // A sabre: hardly wider than its back is thick, thinning to one side all along. A round or square stick is none.
+        let sabre = made(&[(-0.1, 0.74, 0.036, 0.025)], true);
+        assert_eq!(blade_edge_spec(&sabre), Some((Vec3::X, false)));
+        assert_eq!(support_reach(&sabre), 0.45);
+        assert_eq!(blade_edge_spec(&made(&[(-0.1, 0.74, 0.036, 0.025)], false)), None);
+    }
+
+    #[test]
+    fn the_second_hand_may_go_up_to_where_the_blade_begins() {
+        let reach = |kind| support_reach(&create_builtin_weapon_prop(kind, 0));
+        assert_eq!(reach(BuiltinPropKind::Sword), 0.45);
+        assert_eq!(reach(BuiltinPropKind::GreatSword), 0.45);
+        assert_eq!(reach(BuiltinPropKind::Staff), 0.9);
+        // A spear: 2 m of round shaft before a flat head.
+        let mut spear = create_builtin_weapon_prop(BuiltinPropKind::Sword, 0);
+        let mut b = RigidMeshBuilder::new();
+        b.add_tapered_box(-0.6, 1.4, 0.015, 0.015, 0.015, 0.015);
+        b.add_tapered_box(1.4, 1.9, 0.05, 0.006, 0.02, 0.004);
+        spear.model.primitives = vec![b.into_primitive("spear", 0)];
+        assert!((0.78..0.84).contains(&support_reach(&spear)), "{}", support_reach(&spear));
+        // An edge named by hand on a shape that shows none keeps the old limit.
+        let mut named = create_builtin_weapon_prop(BuiltinPropKind::Staff, 0);
+        named.blade_edge_local = Some(Vec3::X);
+        assert_eq!(support_reach(&named), 0.45);
+    }
+
+    #[test]
+    fn the_blade_is_on_the_long_side_of_the_grip_whatever_the_ends_are_called() {
+        for (kind, from, to) in [(BuiltinPropKind::Sword, 0.2, 0.3), (BuiltinPropKind::GreatSword, 0.2, 0.3)] {
+            let mut prop = create_builtin_weapon_prop(kind, 0);
+            for tip_end in [None, Some(Vec3::Y), Some(-Vec3::Y), Some(Vec3::X)] {
+                prop.tip_end = tip_end;
+                let (way, begins) = blade_span(&prop.model).unwrap();
+                assert!(way == Vec3::Y && (from..=to).contains(&begins), "{way} {begins}");
+            }
+            // The same weapon modelled the other way up.
+            for v in prop.model.primitives.iter_mut().flat_map(|p| &mut p.vertices) { v.position[1] *= -1.0; }
+            assert_eq!(blade_span(&prop.model).unwrap().0, -Vec3::Y);
+        }
+        let shape = |parts: &[(f32, f32, f32, f32)]| {
+            let mut prop = create_builtin_weapon_prop(BuiltinPropKind::Sword, 0);
+            let mut b = RigidMeshBuilder::new();
+            for &(from, to, width, thin) in parts { b.add_tapered_box(from, to, width, thin, width, thin); }
+            prop.model.primitives = vec![b.into_primitive("shape", 0)];
+            blade_span(&prop.model)
+        };
+        // A spear with a flat cap on its butt: the head counts, the cap does not.
+        let (way, begins) = shape(&[(-1.0, -0.9, 0.05, 0.006), (-0.9, 1.2, 0.015, 0.015), (1.2, 1.6, 0.05, 0.006)]).unwrap();
+        assert!(way == Vec3::Y && (0.8..0.9).contains(&begins), "{begins}");
+        assert_eq!(shape(&[(-0.9, 1.6, 0.015, 0.015)]), None, "a pole");
+        assert_eq!(shape(&[(-1.0, 1.0, 0.05, 0.006)]), None, "held in its middle");
     }
 
     #[test]

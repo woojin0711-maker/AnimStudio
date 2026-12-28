@@ -50,6 +50,14 @@ impl Surface {
         })
     }
 
+    /// The faces of a weapon that is part of the skin, in the space of its bone.
+    pub fn skinned(model: &Model, vertices: Vec<Vec3>, faces: Vec<[usize; 3]>, frames: usize) -> Option<Self> {
+        if vertices.len().saturating_mul(frames) > 48_000_000 || faces.is_empty() || vertices.iter().any(|p| !p.is_finite()) {
+            return None;
+        }
+        Some(Self { vertices, faces, floor: model.compute_bounds().0.y })
+    }
+
     pub fn clearance(&self, world: Mat4) -> f32 {
         let y = world.row(1);
         let normal = y.truncate();

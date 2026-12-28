@@ -79,11 +79,33 @@ pub fn plant() -> Model {
     boxes(&draft, "Potted")
 }
 
+/// A drone with two propellers and a gun turret under its hull. No limbs at all.
+pub fn drone() -> Model {
+    let mut draft = rig::RigDraft { joints: vec![], mirror_x: None };
+    joints(&mut draft, &[("root", None, [0.; 3]), ("body", Some("root"), [0., 1.2, 0.]), ("prop_l", Some("body"), [0.4, 1.4, 0.]), ("prop_r", Some("body"), [-0.4, 1.4, 0.]),
+        ("turret", Some("body"), [0., 1., 0.1]), ("barrel", Some("turret"), [0., 1., 0.25]), ("barrel_end", Some("barrel"), [0., 1., 0.6])]);
+    boxes(&draft, "Drone")
+}
+
 /// A person with a valve and a lantern on the back, and an empty socket.
 pub fn boiler() -> Model {
     let mut draft = rig::humanoid_template(Vec3::new(-0.3, 0., -0.2), Vec3::new(0.3, 1.75, 0.2));
     joints(&mut draft, &[("valve", Some("spine_02"), [0., 1.3, -0.25]), ("lantern", Some("spine_02"), [0.12, 1.2, -0.25]), ("socket_vent", Some("spine_02"), [0., 1.2, -0.2])]);
     boxes(&draft, "Stoker")
+}
+
+/// A person with bones of these names from a hand on, with skin. `ends` adds the marks `_a` behind and `_b` in front.
+pub fn grown(weapon: &str, hand: &str, ends: bool) -> Model {
+    let mut draft = rig::humanoid_template(Vec3::new(-0.3, 0., -0.2), Vec3::new(0.3, 1.75, 0.2));
+    let at = |z: f32| (draft.joints.iter().find(|j| j.name == hand).unwrap().pos + z * Vec3::Z).to_array();
+    let (grip, butt, tip) = (at(0.02), at(-0.15), at(0.4));
+    joints(&mut draft, &[(weapon, Some(hand), grip)]);
+    if ends {
+        joints(&mut draft, &[(&format!("{weapon}_a"), Some(weapon), butt), (&format!("{weapon}_b"), Some(weapon), tip)]);
+    } else {
+        joints(&mut draft, &[("nozzle", Some(weapon), tip)]);
+    }
+    boxes(&draft, "Armed")
 }
 
 /// Keys as `(bone, frame, turn in degrees about world X, Y, Z)` added to the rest pose at 60 fps.

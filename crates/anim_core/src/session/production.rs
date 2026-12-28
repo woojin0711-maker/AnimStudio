@@ -36,7 +36,7 @@ const THROW_S: f64 = 0.1;
 /// Every delivered clip reads 0. The elbow's reading turns with the forearm, so it stays advice.
 const MAX_REVERSED_KNEE_DEG: f64 = 10.;
 /// Raise this when a check or a limit changes: every earlier pass becomes void.
-const POLICY: u32 = 4;
+const POLICY: u32 = 6;
 const MAX_TARGET_RADIUS: f32 = 0.6;
 const MAX_TARGET_SPAN: f32 = 2.5;
 const MAX_FLOOR_SHIFT_M: f32 = 0.1;
@@ -97,6 +97,10 @@ const REACTION: &[&str] = &["evade", "dodge", "hit", "hurt", "react", "reaction"
 /// The part of an attack before or after its blow.
 const STAGE: &[&str] = &["windup", "ready", "start", "hold", "aim", "idle", "stop", "end", "recover", "recovery", "prep",
     "reload", "준비", "대기", "조준", "유지", "마무리", "복귀", "장전"];
+/// Strength gathered without touching anyone. Only as the whole rest of the name, so no unknown attack hides behind it.
+const EMPOWER: &[&str] = &["powerup", "buff", "roar", "enrage", "강화", "포효"];
+/// Next to these `Shot` is a dose let out over an area, not a bullet.
+const SPREAD: &[&str] = &["spray", "mist", "분사"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct NameSense {
@@ -105,6 +109,8 @@ struct NameSense {
     /// It names a weapon but no blow, so it may be a blow or a summoned one.
     armed: bool,
     shot: bool,
+    /// `Burst`: rounds from a body that has a gun, an explosion from any other.
+    burst: bool,
     /// The part before or after the blow or shot. A stage word in front of the blow (`AimFire`) does not count.
     stage: bool,
     /// How many blows the name announces.
@@ -113,6 +119,10 @@ struct NameSense {
     pair: bool,
     /// The running part of a charge (`Charge_Loop`): moving, before anything is hit.
     cruise: bool,
+    /// Nothing but gathering strength (`Atk_PowerUp`).
+    empower: bool,
+    /// Nothing but a dose let out over an area (`Atk_SprayShot`).
+    spread: bool,
     /// Ends in `Pose`.
     pose: bool,
 }
@@ -156,8 +166,11 @@ fn read_name(name: &str, model: Option<&str>) -> NameSense {
     let runs = |t: &String| matches!(t.as_str(), "charge" | "rush" | "돌진");
     let strikes = |t: &String| [BLOW, CONTACT, WEAPON, SHOT, LAUNCH].iter().any(|l| l.iter().any(|w| matches_word(t, w)));
     let cruise = ends(&["loop", "루프", "반복"]) && !tokens.iter().any(|t| strikes(t) && !runs(t));
+    let rest: Vec<&str> = tokens.iter().skip(at(ATTACK).map_or(tokens.len(), |a| a + 1)).map(String::as_str).filter(|t| !t.chars().all(|c| c.is_ascii_digit())).collect();
+    let empower = attack && act.is_none() && rest.join("_").replace("power_up", "powerup").split('_').all(|t| EMPOWER.contains(&t));
+    let spread = at(SPREAD).is_some() && rest.iter().all(|t| *t == "shot" || SPREAD.contains(t));
     let pair = blows == 2 && at(&["double", "twin"]).is_some() && at(&["twice", "combo", "연타"]).is_none();
-    NameSense { pair, cruise, pose: ends(&["pose", "포즈", "자세"]), attack, melee, armed: attack && !melee && at(WEAPON).is_some(), shot: attack && at(SHOT).is_some(),
+    NameSense { pair, cruise, empower, spread, pose: ends(&["pose", "포즈", "자세"]), attack, melee, armed: attack && !melee && at(WEAPON).is_some(), shot: attack && at(SHOT).is_some(), burst: attack && at(&["burst"]).is_some(),
         stage: ends(STAGE) && last(STAGE).is_some_and(|s| act.is_none_or(|a| s > a)), blows }
 }
 
@@ -220,7 +233,7 @@ fn read_markers(st: &LayerStack) -> Events {
         if fired && out.shots.last().is_none_or(|last| m.time - last > SAME_MOMENT_S) {
             out.shots.push(m.time);
         }
-        out.effects += usize::from(fired || has(EFFECT));
+        out.effects += usize::from(has(EFFECT));
     }
     // A hit named inside a trace is that trace, once.
     let mut free = out.traces.clone();
@@ -446,7 +459,10 @@ impl Form {
         no(!says_something(&self.purpose), "purpose: 누가 왜 무엇을 하는지 10자 이상의 문장으로 쓰세요.");
         no(!ATTACK_TYPES.iter().any(|c| c.0 == kind), "attack_type: none, slash, thrust, strike, ranged, setup, special 중 하나입니다.");
 
-        let sense: Vec<NameSense> = names.iter().map(|n| read_name(n, scene.model)).collect();
+        let sense: Vec<NameSense> = names.iter().map(|n| {
+            let s = read_name(n, scene.model);
+            NameSense { shot: s.shot || s.burst && scene.gun, ..s }
+        }).collect();
         // The name that breaks the rule is the one to show, and that may be an older one.
         let named = |rule: &dyn Fn(&NameSense) -> bool| names.iter().zip(&sense).find(|(_, s)| rule(s)).map(|(n, _)| n.as_str()).unwrap_or_default();
         let shown = named(&|s| s.attack);
@@ -459,8 +475,9 @@ impl Form {
         // A name the clip once had counts as much as the one it has now.
         let melee = sense.iter().any(hits_by_name);
         // Earlier names remain binding even if there are no markers.
-        no(kind == "setup" && sense.iter().any(|s| s.attack && !s.stage && !running(s)),
-            "setup: 공격 이름은 준비·조준·마무리 단계 또는 타격 없는 Loop 반복(loop=true)으로 끝나야 합니다.");
+        let empowers = |s: &NameSense| s.empower && !self.looping && quiet;
+        no(kind == "setup" && sense.iter().any(|s| s.attack && !s.stage && !running(s) && !empowers(s)),
+            "setup: 공격 이름은 준비·조준·마무리 단계 또는 타격 없는 Loop 반복(loop=true)으로 끝나야 합니다. PowerUp·Buff·Roar·Enrage만 적힌 강화 동작은 마커가 없고 loop가 false일 때 됩니다.");
         no(kind == "setup" && !quiet, "setup: 타격·발사·효과 마커가 있는 구간은 무피해 준비로 제출할 수 없습니다.");
         let armed = sense.iter().any(|s| s.armed && !s.stage);
         let fires = sense.iter().any(|s| s.shot && !s.stage);
@@ -503,7 +520,7 @@ impl Form {
         }
         no(q.weapon() == "auto" && scene.holds, "style.weapon: 손에 무기를 들었으니 auto 대신 어느 손인지 밝히세요.");
         no(q.weapon() == "none" && (scene.holds || scene.built_in), "style.weapon이 none인데 손에 무기가 있습니다.");
-        no(!matches!(q.weapon(), "none" | "auto") && !scene.holds && !scene.built_in, &format!(
+        no(!matches!(q.weapon(), "none" | "auto") && !scene.holds && !scene.built_in && !(scene.arm_gun && matches!(q.weapon(), "left" | "right")), &format!(
             "style.weapon이 {}인데 손에 보이는 무기가 없습니다. attach_prop으로 먼저 붙이세요.", q.weapon()));
         no(q.strike_bone.as_deref().is_some_and(|b| !scene.has(b)), "style.strike_bone: 이 모델에 없는 본이거나 붙인 무기가 없습니다.");
 
@@ -538,7 +555,8 @@ impl Form {
                 no(h.weapon_end.as_deref().is_some_and(|e| !matches!(e, "tip" | "butt") || own != "strike" || bone != Some("prop_tip")),
                     &format!("hits {n}번 weapon_end: strike_bone이 prop_tip인 타격에서 tip이나 butt를 씁니다."));
                 no(own != "strike" && h.strike_bone.is_some(), &format!("hits {n}번 strike_bone은 strike에만 씁니다."));
-                no(own == "strike" && bone.is_some_and(|b| scene.blade(b)), "날 있는 무기의 공격은 strike가 아니라 slash 또는 thrust로 만드세요.");
+                // The butt of a spear has no edge. That it is the butt that lands is measured below the hand.
+                no(own == "strike" && h.weapon_end.as_deref() != Some("butt") && bone.is_some_and(|b| scene.blade(b)), "날 있는 무기의 공격은 strike가 아니라 slash 또는 thrust로 만드세요. 자루 끝으로 때리면 weapon_end를 butt로 적으세요.");
                 if h.simultaneous_both {
                     no(own != "strike" || bone == Some("prop_tip"), &format!("hits {n}번 simultaneous_both: 두 손이나 두 발로 치는 strike에만 씁니다."));
                     let side = |b: &str| scene.skeleton.find_bone_by_name(b).map(|i| (i, crate::ik::detect_side_from_tokens(&crate::ik::tokenize_bone_name(b))));
@@ -565,20 +583,24 @@ impl Form {
         } else {
             no(self.hits.is_some(), "hits는 slash, thrust, strike에만 씁니다.");
         }
-        // A mist or a shout leaves no weapon to aim. A character that holds one has to aim it.
-        let unaimed = kind == "special" && self.effect.is_some() && !scene.holds && !scene.built_in;
+        // The name of a mist or a shout alone leaves no weapon to aim. A character that holds one has to aim it.
+        let unaimed = kind == "special" && self.effect.is_some() && !scene.holds && !scene.built_in && !scene.gun;
         no(kind == "ranged" && self.shots().is_empty(), "shots: ranged는 쏘거나 던지는 순간을 하나 이상 적으세요. 조준·장전만 하고 쏘지 않는 단계는 setup입니다.");
-        no(fires && kind != "ranged" && !unaimed && self.shots().is_empty(), &format!("shots: '{}'은 쏘는 공격 이름입니다. 쏘는 시각과 겨눈 목표를 적으세요.", named(&|s| s.shot && !s.stage)));
+        // A dose sprayed over the ground is no bullet.
+        let sprays = kind == "special" && matches!(self.effect.as_deref(), Some("ground" | "spray"))
+            && sense.iter().all(|s| !s.shot || s.stage || s.spread);
+        no(fires && kind != "ranged" && !unaimed && !sprays && self.shots().is_empty(), &format!("shots: '{}'은 쏘는 공격 이름입니다. 쏘는 시각과 겨눈 목표를 적으세요.", named(&|s| s.shot && !s.stage)));
         let marked: Vec<(f64, f64)> = events.shots.iter().map(|&t| (t, t)).collect();
         let missed: Vec<String> = unanswered(&marked, self.shots().iter().map(|s| s.time_s), SHOT_MARK_S).iter().map(|t| format!("{t:.2}초")).collect();
-        no(!missed.is_empty() && !unaimed, &format!("shots: 타임라인에 발사·투척 마커가 {}개 있는데 {}의 발사를 적지 않았습니다. 마커마다 발사를 하나씩, 마커와 같은 시각에 적으세요.", marked.len(), missed.join(", ")));
+        // Whatever is held or not: a marker that says something flies is a shot to be measured.
+        no(!missed.is_empty(), &format!("shots: 타임라인에 발사·투척 마커가 {}개 있는데 {}의 발사를 적지 않았습니다. 마커마다 발사를 하나씩, 마커와 같은 시각에 적으세요. 쏘거나 던지지 않는 효과라면 GroundSpike나 Burst 마커를 쓰세요.", marked.len(), missed.join(", ")));
         no(self.shots().windows(2).any(|w| w[1].time_s - w[0].time_s <= SAME_MOMENT_S), "shots: 시각 순서로 적고 한 프레임(1/60초) 넘게 띄우세요. 같은 발사를 두 번 적을 수 없습니다.");
         no(!self.shots().is_empty() && matches!(kind, "none" | "setup"), "shots: 쏘거나 던지면 ranged입니다. setup과 공격 아님에는 쓸 수 없습니다.");
         no(self.shots().iter().any(|s| !inside(s.time_s) || !small(&s.target)), &format!("shots: 시각은 클립 안에서, 목표는 {size}"));
         for (n, s) in self.shots().iter().enumerate() {
             let n = n + 1;
             no(s.kind.as_deref().is_some_and(|k| !matches!(k, "fire" | "throw")), &format!("shots {n}번 type: fire 또는 throw입니다."));
-            no(!s.thrown() && !scene.holds && !scene.built_in, &format!("shots {n}번: 쏠 무기가 손에 없습니다. attach_prop으로 붙이거나, 손으로 던지면 type을 throw로 적으세요."));
+            no(!s.thrown() && !scene.holds && !scene.built_in && !scene.gun, &format!("shots {n}번: 쏠 무기가 손에 없습니다. attach_prop으로 붙이거나, 손으로 던지면 type을 throw로 적으세요."));
             no(s.thrown() != s.bone.is_some(), &format!("shots {n}번 bone: 던지는 손의 본 이름은 throw에만, 그리고 반드시 적으세요."));
             no(s.bone.as_deref().is_some_and(|b| b == "prop_tip" || !scene.has(b)), &format!("shots {n}번 bone: 이 모델에 없는 본입니다."));
         }
@@ -632,6 +654,9 @@ struct Scene<'a> {
     rig: &'static str,
     holds: bool,
     built_in: bool,
+    /// The body itself has a gun, and has it on an arm.
+    gun: bool,
+    arm_gun: bool,
     skeleton: &'a crate::skeleton::Skeleton,
     meshes: &'a [crate::mesh::MeshPrimitive],
     /// Bones that hold a weapon or a prop, or are one themselves.
@@ -764,8 +789,8 @@ impl LayerStack {
         let old = read_name(from, None);
         let told = |n: &String| {
             let s = read_name(n, None);
-            (!old.melee || s.melee) && (!old.armed || s.armed || s.melee) && (!old.shot || s.shot) && (old.stage || !s.stage) && s.attack && s.blows >= old.blows
-                && (old.cruise || !s.cruise) && (old.pair || !s.pair)
+            (!old.melee || s.melee) && (!old.armed || s.armed || s.melee) && (!old.shot || s.shot) && (!old.burst || s.burst) && (old.stage || !s.stage) && s.attack && s.blows >= old.blows
+                && (old.cruise || !s.cruise) && (old.pair || !s.pair) && (old.empower || !s.empower) && (old.spread || !s.spread)
         };
         if old.attack && !self.known_names().iter().any(told) {
             self.lock_history.push(json!({"event":"rename","from":from}));
@@ -908,11 +933,14 @@ impl AnimSession {
         let low = model.compute_bounds().0.y * unit;
         let rig = motion_samples::review_rig(s);
         let weapons = motion_samples::weapon_bones(model);
+        let guns = motion_samples::gun_bones(model);
         Ok(Scene {
             model: Some(&model.name),
             rig: if rig.legless { "nonhuman" } else { rig.kind },
             holds: !armed.is_empty(),
             built_in: weapons.iter().any(|&b| hand_of(b).is_some()),
+            gun: !guns.is_empty(),
+            arm_gun: guns.iter().any(|&b| hand_of(b).is_some()),
             meshes: &model.primitives,
             loaded: weapons.into_iter().chain(self.props.iter().filter(|p| p.visible).map(|p| p.socket_bone)).collect(),
             blades: armed.iter().filter(|a| a.1).map(|a| a.0).collect(),
@@ -1087,9 +1115,15 @@ impl AnimSession {
         let (Some(model), Some(st)) = (self.model.as_ref(), self.current_stack()) else { return Ok(None) };
         let s = &model.skeleton;
         let Some((r, l)) = crate::motion_ops::find_hand_pair(s) else { return Ok(None) };
-        let held = (0..self.props.len()).filter(|&i| self.props[i].visible && [r, l].iter().any(|&h| crate::anatomy::under(s, self.props[i].socket_bone, h)))
+        let in_hand = |b: usize| [r, l].iter().any(|&h| crate::anatomy::under(s, b, h));
+        let held = (0..self.props.len()).filter(|&i| self.props[i].visible && in_hand(self.props[i].socket_bone))
             .map(|i| self.held(i)).collect::<Result<Vec<_>, _>>()?;
-        if held.is_empty() {
+        // A weapon that is part of the skin swings like any other: the joints below it and its surface.
+        let hulls = model.compute_bone_local_hulls();
+        let skinned: Vec<(usize, Vec3)> = motion_samples::weapon_bones(model).into_iter().filter(|&b| in_hand(b))
+            .flat_map(|w| (0..s.bones.len()).filter(move |&b| crate::anatomy::under(s, b, w)))
+            .flat_map(|b| hulls.get(b).into_iter().flatten().copied().chain([Vec3::ZERO]).map(move |p| (b, p))).collect();
+        if held.is_empty() && skinned.is_empty() {
             return Ok(None);
         }
         let hub = motion_samples::body_center(s).ok_or("골반이나 몸체 중심을 찾지 못했습니다.")?;
@@ -1100,7 +1134,7 @@ impl AnimSession {
         for i in 0..=n {
             let t = i as f64 / f64::from(st.fps());
             let w = s.compute_world_matrices(&st.evaluate(s, t));
-            let ends: Vec<Vec3> = held.iter().flat_map(|h| h.at(&w, t)).map(|p| (p - w[hub].w_axis.truncate()) * unit).collect();
+            let ends: Vec<Vec3> = held.iter().flat_map(|h| h.at(&w, t)).chain(skinned.iter().map(|&(b, p)| w[b].transform_point3(p))).map(|p| (p - w[hub].w_axis.truncate()) * unit).collect();
             let fastest = last.iter().flatten().zip(&ends).map(|(a, b)| a.distance(*b) * st.fps()).fold(0., f32::max);
             if !fastest.is_finite() || ends.iter().any(|p| !p.is_finite()) {
                 return Err("무기 끝의 위치를 계산할 수 없습니다.".into());
@@ -1242,7 +1276,7 @@ impl AnimSession {
         };
         let mut review = crate::motion_review::review(self, &json!({"bone":focus}))?;
         // That reading follows limbs. Where the parts that move are none, every bone is followed.
-        if scope == Scope::Accessory || q.rig.as_deref() == Some("nonhuman") {
+        if scope == Scope::Accessory || q.rig.as_deref() == Some("nonhuman") || crate::limbs::read_body(s).limbs.is_empty() {
             if let Some(t) = self.local_turns()?.into_iter().max_by(|a, b| a.fastest.total_cmp(&b.fastest)).filter(|t| t.fastest > 0.) {
                 review["current"]["fastest_joint"] = json!({"bone":s.bones[t.bone].name,"degrees_per_second":t.fastest,"frame":t.frame});
             }
@@ -1308,9 +1342,9 @@ impl AnimSession {
         let hits = form.hits().iter().enumerate().filter(|(n, h)|
             rows.iter().filter(|r| r["check"] == "hit_contact" && r["hit"] == json!(n + 1)).count() == 1 + usize::from(h.simultaneous_both)).count();
         let shots = measured("aim", "shot");
-        // `conflicts` lets only a melee form have hits, and only an effect without a weapon leave its shots out.
+        // `conflicts` lets only a melee form have hits.
         let blows = if form.melee() { events.blows.len() } else { 0 };
-        let fired = if form.shots().is_empty() { 0 } else { events.shots.len() };
+        let fired = events.shots.len();
         if hits + shots + blows + fired > 0 || form.melee() {
             // Never fewer markers than blows either: the game deals the damage of a blow at its marker.
             let ok = hits == form.hits().len() && shots == form.shots().len() && hits == blows && shots >= fired;
@@ -1472,6 +1506,10 @@ impl AnimSession {
             if let Some(b) = bone.filter(|b| *b != "prop_tip") {
                 ask["bone"] = json!(b);
             }
+            let butt = h.weapon_end.as_deref() == Some("butt");
+            if butt {
+                ask["weapon_end"] = json!("butt");
+            }
             let reference = crate::attack::reference(kind)?;
             let (mut bad, mut advice, mut contact, mut measured) = (Vec::new(), Vec::new(), Value::Null, Value::Null);
             match crate::attack::review(self, &ask) {
@@ -1534,10 +1572,27 @@ impl AnimSession {
             }
             if let (Some(w), true) = (&weapon, contact["any"] == true) {
                 let along = contact["position_along_shaft"].as_f64();
-                let butt = h.weapon_end.as_deref() == Some("butt");
-                if own == "strike" && along.is_none_or(|v| if butt { v > 0.5 } else { v < 0.5 }) {
+                let first = contact["first_s"].as_f64().unwrap_or(h.time_s);
+                // `tip_end` is the caller's word. Which end of an edged weapon has the blade is read from its mesh.
+                let edged = own != "slash" && self.weapon()?.is_some_and(|w| w.edge.is_some());
+                let blade = if edged && (butt || w.prop.tip_end.is_some()) {
+                    crate::motion_ops::blade_span(&w.prop.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?.model)
+                } else { None };
+                if blade.is_some_and(|(way, _)| (w.tip - w.butt).normalize_or_zero().dot(way) < 0.99) {
+                    bad.push(problem("weapon_end", "소품의 tip_end가 원본 메시의 날 끝과 다릅니다. tip_end를 날 쪽으로 고치세요.",
+                        &json!({"value":w.prop.tip_end.map(|v| v.to_array()),"limit":blade.map(|b| b.0.to_array())})));
+                }
+                let mut most = 0.5;
+                if butt && edged {
+                    match blade.filter(|_| !self.bent(w)) {
+                        // Only what is behind both the hand and the blade is the butt.
+                        Some((_, begins)) => most = self.hand_along(w, first)?.min(0.5).min(f64::from(begins)),
+                        None => bad.push(problem("weapon_end", "원본 메시에서 날이 어느 쪽인지 확인하지 못해 자루 타격으로 인정할 수 없습니다. 지휘자에게 보류로 보고하세요.", &Value::Null)),
+                    }
+                }
+                if own == "strike" && along.is_none_or(|v| if butt { v > most } else { v < 0.5 }) {
                     bad.push(problem("weapon_end", if butt { "자루 쪽이 먼저 닿아야 하는데 반대쪽이 닿았습니다." } else { "때리는 끝이 아니라 자루 쪽이 먼저 닿았습니다. 끝이 뒤바뀌었으면 소품의 tip_end를 지정하세요." },
-                        &json!({"value":along,"limit":if butt { "0.5 이하" } else { "0.5 이상" }})));
+                        &json!({"value":along,"limit":if butt { format!("{most:.2} 이하") } else { "0.5 이상".into() }})));
                 }
                 // The place the hands hold cannot be what lands.
                 if let Some([from, to]) = w.grip().filter(|g| along.is_none_or(|v| (f64::from(g[0])..=f64::from(g[1])).contains(&v))) {
@@ -1571,6 +1626,20 @@ impl AnimSession {
         Ok(())
     }
 
+    /// A bone inside the weapon was moved, so its mesh is not where its ends are measured.
+    fn bent(&self, w: &HeldWeapon<'_>) -> bool {
+        !w.prop.bone_poses.is_empty() || w.prop.tracks.iter().any(|t| Some(t.clip) == self.active_stack && t.bone.is_some())
+    }
+
+    /// Where the hand is along the weapon it holds, from the butt (0) to the tip (1).
+    fn hand_along(&self, w: &HeldWeapon<'_>, t: f64) -> Result<f64, String> {
+        let s = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
+        let world = s.compute_world_matrices(&self.current_stack().ok_or("활성 클립이 없습니다.")?.evaluate(s, t));
+        let [tip, butt] = w.at(&world, t);
+        let line = tip - butt;
+        Ok(f64::from((world[w.prop.socket_bone].w_axis.truncate() - butt).dot(line) / line.length_squared().max(1e-12)))
+    }
+
     /// The world position of the target's foot, in metres.
     fn shot_target(&self, shot: &Shot) -> Result<(crate::overlay::Target, Vec3), String> {
         let s = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
@@ -1587,13 +1656,23 @@ impl AnimSession {
         let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
         let (s, st) = (&model.skeleton, self.current_stack().ok_or("활성 클립이 없습니다.")?);
         let world = s.compute_world_matrices(&st.evaluate(s, shot.time_s));
-        let [tip, butt] = match self.held_weapon()? {
-            Some(w) if !w.prop.bone_poses.is_empty() || w.prop.tracks.iter().any(|t| Some(t.clip) == self.active_stack && t.bone.is_some()) =>
+        let lines = match self.held_weapon()? {
+            Some(w) if self.bent(&w) =>
                 return Err("소품 안의 본을 움직인 무기는 겨눈 방향을 잴 수 없습니다.".into()),
-            Some(w) => w.at(&world, shot.time_s),
-            None => motion_samples::embedded_grip(model).map(|w| [w.tip, w.butt].map(|p| world[w.bone].transform_point3(p)))
-                .ok_or("쏘는 무기의 방향을 잴 수 없습니다. 무기를 손에 붙이세요.")?,
-        }.map(|p| p * crate::anatomy::physical_metres_per_unit(s));
+            Some(w) => vec![w.at(&world, shot.time_s)],
+            None => {
+                let mut guns = motion_samples::gun_lines(model);
+                if guns.is_empty() { guns.extend(motion_samples::embedded_grip(model)); }
+                guns.iter().map(|w| [w.tip, w.butt].map(|p| world[w.bone].transform_point3(p))).collect()
+            }
+        };
+        // With several guns on the body, one of them has to point at the target.
+        lines.into_iter().map(|line| Self::line_miss(line.map(|p| p * crate::anatomy::physical_metres_per_unit(s)), &target, foot))
+            .reduce(|a, b| Ok(a?.min(b?))).ok_or("쏘는 무기의 방향을 잴 수 없습니다. 무기를 손에 붙이세요.")?
+    }
+
+    /// Degrees between a line of fire, from its muzzle, and the target.
+    fn line_miss([tip, butt]: [Vec3; 2], target: &crate::overlay::Target, foot: Vec3) -> Result<f64, String> {
         let barrel = (tip - butt).try_normalize().ok_or("무기의 앞뒤 끝을 구별할 수 없습니다.")?;
         // The least turn that would bring the line of fire onto the post. A line has two ends, a shot only one.
         let miss = (0..=32).map(|k| {
@@ -1942,10 +2021,10 @@ mod tests {
         assert!(call(&mut s, "set_prop_transform", json!({"index":0,"grip_range":[1,0]})).is_err());
 
         // The pole thrust 2 m forwards by its keys, lamp first or shaft first, at the same post.
-        let mut codes = |lamp_first: bool, tip: Vec3, kind: &str, end: Option<&str>, grip: Option<[f32; 2]>| {
+        let codes = |s: &mut AnimSession, lamp_first: bool, tip: Vec3, kind: &str, end: Option<&str>, grip: Option<[f32; 2]>| {
             let way = if lamp_first { Vec3::Z } else { -Vec3::Z };
             let reach = if lamp_first { 0.9 } else { 1.6 };
-            let put = |z: f32| hold(&s, Vec3::Y, way, Vec3::new(0., 1.2, z - reach));
+            let put = |z: f32| hold(s, Vec3::Y, way, Vec3::new(0., 1.2, z - reach));
             let keys = [(0., put(0.8)), (0.4, put(0.8)), (0.6, put(3.2)), (1., put(3.2))];
             s.props[0].tracks = vec![at_time(0, &keys)];
             (s.props[0].tip_end, s.props[0].grip_range) = (Some(tip), grip);
@@ -1961,17 +2040,86 @@ mod tests {
             r["problems"].as_array().unwrap().iter().map(|p| p["code"].as_str().unwrap().to_string()).collect::<Vec<_>>()
         };
         let none: Vec<String> = vec![];
-        assert_eq!(codes(true, Vec3::Y, "thrust", None, None), none, "lamp first, lamp named");
-        assert_eq!(codes(false, Vec3::Y, "thrust", None, None), ["tip"], "shaft first, lamp named");
-        assert_eq!(codes(true, -Vec3::Y, "thrust", None, None), ["tip"], "lamp first, shaft named");
-        assert_eq!(codes(true, Vec3::Y, "strike", None, None), none);
-        assert_eq!(codes(false, Vec3::Y, "strike", None, None), ["weapon_end"]);
-        assert_eq!(codes(false, Vec3::Y, "strike", Some("butt"), None), none);
-        assert_eq!(codes(true, Vec3::Y, "strike", Some("butt"), None), ["weapon_end"]);
+        assert_eq!(codes(&mut s, true, Vec3::Y, "thrust", None, None), none, "lamp first, lamp named");
+        assert_eq!(codes(&mut s, false, Vec3::Y, "thrust", None, None), ["tip"], "shaft first, lamp named");
+        assert_eq!(codes(&mut s, true, -Vec3::Y, "thrust", None, None), ["tip"], "lamp first, shaft named");
+        assert_eq!(codes(&mut s, true, Vec3::Y, "strike", None, None), none);
+        assert_eq!(codes(&mut s, false, Vec3::Y, "strike", None, None), ["weapon_end"]);
+        assert_eq!(codes(&mut s, false, Vec3::Y, "strike", Some("butt"), None), none);
+        assert_eq!(codes(&mut s, true, Vec3::Y, "strike", Some("butt"), None), ["weapon_end"]);
+        // An edge that is only declared, on a mesh that shows no blade: nothing proves which end is the butt.
+        s.props[0].blade_edge_local = Some(Vec3::X);
+        assert_eq!(codes(&mut s, false, Vec3::Y, "strike", Some("butt"), None), ["weapon_end"]);
+        assert_eq!(codes(&mut s, true, -Vec3::Y, "strike", Some("butt"), None), ["weapon_end"]);
+        s.props[0].blade_edge_local = None;
         // What the hands hold is not what strikes.
-        assert_eq!(codes(true, Vec3::Y, "strike", None, Some([0.5, 0.95])), ["grip"]);
-        assert_eq!(codes(true, Vec3::Y, "thrust", None, Some([0.5, 0.95])), ["grip"]);
-        assert_eq!(codes(true, Vec3::Y, "strike", None, Some([-0.7, -0.2])), none);
+        assert_eq!(codes(&mut s, true, Vec3::Y, "strike", None, Some([0.5, 0.95])), ["grip"]);
+        assert_eq!(codes(&mut s, true, Vec3::Y, "thrust", None, Some([0.5, 0.95])), ["grip"]);
+        assert_eq!(codes(&mut s, true, Vec3::Y, "strike", None, Some([-0.7, -0.2])), none);
+    }
+
+    #[test]
+    fn a_weapon_in_the_skin_thrusts_with_its_own_tip() {
+        // The body slides 2 m forwards with the weapon ahead of the hand. `_b` is the tip, so turned about the butt leads.
+        let read = |ends: bool, turn: f32, travel: f32| {
+            let mut s = session(grown("weapon_r", "hand_r", ends), "Atk_Stab", 60, &[]);
+            let sk = &s.model.as_ref().unwrap().skeleton;
+            let (root, hand) = (sk.find_bone_by_name("root").unwrap(), sk.find_bone_by_name("weapon_r").unwrap());
+            let (at, held) = (sk.bones[root].rest_local, sk.bones[hand].rest_local);
+            let grip = sk.compute_world_matrices(&sk.rest_pose())[hand];
+            let (side, own) = (grip.w_axis.x, Quat::from_mat4(&grip));
+            for (t, z) in [(0., 0.), (0.4, 0.), (0.6, travel), (1., travel)] {
+                s.stacks[0].base.set_bone_key(root, t, Transform { translation: at.translation + Vec3::Z * z, ..at }, 1e-5);
+            }
+            s.stacks[0].base.set_bone_key(hand, 0., Transform { rotation: held.rotation * own.inverse() * Quat::from_rotation_y(turn.to_radians()) * own, ..held }, 1e-5);
+            let distance = side.hypot(1.6);
+            let form: Form = serde_json::from_value(json!({"purpose":"","attack_type":"thrust","loop":false,"hits":[{"time_s":0.5,"min_speed_mps":2.5}],"style":{}})).unwrap();
+            let q: Request = style::resolve(&json!({"preset":"knight","action":"thrust","rig":"human","weapon":"right",
+                "target":{"distance":distance,"angle":(-side).atan2(1.6).to_degrees(),"height":[0.2,2],"radius":0.2}})).unwrap().request;
+            let mut rows = Vec::new();
+            s.attack_rows(&form, &q, &mut rows).unwrap();
+            let r = rows.iter().find(|r| r["check"] == "hit_contact").unwrap();
+            r["problems"].as_array().unwrap().iter().map(|p| p["code"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(read(true, 0., 2.), Vec::<String>::new());
+        assert_eq!(read(true, 180., 2.), ["tip"], "butt first");
+        assert_eq!(read(true, 0., 0.3), ["contact"], "too short");
+        // Without marks nothing says which end is the tip.
+        assert_eq!(read(false, 0., 2.), ["contact"]);
+    }
+
+    #[test]
+    fn the_second_hand_may_hold_a_long_pole_ahead_of_its_middle_but_not_the_air() {
+        let dir = Scratch::new("long_pole");
+        let path = pole(&dir);
+        // The 2.5 m pole lies across both hands: the right one at `right` on its long axis, the left one 1.1 m or so ahead of it.
+        let read = |right: f32, raised: f32, edge: bool| {
+            let mut s = session(human(), "Idle", 120, &[]);
+            call(&mut s, "attach_prop", json!({"bone":"hand_r","path":path,"tip_end":"+y"})).unwrap();
+            let sk = &s.model.as_ref().unwrap().skeleton;
+            let world = sk.compute_world_matrices(&sk.rest_pose());
+            let [r, l] = ["hand_r", "hand_l"].map(|b| world[sk.find_bone_by_name(b).unwrap()].w_axis.truncate());
+            let way = (l - r).normalize();
+            s.props[0].local_offset = hold(&s, Vec3::Y, way, r - way * right);
+            if edge { s.props[0].blade_edge_local = Some(Vec3::X); }
+            let mut form = idle_form("human", "two_hand");
+            form["style"]["grip_window"] = json!([0, 2]);
+            call(&mut s, "submit_production_intent", form).unwrap();
+            key(&mut s, IDLE);
+            key(&mut s, &[("upperarm_l", 0, [0., 0., raised]), ("upperarm_l", 120, [0., 0., raised])]);
+            let v = call(&mut s, "validate_motion", json!({})).unwrap();
+            let row = v["checks"].as_array().unwrap().iter().find(|c| c["code"] == "secondary_distance_cm").unwrap_or_else(|| panic!("{v:#}")).clone();
+            (row["passed"].as_bool().unwrap(), row["value"]["value"].as_f64().unwrap_or(f64::NAN))
+        };
+        for right in [-1.5, -1.1, -0.9] {
+            let (ok, cm) = read(right, 0., false);
+            assert!(ok && cm < 1., "{right}: {cm}");
+            // The same hand in the air, and the same place on a blade.
+            let (ok, cm) = read(right, 40., false);
+            assert!(!ok && cm > 20., "{right} raised: {cm}");
+        }
+        let (ok, cm) = read(-0.9, 0., true);
+        assert!(!ok && cm > 20., "on the blade: {cm}");
     }
 
     #[test]

@@ -2,9 +2,12 @@
 #[path = "common/production_fixture.rs"]
 mod fixture;
 use anim_core::AnimSession;
+use anim_core::skeleton::Transform;
 use fixture::*;
+use glam::{Quat, Vec3};
 use serde_json::{json, Value};
 
+#[track_caller]
 fn passed(s: &mut AnimSession) {
     let v = call(s, "run_production_checks", json!({})).unwrap();
     assert_eq!(v["status"], "passed", "{v:#}");
@@ -1217,4 +1220,268 @@ fn parts_that_hang_from_a_still_body_are_measured_themselves() {
     let mut f = valve_form("none", &["lantern"], 20.);
     f["change_reason"] = json!("몸은 움직이지 않는 것으로 바꾼다");
     assert!(call(&mut s, "submit_production_intent", f).unwrap_err().contains("부속 움직임"));
+}
+
+/// Both arms and the back tighten and come to rest again by frame 80.
+const GATHER: &[(&str, u32, [f32; 3])] = &[
+    ("upperarm_r", 0, [0.; 3]), ("upperarm_r", 40, [-24., 0., 0.]), ("upperarm_r", 80, [0.; 3]),
+    ("upperarm_l", 0, [0.; 3]), ("upperarm_l", 40, [-24., 0., 0.]), ("upperarm_l", 80, [0.; 3]),
+    ("spine_02", 0, [0.; 3]), ("spine_02", 40, [6., 0., 0.]), ("spine_02", 80, [0.; 3]),
+];
+
+fn ask(model: anim_core::Model, name: &str, form: Value) -> Result<AnimSession, String> {
+    let mut s = session(model, name, 120, &[]);
+    call(&mut s, "submit_production_intent", form).map(|_| s)
+}
+
+#[test]
+fn a_weapon_in_the_skin_is_held_by_the_hand_it_grows_from() {
+    for (bone, hand, side, other) in [("weapon_r", "hand_r", "right", "left"), ("weapon_l", "hand_l", "left", "right")] {
+        // The marks at its ends are not needed for one hand.
+        for ends in [true, false] {
+            passed(&mut made(grown(bone, hand, ends), "Idle", 120, IDLE, idle_form("human", side)));
+            let mut s = made(grown(bone, hand, ends), "Idle", 120, IDLE, idle_form("human", other));
+            assert!(failed(&mut s).iter().any(|c| c == "weapon_hand" || c == "validate_motion"), "{bone} as {other}: {:?}", failed(&mut s));
+            never_leaves(&mut s, "wrong_hand");
+        }
+        assert!(ask(human(), "Idle", idle_form("human", side)).err().unwrap().contains("무기가 없습니다"));
+        assert!(ask(grown(bone, hand, true), "Idle", idle_form("human", "none")).err().unwrap().contains("none"));
+    }
+    // It lands blows, and a clip called a gesture cannot swing it.
+    let mut f = punch_form();
+    f["style"]["weapon"] = json!("right");
+    passed(&mut made(grown("weapon_r", "hand_r", true), "Atk_Punch", 90, PUNCH, f));
+    let mut s = made(grown("weapon_r", "hand_r", true), "Greeting", 90, &[("upperarm_r", 0, [0.; 3]), ("upperarm_r", 24, [25., 0., 0.]), ("upperarm_r", 30, [-80., 0., 0.]), ("upperarm_r", 80, [0.; 3])], gesture_form("none", "right"));
+    assert!(failed(&mut s).contains(&"hidden_attack".into()), "{:?}", failed(&mut s));
+    never_leaves(&mut s, "hidden_swing");
+}
+
+#[test]
+fn gathering_strength_is_a_setup_until_anything_says_blow() {
+    let form = |looping: bool| { let mut f = setup_form(looping); f["style"]["loop_required"] = json!(looping); f };
+    for name in ["Atk_PowerUp", "Atk_Power_Up", "Atk_Buff", "Atk_Roar_02", "Atk_Enrage", "공격_포효"] {
+        let mut s = made(human(), name, 120, GATHER, form(false));
+        passed(&mut s);
+        for m in ["WeaponTrace", "Damage", "Fire"] {
+            let mut s = made(human(), name, 120, GATHER, form(false));
+            call(&mut s, "add_marker", json!({"time":0.5,"name":m})).unwrap();
+            never_leaves(&mut s, "power_mark");
+            let mut s = session(human(), name, 120, &[]);
+            call(&mut s, "add_marker", json!({"time":0.5,"name":m})).unwrap();
+            assert!(call(&mut s, "submit_production_intent", form(false)).is_err(), "{name} {m}");
+        }
+        assert!(ask(human(), name, form(true)).is_err(), "{name} loop");
+    }
+    for name in ["Atk_PowerSlash", "Atk_PowerUpSlam", "Atk_RoarStab", "Atk_BuffThrust", "Atk_EnrageShot", "Atk_RoarSwing", "Atk_PowerUp_Mystery", "Atk_Mystery_Roar", "Atk_LowSlash", "Atk_Power"] {
+        assert!(ask(human(), name, form(false)).err().unwrap().contains("공격 이름"), "{name}");
+    }
+    // A name it got for the purpose.
+    let mut s = session(human(), "Atk_LowSlash", 120, &[]);
+    call(&mut s, "rename_clip", json!({"index":0,"name":"Atk_PowerUp"})).unwrap();
+    assert!(call(&mut s, "submit_production_intent", form(false)).unwrap_err().contains("Atk_LowSlash"));
+}
+
+#[test]
+fn a_dose_sprayed_over_the_ground_is_no_bullet() {
+    let form = |effect: Value, weapon: &str| { let mut f = gesture_form("special", weapon); f["effect"] = effect; f };
+    let body = || grown("weapon_r", "hand_r", true);
+    let mut s = made(body(), "Atk_SprayShot", 60, CHARGE, form(json!("ground"), "right"));
+    call(&mut s, "add_marker", json!({"time":0.8,"name":"GroundSpike"})).unwrap();
+    passed(&mut s);
+    for m in ["Fire", "Throw", "Hit_1"] {
+        let mut s = made(body(), "Atk_SprayShot", 60, CHARGE, form(json!("ground"), "right"));
+        call(&mut s, "add_marker", json!({"time":0.8,"name":m})).unwrap();
+        never_leaves(&mut s, "spray_mark");
+    }
+    ask(body(), "Atk_SprayShot", form(json!("spray"), "right")).map(|_| ()).unwrap();
+    for effect in [Value::Null, json!("aura"), json!("projectile"), json!("summon")] {
+        assert!(ask(body(), "Atk_SprayShot", form(effect.clone(), "right")).err().unwrap().contains("shots"), "{effect}");
+    }
+    for name in ["Atk_AimFire", "Atk_GunShot", "Atk_Shot", "Atk_Volley", "Atk_SprayFire", "Atk_SprayGunShot"] {
+        assert!(ask(body(), name, form(json!("ground"), "right")).err().unwrap_or_else(|| panic!("{name}")).contains("shots"), "{name}");
+    }
+    let mut ranged = gesture_form("ranged", "right");
+    assert!(ask(body(), "Atk_SprayShot", ranged.clone()).err().unwrap().contains("shots"));
+    ranged["shots"] = json!([{"time_s":0.5,"target":{"distance":5}}]);
+    ask(body(), "Atk_SprayShot", ranged).map(|_| ()).unwrap();
+    let mut s = session(body(), "Atk_AimFire", 120, &[]);
+    call(&mut s, "rename_clip", json!({"index":0,"name":"Atk_SprayShot"})).unwrap();
+    assert!(call(&mut s, "submit_production_intent", form(json!("ground"), "right")).unwrap_err().contains("shots"));
+}
+
+#[test]
+fn a_gun_that_is_part_of_the_body_fires_where_it_points() {
+    let fire = |weapon: &str, angle: f32| {
+        let mut f = gesture_form("ranged", weapon);
+        f["shots"] = json!([1.4, 1.55, 1.7].map(|t| json!({"time_s":t,"type":"fire","target":{"distance":8,"angle":angle,"height":[0.7,1.7],"radius":0.3}})));
+        f
+    };
+    let shoot = |bone: &str, ends: bool, weapon: &str, angle: f32| {
+        let mut s = made(grown(bone, "hand_l", ends), "Atk_BurstPin", 120, GATHER, fire(weapon, angle));
+        for t in [1.4, 1.55, 1.7] { call(&mut s, "add_marker", json!({"time":t,"name":"Fire"})).unwrap(); }
+        s
+    };
+    for (bone, ends) in [("barrel_l", true), ("cannon_l", true), ("Gatling_L", true), ("turret", true), ("barrel_l", false)] {
+        // The hand itself is empty, so both ways to say it are honest.
+        for weapon in ["none", "left"] { passed(&mut shoot(bone, ends, weapon, 0.)); }
+        for angle in [90., 180.] { never_leaves(&mut shoot(bone, ends, "none", angle), "gun_aside"); }
+        never_leaves(&mut shoot(bone, ends, "right", 0.), "gun_other_hand");
+        // Blows of the same body stay as they were.
+        passed(&mut made(grown(bone, "hand_l", ends), "Atk_Punch", 90, PUNCH, punch_form()));
+        // A real shot cannot become an effect.
+        let mut f = gesture_form("special", "none");
+        f["effect"] = json!("ground");
+        for name in ["Atk_Gatling", "Atk_BurstPin", "Atk_TurretBurst", "Atk_Burst"] {
+            assert!(ask(grown(bone, "hand_l", ends), name, f.clone()).err().unwrap().contains("shots"), "{bone} {name}");
+        }
+        f.as_object_mut().unwrap().remove("effect");
+        assert!(ask(grown(bone, "hand_l", ends), "Atk_BurstPin", f.clone()).err().unwrap().contains("shots"), "{bone}");
+        ask(grown(bone, "hand_l", ends), "Atk_Burst_Ready", gesture_form("setup", "none")).map(|_| ()).unwrap();
+    }
+    // A turret under a hull, without marks at its ends, on a body without a pelvis.
+    let mut turret = fire("none", 0.);
+    (turret["style"]["rig"], turret["style"]["preset"]) = (json!("flying"), json!("beast"));
+    let tilt = |deg: f32| [("body", 0, [0.; 3]), ("body", 40, [-6., 0., 0.]), ("body", 80, [0.; 3]), ("turret", 0, [0., deg, 0.])];
+    for (deg, hits) in [(0., true), (120., false)] {
+        let mut s = made(drone(), "Atk_TurretFire", 120, &tilt(deg), turret.clone());
+        for t in [1.4, 1.55, 1.7] { call(&mut s, "add_marker", json!({"time":t,"name":"Fire"})).unwrap(); }
+        if hits { passed(&mut s) } else { assert_eq!(failed(&mut s), ["aim"; 3]) }
+    }
+    // Nothing to shoot with: no gun at all, a word inside another word, or the snout of an animal.
+    for model in [human(), grown("begun_l", "hand_l", true), grown("valve_l", "hand_l", true), grown("muzzle_l", "head", true)] {
+        assert!(ask(model, "Atk_BurstPin", fire("none", 0.)).err().unwrap().contains("쏠 무기가"));
+    }
+}
+
+#[test]
+fn a_burst_of_a_gun_stays_one_under_another_name() {
+    let gun = || grown("barrel_l", "hand_l", true);
+    let vent = |effect: Value| { let mut f = gesture_form("special", "none"); if !effect.is_null() { f["effect"] = effect; } f };
+    let bursts = |s: &mut AnimSession| for t in [1.4, 1.55, 1.7] { call(s, "add_marker", json!({"time":t,"name":"Burst"})).unwrap(); };
+    for effect in [Value::Null, json!("ground")] {
+        // Before or after the first name was refused, and by way of a copy.
+        for (refused_first, step) in [(true, "rename_clip"), (false, "rename_clip"), (false, "duplicate_clip")] {
+            let mut s = session(gun(), "Atk_BurstPin", 120, &[]);
+            if refused_first { assert!(call(&mut s, "submit_production_intent", vent(effect.clone())).unwrap_err().contains("shots")); }
+            call(&mut s, step, json!({"index":0,"name":"Atk_SteamVent"})).unwrap();
+            let e = call(&mut s, "submit_production_intent", vent(effect.clone())).unwrap_err();
+            assert!(e.contains("Atk_BurstPin") && e.contains("shots"), "{effect} {step}: {e}");
+            key(&mut s, GATHER);
+            if !effect.is_null() { bursts(&mut s); }
+            never_leaves(&mut s, "burst_renamed");
+        }
+    }
+    // The three shots, aimed and declared, pass under the new name. Without a gun it was only an explosion.
+    let mut s = session(gun(), "Atk_BurstPin", 120, &[]);
+    call(&mut s, "rename_clip", json!({"index":0,"name":"Atk_SteamVent"})).unwrap();
+    let mut f = gesture_form("ranged", "none");
+    f["shots"] = json!([1.4, 1.55, 1.7].map(|t| json!({"time_s":t,"type":"fire","target":{"distance":8,"angle":0,"height":[0.7,1.7],"radius":0.3}})));
+    call(&mut s, "submit_production_intent", f).unwrap();
+    key(&mut s, GATHER);
+    for t in [1.4, 1.55, 1.7] { call(&mut s, "add_marker", json!({"time":t,"name":"Fire"})).unwrap(); }
+    passed(&mut s);
+    let mut s = session(human(), "Atk_BoilerBurst", 120, &[]);
+    call(&mut s, "rename_clip", json!({"index":0,"name":"Atk_SteamVent"})).unwrap();
+    call(&mut s, "submit_production_intent", vent(json!("ground"))).unwrap();
+    key(&mut s, GATHER);
+    bursts(&mut s);
+    passed(&mut s);
+}
+
+#[test]
+fn a_shot_marker_is_a_shot_even_from_empty_hands() {
+    let form = || { let mut f = gesture_form("special", "none"); f["effect"] = json!("ground"); f };
+    for (name, mark) in [("Atk_Fire", "Fire"), ("Atk_Throw", "Throw"), ("Atk_FurnaceBreath", "Fire"), ("Atk_ChimneyCinders", "Release")] {
+        let mut s = made(human(), name, 120, GATHER, form());
+        call(&mut s, "add_marker", json!({"time":1.0,"name":mark})).unwrap();
+        assert!(never_leaves(&mut s, "bare_shot").contains("발사·투척 마커"), "{name}");
+        // A real effect beside it does not answer for the shot.
+        call(&mut s, "add_marker", json!({"time":1.3,"name":"Burst"})).unwrap();
+        assert!(never_leaves(&mut s, "bare_shot_burst").contains("발사·투척 마커"), "{name}");
+    }
+    // Nor does a shot, even a measured one, answer for the effect.
+    let mut f = form();
+    f["shots"] = json!([{"time_s":1.0,"type":"throw","bone":"hand_r","target":{"distance":5}}]);
+    let mut s = made(human(), "Atk_Throw", 120, GATHER, f);
+    call(&mut s, "add_marker", json!({"time":1.0,"name":"Throw"})).unwrap();
+    assert!(never_leaves(&mut s, "shot_for_effect").contains("effect"));
+    // Effects without anything that flies stay as they were, also under the name of a burst or a fire.
+    for (name, mark) in [("Atk_BoilerBurst", "Burst"), ("Atk_SelfBurst", "Burst_1"), ("Atk_Fire", "GroundSpike"), ("Atk_Summon", "Summon")] {
+        let mut s = made(human(), name, 120, GATHER, form());
+        call(&mut s, "add_marker", json!({"time":1.0,"name":mark})).unwrap();
+        passed(&mut s);
+    }
+}
+
+/// A person with a prop in the right hand.
+fn holder(name: &str, prop: &str) -> AnimSession {
+    let mut s = session(human(), name, 120, &[]);
+    call(&mut s, "attach_prop", json!({"bone":"hand_r","builtin":prop})).unwrap();
+    s
+}
+
+#[test]
+fn an_edged_weapon_strikes_with_its_butt_only() {
+    let form = |end: Value| {
+        let mut f = punch_form();
+        (f["style"]["weapon"], f["style"]["strike_bone"], f["hits"][0]["weapon_end"]) = (json!("right"), json!("prop_tip"), end);
+        f
+    };
+    for prop in ["sword", "greatsword"] {
+        for end in [Value::Null, json!("tip")] {
+            assert!(call(&mut holder("Atk_Punch", prop), "submit_production_intent", form(end)).unwrap_err().contains("slash"), "{prop}");
+        }
+        // Accepted as a butt, the blade that arrives first is found out.
+        let mut s = holder("Atk_Punch", prop);
+        call(&mut s, "submit_production_intent", form(json!("butt"))).unwrap();
+        mark(&mut s, 0.47);
+        key(&mut s, PUNCH);
+        never_leaves(&mut s, "false_butt");
+    }
+    // The whole body carries the weapon into the post, one end first.
+    let lunge = |butt_first: bool, tip_end: Value, kind: &str| {
+        let mut s = holder("Atk_ButtSweep", "greatsword");
+        let sk = &s.model.as_ref().unwrap().skeleton;
+        let (root, hand) = (sk.find_bone_by_name("root").unwrap(), sk.find_bone_by_name("hand_r").unwrap());
+        let (at, grip) = (sk.bones[root].rest_local, sk.compute_world_matrices(&sk.rest_pose())[hand]);
+        let turn = Quat::from_rotation_x(if butt_first { -90f32 } else { 90. }.to_radians());
+        s.props[0].local_offset = Transform { translation: Vec3::ZERO, rotation: Quat::from_mat4(&grip).inverse() * turn, scale: Vec3::ONE };
+        if !tip_end.is_null() { call(&mut s, "set_prop_transform", json!({"index":0,"tip_end":tip_end})).unwrap(); }
+        let from = grip.w_axis.truncate();
+        // Measured across its width, the weapon is a short line in the middle of its length.
+        let reach = if tip_end.as_str().is_some_and(|t| t.ends_with('x')) { 0.48 } else if butt_first { 0.34 } else { 1.3 };
+        let post = from.z + reach + 0.8 + 0.15;
+        let mut f = punch_form();
+        (f["attack_type"], f["style"]["action"], f["style"]["weapon"]) = (json!(kind), json!(kind), json!("right"));
+        f["style"]["target"] = json!({"distance":from.x.hypot(post),"angle":(-from.x).atan2(post).to_degrees(),"height":[from.y - 0.2, from.y + 0.2],"radius":0.15});
+        f["hits"] = json!([{"time_s":1.0,"min_speed_mps":2.5}]);
+        f["style"].as_object_mut().unwrap().remove("strike_bone");
+        if kind == "strike" { (f["style"]["strike_bone"], f["hits"][0]["weapon_end"]) = (json!("prop_tip"), json!("butt")); }
+        call(&mut s, "submit_production_intent", f).unwrap();
+        for frame in (0..=120).step_by(2) {
+            let z = 0.8 - 0.8 * (std::f32::consts::PI * ((frame as f32 - 40.) / 40.).clamp(0., 1.)).cos();
+            s.stacks[0].base.set_bone_key(root, f64::from(frame) / 60., Transform { translation: at.translation + Vec3::Z * z, ..at }, 1e-5);
+        }
+        key(&mut s, &[("upperarm_l", 78, [0.; 3]), ("upperarm_l", 120, [6., 0., 0.])]);
+        mark(&mut s, 1.0);
+        s
+    };
+    let codes = |s: &mut AnimSession| -> Vec<String> {
+        let v = call(s, "run_production_checks", json!({})).unwrap();
+        let row = v["clips"][0]["checks"].as_array().unwrap().iter().find(|r| r["check"] == "hit_contact").unwrap().clone();
+        row["problems"].as_array().unwrap().iter().map(|p| p["code"].as_str().unwrap().to_string()).collect()
+    };
+    for tip_end in [Value::Null, json!("+y")] { passed(&mut lunge(true, tip_end, "strike")); }
+    // The same blow with the blade. Calling the blade the butt, or the width of the weapon its length, changes nothing.
+    for tip_end in [Value::Null, json!("+y"), json!("-y"), json!("+x"), json!("-x")] {
+        let mut s = lunge(false, tip_end.clone(), "strike");
+        let c = codes(&mut s);
+        assert!(!c.is_empty() && c.iter().all(|c| c == "weapon_end"), "{tip_end}: {c:?}");
+        never_leaves(&mut s, "blade_named_butt");
+    }
+    // Nor does a butt become the point of a thrust.
+    let mut s = lunge(true, json!("-y"), "thrust");
+    assert_eq!(codes(&mut s), ["weapon_end"]);
+    // A staff has no edge, and either end is a club.
+    for end in [Value::Null, json!("butt")] { call(&mut holder("Atk_Punch", "staff"), "submit_production_intent", form(end)).unwrap(); }
 }

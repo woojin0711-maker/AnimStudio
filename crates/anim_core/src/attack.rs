@@ -503,10 +503,13 @@ fn measure(
         _ => None,
     };
     let prop = ix.map(|i| &session.props[i]);
+    // A weapon in the skin thrusts with its own ends and faces. They move with one bone, like a prop.
+    let skinned = if kind == "thrust" && prop.is_none() && p.get("bone").is_none() { session.skinned_weapon() } else { None };
     let bone = if let Some(v) = p.get("bone") {
         session.resolve_bone(v)?
     } else {
         prop.map(|x| x.socket_bone)
+            .or(skinned.as_ref().map(|w| w.0.bone))
             .or_else(|| bone_for_role(s, "Hand_R"))
             .ok_or("측정할 bone이나 prop을 지정하세요.")?
     };
@@ -518,15 +521,22 @@ fn measure(
             .iter()
             .find(|t| t.clip == clip && t.bone.is_none())
     });
-    let weapon = prop.map(|pr| saved_prop_weapon(pr, Some(s))).transpose()?;
+    let weapon = prop.map(|pr| saved_prop_weapon(pr, Some(s))).transpose()?.or(skinned.as_ref().map(|w| w.0));
     let articulated = prop.is_some_and(|pr| {
         !pr.bone_poses.is_empty() || pr.tracks.iter().any(|t| t.clip == clip && t.bone.is_some())
     });
-    let surface = prop.filter(|_| !articulated).and_then(|pr| {
+    let surface = if articulated || prop.is_none() && skinned.is_none() { None } else {
         probe
-            .get_or_init(|| surface::Surface::read(session.model.as_ref()?, pr, times.len()))
+            .get_or_init(|| {
+                let model = session.model.as_ref()?;
+                match (prop, skinned) {
+                    (Some(pr), _) => surface::Surface::read(model, pr, times.len()),
+                    (None, Some((_, vertices, faces))) => surface::Surface::skinned(model, vertices, faces, times.len()),
+                    (None, None) => None,
+                }
+            })
             .as_ref()
-    });
+    };
     let mut clearances = Vec::new();
     let local = if track.is_some() {
         let mut pr = prop.unwrap().clone();
@@ -543,10 +553,10 @@ fn measure(
     // broad striking flange or a curved point. Evaluate the saved joint
     // curves at subframes. A straight chord would shorten a fast swing.
     let surface_contact = target.and_then(|target| {
-        let (surface, pr, w) = (surface?, prop?, weapon?);
+        let (surface, w) = (surface?, weapon?);
         // The socket, never the requested cut, determines which side is sharp.
         // Use the fitted grip before removing the offset for a tracked weapon.
-        let single_inner = pr.double_edged == Some(false) && pr.blade_edge_local.is_some()
+        let single_inner = prop.is_some_and(|pr| pr.double_edged == Some(false) && pr.blade_edge_local.is_some())
             && w.grip_edge_side(s) == Some("inner");
         let unit = crate::anatomy::physical_metres_per_unit(s);
         let pose0 = st.evaluate(s, 0.);
@@ -567,7 +577,7 @@ fn measure(
             let joint = Mat4::from_scale(Vec3::splat(unit)) * world;
             let offset = track
                 .and_then(|tr| PropTrack::sample_keys(&tr.keys, t))
-                .unwrap_or(pr.local_offset)
+                .unwrap_or(prop.map_or(Transform::IDENTITY, |pr| pr.local_offset))
                 .to_mat4();
             let mesh_m = joint * offset;
             let (x, space) = local.map_or((w, joint), |raw| (raw, mesh_m));
@@ -631,7 +641,7 @@ fn measure(
         }
         let socket = w[bone];
         let mut tool = weapon;
-        let mut offset = prop.map(|pr| pr.local_offset.to_mat4());
+        let mut offset = prop.map(|pr| pr.local_offset.to_mat4()).or(surface.map(|_| Mat4::IDENTITY));
         if let (Some(tr), Some(pr), Some(raw)) = (track, prop, local) {
             let m = PropTrack::sample_keys(&tr.keys, t)
                 .unwrap_or(pr.local_offset)

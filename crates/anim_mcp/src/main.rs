@@ -715,7 +715,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "submit_production_intent",
-            "description": "활성 클립의 제작 의도를 양식에 맞게 제출하고 동작 스타일을 함께 잠급니다. 키를 만들기 전에 새 클립(new_clip)에서 부르세요. 무기가 있으면 attach_prop을 먼저 합니다. 접수한 뒤에 만든 동작만 내보낼 수 있고, 다시 연 프로젝트와 복사한 클립은 다시 접수한 뒤 고쳐야 합니다. 같은 클립에 다시 제출할 때는 타격·발사·속도·목표를 줄일 수 없습니다. 공격 이름(Atk_, Slash 등)을 회피·피격·몸짓으로 낮추거나, 이름·뼈대·무기와 맞지 않는 의도는 받지 않습니다. 조준 대기·장전·사격·소환처럼 직접 때리지 않는 공격은 ranged, setup, special과 이유로 제출합니다. WeaponTrace 같은 타격 마커가 있으면 이 셋으로 낼 수 없습니다. Atk_Charge_Loop처럼 피해가 없는 돌진·준비 반복은 setup, loop:true와 이유로 냅니다. 한 자세만 담은 1~3프레임 클립은 static_pose, 부속만 움직이는 클립은 accessory_only로 냅니다. 다리가 없는 몬스터는 style.rig를 nonhuman으로 적습니다.",
+            "description": "활성 클립의 제작 의도를 양식에 맞게 제출하고 동작 스타일을 함께 잠급니다. 키를 만들기 전에 새 클립(new_clip)에서 부르세요. 무기가 있으면 attach_prop을 먼저 합니다. 접수한 뒤에 만든 동작만 내보낼 수 있고, 다시 연 프로젝트와 복사한 클립은 다시 접수한 뒤 고쳐야 합니다. 같은 클립에 다시 제출할 때는 타격·발사·속도·목표를 줄일 수 없습니다. 공격 이름(Atk_, Slash 등)을 회피·피격·몸짓으로 낮추거나, 이름·뼈대·무기와 맞지 않는 의도는 받지 않습니다. 조준 대기·장전·사격·소환처럼 직접 때리지 않는 공격은 ranged, setup, special과 이유로 제출합니다. WeaponTrace 같은 타격 마커가 있으면 이 셋으로 낼 수 없습니다. Atk_Charge_Loop처럼 피해가 없는 돌진·준비 반복은 setup, loop:true와 이유로 냅니다. Atk_PowerUp·Buff·Roar·Enrage처럼 강화만 하는 동작은 마커 없이 setup, loop:false로 냅니다. 손 아래 weapon_r·weapon_l 본의 내장 무기는 그쪽 손(right·left)으로, 팔이나 몸에 달린 barrel·turret 같은 총은 none으로 적고 shots에 fire를 냅니다. 그런 모델의 BurstPin 같은 Burst 이름은 사격입니다. 한 자세만 담은 1~3프레임 클립은 static_pose, 부속만 움직이는 클립은 accessory_only로 냅니다. 다리가 없는 몬스터는 style.rig를 nonhuman으로 적습니다.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -729,15 +729,15 @@ fn tool_definitions() -> Value {
                         "type": { "type": "string", "enum": ["slash", "thrust", "strike"], "description": "생략하면 attack_type" },
                         "target": { "type": "object", "description": "생략하면 style.target" },
                         "strike_bone": { "type": "string", "description": "때리는 본 이름 또는 prop_tip" }, "min_speed_mps": { "type": "number" }, "direction": { "type": "string" },
-                        "weapon_end": { "type": "string", "enum": ["tip", "butt"], "description": "prop_tip으로 때릴 때 먼저 닿을 쪽. 생략하면 tip, 자루나 개머리판이면 butt" },
+                        "weapon_end": { "type": "string", "enum": ["tip", "butt"], "description": "prop_tip으로 때릴 때 먼저 닿을 쪽. 생략하면 tip, 자루나 개머리판이면 butt. 날 있는 무기는 butt일 때만 strike로 받고, 손보다 뒤쪽이 먼저 닿아야 합니다. 날 쪽은 무기 메시에서 읽으므로 tip_end를 뒤집어도 바뀌지 않고, 서로 다르면 막습니다." },
                         "simultaneous_both": { "type": "boolean", "description": "strike에서 양손이나 양발이 마커 하나 안에서 함께 때릴 때 true. 두 쪽 모두 자기 목표에 정한 속도로 닿아야 하고, 닿는 시각 차이는 0.05초까지입니다." },
                         "other_bone": { "type": "string", "description": "simultaneous_both일 때 반대쪽 본. 생략하면 strike_bone의 좌우 짝" },
                         "other_target": { "type": "object", "description": "simultaneous_both일 때 반대쪽이 닿을 목표. 생략하면 target을 좌우로 뒤집은 자리" } } } },
-                    "shots": { "type": "array", "description": "쏘거나 던지는 순간의 time_s와 겨눈 target. ranged와, 사격과 근접 타격을 함께 하는 공격에 필수입니다. 그 순간 총구의 앞쪽이 목표에서 15도 안을 향해야 합니다. Fire, Throw 같은 발사 마커가 있으면 마커마다 하나씩, 마커와 같은 시각(2프레임 안)에 적습니다.", "items": { "type": "object", "properties": {
+                    "shots": { "type": "array", "description": "쏘거나 던지는 순간의 time_s와 겨눈 target. ranged와, 사격과 근접 타격을 함께 하는 공격에 필수입니다. 그 순간 총구의 앞쪽이 목표에서 15도 안을 향해야 합니다. Fire, Throw 같은 발사 마커가 있으면 맨손이나 special이어도 마커마다 하나씩, 마커와 같은 시각(2프레임 안)에 적습니다.", "items": { "type": "object", "properties": {
                         "time_s": { "type": "number" }, "target": { "type": "object" },
                         "type": { "type": "string", "enum": ["fire", "throw"], "description": "생략하면 fire(든 무기로 쏨). 손으로 던지면 throw" },
                         "bone": { "type": "string", "description": "throw에 필수. 던지는 손의 본" } } } },
-                    "effect": { "type": "string", "enum": anim_core::session::EFFECTS.iter().map(|c| c.0).collect::<Vec<_>>(), "description": "special의 효과 종류. BloodSpear처럼 이름에 무기가 있지만 손으로 때리지 않는 공격에 필수이며, 효과가 나오는 시각에 GroundSpike 같은 마커가 있어야 합니다." },
+                    "effect": { "type": "string", "enum": anim_core::session::EFFECTS.iter().map(|c| c.0).collect::<Vec<_>>(), "description": "special의 효과 종류. BloodSpear처럼 이름에 무기가 있지만 손으로 때리지 않는 공격과, SprayShot처럼 총알 없이 뿌리는 공격(ground나 spray)에 필수이며, 효과가 나오는 시각에 GroundSpike나 Burst 같은 마커가 있어야 합니다. Fire, Throw는 효과로 세지 않습니다." },
                     "static_pose": { "type": "boolean", "description": "Death_Pose처럼 이름이 Pose로 끝나는 1~3프레임 정지 자세일 때 true. attack_type none, loop false만 됩니다. 기준 자세에서 실제로 바꾼 자세인지와 바닥 관통을 봅니다." },
                     "accessory_only": { "type": "boolean", "description": "몸은 그대로 두고 등불·밸브 같은 부속만 움직이는 클립(덧씌우는 동작)일 때 true. attack_type은 none이나 special, target_bones 필수. nonhuman에는 쓸 수 없습니다. 적지 않은 본이 0.1° 넘게 움직이면 불합격입니다." },
                     "additive": { "type": "boolean", "description": "accessory_only와 같은 뜻. 둘 중 하나만 적으세요." },
