@@ -120,7 +120,7 @@ impl Frame {
         axis(-self.up, v.x) * axis(-self.right, v.y) * axis(self.front, v.z)
     }
 }
-// Same neutral axes, palm rest offset and side convention as Body::bind.
+// Same neutral axes and side convention as Body::bind.
 // Keep these measurements available on partial rigs without legs as well.
 struct Calibration {
     upper: Vec3,
@@ -177,6 +177,26 @@ impl Calibration {
             wrist_neutral: Quat::from_rotation_arc(fore, fingers),
         }
     }
+}
+
+#[test]
+fn rolled_bind_and_sloping_clavicle_are_zero_but_relative_overload_remains() {
+    let mut s = crate::ik::tests::humanoid_skeleton();
+    s.bones[9].rest_local.translation.y = -0.06;
+    s.bones[11].rest_local.rotation = Quat::from_rotation_x(2.9);
+    let rig = Rig::new(&s).unwrap();
+    let a = rig.arm(1).unwrap();
+    assert!(rig.reading(&rig.rest, a).total.abs() < 0.01);
+    assert!(rig.clav(&rig.rest, 1, a).0.abs() < 0.01);
+    let mut w = rig.rest.clone();
+    let c = rig.calibration[1].as_ref().unwrap();
+    let fore = Quat::from_axis_angle(c.fore, 40f32.to_radians());
+    w[a.lower] = Mat4::from_quat(fore) * w[a.lower];
+    w[a.end] = Mat4::from_quat(fore * fore) * w[a.end];
+    assert!((rig.reading(&w, a).total.abs() - 80.).abs() < 0.1);
+    let mut p = s.rest_pose();
+    p[a.clavicle.unwrap()].rotation = Quat::from_rotation_z(-0.35);
+    assert!(rig.clav(&s.compute_world_matrices(&p), 1, a).0 < -15.);
 }
 
 pub(crate) struct Rig<'a> {
@@ -281,8 +301,10 @@ impl<'a> Rig<'a> {
         let shoulder =
             (self.delta(w, self.chest()).inverse() * upper * c.shoulder_neutral).normalize();
         let twist = |q: Quat, v: Vec3| wrap(2. * q.xyz().dot(v).atan2(q.w).to_degrees()) * c.side;
+        // World deltas include intermediate twist bones exactly once. A thumb's
+        // rest orientation sets the palm plane, never an initial roll.
         // Do not wrap the sum: an anatomical overload can exceed 180 degrees.
-        let total = twist(elbow, c.upper) + twist(wrist, c.fore) + c.palm;
+        let total = twist(elbow, c.upper) + twist(wrist, c.fore);
         let lateral = (elbow * c.upper)
             .dot(c.across)
             .clamp(-1., 1.)
@@ -321,9 +343,11 @@ impl<'a> Rig<'a> {
     fn clav(&self, w: &[Mat4], k: usize, a: &LimbChain) -> (f32, f32) {
         let Some(c) = a.clavicle else { return (0., 0.) };
         let f = self.frame(w, self.chest());
-        let d = self.delta(w, c) * self.out(&self.rest, k);
+        // Measure the anatomical line, not the socket's local horizontal axis.
+        let bind = (pos(self.rest[a.upper]) - pos(self.rest[c])).normalize_or(self.out(&self.rest, k));
+        let d = (pos(w[a.upper]) - pos(w[c])).normalize_or(self.delta(w, c) * bind);
         (
-            90. - deg(f.up, d),
+            deg(Vec3::Y, bind) - deg(f.up, d),
             d.dot(f.front).atan2(d.dot(self.out(w, k))).to_degrees(),
         )
     }
@@ -401,7 +425,7 @@ impl<'a> Rig<'a> {
         let f = self.frame(&w, self.chest());
         let line = (pos(w[a.end]) - pos(w[a.upper])).normalize_or(f.front);
         let elbow_dir = (upper - line * upper.dot(line)).normalize_or_zero();
-        json!({"elbow_bend_deg":bend,"wrist_roll_deg":r.wrist,"forearm_roll_deg":r.total,"elbow_lateral_deg":r.lateral,"wrist_bend_deg":flex,"shoulder_twist_deg":r.internal,"clavicle_deg":lift,"clavicle_elevation_deg":lift,"clavicle_forward_deg":pro,"shoulder_elevation_deg":deg(-f.up,upper),"shoulder_abduction_deg":90.-deg(self.out(&w,k),upper),"elbow_direction":elbow_dir.to_array(),"torso_clearance_cm":self.torso(&w,(pos(w[a.lower])+pos(w[a.end]))*0.5)*self.metres*100.})
+        json!({"elbow_bend_deg":bend,"wrist_roll_deg":r.wrist,"forearm_roll_deg":r.total+self.calibration[k].as_ref().unwrap().palm,"relative_roll_deg":r.total,"elbow_lateral_deg":r.lateral,"wrist_bend_deg":flex,"shoulder_twist_deg":r.internal,"clavicle_deg":lift,"clavicle_elevation_deg":lift,"clavicle_forward_deg":pro,"shoulder_elevation_deg":deg(-f.up,upper),"shoulder_abduction_deg":90.-deg(self.out(&w,k),upper),"elbow_direction":elbow_dir.to_array(),"hand_clearance_cm":self.torso(&w,pos(w[a.end]))*self.metres*100.,"torso_clearance_cm":self.torso(&w,(pos(w[a.lower])+pos(w[a.end]))*0.5)*self.metres*100.})
     }
 
     // Reconstruct the elbow as a hinge after a shoulder displacement.
@@ -1172,7 +1196,10 @@ pub fn analyze_upper_body(
     let zero = st.evaluate(s, 0.);
     check(&zero)?;
     let w0 = s.compute_world_matrices(&zero);
-    let baseline = [rig.metrics(&zero, 0), rig.metrics(&zero, 1)];
+    // A clip can already start with a hand embedded in the chest.
+    // Only the skeleton's own bind clearance is a neutral reference.
+    let rest = s.rest_pose();
+    let baseline = [rig.metrics(&rest, 0), rig.metrics(&rest, 1)];
     // Preserve a small authored gap (the wrist origin is not the palm).
     let ref_time = ts[0]; // times() always includes the requested pose or interval end.
     let (ref_span, ref_gap, _) = if ref_time == 0. {
@@ -1238,6 +1265,8 @@ pub fn analyze_upper_body(
                 });
             let count = item["affected_frames"].as_u64().unwrap_or(0) + 1;
             let first = item["time_range"][0].clone();
+            // Never replace a snap with a larger, steady advisory reading.
+            let score = score + if severity == "P0" || severity == "P1" { 1000. } else { 0. };
             if score > *worst {
                 *worst = score;
                 *item = json!({"severity":severity,"kind":kind,"frame":frame,"time":t,"part":part,"value":value,"limit":limit,"detail":detail,"fix":fix});
@@ -1280,7 +1309,7 @@ pub fn analyze_upper_body(
             min_arm[k] = min_arm[k].min(lift);
             max_arm[k] = max_arm[k].max(lift);
             let bend = n(m, "elbow_bend_deg", 0.);
-            let roll = n(m, "forearm_roll_deg", 0.);
+            let roll = n(m, "relative_roll_deg", 0.);
             let twist = n(m, "shoulder_twist_deg", 0.);
             if let Some(c) = a.clavicle {
                 let amount = p[c]
@@ -1289,7 +1318,7 @@ pub fn analyze_upper_body(
                     .to_degrees();
                 if lift >= 75. && amount < 5. {
                     issue(
-                        "P1",
+                        "P2",
                         "clavicle_frozen",
                         part,
                         amount,
@@ -1301,7 +1330,7 @@ pub fn analyze_upper_body(
                 let down = -n(m, "clavicle_deg", 0.);
                 if down > 15. {
                     issue(
-                        "P1",
+                        if down > 40. { "P1" } else { "P2" },
                         "clavicle_inverted",
                         part,
                         down,
@@ -1312,19 +1341,26 @@ pub fn analyze_upper_body(
                 }
             }
             let jump = prev.as_ref().map_or(0., |(old, time)| {
-                wrap(roll - n(&old[k], "forearm_roll_deg", 0.))
+                wrap(roll - n(&old[k], "relative_roll_deg", 0.))
                     .abs()
                     .max(wrap(n(m, "wrist_roll_deg", 0.) - n(&old[k], "wrist_roll_deg", 0.)).abs())
                     / ((t - time) as f32 * 30.).max(0.001)
             });
-            if roll.abs() > 75. || jump > 28. {
-                let (v, l) = if roll.abs() > 75. {
-                    (roll.abs(), 75.)
+            let wrist = n(m, "wrist_roll_deg", 0.);
+            if roll.abs() > 75. || wrist.abs() > 75. || jump > 28. {
+                let (v, l) = if roll.abs().max(wrist.abs()) > 75. && jump < 95. {
+                    (roll.abs().max(wrist.abs()), 75.)
                 } else {
                     (jump, 28.)
                 };
+                let spread = crate::dynamics::distributed_roll(wrist,
+                    rig.twists.iter().filter(|b| b.driver_bone == a.end).map(|b| {
+                        let rel = rot(rig.rest[b.twist_bone]).inverse() * rot(rig.rest[a.lower])
+                            * rot(w[a.lower]).inverse() * rot(w[b.twist_bone]);
+                        (b.weight, signed_twist(rel, b.twist_local_axis).to_degrees())
+                    }));
                 issue(
-                    "P1",
+                    if (wrist.abs() >= crate::dynamics::WRIST_STOP && !spread) || roll.abs() >= 180. || jump >= 95. { "P1" } else { "P2" },
                     "wrist_twist_overload",
                     part,
                     v,
@@ -1333,16 +1369,23 @@ pub fn analyze_upper_body(
                     "wrist_relief를 켜고 elbow_roll_deg를 10도씩 조정하세요.",
                 )
             }
-            if twist > 110. {
-                issue(
-                    "P1",
+            {
+                // Rotation about a vertical neutral arm is ill-conditioned
+                // overhead. Require agreement about the bind upper-arm axis.
+                let axis = rig.calibration[k].as_ref().unwrap().upper;
+                let relative = rig.delta(&w, rig.chest()).inverse() * rig.delta(&w, a.upper);
+                let axial = wrap(signed_twist(relative, axis).to_degrees()).abs();
+                if axial >= 150. || twist > 110. {
+                    issue(
+                    if axial >= 150. { "P1" } else { "P2" },
                     "shoulder_internal_twist",
                     part,
-                    twist,
-                    110.,
+                    if axial >= 150. { axial } else { twist },
+                    if axial >= 150. { 150. } else { 110. },
                     "어깨 축 회전이 과합니다.",
                     "elbow_roll_deg를 0에 가깝게 줄이세요.",
-                )
+                    )
+                }
             }
             if bend < 2.
                 && (lift > 60.
@@ -1361,8 +1404,10 @@ pub fn analyze_upper_body(
                     "min_elbow_bend_deg를 6으로 다듬으세요.",
                 )
             }
-            let clear = n(m, "torso_clearance_cm", 0.);
-            let depth = n(&baseline[k], "torso_clearance_cm", 0.).min(0.) - clear;
+            let excess = |key| n(&baseline[k], key, 0.).min(0.) - n(m, key, 0.);
+            let mid = excess("torso_clearance_cm");
+            let hand = excess("hand_clearance_cm");
+            let depth = mid.max(hand);
             if depth > 2.5 {
                 issue(
                     if depth > 5. { "P0" } else { "P1" },
@@ -1370,7 +1415,7 @@ pub fn analyze_upper_body(
                     part,
                     depth,
                     if depth > 5. { 5. } else { 2.5 },
-                    "아래팔 중점이 몸통 안으로 더 들어갑니다.",
+                    if hand > mid { "손목이 몸통 안으로 더 들어갑니다." } else { "아래팔 중점이 몸통 안으로 더 들어갑니다." },
                     "elbow_flare를 0.3 높이고 손을 앞으로 옮기세요.",
                 )
             }

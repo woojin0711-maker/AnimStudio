@@ -362,9 +362,12 @@ impl AnimSession {
                         if count.as_u64() == Some(0) {
                             continue;
                         }
-                        let sample = report["findings"]
+                        let split = matches!(kind.as_str(), "body" | "range");
+                        let hard = report["blocking_examples"].as_object()
+                            .ok_or("신체 파손 한계 집계 누락")?.get(kind);
+                        let sample = hard.or_else(|| report["findings"]
                             .as_array()
-                            .and_then(|a| a.iter().find(|x| x["kind"] == *kind));
+                            .and_then(|a| a.iter().find(|x| x["kind"] == *kind)));
                         let detail = sample
                             .and_then(|x| x["message"].as_str())
                             .unwrap_or("신체 한계 검사에서 전체 구간을 확인하세요.");
@@ -372,6 +375,7 @@ impl AnimSession {
                             &format!("body.{kind}"),
                             match kind.as_str() {
                                 "rig" => "P3",
+                                _ if split && hard.is_none() => "P2",
                                 "range" => "P0",
                                 _ => "P1",
                             },
@@ -400,7 +404,14 @@ impl AnimSession {
                         for w in report[key].as_array().ok_or("회전 검사 누락")? {
                             g.add(
                                 key,
-                                "P1",
+                                if key == "wrist_roll_warnings" && w["deg"].as_f64().is_some_and(|d| {
+                                    w["distributed"] == true || d.abs() < match w["kind"].as_str() {
+                                        Some("fast_roll_step") => 95.,
+                                        Some("excessive_roll") => f64::from(crate::dynamics::WRIST_STOP),
+                                        Some("large_roll_span") => 300.,
+                                        _ => 0.,
+                                    }
+                                }) { "P2" } else { "P1" },
                                 &format!(
                                     "{} · {label} 확인",
                                     w["bone"].as_str().unwrap_or_default()

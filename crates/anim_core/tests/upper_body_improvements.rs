@@ -442,6 +442,40 @@ fn issue<'a>(out: &'a Value, kind: &str, part: &str) -> Option<&'a Value> {
 }
 
 #[test]
+fn raised_arm_twist_and_dropped_clavicle_block() {
+    for (bone, rot, kind) in [
+        ("upperarm_r", Quat::from_rotation_z(153f32.to_radians()) * Quat::from_rotation_y(-165.7f32.to_radians()), "shoulder_internal_twist"),
+        ("clavicle_r", Quat::from_rotation_z(51.8f32.to_radians()), "clavicle_inverted"),
+    ] {
+        let mut s = scene();
+        key(&mut s,bone,0.,rot);
+        let diag = rpc(&mut s,"analyze_upper_body",json!({}));
+        assert_eq!(issue(&diag,kind,"right_arm").unwrap()["severity"],"P1");
+    }
+}
+
+#[test]
+fn embedded_hand_with_clear_forearm_is_blocked() {
+    let mut s=scene();
+    key(&mut s, "lowerarm_r", 0., Quat::from_rotation_z(142f32.to_radians()));
+    let diag=rpc(&mut s,"analyze_upper_body",json!({}));
+    assert_eq!(issue(&diag,"arm_torso_clip","right_arm").map(|v| v["severity"].as_str()),Some(Some("P0")), "{diag}");
+}
+
+#[test]
+fn combat_grip_is_advisory_and_real_arm_roll_still_blocks() {
+    for (roll, severity) in [(90f32, "P2"), (155., "P1"), (170., "P1")] {
+        let mut s = scene();
+        key(&mut s, "hand_r", 0., Quat::from_rotation_y(-roll.to_radians()));
+        let before = s.stacks.clone();
+        let diag = rpc(&mut s, "analyze_upper_body", json!({}));
+        let hit = issue(&diag, "wrist_twist_overload", "right_arm").unwrap();
+        assert_eq!(hit["severity"], severity, "{hit}");
+        assert_eq!(s.stacks, before);
+    }
+}
+
+#[test]
 fn anatomical_roll_includes_elbow_and_counts_only_one_worst_frame() {
     let mut s = scene();
     key(
@@ -750,6 +784,10 @@ fn rest_palm_offset_matches_anatomy_and_roll_is_not_wrapped_at_180() {
         "{arm} {peak}"
     );
     assert!(value.abs() > 180., "{arm} {peak}");
+    let relative = &body["peaks"]["오른 손목"]["relative_twist"];
+    let delta = number(&relative[0]) - number(&relative[1]);
+    assert!((delta.abs() - 115.).abs() < 0.01);
+    assert!((number(&arm["relative_roll_deg"]) - delta).abs() < 0.01);
     assert!(issue(&diag, "wrist_twist_overload", "right_arm").is_some());
 }
 

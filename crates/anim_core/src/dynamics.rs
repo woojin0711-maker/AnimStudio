@@ -66,6 +66,7 @@ pub struct WristRollWarning {
     pub kind: &'static str,
     pub frame: usize,
     pub deg: f32,
+    pub distributed: bool,
 }
 
 /// Rotation tangents that swing a bone off the way between its two keys.
@@ -119,6 +120,8 @@ pub struct DynamicsReport {
     pub layer_keys_max: usize,
     pub constraint_target_keys_max: usize,
     pub isolated_spikes_count: usize,
+    pub isolated_spikes_hard: usize,
+    pub subframe_spikes_hard: usize,
     /// The first eight.
     pub isolated_spikes: Vec<Spike>,
     /// Every bone, sampled twice per frame.
@@ -129,7 +132,7 @@ pub struct DynamicsReport {
     pub one_way_snaps_count: usize,
     /// The eight worst.
     pub one_way_snaps: Vec<OneWaySnap>,
-    /// These three hold eight at most, and all must be empty for a clip to pass.
+    /// Up to eight examples per channel. Mild roll is advisory.
     pub wrist_roll_warnings: Vec<WristRollWarning>,
     pub euler_flip_warnings: Vec<EulerFlipWarning>,
     pub twist_order_warnings: Vec<TwistOrderWarning>,
@@ -325,6 +328,27 @@ pub fn analyze_dynamics(
     let far = height.map_or(0.12, |h| 0.095 * h) / k;
     let turn = 35.0_f32.to_radians() / k;
     let jumps = |a: f32, b: f32, across: f32, least: f32| a > least && b > least && across < 0.45 * (a + b);
+    // Inherited world speed on a long blade or limb is not a local snap.
+    // Compare both legs of the return in the moving parent's coordinates.
+    let local_snap = |b: usize, first: usize, stride: usize| {
+        let [a, b1, c] = [0, 1, 2].map(|j| {
+            let i = first + j * stride;
+            let (p, q) = halves[b][i];
+            skel.bones[b].parent.map_or((p, q), |parent| {
+                let (origin, rot) = halves[parent][i];
+                (rot.inverse() * (p - origin), rot.inverse() * q)
+            })
+        });
+        // Several sub-threshold rotations can fold the full spine
+        // and return it in one frame even when each local key looks safe.
+        let [qa, qb, qc] = [0, 1, 2].map(|j| halves[b][first + j * stride].1);
+        let chain_snap = jumps(qa.angle_between(qb), qb.angle_between(qc), qa.angle_between(qc),
+            (70. * stride as f32 / 2. / k).max(35.).to_radians());
+        let distance = height.map_or(0.08, |h| h * 0.065) * stride as f32 / 2. / k;
+        let angle = (45. * stride as f32 / 2. / k).max(15.).to_radians();
+        chain_snap || jumps(a.0.distance(b1.0), b1.0.distance(c.0), a.0.distance(c.0), distance)
+            || jumps(a.1.angle_between(b1.1), b1.1.angle_between(c.1), a.1.angle_between(c.1), angle)
+    };
     for &b in body {
         let frames: Vec<(Vec3, Quat)> = halves[b].iter().step_by(2).copied().collect();
         for (i, w) in frames.windows(3).enumerate() {
@@ -335,6 +359,7 @@ pub fn analyze_dynamics(
             ] {
                 if jumped {
                     out.isolated_spikes_count += 1;
+                    out.isolated_spikes_hard += usize::from(local_snap(b, 2 * i, 2));
                     if out.isolated_spikes.len() < 8 {
                         out.isolated_spikes.push(Spike { bone: skel.bones[b].name.clone(), frame: i + 1, kind });
                     }
@@ -348,6 +373,18 @@ pub fn analyze_dynamics(
     let striking = strike.map_or(Vec::new(), |(b, _)| collect_subtree_bones(skel, b));
     for &b in body.iter().filter(|b| !striking.contains(b)) {
         let points: Vec<Vec3> = halves[b].iter().step_by(2).map(|h| h.0).collect();
+        // A split step must have two significant, aligned legs and
+        // quiet outer neighbors. Exclude smooth accelerations and returns.
+        for (i, w) in points.windows(5).enumerate() {
+            let [prev, a, b2, next] = [0,1,2,3].map(|j| w[j+1]-w[j]);
+            let step = (a+b2).length();
+            let quiet = prev.length().max(next.length());
+            if step > 2.5*far && a.length().min(b2.length()) > (step*0.3).max(3.5*quiet)
+                && a.dot(b2) > 0.9*a.length()*b2.length() {
+                out.one_way_snaps.push(OneWaySnap { bone: skel.bones[b].name.clone(), frame: i+2,
+                    step_cm: step*100., prev_cm: prev.length()*100., next_cm: next.length()*100. });
+            }
+        }
         for (i, w) in points.windows(4).enumerate() {
             let [prev, step, next] = [0, 1, 2].map(|j| w[j].distance(w[j + 1]));
             if step > far && step >= 3.5 * prev.max(next) {
@@ -376,6 +413,7 @@ pub fn analyze_dynamics(
             ] {
                 if jumped {
                     let bone = skel.bones[b].name.clone();
+                    out.subframe_spikes_hard += usize::from(local_snap(b, i, 1));
                     spikes.push((size, SubframeSpike { bone, frame_f32: (i + 1) as f32 / 2.0, kind, value }));
                 }
             }
@@ -388,6 +426,33 @@ pub fn analyze_dynamics(
     warn_forearm_roll(skel, &halves, k, &mut out);
     out.euler_flip_warnings = euler_flips(skel, stack, 2 * n - 1);
     out
+}
+
+pub(crate) const WRIST_STOP: f32 = 125.;
+
+/// A forearm can turn through almost a half-circle without concentrating
+/// that twist at the hand. Require actual monotone intermediate rotations
+/// in elbow-to-hand order, not just the existence of named helper bones.
+pub(crate) fn distributed_roll(deg: f32, helpers: impl Iterator<Item = (f32, f32)>) -> bool {
+    if !(WRIST_STOP..180.0).contains(&deg.abs()) { return false; }
+    let mut samples: Vec<_> = helpers.collect();
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut last = 0.;
+    for (_, angle) in samples {
+        let step = angle * deg.signum() - last;
+        if !(-5.0..=95.0).contains(&step) { return false; }
+        last += step;
+    }
+    (-5.0..=95.0).contains(&(deg.abs() - last))
+}
+
+#[test]
+fn roll_needs_real_ordered_intermediate_rotations() {
+    let check = |v: &[(f32, f32)]| distributed_roll(-169., v.iter().copied());
+    assert!(check(&[(0.6, -169.), (0.3, -85.)]));
+    assert!(!check(&[]) && !check(&[(0.5, 0.)]));
+    assert!(!check(&[(0.3, -169.), (0.6, -85.)]));
+    assert!(!check(&[(0.3, 85.), (0.6, -169.)]));
 }
 
 /// Fills the wrist and twist bone warnings. `halves` holds every bone's world place twice per frame.
@@ -411,7 +476,16 @@ fn warn_forearm_roll(skel: &Skeleton, halves: &[Vec<(Vec3, Quat)>], k: f32, out:
         let Some(forearm) = find_non_twist_parent(skel, hand) else { continue };
         let along = (rest[hand].w_axis - rest[forearm].w_axis).truncate();
         let hand_roll = roll(hand, forearm, rest[hand].inverse().transform_vector3(along).normalize_or(Vec3::Y));
-        let warn = |kind, frame, deg| WristRollWarning { bone: skel.bones[hand].name.clone(), kind, frame, deg };
+        let twists: Vec<_> = bindings
+            .iter()
+            .filter(|b| b.driver_bone == hand)
+            .map(|b| (b, roll(b.twist_bone, forearm, b.twist_local_axis)))
+            .collect();
+        let warn = |kind, frame: usize, deg| WristRollWarning {
+            bone: skel.bones[hand].name.clone(), kind, frame, deg,
+            distributed: kind == "excessive_roll" && distributed_roll(deg,
+                twists.iter().map(|(b, r)| (b.weight, unwrap_angle_deg(0., r[frame])))),
+        };
 
         let from_rest = |f: usize| unwrap_angle_deg(0.0, hand_roll[f]);
         let by_roll = |a: &usize, b: &usize| hand_roll[*a].total_cmp(&hand_roll[*b]);
@@ -432,11 +506,6 @@ fn warn_forearm_roll(skel: &Skeleton, halves: &[Vec<(Vec3, Quat)>], k: f32, out:
             }
         }
 
-        let twists: Vec<_> = bindings
-            .iter()
-            .filter(|b| b.driver_bone == hand)
-            .map(|b| (b, roll(b.twist_bone, forearm, b.twist_local_axis)))
-            .collect();
         for (b, turns) in &twists {
             // Within 5 degrees a helper is as good as still.
             let against = |f: usize| if hand_roll[f].abs() > 20.0 && hand_roll[f] * turns[f] < 0.0 { turns[f].abs() - 5.0 } else { 0.0 };
@@ -499,6 +568,42 @@ mod tests {
     use crate::layer::LayerMode;
     use crate::skeleton::Bone;
     use glam::Mat4;
+
+    #[test]
+    fn one_frame_arm_flip_is_still_a_hard_spike() {
+        let s = humanoid_skeleton();
+        let b = s.find_bone_by_name("lowerarm_l").unwrap();
+        for fps in [30., 60.] {
+            let mut c = Clip::new_empty("snap", 0.2, fps);
+            for (i, angle) in [0., 0., 1.8, 0., 0.].into_iter().enumerate() {
+                let mut p = s.bones[b].rest_local;
+                p.rotation *= Quat::from_rotation_x(angle);
+                c.set_bone_key(b, i as f64 / fps as f64, p, 1e-5);
+            }
+            let r = analyze_dynamics(&s, &LayerStack::from_base(c), None, &s.rest_pose(), &[b]);
+            assert!(r.isolated_spikes_hard > 0 && r.subframe_spikes_hard > 0, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn chain_and_two_frame_jumps_are_not_smoothed_out() {
+        let s = humanoid_skeleton();
+        for fps in [30.,60.] {
+            for spine in [true,false] {
+                let mut clip = Clip::new_empty("jump",0.2,fps);
+                for i in 0..6 {
+                    for b in 2..=5 {
+                        let mut p = s.bones[b].rest_local;
+                        if spine && b>=3 && i==2 { p.rotation *= Quat::from_rotation_x(28f32.to_radians()); }
+                        if !spine && b==2 { p.translation.z += (i-1i32).clamp(0,2) as f32*0.18; }
+                        clip.set_bone_key(b,i as f64/fps as f64,p,1e-5);
+                    }
+                }
+                let r=analyze_dynamics(&s,&LayerStack::from_base(clip),None,&s.rest_pose(),&[2,3,4,5]);
+                assert!(if spine {r.isolated_spikes_hard>0} else {r.one_way_snaps_count>0}, "{r:?}");
+            }
+        }
+    }
 
     #[test]
     fn analyze_dynamics_catches_one_way_snap() {

@@ -35,10 +35,10 @@ const MAX_AIM_ERROR_DEG: f64 = 15.;
 const MAX_THROW_ERROR_DEG: f64 = 60.;
 const MIN_THROW_MPS: f64 = 2.;
 const THROW_S: f64 = 0.1;
-/// Every delivered clip reads 0. The elbow's reading turns with the forearm, so it stays advice.
+/// Independent production check in addition to the diagnostic hinge checks.
 const MAX_REVERSED_KNEE_DEG: f64 = 10.;
 /// Raise this when a check or a limit changes: every earlier pass becomes void.
-pub(super) const POLICY: u32 = 10;
+pub(super) const POLICY: u32 = 11;
 const MAX_TARGET_RADIUS: f32 = 0.6;
 const MAX_TARGET_SPAN: f32 = 2.5;
 const MAX_FLOOR_SHIFT_M: f32 = 0.1;
@@ -2314,14 +2314,14 @@ mod tests {
     }
 
     #[test]
-    fn policy_ten_rejects_a_previously_cached_clip_digest() {
-        assert_eq!(POLICY, 10);
+    fn policy_eleven_rejects_a_previously_cached_clip_digest() {
+        assert_eq!(POLICY, 11);
         let s = session(human(), "Idle", 60, IDLE);
         let scene = s.production_scene_digest().unwrap();
         let mut old = Digest(Default::default());
         let mut st = s.stacks[0].clone();
         st.active_layer = None;
-        serde_json::to_writer(&mut old, &(scene, st.receipt, &st, &s.props)).unwrap();
+        serde_json::to_writer(&mut old, &(10u32, scene, st.receipt, &st, &s.props)).unwrap();
         let previous = old.0.finish();
         remember(previous, json!({"status":"passed"}));
         assert_ne!(s.production_fingerprint(0, scene).unwrap(), previous);

@@ -385,7 +385,7 @@ fn resume_export_receipt_and_native_hashes() {
         serde_json::from_slice(&fs::read(out.join("Idle.fbx.receipt.json")).unwrap()).unwrap();
     assert_eq!(receipt["schema"], "anim-receipt/1");
     assert_eq!(receipt["status"], "passed");
-    assert_eq!(receipt["policy"], 10);
+    assert_eq!(receipt["policy"], 11);
     assert_eq!(receipt["contract_sha256"], hash(&dir));
     assert!(!receipt["checks"].as_array().unwrap().is_empty());
     assert!(receipt["clip_fingerprint"].is_string());

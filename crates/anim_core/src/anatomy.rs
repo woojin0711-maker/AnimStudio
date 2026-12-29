@@ -406,6 +406,11 @@ impl Joint {
         l
     }
 
+    fn explicit_axis(&self, axis: usize, custom: Option<AnatomicalJointLimit>) -> bool {
+        let bit = if self.kind == Kind::Knee && matches!(axis, 0 | 2) { 2 - axis } else { axis };
+        custom.is_some_and(|a| a.inherited & (1 << bit) == 0)
+    }
+
     // Extra rig-dependent axes still stop edits. Only a deliberate override
     // promotes them to a blocking finding. Bits follow the editor's order.
     fn finding(&self, axis: usize, custom: Option<AnatomicalJointLimit>) -> &'static str {
@@ -417,8 +422,7 @@ impl Joint {
             Kind::Ankle => matches!(axis, 0 | 2 | 4 | 5),
             Kind::Clavicle | Kind::Finger => false,
         };
-        let bit = if self.kind == Kind::Knee && matches!(axis, 0 | 2) { 2 - axis } else { axis };
-        if core || custom.is_some_and(|a| a.inherited & (1 << bit) == 0) { "range" } else { "rig" }
+        if core || self.explicit_axis(axis, custom) { "range" } else { "rig" }
     }
 
     /// Which of front, outside, back, inside `toward` is nearest.
@@ -590,7 +594,24 @@ impl Body {
         let mut segments = vec![(waist, neck, pelvis, 0.4346, 0.5138, 0.328), (head, head, head, 0.0694, 0.0, 0.0)];
         let (mut wrist_rest, mut shins) = (Vec::new(), Vec::new());
         for (s, word) in [("L", "왼 "), ("R", "오른 ")] {
-            let part = |r: &str| need(&format!("{r}_{s}"));
+            // A rig may provide both a side-branch "Hip"/"Elbow" helper
+            // and an actual thigh/forearm. Only an ancestor can drive the tip.
+            let part = |r: &str| {
+                let named = need(&format!("{r}_{s}"))?;
+                let endpoint = match r {
+                    "UpperLeg" | "LowerLeg" => "Foot",
+                    "UpperArm" | "LowerArm" => "Hand",
+                    _ => return Ok::<_, String>(named),
+                };
+                if let Some(end) = role(&format!("{endpoint}_{s}")) {
+                    if !under(skel, end, named) {
+                        if let Some((upper, lower, _)) = crate::ik::auto_detect_two_bone_chain(skel, end) {
+                            return Ok(if r.starts_with("Upper") { upper } else { lower });
+                        }
+                    }
+                }
+                Ok(named)
+            };
             let outward = left * if s == "L" { 1.0 } else { -1.0 };
             if let (Ok(upper), Ok(lower), Ok(hand)) = (part("UpperArm"), part("LowerArm"), part("Hand")) {
                 if let Some(clav) = role(&format!("Clavicle_{s}")).filter(|&c| c != upper) {
@@ -608,6 +629,9 @@ impl Body {
                     .map(|t| flat(fingers.cross(t) * outward.dot(left)))
                     .filter(|p| *p != Vec3::ZERO)
                     .unwrap_or(flat(-up));
+                // The hand segment ends at the middle knuckle. Using a virtual
+                // continuation of the forearm changes the direction of grip flexion.
+                // Align the segment to anatomical neutral before decomposing it.
                 add(Kind::Wrist, word, lower, vec![hand], fingers, fore, palm, thumb.unwrap_or(fwd));
                 wrist_rest.push(fore.dot(flat(-up).cross(palm)).atan2(flat(-up).dot(palm)).to_degrees() * outward.dot(left));
                 segments.extend([
@@ -658,6 +682,26 @@ impl Body {
         }
         for (j, s) in joints.iter_mut().filter(|j| j.kind == Kind::Ankle).zip(shins) {
             j.shin = s;
+        }
+        // On mirrored imports the cross product of up and the hand line
+        // points backwards. Correct the shared bend plane only if both
+        // bind toes independently contradict it. Keep left and right unchanged.
+        let bind = &world;
+        let toe_dirs = ["L", "R"].map(|side| {
+            let at = |role: &str| bone_for_role(skel, &format!("{role}_{side}")).map(|b| bind[b].w_axis.truncate());
+            let v = at("Toe")? - at("Foot")?;
+            Vec3::new(v.x, 0., v.z).try_normalize()
+        });
+        if let [Some(left), Some(right)] = toe_dirs {
+            let mirrored = joints.iter().filter(|j| j.kind == Kind::Knee)
+                .filter(|j| left.dot(j.front) < -0.5 && right.dot(j.front) < -0.5).count() == 2;
+            if mirrored {
+                for j in &mut joints {
+                    if matches!(j.kind, Kind::Knee | Kind::Elbow | Kind::Hip | Kind::Shoulder | Kind::Spine | Kind::Neck) {
+                        j.front = -j.front;
+                    }
+                }
+            }
         }
         for j in &mut joints {
             j.load = (0..points.len()).filter(|&i| under(skel, points[i].0, j.chain[0])).collect();
@@ -787,7 +831,7 @@ impl Body {
             return None;
         }
         let forearm = if j.kind == Kind::Wrist { self.mate(ji, Kind::Elbow).map_or(0.0, |e| reads[e].twist) } else { 0.0 };
-        Some(r.twist + forearm + j.twist_rest)
+        Some(r.twist + forearm)
     }
 
     /// `pose` with every joint back inside its active limits and
@@ -1283,7 +1327,7 @@ impl Limiter {
         let l = j.policy(&self.lim, knee, a);
         let mut r = j.read(world);
         if j.kind == Kind::Wrist {
-            r.twist += j.twist_rest + mate(Kind::Elbow).map_or(0., |e| e.read(world).twist);
+            r.twist += mate(Kind::Elbow).map_or(0., |e| e.read(world).twist);
         }
         let swing = if j.kind == Kind::Ankle {
             j.leans(r.d).iter().zip(l.swing).map(|(&x, y)| x - y).fold(0., f32::max)
@@ -1718,6 +1762,8 @@ pub struct Finding {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Peak {
     pub lean: [f32; 4],
+    /// Bind-relative twist used for limits. The legacy twist field includes the palm offset.
+    pub relative_twist: [f32; 2],
     pub twist: [f32; 2],
     pub speed: [f32; 2],
     pub torque: [f32; 2],
@@ -1730,6 +1776,8 @@ pub struct BodyReport {
     pub counts: BTreeMap<&'static str, usize>,
     /// Worst first, at most 30.
     pub findings: Vec<Finding>,
+    /// Worst blocking example per kind, computed before the diagnostic display cap.
+    pub blocking_examples: BTreeMap<&'static str, Finding>,
     pub peaks: BTreeMap<String, Peak>,
     /// Largest push off the ground and largest sideways drive of the whole body, in g.
     pub body_push_g: f32,
@@ -1802,6 +1850,51 @@ fn torque_readout(value: f32, limit: f32) -> (String, String) {
     (value.to_string(), limit.to_string())
 }
 
+// Diagnostic limits describe a neutral person. Preserve the public hinge
+// convention (knee flexion is slot 2 internally), even on a rolled rig.
+fn elbow_reversed(direction: Vec3, front: Vec3) -> bool {
+    (-direction.dot(front)).clamp(0., 1.).asin().to_degrees() > 10.
+}
+
+#[test]
+fn lateral_slant_does_not_hide_elbow_reversal() {
+    let bend = -51f32.to_radians();
+    for (slant, hard) in [(54f32, true), (89., false)] {
+        let (s,c) = slant.to_radians().sin_cos();
+        assert_eq!(elbow_reversed(Vec3::new(s, bend.cos()*c, bend.sin()*c), Vec3::Z), hard);
+    }
+}
+
+fn broken_range(kind: Kind, axis: usize, degrees: f32) -> bool {
+    let stop = match (kind, axis) {
+        (Kind::Knee, 0) | (Kind::Elbow, 2) => 10.,
+        // Side slant alone is not a signed extension on a rolled hinge.
+        (Kind::Knee | Kind::Elbow, 1 | 3) => 90.,
+        (Kind::Knee | Kind::Elbow, 0 | 2) => 170.,
+        (Kind::Neck | Kind::Spine, _) => 120.,
+        (Kind::Wrist, 0..=3) => 110.,
+        (Kind::Ankle, 0 | 2) => 120.,
+        (Kind::Hip, 0..=3) => 165.,
+        // Near-vertical arms have no stable swing azimuth. Local
+        // axial inversion and snapping are checked by the upper-body pass.
+        (Kind::Shoulder, 2 | 3) => 175.,
+        _ => 180.,
+    };
+    degrees > stop
+}
+
+#[test]
+fn gate_rejects_reversed_hinges_and_broken_distal_joints() {
+    for (kind, reverse, flex) in [(Kind::Knee, 0, 2), (Kind::Elbow, 2, 0)] {
+        assert!(broken_range(kind, reverse, 11.));
+        assert!(!broken_range(kind, flex, 150.));
+        assert!(broken_range(kind, flex, 175.));
+    }
+    assert!(!broken_range(Kind::Wrist, 1, 55.));
+    assert!(broken_range(Kind::Wrist, 1, 145.));
+    assert!(broken_range(Kind::Neck, 0, 150.));
+}
+
 /// Holds `poses` against the limits. Samples are one frame apart except
 /// that the very last key may be between frames, exactly at the clip end.
 pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim: &BodyLimits, weapon: Option<Weapon>) -> Result<BodyReport, String> {
@@ -1816,6 +1909,7 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
     let local_users = joint_limit_overrides();
     let anatomical = anatomical_limit_overrides();
     let mut hits = Hits::default();
+    let mut hard = Hits::default();
     let mut peaks = vec![Peak::default(); body.joints.len()];
     let mut reads: Vec<Vec<Reading>> = Vec::with_capacity(n);
     let mut places: Vec<Vec<Vec3>> = Vec::with_capacity(n);
@@ -1834,7 +1928,14 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
             if j.hinge() || j.kind == Kind::Ankle {
                 for (k, value) in leans.into_iter().enumerate() {
                     if value > l.swing[k] + REPORT_EPS {
-                        hits.add(j.finding(k, custom), &j.name, ways[k], f, value, l.swing[k]);
+                        // Azimuth alone is unstable near a lateral pole. Measure
+                        // the physical backward component on the unit sphere.
+                        let damage = if j.kind == Kind::Elbow && k == 2 {
+                            elbow_reversed(r[ji].d, j.front)
+                        } else { broken_range(j.kind, k, value) };
+                        let critical = j.explicit_axis(k, custom) || damage;
+                        if critical { hard.add("range", &j.name, ways[k], f, value, l.swing[k]); }
+                        hits.add(if critical { "range" } else { j.finding(k, custom) }, &j.name, ways[k], f, value, l.swing[k]);
                     }
                 }
             } else {
@@ -1845,14 +1946,23 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
                     let kind = if t.fract() >= 1e-6 && j.finding((k+1)%4, custom) == "range" {
                         "range"
                     } else { j.finding(k, custom) };
-                    hits.add(kind, &j.name, ways[Joint::way(r[ji].toward)], f, r[ji].lean, reach);
+                    let dir = Joint::way(r[ji].toward);
+                    let critical = j.explicit_axis(k, custom)
+                        || (t.fract() >= 1e-6 && j.explicit_axis((k+1)%4, custom))
+                        || broken_range(j.kind, dir, r[ji].lean);
+                    if critical { hard.add("range", &j.name, ways[dir], f, r[ji].lean, reach); }
+                    hits.add(if critical { "range" } else { kind }, &j.name, ways[dir], f, r[ji].lean, reach);
                 }
             }
             if let Some(t) = body.twist(ji, &r) {
                 let (side, amount) = if t >= 0.0 { (0, t) } else { (1, -t) };
-                peak(&mut peaks[ji].twist[side], amount);
+                peak(&mut peaks[ji].relative_twist[side], amount);
+                let absolute = t + j.twist_rest;
+                peak(&mut peaks[ji].twist[usize::from(absolute < 0.)], absolute.abs());
                 if l.twist[side] < 180. && amount > l.twist[side] + REPORT_EPS {
-                    hits.add(j.finding(4 + side, custom), &j.name, twists[side], f, amount, l.twist[side]);
+                    let critical = j.explicit_axis(4 + side, custom) || broken_range(j.kind, 4 + side, amount);
+                    if critical { hard.add("range", &j.name, twists[side], f, amount, l.twist[side]); }
+                    hits.add(if critical { "range" } else { j.finding(4 + side, custom) }, &j.name, twists[side], f, amount, l.twist[side]);
                 }
             }
             if f > 0 && times[f] > times[f - 1] {
@@ -1877,6 +1987,7 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
                     let name = &skel.bones[b].name;
                     let bit = if v >= 0. { [0, 1, 4] } else { [2, 3, 5] }[i];
                     let explicit = local_users.contains_key(name) || anatomical.get(name).is_some_and(|a| a.inherited & (1 << bit) == 0);
+                    if explicit { hard.add("range", name, ["X", "Y", "Z"][i], f, v.abs(), stop.abs()); }
                     hits.add(if explicit { "range" } else { "rig" }, name, ["X", "Y", "Z"][i], f, v.abs(), stop.abs());
                 }
             }
@@ -1909,6 +2020,24 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
     };
     let (mut push_peak, mut drive_peak) = (0.0_f32, 0.0_f32);
     let masses = body.points.len();
+    // A 1-2-1 filter attenuates a step by four. Measure raw COM at
+    // equal physical intervals, including the first/last complete triple.
+    let mass = body.points.iter().map(|p| p.kg).sum::<f32>();
+    if mass > 0. && step > 0. {
+        let centers: Vec<Vec3> = places.iter().map(|row|
+            row.iter().zip(&body.points).map(|(p,m)| *p * (m.kg/mass)).sum()).collect();
+        for f in h..n.saturating_sub(h) {
+            let last = (times[f+h] - times[f]) as f32;
+            if last <= 0. { continue; }
+            let delta = (centers[f+h]-centers[f]) - (centers[f]-centers[f-h])*(last/step);
+            let accel = delta.length() * 2. / (last * (step+last) * G);
+            if accel > 12. && delta.length() > 0.08 {
+                for list in [&mut hits, &mut hard] {
+                    list.add("body", "몸 전체", "질량 중심 급가속", f, accel, 12.);
+                }
+            }
+        }
+    }
     for f in 2 * h..n.saturating_sub(2 * h) {
         // Force each point mass needs: its acceleration, plus holding it up.
         let force: Vec<Vec3> = (0..masses)
@@ -1952,6 +2081,10 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
         }
     }
 
+    let mut blocking_examples = BTreeMap::new();
+    for f in hard.findings(times) {
+        blocking_examples.entry(f.kind).or_insert(f);
+    }
     let findings = hits.findings(times);
     let mut counts = BTreeMap::new();
     for f in &findings {
@@ -1961,6 +2094,7 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
     Ok(BodyReport {
         frames: n,
         counts,
+        blocking_examples,
         findings: findings.into_iter().take(30).collect(),
         peaks: body
             .joints
@@ -2123,6 +2257,78 @@ mod tests {
         // Arms out to the side, drooping a little: about 80 degrees toward "outside".
         for arm in ["왼 어깨", "오른 어깨"] {
             assert!((75.0..=95.0).contains(&r.peaks[arm].lean[1]), "{arm} {:?}", r.peaks[arm]);
+        }
+    }
+
+    #[test]
+    fn hinges_and_neck_report_damage_independently_of_clinical_range() {
+        let s = humanoid_skeleton();
+        for (bone, axis, deg, hard) in [
+            ("calf_r", Vec3::X, -50., true),
+            ("lowerarm_l", Vec3::Y, 85., true),
+            ("head", Vec3::Y, 90., false),
+            ("head", Vec3::Y, 155., true),
+        ] {
+            let r = check(&s, &[turned(&s, &[(bone, axis, deg)])], &BodyLimits::default(), None);
+            assert_eq!(r.blocking_examples.contains_key("range"), hard, "{bone} {:?}", r.findings);
+            assert!(r.counts.contains_key("range"));
+        }
+    }
+
+    #[test]
+    fn reflected_feet_reverse_the_diagnostic_plane_and_user_limits_still_block() {
+        let mut s = humanoid_skeleton();
+        for i in [10, 11, 14, 15, 17, 18, 19, 21, 22, 23] {
+            s.bones[i].rest_local.translation.z *= -1.;
+        }
+        let lim = BodyLimits::default();
+        for (angle, hard) in [(-80., false), (45., true)] {
+            let r = check(&s, &[turned(&s, &[("calf_l", Vec3::X, angle)])], &lim, None);
+            assert_eq!(r.blocking_examples.contains_key("range"), hard, "{:?}", r.findings);
+        }
+        let knee = s.find_bone_by_name("calf_l").unwrap();
+        for (angle, hard) in [(-60., false), (45., true)] {
+            let mut p = turned(&s, &[("calf_l", Vec3::X, angle)]);
+            let hits = Limiter::new(&s).clamp(&s, &s.rest_pose(), &mut p, &[knee]);
+            assert_eq!(!hits.is_empty(), hard, "{angle} {hits:?}");
+        }
+        let saved = anatomical_limit_overrides();
+        crate::ik::set_anatomical_limit_override("calf_l", Some(AnatomicalJointLimit::from_values([25.;6], 62)));
+        let r = check(&s, &[turned(&s, &[("calf_l", Vec3::X, -60.)])], &lim, None);
+        crate::ik::set_anatomical_limit_overrides(saved);
+        assert_eq!(r.blocking_examples["range"].limit, 25.);
+    }
+
+    #[test]
+    fn raw_center_catches_one_and_two_frame_displacements() {
+        let s = humanoid_skeleton();
+        for fps in [30., 60.] {
+            let times: Vec<_> = (0..15).map(|i| i as f64 / fps).collect();
+            for (amount, steps) in [(0.8,1), (0.36,2)] {
+                let poses: Vec<_> = (0i32..15).map(|i| {
+                    let mut p = s.rest_pose();
+                    p[0].translation.z += amount*(i-5).clamp(0,steps) as f32 / steps as f32;
+                    p
+                }).collect();
+                let report = check_body(&s,&times,&poses,&BodyLimits::default(),None).unwrap();
+                assert!(report.blocking_examples.contains_key("body"), "{fps} {amount}");
+            }
+        }
+    }
+
+    #[test]
+    fn strong_fall_is_advisory_but_teleport_blocks() {
+        let s = humanoid_skeleton();
+        for teleport in [false, true] {
+            let poses: Vec<_> = (0..18).map(|f| {
+                let mut p = s.rest_pose();
+                let t = f as f32 / 30.;
+                p[0].translation.y -= if teleport { if f >= 8 { 3. } else { 0. } } else { 1.5 * G * t * t };
+                p
+            }).collect();
+            let r = check(&s, &poses, &BodyLimits::default(), None);
+            assert!(r.counts.contains_key("body"));
+            assert_eq!(r.blocking_examples.contains_key("body"), teleport, "{:?}", r.findings);
         }
     }
 
@@ -2307,6 +2513,8 @@ mod tests {
         assert_eq!(elbow.finding(0, None), "range");
         assert_eq!(elbow.finding(4, None), "rig");
         assert_eq!(elbow.finding(4, Some(a)), "range");
+        assert!(elbow.explicit_axis(4, Some(a)));
+        assert!(!elbow.explicit_axis(5, Some(a)));
         assert_eq!(elbow.finding(5, Some(a)), "rig");
         for (deg, blocked) in [(80.20, false), (80.30, true)] {
             let pose = turned(&skel, &[("head", Vec3::Y, deg)]);

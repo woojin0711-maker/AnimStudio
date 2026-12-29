@@ -918,6 +918,14 @@ impl<'a> CollisionSolver<'a> {
         }
     }
 
+    /// Restrict both ends before taking the maximum, only for the review solver.
+    pub(crate) fn retain_skin_pairs(&mut self, body: &[bool]) {
+        self.targets.retain(|t| body[t.bone]);
+        for t in &mut self.targets {
+            t.pairs.retain(|(c, _)| body[c.bone_index]);
+        }
+    }
+
     /// Read the same rest-pose exclusions and body pairs as the solver, without pushing any joint.
     pub(crate) fn review_depth(&self, world: &[Mat4]) -> Option<(f32, usize, usize)> {
         self.targets.iter().flat_map(|t| {

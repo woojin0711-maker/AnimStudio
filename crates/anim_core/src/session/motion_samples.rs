@@ -5,7 +5,7 @@ use crate::{
     ik::BodyPartGroup as Part,
     motion_ops::{bone_for_role, PropTrack},
     motion_style::Request,
-    physics::{CollisionSolver, SelfCollisionConfig},
+    physics::{BodyCollider, CollisionSolver, SelfCollisionConfig},
     pose_tools::compute_com_and_support,
 };
 use glam::Mat4;
@@ -14,6 +14,7 @@ use glam::Mat4;
 pub(super) struct Side {
     pub knee: f32,
     pub thigh: f32,
+    pub thigh_rotation: Quat,
     pub elbow: f32,
     pub swing: f32,
     pub ankle: Vec3,
@@ -36,6 +37,7 @@ pub(super) struct Frame {
     pub root: Vec3,
     pub chest: Quat,
     pub turn: f32,
+    pub torso_yaw: f32,
     pub width: f32,
     pub facing_width: f32,
     pub side: [Side; 2],
@@ -48,6 +50,7 @@ pub(super) struct Samples {
     pub rows: BTreeMap<&'static str, Vec<(usize, f32)>>,
     pub frames: Vec<Frame>,
     pub hip_width: f32,
+    pub leg_length: f32,
     pub lateral: Vec3,
     pub ground_velocity: Vec3,
     pub duration: f32,
@@ -329,6 +332,102 @@ impl EmbeddedWeapon<'_> {
     }
 }
 
+// A belt or cloth socket may be the first child and point outside the body.
+// Fit the automatic review capsule across the hip joints instead. Sample
+// thickness at hip height so a skirt below the legs cannot set its radius.
+fn hip_capsule(col: &mut BodyCollider, bind: Mat4, hips: [Vec3; 2], points: &[Vec3]) {
+    let [left, right] = hips;
+    let width = left.distance(right);
+    if width < 1e-6 { return; }
+    let across = (right - left) / width;
+    let mid = (left + right) * 0.5;
+    let inv = bind.inverse();
+    let mut radii: Vec<_> = points.iter().filter_map(|&p| {
+        let delta = bind.transform_point3(p) - mid;
+        let along = delta.dot(across);
+        if along.abs() > width * 0.5 || delta.y.abs() > width * 0.25 { return None; }
+        let radius = (delta - across * along).length();
+        (radius.is_finite() && radius > 0.).then_some(radius)
+    }).collect();
+    if radii.len() < 8 { return; }
+    radii.sort_by(f32::total_cmp);
+    // Same percentile as the automatic skin capsule.
+    col.radius = radii[(radii.len()-1)*60/100];
+    col.offset = inv.transform_point3(left);
+    col.end_offset = inv.transform_point3(right);
+}
+
+#[test]
+fn equipment_cannot_set_the_hip_axis_or_skirt_thickness() {
+    let mut col = BodyCollider { bone_index: 0, enabled: true, radius: 0.3,
+        offset: Vec3::ZERO, end_offset: Vec3::Y };
+    let mut points = vec![Vec3::Z * 0.13; 12];
+    points.extend([Vec3::NEG_Y * 0.5; 32]);
+    let hips = [-Vec3::X * 0.1, Vec3::X * 0.1];
+    hip_capsule(&mut col, Mat4::IDENTITY, hips, &points);
+    assert_eq!(col.radius, 0.13);
+    assert_eq!([col.offset, col.end_offset], hips);
+}
+
+pub(super) fn floor_level(hull: f32, skin: f32, core: Option<f32>) -> f32 {
+    hull.min(core.map_or(skin, |level| skin.max(level)))
+}
+
+#[test]
+fn scaled_hip_keeps_world_radius_and_local_endpoints() {
+    let mut col = BodyCollider { bone_index: 0, enabled: true, radius: 0.3, offset: Vec3::ZERO, end_offset: Vec3::Y };
+    hip_capsule(&mut col, Mat4::from_scale(Vec3::splat(0.01)), [-Vec3::X*0.1,Vec3::X*0.1], &[Vec3::Z*13.;12]);
+    assert!((col.radius-0.13).abs()<1e-5 && (col.end_offset.x-10.).abs()<1e-5);
+}
+
+#[test]
+fn armored_body_chains_are_not_attachments() {
+    for n in ["Armor_Chest", "LegArmor", "armor_rig"] { assert!(!accessory(n)); }
+    for n in ["L_Armor_Plate", "pauldron_r"] { assert!(accessory(n)); }
+}
+
+fn body_skin(model: &Model) -> Vec<bool> {
+    let mut weighted = vec![false; model.skeleton.bones.len()];
+    for v in model.primitives.iter().flat_map(|p| &p.vertices) {
+        for (&j, &w) in v.joints.iter().zip(&v.weights) {
+            if w.is_finite() && w > 0. {
+                if let Some(slot) = weighted.get_mut(j as usize) { *slot = true; }
+            }
+        }
+    }
+    let mut auxiliary = vec![false; weighted.len()];
+    for (i, b) in model.skeleton.bones.iter().enumerate() {
+        auxiliary[i] = b.parent.is_some_and(|p| auxiliary[p]) || accessory(&b.name);
+        // A second knee/elbow landmark beside the actual chain should not
+        // contribute an extra, often spherical, automatic limb capsule.
+        let marker = b.name.to_ascii_lowercase();
+        let terminal = !model.skeleton.bones.iter().any(|child| child.parent == Some(i));
+        let duplicate = terminal && ["knee", "elbow", "shoulder", "hip"].iter().any(|part| marker.ends_with(part))
+            && b.parent.is_some_and(|p| model.skeleton.bones.iter().enumerate().any(|(j, bone)| {
+                j != i && bone.parent == Some(p) && bone.rest_local.translation.distance(b.rest_local.translation)
+                    < b.rest_local.translation.length() * 0.2
+                    && model.skeleton.bones.iter().any(|child| child.parent == Some(j))
+            }));
+        weighted[i] &= !auxiliary[i] && !duplicate;
+    }
+    weighted
+}
+
+fn accessory(name: &str) -> bool {
+    let n = name.rsplit([':', '|']).next().unwrap_or_default().to_ascii_lowercase();
+    ["[sim]", "weapon", "wepon", "wpn", "target", "socket", "mantle", "cape",
+     "cloak", "cloth", "equipment", "skirt", "armor_plate", "pauldron", "망토", "소켓", "무기"]
+        .iter().any(|token| n.contains(token))
+}
+
+#[test]
+fn auxiliary_skin_is_not_an_anatomical_capsule() {
+    for n in ["[Sim]_Body", "R_Weapon01", "Foot_Target", "망토", "handSocket", "Mantle"] {
+        assert!(accessory(n));
+    }
+    assert!(!accessory("mixamorig:LeftForeArm"));
+}
+
 fn embedded_weapons(model: &Model) -> Vec<EmbeddedWeapon<'_>> {
     skinned_below(model, |i| {
         let name = model.skeleton.bones[i].name.rsplit([':', '|']).next().unwrap_or_default().to_ascii_lowercase();
@@ -601,7 +700,77 @@ impl AnimSession {
             .as_ref()
             .filter(|v| v.iter().any(|c| c.enabled))
             .cloned()
-            .unwrap_or_else(|| auto_generate_colliders(s, &model.bone_local_skin()));
+            .unwrap_or_else(|| {
+                let points = model.bone_local_skin();
+                let mut cols = auto_generate_colliders(s, &points);
+                if !out.animal {
+                    // On a dressed rig the first child can be a hood or an
+                    // equipment socket. Bound the automatic trunk core by the
+                    // shoulder span, excluding the projected sleeve thickness.
+                    if arms.len() == 2 {
+                        let width = pos(bind[arms[0].joints[0]]).distance(pos(bind[arms[1].joints[0]]));
+                        if let Some(mut upper) = bone_for_role(s, "Neck") {
+                            while let Some(lower) = s.bones[upper].parent {
+                                if lower == hub { break; }
+                                if let Some(col) = cols.iter_mut().find(|c| c.bone_index == lower) {
+                                    let axis = bind[lower].inverse().transform_point3(pos(bind[upper]));
+                                    if axis.length() > 1e-4 && width * unit > 0.12 {
+                                        col.offset = axis * 0.15;
+                                        col.end_offset = axis * 0.85;
+                                        col.radius = col.radius.min(width * 0.45);
+                                    }
+                                }
+                                upper = lower;
+                            }
+                        }
+                        for arm in &arms {
+                            if arm.joints.len() != 3 { continue; }
+                            let [elbow, hand] = [arm.joints[1], arm.end()];
+                            let length = pos(bind[elbow]).distance(pos(bind[hand]));
+                            if length * unit < 0.08 { continue; }
+                            for col in cols.iter_mut().filter(|c| c.bone_index == elbow || c.bone_index == hand) {
+                                col.radius = col.radius.min(length * 0.23);
+                            }
+                        }
+                    }
+                    for leg in feet {
+                        if leg.joints.len() == 3 {
+                            let [thigh, calf] = [leg.joints[0], leg.joints[1]];
+                            let length = pos(bind[calf]).distance(pos(bind[leg.end()]));
+                            // Don't fit knee thickness to a side-branch
+                            // skirt weight or to the length of its shin.
+                            if length * unit > 0.1 {
+                                for col in cols.iter_mut().filter(|c| c.bone_index == thigh || c.bone_index == calf) {
+                                    col.radius = col.radius.min(length * if col.bone_index == thigh { 0.27 } else { 0.18 });
+                                }
+                            }
+                        }
+                        let Some(ball) = leg.tip else { continue };
+                        let ankle = leg.end();
+                        let length = pos(bind[ankle]).distance(pos(bind[ball]));
+                        if length * unit < 0.05 { continue; }
+                        // Boots are flat. The vertical ankle offset and shin
+                        // weights are not the radius of a spherical toe.
+                        for col in cols.iter_mut().filter(|c| c.bone_index == ankle || c.bone_index == ball) {
+                            let is_ball = col.bone_index == ball;
+                            col.radius = col.radius.min(length * if is_ball { 0.20 } else { 0.28 });
+                            if !is_ball {
+                                let axis = bind[ankle].inverse().transform_point3(pos(bind[ball]));
+                                col.offset = axis * 0.15;
+                                col.end_offset = axis * 0.85;
+                            }
+                        }
+                    }
+                }
+                if !out.animal && feet.len() == 2 && s.bones.iter()
+                    .find(|b| b.parent == Some(hub)).is_some_and(|b| accessory(&b.name)) {
+                    if let Some(col) = cols.iter_mut().find(|c| c.bone_index == hub) {
+                        let hips = [0, 1].map(|k| pos(bind[feet[k].joints[0]]));
+                        hip_capsule(col, bind[hub], hips, &points[hub]);
+                    }
+                }
+                cols
+            });
         let cfg = SelfCollisionConfig {
             margin: 0.,
             ..Default::default()
@@ -615,6 +784,9 @@ impl AnimSession {
                 Some((l.end(), far))
             }).collect();
             solver.watch_ends(&ends, &colliders);
+        }
+        if !model.primitives.is_empty() {
+            solver.retain_skin_pairs(&body_skin(model));
         }
         // A bird in the air stands on nothing. How high its lowest point is and how far its wings beat stand in for its feet.
         let wings = if rig.kind == "winged" { wing_tips(s, &bind) } else { None };
@@ -749,6 +921,9 @@ impl AnimSession {
             let (a, b) = pair.ok_or("양쪽 다리를 찾을 수 없습니다.")?;
             let hips = pos(bind[feet[b].joints[0]]) - pos(bind[feet[a].joints[0]]);
             out.hip_width = hips.length() * unit;
+            out.leg_length = [a, b].iter().map(|&k| {
+                feet[k].joints.windows(2).map(|w| pos(bind[w[0]]).distance(pos(bind[w[1]]))).sum::<f32>()
+            }).sum::<f32>() * unit * 0.5;
             out.lateral = flat(hips).try_normalize().ok_or("고관절 축을 확인하세요.")?;
             if out.hip_width < 0.001 || !out.hip_width.is_finite() || (!out.armless && q.action == "run"
                 && (chest.is_none() || [true,false].iter().any(|&side| !arms.iter().any(|l| left(l.part)==side)))) {
@@ -789,6 +964,7 @@ impl AnimSession {
         joints.extend(s.bones.iter().enumerate().filter_map(|(j,b)| (Some(j)==chest || b.name.to_ascii_lowercase().contains("spine")).then_some(j)));
         joints.sort_unstable();
         joints.dedup();
+        let upper_spine = bone_for_role(s, "Neck").and_then(|b| s.bones[b].parent).or(chest);
         let mut prev_rot: Vec<Quat> = Vec::new();
         for (i, &t) in times.iter().enumerate() {
             let pose = st.evaluate(s, t);
@@ -815,8 +991,10 @@ impl AnimSession {
             hips.push(hip);
             let mut frame = Frame { t:t as f32, root:p(root), hip, ..Default::default() };
             if !out.animal {
-                if let Some(c) = chest {
+                if let Some(c) = upper_spine {
                     frame.chest = rot(w[hub]).inverse() * rot(w[c]);
+                    let forward = delta(hub).inverse() * (delta(c) * f0);
+                    frame.torso_yaw = axis(forward);
                 }
                 frame.turn = wrap(axis(delta(hub) * f0) - axis(f0));
                 let now: Vec<_> = joints.iter().map(|&j| pose[j].rotation).collect();
@@ -1059,13 +1237,12 @@ impl AnimSession {
                     .map(|(j, &v)| w[j].transform_point3(v).y * unit - floor)
                     .reduce(f32::min)
                     .unwrap_or_else(|| c.y - pos(bind[l.end()]).y * unit + lo.y * unit - floor);
-                out.push("floor", i, (-y * 100.).max(0.));
-                out.push("lift", i, 100. * y / h);
-                let stance = y <= if prev[k] { 0.024 * h } else { 0.016 * h };
+                let clearance = y;
                 let knee = bend(a, b, c);
                 if !out.animal {
                     let side = usize::from(!left(l.part));
                     let leg = &mut frame.side[side];
+                    leg.thigh_rotation = rot(w[hub]).inverse() * rot(w[l.joints[0]]);
                     leg.thigh = (b-a).dot(f0).atan2(a.y-b.y).to_degrees();
                     leg.knee = knee;
                     leg.ankle = c;
@@ -1083,6 +1260,25 @@ impl AnimSession {
                         leg.sole = Some(leg.sole.map_or(y, |min| min.min(y)));
                     }
                 }
+                // Footfall hysteresis follows the load-bearing rigid hull.
+                // A blended seam may hang below it during swing. Keep both
+                // readings and qualify depth with the heel and ball in bind space.
+                let measured = if out.animal { None } else { frame.side[usize::from(!left(l.part))].sole };
+                let depth = if let Some(sole) = measured {
+                    let blended = sole - (floor - lo.y * unit).max(0.);
+                    out.push("sole_depth", i, (-blended * 100.).max(0.));
+                    let core = toe.zip(l.tip).map(|(v, tip)| {
+                        let heel = c.y - pos(bind[l.end()]).y * unit;
+                        let ball = v.y - pos(bind[tip]).y * unit;
+                        heel.min(ball) - (floor - lo.y * unit).max(0.)
+                    });
+                    // The rigid hull is independent evidence, even if the mixed skin rides higher.
+                    out.push("hull_depth", i, (-y * 100.).max(0.));
+                    floor_level(y, blended, core)
+                } else { y };
+                out.push("floor", i, (-depth * 100.).max(0.));
+                out.push("lift", i, 100. * clearance / h);
+                let stance = clearance <= if prev[k] { 0.024 * h } else { 0.016 * h };
                 if !out.animal && l.joints.len() == 3 {
                     let reach = a.distance(c) / (a.distance(b) + b.distance(c)).max(1e-6);
                     out.knees[usize::from(!left(l.part))].push((knee, reach));
@@ -1114,7 +1310,17 @@ impl AnimSession {
                             if !q.gait() {
                                 out.push("slide", i, slip);
                             } else if stance_frames[k] >= 2 {
-                                pending_slide[k] = Some((i, slip));
+                                // In double support a higher, flexing ankle may
+                                // already be swinging while its toe still brushes
+                                // the ground. Never manufacture a missing sample.
+                                let swinging = !out.animal && q.action != "run" &&
+                                    out.frames.last().is_some_and(|prev| {
+                                        let j = usize::from(!left(l.part));
+                                        let other = &prev.side[1-j];
+                                        other.planted() && c.y > other.ankle.y + 0.012
+                                            && knee > other.knee + 5.
+                                    });
+                                if !swinging { pending_slide[k] = Some((i, slip)); }
                             }
                         }
                     }
@@ -1303,6 +1509,35 @@ impl AnimSession {
         for (i, movement) in drift {
             out.push("secondary_distance", grip_start + i, grips[i].0);
             out.push("secondary_grip", grip_start + i, movement);
+        }
+        // Low shuffles can stay inside the hull's contact hysteresis for
+        // the whole cycle. Reconstruct swing only from an actual heel AND
+        // ball lift, forward transfer, and a subsequent skinned touchdown.
+        if q.gait() && !out.animal && out.steps.is_empty() {
+            for (k, limb) in feet.iter().enumerate() {
+                let j = usize::from(!left(limb.part));
+                let mut takeoff = None;
+                let low = out.frames.iter().filter(|f| f.side[j].planted())
+                    .map(|f| f.side[j].ankle.y).reduce(f32::min);
+                let ball_low = out.frames.iter().filter(|f| f.side[j].planted())
+                    .filter_map(|f| f.side[j].ball.map(|b| b.y)).reduce(f32::min);
+                let (Some(heel), Some(ball)) = (low, ball_low) else { continue };
+                for (i, f) in out.frames.iter().enumerate() {
+                    let foot = &f.side[j];
+                    let Some(tip) = foot.ball else { continue };
+                    let lift = (foot.ankle.y - heel).min(tip.y - ball);
+                    if lift >= 0.025 && f.side[1-j].planted() {
+                        takeoff.get_or_insert((f.t, foot.ankle));
+                    } else if lift < 0.012 && foot.planted() {
+                        if let Some((t, at)) = takeoff.take() {
+                            if f.t - t >= 0.06 && flat(foot.ankle - at).length() >= 0.10 {
+                                out.steps.push(i);
+                                step_points.push((i, k));
+                            }
+                        }
+                    }
+                }
+            }
         }
         out.steps.sort_unstable();
         if !head_path.is_empty() {
