@@ -746,3 +746,26 @@ validate_motion과 finalize_motion은 lock_history에 잠금·해제·다시 실
 1. `lock_motion_style`에 `{"action":"walk","preset":"knight","arm_posture":"relaxed","ground_speed_mps":0.75}`를 넣습니다. `arm_posture`는 `preserve`(기본, 기존 자세), `relaxed`(빈손 내리기), `threat`(위협 자세 허용) 중 하나입니다.
 2. `make_gait`에 `{"plan":{"period":1.0,"speed":0.75,"arm_posture":"relaxed"}}`를 넣습니다. 보행 잠금에서 팔 자세를 직접 지정한 경우에만 그 값을 따릅니다. 잠글 때 생략했거나 대기 동작을 잠갔다면 걸음을 만들 때 자유롭게 지정할 수 있습니다. 아래팔에 방패를 단 쪽은 빈손 높이를 재지 않습니다. 생성은 `undo`로 되돌릴 수 있습니다.
 3. `validate_motion`에서 `surface_overlaps`의 부위 쌍·최대 깊이·프레임, `knees.left`와 `knees.right`의 최소 굴곡·최대 도달률과 `events`, `free_arm_raised_pct`의 왼손·오른손 비율을 확인하세요. 예를 들어 60프레임/초에서 28→30프레임에 무릎이 25도에서 1도로 펴졌다면 초당 720도로 차단됩니다. 측정하지 못한 손의 비율과 측정할 수 없는 표면의 `surface_overlaps`는 `null`입니다. 표면 검사에서 겹침을 찾지 못하면 빈 배열입니다.
+
+## 움직임 비교 `analyze_manifold`
+
+활성 클립에서 다시 볼 만한 약 0.5초 구간과 전체 움직임의 차이를 찾습니다. 읽기 전용이며 키, 레이어, 실행 취소 기록, 제작 판정, 내보내기를 바꾸지 않습니다. **비교 자료와 비슷해도 오류가 있을 수 있습니다.** 발 접지, 무기 파지, 소품 충돌과 타격은 따로 확인하세요.
+
+1. 신뢰하는 로컬 팩의 두 파일(`gate.json`, `windows.npz`)을 제공자가 별도로 보관한 SHA-256과 대조한 뒤 `%APPDATA%\AnimStudio\models\manifold\`에 놓으세요. 다른 위치를 쓰려면 시작 전에 `ANIMSTUDIO_MANIFOLD_DIR`을 로컬 절대 폴더로 설정합니다. 이 값이 틀려도 기본 폴더로 전환하지 않습니다. 창에 연결했다면 창을 실행한 환경이 기준입니다. 네트워크 경로, 상위 폴더 이동, 링크, 재분석 지점은 지원하지 않습니다. 팩은 프로그램에 포함되지 않습니다.
+2. 프로젝트를 열고 `select_clip`으로 클립을 고른 뒤 `{"name":"analyze_manifold","arguments":{}}`를 호출합니다. 모델 경로나 동작군, 기준값은 인자로 지정할 수 없습니다. `validate_motion`은 팩이 있을 때만 맨 위 `manifold`에 요약을 덧붙입니다. `pending`이면 잠시 뒤 상세 도구를 다시 부르세요.
+3. 다음은 60fps, 3초 클립의 합성 응답 일부입니다.
+
+```json
+{
+  "schema":"manifold-advisory/1", "advisory_only":true, "state":"ready",
+  "sample_count":91, "windows":{"selected":11,"valid":10,"dropped":1},
+  "m4":{"score":2.9,"start_sample":30,"start_s":1.0,"last_sample_s":1.46666667,
+        "axes":[{"id":"elbow_mean","rms_z":1.3},{"id":"pelvis_bob_norm","rms_z":0.9}]},
+  "m2":{"family":"run","score":9.1,"axes":[{"id":"duration_s","raw":3,"center":0.9,"contribution":31.2}]},
+  "notes":["duration_sensitive","human_review_required"]
+}
+```
+
+`m4`는 비교 자료와 차이가 가장 큰 구간입니다. 위 예시에서는 시작 1초(0부터 세어 60프레임)부터 마지막 표본 1.467초(88프레임)까지 앞뒤를 함께 재생해 팔꿈치 굽힘과 골반 높이 변화를 살펴보세요. `rms_z`는 차이의 크기만 나타냅니다. `m2`는 전체 클립의 관측값(`raw`)과 동작군 중심(`center`)을 보여 줍니다. `missing`은 측정하지 못한 항목입니다. 반복 동작에 `duration_sensitive`가 표시되면 반복 횟수와 이동 속도를 맞춘 뒤 비교하세요. `speed_source`가 `ground_speed_mps`이면 명시한 속도를 분석에만 더했습니다.
+
+`above_reference`는 자료의 기준을 넘었는지만 알려 줍니다. 점수를 합산하거나 합격 여부로 사용하지 마세요. `partial`은 동작군이 불명확해 전체 비교가 빠진 경우입니다. `unsupported`는 비이족(`non_biped`), 30Hz 환산 15표본 미만(`too_short`), 정지 추정(`static_candidate`), 완전한 구간 없음(`no_complete_window`) 등을 뜻합니다. `unavailable`이면 경로와 파일 두 개(`pack_missing`, `pack_invalid`) 또는 분석 한도(`budget_exceeded`)를 확인하세요.

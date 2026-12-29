@@ -6361,7 +6361,7 @@ impl AnimApp {
                     | "score_genre"
                     | "check_body_limits"
                     | "analyze_upper_body"
-                    | "list_motion_styles" | "preview_motion_style" | "validate_motion" | "finalize_motion"
+                    | "list_motion_styles" | "preview_motion_style" | "analyze_manifold" | "validate_motion" | "finalize_motion"
                     | "review_intent" | "validate_slash" | "finalize_slash"
                     | "run_production_checks" | "get_production_status"
                     | "attack_profile" | "preview_attack" | "review_attack" | "review_motion"

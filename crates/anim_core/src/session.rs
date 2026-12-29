@@ -1,3 +1,4 @@
+mod manifold;
 mod slash;
 mod motion_gate;
 mod motion_samples;
@@ -1104,11 +1105,12 @@ impl AnimSession {
     }
 
     pub fn execute_rpc(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        self.execute_rpc_in_mode(method, params, false)
+        self.execute_inner(method, params, false, false)
     }
 
     /// Live expert edits must not restart a correction owned by the simple UI.
     pub fn execute_rpc_in_mode(&mut self, method: &str, params: &Value, expert: bool) -> Result<Value, String> {
+        if method == "analyze_manifold" { return self.manifold_detail(params, false); }
         self.execute_inner(method, params, expert, false)
     }
 
@@ -3115,7 +3117,15 @@ impl AnimSession {
             "list_motion_styles" => Ok(crate::motion_style::catalog()),
             "preview_motion_style" => crate::motion_style::preview(params),
             "lock_motion_style" => self.lock_motion_style(params),
-            "validate_motion" | "finalize_motion" => self.motion_verdict(method == "finalize_motion", params),
+            "analyze_manifold" => self.manifold_detail(params, true),
+            "validate_motion" => {
+                let mut verdict = self.motion_verdict(false, params)?;
+                if let Some(summary) = self.manifold_summary() {
+                    verdict["manifold"] = summary;
+                }
+                Ok(verdict)
+            }
+            "finalize_motion" => self.motion_verdict(true, params),
             "validate_slash" | "finalize_slash" if self.current_stack().is_some_and(|s| s.slash_intent.is_some()) =>
                 self.motion_verdict(method == "finalize_slash", params),
             "validate_slash" | "finalize_slash" => {

@@ -13,3 +13,4 @@ gltf.workspace = true
 ufbx.workspace = true
 image.workspace = true
 flate2.workspace = true
+zip.workspace = true

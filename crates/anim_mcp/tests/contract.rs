@@ -39,6 +39,7 @@ fn invoke(dir: &Scratch, args: &[&str], requests: Vec<Value>, code: i32) -> Vec<
     let mut child = Command::new(EXE)
         .current_dir(&dir.0)
         .env("ANIMSTUDIO_RPC_PORT", "1")
+        .env("ANIMSTUDIO_MANIFOLD_DIR", dir.0.join("model-pack"))
         .args(["--contract", "C.json"])
         .args(args)
         .stdin(Stdio::piped())
@@ -183,6 +184,7 @@ fn tools_hidden_and_refused_directly_and_in_batch() {
         "refine_motion",
         "capture_viewport",
         "run_production_checks",
+        "analyze_manifold",
     ] {
         assert!(names.contains(&n));
     }
@@ -383,6 +385,7 @@ fn resume_export_receipt_and_native_hashes() {
     assert_eq!(out.read_dir().unwrap().count(), 2);
     let receipt: Value =
         serde_json::from_slice(&fs::read(out.join("Idle.fbx.receipt.json")).unwrap()).unwrap();
+    check_advisory_independence(&dir, &receipt);
     assert_eq!(receipt["schema"], "anim-receipt/1");
     assert_eq!(receipt["status"], "passed");
     assert_eq!(receipt["policy"], 11);
@@ -611,4 +614,143 @@ fn unreachable_attack_cannot_move_or_extend_the_entire_prop() {
         p["props"][0]["tracks"] = json!([{"clip":0,"bone":null,"keys":[[0.0,{"translation":translation,"rotation":[0,0,0,1],"scale":scale}]]}]);
         rejected_on_resume_and_verify(&dir, &p, "소품 전체");
     }
+}
+
+fn synthetic() -> Value {
+    let scale = |n: usize| json!({"unit":vec![1.;n],"center":vec![0.;n],"scale":vec![1.;n]});
+    let inv: Vec<_> = (0..29)
+        .map(|i| {
+            let mut r = [0.; 29];
+            r[i] = 1.;
+            r
+        })
+        .collect();
+    json!({"columns":"duration_s root_speed_norm root_accel_peak_g root_jerk_peak pelvis_bob_norm pelvis_yaw_rom_deg spine_rom_deg spine_vel_p95_dps upperarm_rom_max upperarm_vel_p95_dps elbow_rom_max elbow_mean_l elbow_mean_r thigh_rom_max knee_rom_max knee_min_deg hand_speed_norm arm_leg_antiphase_r_mean flight_frac double_stance_slide_m ldlj_mean proximal_distal_lag_ms energy_coupling_ratio torso_to_limb_ratio ballistic_peak_to_mean low_activity_frac stance_foot_slip_p90_cm30 elbow_reverse_min_deg knee_reverse_min_deg".split_whitespace().collect::<Vec<_>>(),
+ "window_columns":"root_v_norm_mean root_v_norm_peak root_a_g_p95 pelvis_bob_norm pelvis_yaw_rate_p95 spine_rom spine_vel_p95 upperarm_rom_max upperarm_vel_p95 elbow_rom_max elbow_mean thigh_rom_max knee_rom_max knee_min hand_v_norm_peak ldlj_win stance_slip_cm30 active_joint_frac".split_whitespace().collect::<Vec<_>>(),
+ "k":5,"sc":scale(29),"wsc":scale(18),"family":{"idle":{"mu":vec![0.;29],"inv":inv}},
+ "thresholds":[1,1,1,1,1,1],"hard":[1,1],"q24":[1,1]})
+}
+
+// Five rows of 18 zeros in a single stored ZIP member, built here so
+// the stdio tests need no archive crate or installed model.
+fn install_synthetic(dir: &Scratch) {
+    let d = dir.0.join("model-pack");
+    fs::create_dir(&d).unwrap();
+    fs::write(d.join("gate.json"), synthetic().to_string()).unwrap();
+    let mut a =
+        b"\x93NUMPY\x01\x00\x76\x00{'descr': '<f4', 'fortran_order': False, 'shape': (5, 18), }"
+            .to_vec();
+    a.resize(127, b' ');
+    a.push(b'\n');
+    a.resize(128 + 5 * 18 * 4, 0);
+    let mut crc = !0u32;
+    for &x in &a {
+        crc ^= x as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb88320 } else { 0 }
+        }
+    }
+    let mut fields = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for x in [!crc, a.len() as u32, a.len() as u32, 11] {
+        fields.extend(x.to_le_bytes())
+    }
+    let name = b"anchors.npy";
+    let mut buf = b"PK\x03\x04".to_vec();
+    buf.extend(&fields);
+    buf.extend(name);
+    buf.extend(a);
+    let start = buf.len() as u32;
+    buf.extend(b"PK\x01\x02\x14\x00");
+    buf.extend(fields);
+    buf.extend([0; 14]);
+    buf.extend(name);
+    let size = buf.len() as u32 - start;
+    buf.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    buf.extend(size.to_le_bytes());
+    buf.extend(start.to_le_bytes());
+    buf.extend([0; 2]);
+    fs::write(d.join("windows.npz"), buf).unwrap();
+}
+fn check_advisory_independence(dir: &Scratch, receipt: &Value) {
+    use std::io::{BufRead, BufReader};
+    // A fresh contract process assigns a new lock history ID. Keep the
+    // same session so the pack is the only variable, including in history.
+    let mut child = Command::new(EXE)
+        .current_dir(&dir.0)
+        .env("ANIMSTUDIO_RPC_PORT", "1")
+        .env("ANIMSTUDIO_MANIFOLD_DIR", dir.0.join("model-pack"))
+        .args([
+            "--contract",
+            "C.json",
+            "--contract-sha256",
+            &hash(dir),
+            "--project",
+            "P.json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut run = || {
+        let calls = [
+            rpc("analyze_manifold", json!({})),
+            rpc(
+                "batch",
+                json!({"calls":[{"name":"analyze_manifold","arguments":{}}]}),
+            ),
+            rpc("validate_motion", json!({})),
+            rpc("finalize_motion", json!({})),
+            rpc("run_production_checks", json!({})),
+        ];
+        let r = calls.map(|request| {
+            writeln!(input, "{request}").unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+        let detail = ok(&r[0]);
+        assert_eq!(ok(&r[1])["results"][0]["result"], detail);
+        (detail, ok(&r[2]), r[3].clone(), ok(&r[4]))
+    };
+    let (absent, baseline, final_before, checks_before) = run();
+    assert_eq!(absent["reason"], "pack_missing");
+    assert!(baseline.get("manifold").is_none());
+    install_synthetic(dir);
+    let (detail, mut after, final_after, checks_after) = run();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(detail["state"], "ready", "{detail}");
+    assert_eq!(
+        after.as_object_mut().unwrap().remove("manifold").unwrap()["state"],
+        "ready"
+    );
+    assert_eq!(after, baseline);
+    assert_eq!(final_after, final_before);
+    assert!(checks_before["clips"][0]["fingerprint"].is_string());
+    assert_eq!(checks_before, checks_after);
+    fs::rename(dir.0.join("out"), dir.0.join("first")).unwrap();
+    verify(dir, 0);
+    let file = |folder: &str, name: &str| fs::read(dir.0.join(folder).join(name)).unwrap();
+    assert_eq!(
+        sha256(&file("first", "Idle.fbx")),
+        sha256(&file("out", "Idle.fbx"))
+    );
+    let raw = file("out", "Idle.fbx.receipt.json");
+    let mut second: Value = serde_json::from_slice(&raw).unwrap();
+    // --verify reloads the contract, issuing a nanosecond-based intent ID
+    // included in clip_fingerprint. Compare it in the live checks above.
+    // Compare the remaining bytes without parsing floats back through JSON.
+    let mut comparable = String::from_utf8(raw).unwrap();
+    for key in ["verified_at", "clip_fingerprint"] {
+        assert!(second[key].is_string() && receipt[key].is_string());
+        comparable = comparable.replace(&second[key].to_string(), &receipt[key].to_string());
+        second[key] = receipt[key].clone();
+    }
+    assert_eq!(&second, receipt);
+    assert_eq!(
+        sha256(comparable.as_bytes()),
+        sha256(&file("first", "Idle.fbx.receipt.json"))
+    );
 }

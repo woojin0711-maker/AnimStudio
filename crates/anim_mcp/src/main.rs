@@ -978,6 +978,10 @@ fn tool_definitions() -> Value {
             "name":"lock_motion_style","description":"편집 전 활성 클립에 스타일과 필수 조건을 고정합니다. 검격은 target 또는 기존 검격 잠금이 필요합니다. 덮어쓸 수 없습니다.","inputSchema":style_schema()
         },
         {
+            "name":"analyze_manifold","description":"활성 클립에서 로컬 참고 자료와 차이가 큰 약 0.5초 구간과 전체 움직임의 차이를 찾습니다. 읽기 전용이며 제작 판정과 내보내기를 바꾸지 않습니다.",
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        },
+        {
             "name":"validate_motion","description":"스타일, 원래 경고, 8영역 점수와 측정 범위, 차단 사유를 함께 재검사합니다.",
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         },
@@ -1791,6 +1795,8 @@ fn round_numbers(v: &mut Value) {
 }
 
 fn round_to(v: &mut Value, unit: f64) {
+    // Keep exact advisory times and contributions, including inside a batch.
+    if v.get("schema").and_then(Value::as_str) == Some("manifold-advisory/1") { return; }
     match v {
         Value::Array(a) => a.iter_mut().for_each(|x| round_to(x, unit)),
         Value::Object(o) => o.iter_mut().for_each(|(k, x)| round_to(x, if k.contains("quat") { 1e6 } else { unit })),
@@ -3478,13 +3484,14 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 129, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 130, "unexpected MCP tool count: {}", arr.len());
         let names: std::collections::BTreeSet<_> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names.len(), arr.len(), "duplicate MCP tool name");
         assert!(names.contains("preview_attack"));
-        for tool in ["lock_slash", "validate_slash", "finalize_slash", "list_motion_styles", "preview_motion_style", "lock_motion_style", "validate_motion", "finalize_motion"] { assert!(names.contains(tool)); }
+        for tool in ["lock_slash", "validate_slash", "finalize_slash", "list_motion_styles", "preview_motion_style", "lock_motion_style", "analyze_manifold", "validate_motion", "finalize_motion"] { assert!(names.contains(tool)); }
         for t in arr {
             let name = t["name"].as_str().unwrap();
+            assert!(!t["description"].as_str().unwrap().contains("??"), "corrupt description for {name}");
             if matches!(name, "animation_guide" | "batch" | "capture_viewport") {
                 continue;
             }
