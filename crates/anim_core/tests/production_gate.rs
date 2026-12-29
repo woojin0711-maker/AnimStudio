@@ -106,7 +106,41 @@ fn honest_ranged_and_setup_attacks_pass_the_form() {
         let mut s = session(human(), name, 120, IDLE);
         if gun { call(&mut s, "attach_prop", json!({"bone":"hand_r","builtin":"gun"})).unwrap(); }
         assert!(call(&mut s, "submit_production_intent", form(None)).unwrap_err().contains("reason"), "{name}");
-        call(&mut s, "submit_production_intent", form(Some("몸으로 때리지 않고 멀리서 쏘는 공격이다"))).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let submitted = call(&mut s, "submit_production_intent", form(Some("몸으로 때리지 않고 멀리서 쏘는 공격이다"))).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let width = &submitted["locked"]["rules"]["width"];
+        assert_eq!(width["ideal"], if kind == "setup" { json!([110.,225.]) } else { json!([120.,300.]) });
+    }
+}
+
+#[test]
+fn policy_eight_stance_is_verified_but_not_used_for_scoring() {
+    let mut s = made(human(), "Idle", 120, IDLE, idle_form("human", "none"));
+    let before = call(&mut s, "validate_motion", json!({})).unwrap();
+    let width = &mut s.stacks[0].motion_style.as_mut().unwrap()["rules"]["width"];
+    for (band, lo, hi) in [("ideal",60.,100.), ("allowed",48.,112.), ("warning",36.,124.), ("limit",24.,136.)] {
+        width[band] = json!([lo, hi]);
+    }
+    let after = call(&mut s, "validate_motion", json!({})).unwrap();
+    assert!(after["style_results"]["width"]["score"].is_number());
+    assert_eq!(before["style_results"]["width"], after["style_results"]["width"]);
+    s.stacks[0].motion_style.as_mut().unwrap()["rules"]["width"]["limit"][1] = json!(137.);
+    let corrupt = call(&mut s, "validate_motion", json!({})).unwrap();
+    assert_eq!(corrupt["status"], "unverified");
+}
+
+#[test]
+fn only_noble_side_steps_require_a_crossing() {
+    for preset in ["noble", "duelist", "courtier", "civilian", "knight", "assassin", "berserker", "golem"] {
+        let mut form = idle_form("human", "none");
+        form["style"]["preset"] = json!(preset);
+        form["style"]["action"] = json!("side_step");
+        form["style"]["ground_speed_mps"] = json!(0.);
+        let mut s = made(human(), "Walk_Left", 120, IDLE, form);
+        let v = call(&mut s, "validate_motion", json!({})).unwrap();
+        let issues = v["issues"].as_array().unwrap();
+        let blocked = |code| issues.iter().any(|i| i["code"] == code && i["severity"] == "P1");
+        assert_eq!(blocked("cross"), matches!(preset, "noble" | "courtier" | "duelist"), "{preset} {issues:?}");
+        assert!(blocked("steps"), "a stationary clip must still fail: {preset}");
     }
 }
 

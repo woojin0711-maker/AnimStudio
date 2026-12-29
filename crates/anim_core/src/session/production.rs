@@ -38,7 +38,7 @@ const THROW_S: f64 = 0.1;
 /// Every delivered clip reads 0. The elbow's reading turns with the forearm, so it stays advice.
 const MAX_REVERSED_KNEE_DEG: f64 = 10.;
 /// Raise this when a check or a limit changes: every earlier pass becomes void.
-const POLICY: u32 = 8;
+const POLICY: u32 = 9;
 const MAX_TARGET_RADIUS: f32 = 0.6;
 const MAX_TARGET_SPAN: f32 = 2.5;
 const MAX_FLOOR_SHIFT_M: f32 = 0.1;
@@ -416,7 +416,8 @@ impl Form {
     /// What this form asks less of than one accepted before. A new blow or a higher speed is fine.
     fn relaxes(&self, old: &Self) -> Option<&'static str> {
         let (new, before) = (self.conditions(), old.conditions());
-        if motion_gate::weaker(&json!({"request":old.style}), &json!({"request":self.style})) {
+        let lock = |f: &Self| json!({"request":f.style,"intent":{"form":{"attack_type":f.attack_type}}});
+        if motion_gate::weaker(&lock(old), &lock(self)) {
             return Some("동작 스타일");
         }
         for (key, word) in [("attack_type", "공격 종류"), ("loop", "반복 여부"), ("effect", "효과 종류")] {
@@ -1046,12 +1047,13 @@ impl AnimSession {
                 form.style["strike_bone"] = json!(b);
             }
         }
-        let request = style::resolve(&form.style)?.request;
+        let brief = style::resolve_for(&form.style, &form.attack_type)?;
+        let request = &brief.request;
         let st = self.current_stack().ok_or("먼저 클립을 만드세요.")?;
         let mut scene = self.production_scene(st)?;
         // Before the lock a slash is held to the speed in the form; afterwards to the locked one.
         scene.slash_speed = scene.slash_speed.or(request.min_speed_mps);
-        let mut wrong = form.conflicts(&request, &st.known_names(), &scene, false);
+        let mut wrong = form.conflicts(request, &st.known_names(), &scene, false);
         wrong.extend(self.lock_differs(st, &form.style));
         let accepted = st.accepted_forms();
         if let Some(word) = accepted.iter().find_map(|old| form.relaxes(old)) {
@@ -1073,7 +1075,7 @@ impl AnimSession {
         let event = json!({"event":"intent","id":id,"previous":previous,"hit_ids":hit_ids,"change_reason":form.change_reason,"form":form});
         let saved = json!({"id":id,"before_edit":before_edit,"hit_ids":hit_ids,"form":form});
         if st.motion_style.is_none() {
-            self.lock_motion_style(&form.style)?;
+            self.lock_resolved_style(&form.style, brief)?;
         } else {
             self.record_history("MCP submit_production_intent");
         }
@@ -1114,8 +1116,8 @@ impl AnimSession {
         let form = Form::read(&st.production_intent.as_ref()
             .ok_or_else(|| one("제작 의도를 제출하지 않았습니다. submit_production_intent로 먼저 제출하세요.".into()))?["form"]).map_err(one)?;
         let lock = st.motion_style.as_ref().ok_or_else(|| one("제작 의도와 함께 잠근 동작 스타일이 없습니다.".into()))?;
-        let mut q = style::resolve(&lock["request"]).map_err(one)?.request;
-        let asked = style::resolve(&form.style).map_err(one)?.request;
+        let mut q = style::resolve_for(&lock["request"], &form.attack_type).map_err(one)?.request;
+        let asked = style::resolve_for(&form.style, &form.attack_type).map_err(one)?.request;
         let scene = self.production_scene(st).map_err(one)?;
         // An older lock may leave the hand open; the form names it.
         if q.weapon() == "auto" {

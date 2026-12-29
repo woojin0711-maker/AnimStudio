@@ -21,7 +21,7 @@ pub enum ArmPosture {
 
 pub const ACTIONS: &[Choice] = &[
     ("walk", "걷기", "Walk"),
-    ("side_step", "교차 옆걸음", "Cross step"),
+    ("side_step", "옆걸음", "Side step"),
     ("run", "달리기", "Run"),
     ("idle", "대기", "Idle"),
     ("slash", "검격", "Slash"),
@@ -329,6 +329,14 @@ impl Request {
     pub fn gait(&self) -> bool {
         matches!(self.action.as_str(), "walk" | "run" | "side_step")
     }
+    fn noble_walk(&self) -> bool {
+        !self.animal()
+            && matches!(self.preset.as_str(), "noble" | "courtier" | "duelist")
+            && matches!(self.action.as_str(), "walk" | "side_step")
+    }
+    pub(crate) fn needs_crossing(&self) -> bool {
+        self.noble_walk() && self.action == "side_step"
+    }
     pub fn grip_required(&self) -> Option<[f32; 2]> {
         if self.weapon() == "two_hand" { self.grip_window.or(self.hit_window) } else { None }
     }
@@ -359,10 +367,16 @@ impl Rule {
     }
 }
 pub fn resolve(input: &Value) -> Result<Brief, String> {
-    resolve_bands(input, false)
+    resolve_for(input, "none")
 }
 
-pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String> {
+// Ranged and special attacks share their style action with ordinary gestures and idles.
+pub(crate) fn resolve_for(input: &Value, attack_type: &str) -> Result<Brief, String> {
+    resolve_bands(input, Some(attack_type), false)
+}
+
+// None reproduces pre-policy-9 locks for integrity checks only, never for scoring.
+pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bool) -> Result<Brief, String> {
     let mut q: Request = serde_json::from_value(input.clone())
         .map_err(|e| format!("스타일 입력 오류 / Invalid style: {e}"))?;
     if q.grip_window.is_some() && q.weapon() == "auto" {
@@ -932,7 +946,19 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
             3.,
             arm,
         );
-        if q.action != "side_step" {
+        let old_width = attack_type.is_none() || q.preset == "golem" || q.build.as_deref() == Some("giant");
+        if q.action != "side_step" || (!old_width && !q.needs_crossing()) {
+            let (width, pad) = if old_width {
+                (ranges[4], 12.)
+            } else if q.noble_walk() {
+                ([30., 100.], 12.)
+            } else if matches!(q.action.as_str(), "run" | "slash" | "thrust" | "strike" | "dodge")
+                || matches!(attack_type, Some("ranged" | "special"))
+            {
+                ([120., 300.], 20.)
+            } else {
+                ([110., 225.], 12.)
+            };
             add(
                 "width",
                 "발목 간격 / 고관절 폭",
@@ -940,8 +966,8 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
                 "%",
                 posture,
                 "balance",
-                ranges[4],
-                12.,
+                width,
+                pad,
                 legs,
             )
         }
@@ -1307,7 +1333,7 @@ mod tests {
         );
         assert_eq!(
             rule(json!({"preset":"berserker","action":"walk"}))["width"].ideal,
-            [100., 150.]
+            [110., 225.]
         );
         assert_eq!(
             rule(json!({"preset":"zombie","action":"idle"}))["wrist"].ideal,

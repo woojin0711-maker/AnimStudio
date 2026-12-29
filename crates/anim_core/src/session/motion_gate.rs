@@ -567,8 +567,11 @@ pub(super) fn weaker(old: &Value, new: &Value) -> bool {
     }
     let (a,b) = (&old["request"], &new["request"]);
     if a.is_null() || a == b { return false; }
-    let (Ok(before), Ok(after)) = (style::resolve(a), style::resolve(b)) else { return true };
-    if (before.request.arm_posture == style::ArmPosture::Relaxed && before.request.arm_posture != after.request.arm_posture)
+    let resolve = |lock: &Value| style::resolve_for(&lock["request"],
+        lock["intent"]["form"]["attack_type"].as_str().unwrap_or("none"));
+    let (Ok(before), Ok(after)) = (resolve(old), resolve(new)) else { return true };
+    if (before.request.needs_crossing() && !after.request.needs_crossing())
+        || (before.request.arm_posture == style::ArmPosture::Relaxed && before.request.arm_posture != after.request.arm_posture)
         || lower(a,b,"min_score") || lower(a,b,"min_speed_mps")
         || (a["loop_required"] == true && b["loop_required"] != true)
         || ["action","rig","duration_s","travel_m","travel_angle","event_s","ground_speed_mps",
@@ -586,7 +589,10 @@ pub(super) fn weaker(old: &Value, new: &Value) -> bool {
 
 impl AnimSession {
     pub(super) fn lock_motion_style(&mut self, input: &Value) -> Result<Value, String> {
-        let b = style::resolve(input)?;
+        self.lock_resolved_style(input, style::resolve(input)?)
+    }
+
+    pub(super) fn lock_resolved_style(&mut self, input: &Value, b: Brief) -> Result<Value, String> {
         let q = &b.request;
         if matches!(q.action.as_str(), "slash" | "thrust" | "guard") && !q.body_thrust()
             && self.model.as_ref().is_some_and(|m| motion_samples::review_rig(&m.skeleton).kind != "human") {
@@ -647,16 +653,22 @@ impl AnimSession {
         let slash = st.slash_intent.is_some();
         let style = match st.motion_style.as_ref() {
             Some(v) => {
-                let Ok(b) = style::resolve(&v["request"]) else {
+                let kind = st.production_intent.as_ref()
+                    .and_then(|intent| intent["form"]["attack_type"].as_str()).unwrap_or("none");
+                let Ok(b) = style::resolve_for(&v["request"], kind) else {
                     return Ok(unable("저장된 스타일 조건이 잘못되었습니다."));
                 };
                 let Ok(saved) = serde_json::from_value::<Brief>(v.clone()) else {
                     return Ok(unable("저장된 스타일을 읽지 못했습니다."));
                 };
+                // A GUI lock may predate the form. Verify the complete old rule set, then score with b.
+                let saved_rules = serde_json::to_value(&saved.rules).ok();
+                let matches_lock = |brief: &Brief| serde_json::to_value(&brief.rules).ok() == saved_rules;
                 if saved.version != 1
-                    || (serde_json::to_value(&saved.rules).ok() != serde_json::to_value(&b.rules).ok()
-                        && style::resolve_bands(&v["request"], true).ok()
-                            .and_then(|old| serde_json::to_value(old.rules).ok()) != serde_json::to_value(&saved.rules).ok())
+                    || !(matches_lock(&b)
+                        || (matches!(kind, "ranged" | "special") && style::resolve(&v["request"]).as_ref().is_ok_and(matches_lock))
+                        || [false, true].into_iter().any(|legacy|
+                            style::resolve_bands(&v["request"], None, legacy).as_ref().is_ok_and(matches_lock)))
                     || slash != (b.request.action == "slash")
                     || matching_slash(&b.request, st.slash_intent.as_ref()).is_err()
                 {
@@ -1155,7 +1167,7 @@ impl AnimSession {
                 "P1",
                 "보행의 지지 구간이 부족합니다.",
             );
-            if q.action == "side_step" {
+            if q.needs_crossing() {
                 e.check(
                     "intent",
                     "cross",
@@ -1164,7 +1176,7 @@ impl AnimSession {
                         .and_then(|v| v.iter().map(|x| x.1).reduce(f32::min)),
                     [-1000., -0.001],
                     "P1",
-                    "옆걸음에서 양쪽 발목이 한 번 이상 교차해야 합니다.",
+                    "귀족 옆걸음에서 양쪽 발목이 한 번 이상 교차해야 합니다.",
                 );
             }
         }
@@ -1481,6 +1493,52 @@ mod tests {
         q.target = Some(json!({"distance":2.5}));
         assert!(matching_slash(&q, Some(&old)).is_err());
     }
+    #[test]
+    fn stance_scores_follow_action_and_nobility() {
+        for preset in ["noble", "courtier", "duelist", "knight", "civilian", "assassin", "berserker", "royal"] {
+            let noble = matches!(preset, "noble" | "courtier" | "duelist");
+            for action in ["idle", "walk", "side_step", "gesture", "death", "hit", "run", "slash", "thrust", "strike", "dodge"] {
+                let mut input = json!({"preset":preset,"action":action});
+                if matches!(action, "thrust" | "strike") { input["target"] = json!({"distance":1.0}); }
+                if action == "strike" { input["strike_bone"] = json!("hand_r"); }
+                let b = style::resolve(&input).unwrap();
+                assert_eq!(b.request.needs_crossing(), noble && action == "side_step");
+                if b.request.needs_crossing() {
+                    assert!(!b.rules.contains_key("width"));
+                    continue;
+                }
+                let r = &b.rules["width"];
+                let score = |pct| style_result(r, &[(0, pct)], 60., 1.)["score"].as_f64().unwrap();
+                let combat = matches!(action, "run" | "slash" | "thrust" | "strike" | "dodge");
+                if noble && action == "walk" {
+                    assert_eq!(score(60.), 100.);
+                    assert_eq!(score(170.), 0.);
+                } else {
+                    // 20 cm hips, feet 28, 34 and 45 cm apart.
+                    for pct in [140., 170., 225.] { assert_eq!(score(pct), 100., "{input}"); }
+                    assert!(score(60.) < 100.);
+                    if combat {
+                        assert_eq!(score(250.), 100.);
+                        assert!(score(325.) >= 70.);
+                    }
+                    assert_eq!(score(361.), 0.);
+                }
+                if b.request.gait() { assert_eq!(b.rules["knee_out"].limit[1], 5.); }
+            }
+        }
+    }
+
+    #[test]
+    fn giant_and_golem_keep_their_stance_and_noble_crossing_cannot_be_dropped() {
+        for q in [json!({"preset":"golem","action":"run"}), json!({"preset":"knight","build":"giant","action":"idle"})] {
+            let before = style::resolve_bands(&q, None, false).unwrap();
+            let after = style::resolve(&q).unwrap();
+            assert_eq!(json!(before.rules), json!(after.rules));
+        }
+        let lock = |preset| json!({"request":{"preset":preset,"action":"side_step"}});
+        assert!(weaker(&lock("duelist"), &lock("knight")));
+    }
+
     fn noble() -> Brief {
         style::resolve(&json!({"preset":"noble","action":"walk","required":["support_knee"]}))
             .unwrap()
