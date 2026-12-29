@@ -1,4 +1,5 @@
 mod manifold;
+pub use manifold::{ManifoldPack, GLOBAL as MANIFOLD_GLOBAL, LOCAL as MANIFOLD_LOCAL};
 mod slash;
 mod motion_gate;
 mod motion_samples;

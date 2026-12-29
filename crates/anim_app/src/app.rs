@@ -55,6 +55,8 @@ mod production_panel;
 mod slash_review;
 #[path = "motion_review_ui.rs"]
 mod motion_review_ui;
+#[path = "manifold_ui.rs"]
+mod manifold_ui;
 use crate::gizmo::{
     apply_gizmo_delta_to_pose, draw_and_interact_gizmo, draw_control_points,
     draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSettings, GizmoSpace,
@@ -533,6 +535,7 @@ struct TreeClicks {
 struct ReviewState {
     slash: slash_review::SlashReview,
     motion: motion_review_ui::MotionPanel,
+    manifold: manifold_ui::Panel,
     production: production_panel::ProductionPanel,
     /// A stand-in enemy is drawn, and the attack is judged against it.
     target_on: bool,
@@ -561,6 +564,7 @@ impl Default for ReviewState {
         Self {
             slash: Default::default(),
             motion: Default::default(),
+            manifold: Default::default(),
             production: Default::default(),
             target_on: false,
             distance: 1.5,
@@ -5068,6 +5072,7 @@ impl AnimApp {
     /// After the active clip was replaced or switched: key selection and ranges of the old one go.
     fn reset_clip_view(&mut self) {
         self.review.motion = Default::default();
+        self.review.manifold.invalidate();
         self.selected_keys.clear();
         let dur = self.current_stack().map(|s| s.duration()).unwrap_or(2.0);
         self.work_start = 0.0;
@@ -5195,6 +5200,7 @@ impl AnimApp {
         self.review.score = None;
         self.review.slash = Default::default();
         self.review.motion = Default::default();
+        self.review.manifold.invalidate();
         self.review.read_from.clear();
     }
 
@@ -5989,6 +5995,7 @@ impl AnimApp {
         self.draw_slash_target(ui);
         ui.separator();
         self.motion_review_panel(ui);
+        self.manifold_panel(ui);
         self.production_panel(ui);
         if self.shown(Feature::SlashReview) {
             self.draw_slash_review(ui, has_clip);
@@ -10810,6 +10817,7 @@ impl AnimApp {
                     }
                 }
             }
+            self.manifold_timeline_button(ui);
         });
 
         ui.add_space(4.0);
@@ -11495,6 +11503,17 @@ impl AnimApp {
             3.0,
             egui::Color32::from_rgb(110, 120, 138),
         );
+
+        // Paint only. Key, marker and ruler hit testing stays with the timeline.
+        if let Some((start, end)) = self.manifold_range() {
+            let x0 = x_for_time(start).clamp(track_area_left, track_area_right);
+            let x1 = x_for_time(end).clamp(track_area_left, track_area_right);
+            if x1 > x0 {
+                let y = rect.min.y + ruler_h;
+                painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, y - 4.0), egui::pos2(x1, y)),
+                    0.0, egui::Color32::from_rgb(156, 142, 245));
+            }
+        }
 
         // Markers: orange line through the tracks, flag + name in the ruler
         let marker_color = egui::Color32::from_rgb(240, 160, 60);
@@ -15935,6 +15954,9 @@ impl AnimApp {
                         return;
                     }
                     let Some(idx) = self.active_stack.filter(|&i| i < self.stacks.len()) else {
+                        if i == 4 {
+                            self.manifold_panel(ui);
+                        }
                         ui.label(t("동작을 먼저 여세요.", "Open a clip first."));
                         return;
                     };
@@ -16274,6 +16296,7 @@ impl AnimApp {
 
     fn simple_review(&mut self, ui: &mut egui::Ui, idx: usize) {
         self.motion_review_panel(ui);
+        self.manifold_panel(ui);
         self.production_panel(ui);
         if self.shown(Feature::SlashReview) {
             egui::CollapsingHeader::new(t("검격 검사", "Check slash")).show(ui, |ui| {

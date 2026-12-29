@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const GLOBAL: [&str; 29] = [
+pub const GLOBAL: [&str; 29] = [
     "duration_s",
     "root_speed_norm",
     "root_accel_peak_g",
@@ -40,7 +40,7 @@ const GLOBAL: [&str; 29] = [
     "elbow_reverse_min_deg",
     "knee_reverse_min_deg",
 ];
-const LOCAL: [&str; 18] = [
+pub const LOCAL: [&str; 18] = [
     "root_v_norm_mean",
     "root_v_norm_peak",
     "root_a_g_p95",
@@ -163,11 +163,34 @@ impl Job {
         Ok((j, last_failure))
     }
 }
+/// Opaque pack identity. All filesystem access and waiting belong on a worker.
+#[derive(Clone, PartialEq)]
+pub struct ManifoldPack(Result<pack::Generation, &'static str>);
+
+impl ManifoldPack {
+    pub fn current() -> Self {
+        Self(pack::generation())
+    }
+
+    pub fn analyze(&self, s: &Skeleton, st: &LayerStack) -> Value {
+        self.0.clone().and_then(|g| AnimSession::advisory_at(g, s, st, true))
+            .unwrap_or_else(failure)
+    }
+}
+
 impl AnimSession {
     fn advisory(&self, wait: bool) -> Result<Value, &'static str> {
         let g = pack::generation()?;
         let st = self.current_stack().ok_or("no_active_clip")?;
         let s = &self.model.as_ref().ok_or("no_model")?.skeleton;
+        Self::advisory_at(g, s, st, wait)
+    }
+    fn advisory_at(
+        g: pack::Generation,
+        s: &Skeleton,
+        st: &LayerStack,
+        wait: bool,
+    ) -> Result<Value, &'static str> {
         let (job, last_failure) = Job::get(g, s, st)?;
         let mut result = job.result.lock().map_err(|_| "budget_exceeded")?;
         if wait {
