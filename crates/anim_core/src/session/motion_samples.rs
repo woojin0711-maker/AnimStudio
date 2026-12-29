@@ -18,6 +18,7 @@ pub(super) struct Samples {
     pub steps: Vec<usize>,
     pub limbs: usize,
     pub animal: bool,
+    pub armless: bool,
     pub rig: &'static str,
     pub visibility: Value,
     pub weapon: Option<&'static str>,
@@ -29,6 +30,8 @@ pub(super) struct Samples {
     pub collision: Option<(usize, String, String)>,
     pub height: f32,
 }
+/// Wings beat within this time, or they are not what keeps the body up.
+const WING_BEAT_S: f32 = 1.;
 impl Samples {
     pub fn push(&mut self, id: &'static str, i: usize, v: f32) {
         if v.is_finite() {
@@ -37,6 +40,9 @@ impl Samples {
     }
     pub fn max(&self, id: &str) -> Option<f32> {
         self.rows.get(id)?.iter().map(|x| x.1).reduce(f32::max)
+    }
+    pub fn min(&self, id: &str) -> Option<f32> {
+        self.rows.get(id)?.iter().map(|x| x.1).reduce(f32::min)
     }
     pub fn mean(&self, id: &str) -> Option<f32> {
         let v = self.rows.get(id)?;
@@ -80,6 +86,8 @@ pub(super) struct ReviewRig {
     compact: bool,
     /// Has no leg at all: a plant, a carpet, a bust. `kind` stays `human`, since a pair of arms on its own is read that way.
     pub legless: bool,
+    /// Walks on two legs and was built without an arm: a bell on boots. `kind` stays `human` for its legs.
+    pub armless: bool,
 }
 impl ReviewRig {
     /// Read as the caller asks, when the skeleton bears it out. A rig with legs is never `nonhuman`.
@@ -93,12 +101,51 @@ impl ReviewRig {
 }
 
 /// The point a target is measured from. A legless creature without a pelvis is measured from its root,
-/// a drone from its hull.
+/// a machine from its hull.
 pub(super) fn body_center(s: &crate::skeleton::Skeleton) -> Option<usize> {
     bone_for_role(s, "Hips").or(read_body(s).hub).or_else(|| {
         let rig = review_rig(s);
-        if rig.kind == "flying" { rig.hub } else { crate::pose_tools::find_pelvis_or_root_bone(s).filter(|_| rig.legless) }
+        if rig.kind != "human" { rig.hub } else { crate::pose_tools::find_pelvis_or_root_bone(s).filter(|_| rig.legless) }
     })
+}
+
+/// The tips of both wings, left first, and the bone that carries both of them.
+fn wing_tips(s: &crate::skeleton::Skeleton, bind: &[Mat4]) -> Option<([usize; 2], usize)> {
+    use crate::ik::{detect_side_from_tokens, has_any_token, tokenize_bone_name, BoneSide};
+    let names: Vec<_> = s.bones.iter().map(|b| tokenize_bone_name(&b.name)).collect();
+    let far = |side: BoneSide, from: Vec3| (0..s.bones.len())
+        .filter(|&b| has_any_token(&names[b], &["wing"]) && detect_side_from_tokens(&names[b]) == Some(side))
+        .max_by(|&a, &b| pos(bind[a]).distance(from).total_cmp(&pos(bind[b]).distance(from)));
+    let first = |side| (0..s.bones.len()).find(|&b| has_any_token(&names[b], &["wing"]) && detect_side_from_tokens(&names[b]) == Some(side));
+    let (l, r) = (first(BoneSide::Left)?, first(BoneSide::Right)?);
+    let carrier = std::iter::successors(s.bones[l].parent, |&b| s.bones[b].parent).find(|&b| crate::anatomy::under(s, r, b))?;
+    let from = pos(bind[carrier]);
+    Some(([far(BoneSide::Left, from)?, far(BoneSide::Right, from)?], carrier))
+}
+
+/// Two legs and nothing that could be an arm: no bone is named after one, and none outside the legs rests as far out
+/// as the hips, so an arm under a name nobody knows still counts as one.
+fn armless(s: &crate::skeleton::Skeleton, body: &crate::limbs::Body, feet: &[crate::limbs::Limb]) -> bool {
+    use crate::ik::{is_arm_tokens, tokenize_bone_name};
+    let [a, b] = feet else { return false };
+    let bind = s.compute_world_matrices(&s.rest_pose());
+    let (l, r) = (pos(bind[a.joints[0]]), pos(bind[b.joints[0]]));
+    let (middle, across, half) = ((l + r) / 2., (l - r).normalize_or_zero(), l.distance(r) / 2.);
+    half > 1e-6
+        && !body.parts.contains(&Part::Fingers)
+        && s.bones.iter().enumerate().all(|(i, bone)| {
+            [a, b].iter().any(|leg| crate::anatomy::under(s, i, leg.joints[0]))
+                || (!is_arm_tokens(&tokenize_bone_name(&bone.name)) && (pos(bind[i]) - middle).dot(across).abs() < half)
+        })
+}
+
+/// Can this part of a creature stab? A sting, a horn or a leg grows out of the body. The body itself and the head only ram.
+// shortcut: goes by the name and the place of the bone. How sharp its skin is, no one measures; do so if a blunt feeler gets by.
+pub(super) fn can_sting(s: &crate::skeleton::Skeleton, bone: usize) -> bool {
+    use crate::ik::{detect_side_from_tokens, is_head_tokens, is_torso_tokens, tokenize_bone_name};
+    let name = tokenize_bone_name(&s.bones[bone].name);
+    !is_head_tokens(&name) && !is_torso_tokens(&name, detect_side_from_tokens(&name))
+        && body_center(s).is_none_or(|hub| !crate::anatomy::under(s, hub, bone))
 }
 
 /// A bone named after a leg, on either side or none.
@@ -194,6 +241,7 @@ pub(super) fn review_rig(s: &crate::skeleton::Skeleton) -> ReviewRig {
         kind,
         hub: if kind == "human" { body.hub } else { hub },
         legless: kind == "human" && feet.is_empty() && leg_bone(s).is_none(),
+        armless: kind == "human" && armless(s, &body, &feet),
         feet,
         compact,
     }
@@ -376,9 +424,10 @@ pub(super) struct FloorGap {
 
 impl AnimSession {
     /// The weapon in the skin that has marks at both ends, with its vertices in the space of its bone and its faces.
+    /// Its edge is read from that surface.
     pub(crate) fn skinned_weapon(&self) -> Option<(Weapon, Vec<Vec3>, Vec<[usize; 3]>)> {
         let model = self.model.as_ref()?;
-        let weapon = embedded_grip(model)?;
+        let mut weapon = embedded_grip(model)?;
         let s = &model.skeleton;
         let (mut vertices, mut faces) = (Vec::new(), Vec::new());
         for mesh in &model.primitives {
@@ -394,6 +443,15 @@ impl AnimSession {
                 let at = |i: u32| own.get(i as usize).copied().flatten();
                 Some([at(t[0])?, at(t[1])?, at(t[2])?])
             }));
+        }
+        if let Some((edge, double)) = crate::motion_ops::skinned_edge(weapon.tip, weapon.butt, &vertices, &faces) {
+            // Two sharp sides look alike. As with a prop, the outer one is on the side of the knuckles.
+            let rest = s.compute_world_matrices(&s.rest_pose());
+            let knuckles = crate::motion_ops::find_hand_pair(s).into_iter().flat_map(|(r, l)| [r, l])
+                .find(|&h| crate::anatomy::under(s, weapon.bone, h))
+                .and_then(|h| Some(rest[weapon.bone].inverse().transform_vector3(rest[h].transform_vector3(crate::compose::knuckle_axis(s, h)?))));
+            weapon.edge = Some(if double && knuckles.is_some_and(|k| edge.dot(k) < 0.) { -edge } else { edge });
+            weapon.double_edged = double;
         }
         Some((weapon, vertices, faces))
     }
@@ -490,6 +548,7 @@ impl AnimSession {
             duration: st.duration() as f32,
             fps,
             animal: rig.kind != "human",
+            armless: rig.armless,
             rig: rig.kind,
             limbs: feet.len(),
             height: h,
@@ -509,8 +568,19 @@ impl AnimSession {
             margin: 0.,
             ..Default::default()
         };
-        let solver = CollisionSolver::new(s, &[], &colliders, &cfg, s.bones.len());
+        let mut solver = CollisionSolver::new(s, &[], &colliders, &cfg, s.bones.len());
         let hulls = model.compute_bone_local_hulls();
+        // Two-bone legs that branch from a chassis are no limb to the reader above, which leaves nothing to measure.
+        if rig.kind != "human" && !solver.measures() {
+            let ends: Vec<_> = feet.iter().filter_map(|l| {
+                let far = hulls.get(l.end())?.iter().copied().max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?;
+                Some((l.end(), far))
+            }).collect();
+            solver.watch_ends(&ends, &colliders);
+        }
+        // A bird in the air stands on nothing. How high its lowest point is and how far its wings beat stand in for its feet.
+        let wings = if rig.kind == "winged" { wing_tips(s, &bind) } else { None };
+        let mut beats = [Vec::new(), Vec::new()];
         let mut embedded = embedded_weapons(model);
         let weapon_unit = if embedded.is_empty() { 1. } else { unit };
         let mut skin = Vec::new();
@@ -829,6 +899,16 @@ impl AnimSession {
                     tops.push(y);
                 }
             }
+            if let Some((tips, carrier)) = wings {
+                // Against the floor the model really stands on, never the one a request names.
+                if let Some(y) = hulls.iter().enumerate().take(w.len()).flat_map(|(j, hull)| hull.iter().map(move |v| (j, v)))
+                    .map(|(j, &v)| w[j].transform_point3(v).y).reduce(f32::min) {
+                    out.push("clearance", i, 100. * (y - lo.y) * unit / h);
+                }
+                for (beat, tip) in beats.iter_mut().zip(tips) {
+                    beat.push(rot(w[carrier]).inverse() * (pos(w[tip]) - pos(w[carrier])));
+                }
+            }
             let mut planted = 0;
             for (k, l) in feet.iter().enumerate() {
                 let (a, b, c) = (p(l.joints[0]), p(l.joints[1]), p(l.end()));
@@ -1015,8 +1095,8 @@ impl AnimSession {
             }
             let initial = *arm_start.get_or_insert(point - hip);
             out.push("gesture", i, ((point - hip) - initial).length() * 100. / h);
-            // Nothing says which part of a legless creature acts, so its fastest bone does.
-            let whole_step = (rig.kind == "nonhuman").then(|| {
+            // Nothing says which part of a creature without legs or arms acts, so its fastest bone does.
+            let whole_step = (rig.kind == "nonhuman" || rig.armless).then(|| {
                 let now: Vec<Vec3> = (0..w.len()).map(p).collect();
                 let step = last_bones.iter().zip(&now).map(|(a, b): (&Vec3, &Vec3)| a.distance(*b)).fold(0., f32::max);
                 last_bones = now;
@@ -1094,6 +1174,13 @@ impl AnimSession {
             out.push("shoulder_bob", 0, 50. * span(&shoulder_heights) / h);
         }
         out.push("joint_motion", 0, joint_peak);
+        // The weakest beat of either wing in any second of the clip: one flap at the start does not carry the rest.
+        let beat = ((WING_BEAT_S * fps).round() as usize).clamp(1, n);
+        for way in beats.iter().filter(|v| v.len() > n) {
+            for (i, v) in way.windows(beat + 1).enumerate() {
+                out.push("wing_beat", i, v.iter().map(|&d| angle(v[0], d)).fold(0., f32::max));
+            }
+        }
         let main = (0..s.bones.len())
             .filter(|&j| {
                 if whole || rig.compact {

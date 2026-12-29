@@ -824,6 +824,8 @@ pub fn resolve_self_collision_pose(
 
 struct CollisionTarget<'a> {
     bone: usize,
+    /// The point that is kept outside, in the space of the bone: the joint itself, but for `watch_ends`.
+    at: Vec3,
     movers: Option<(usize, usize)>,
     pairs: Vec<(&'a BodyCollider, f32)>,
 }
@@ -885,15 +887,41 @@ impl<'a> CollisionSolver<'a> {
                 !selected_bones.is_empty() || body.limb_of(b)
                     .is_some_and(|l| l.joints.contains(&root) && l.joints.contains(&mid))
             });
-            solver.targets.push(CollisionTarget { bone: b, movers, pairs });
+            solver.targets.push(CollisionTarget { bone: b, at: Vec3::ZERO, movers, pairs });
         }
         solver
+    }
+
+    /// Whether any point is held against any capsule. Without one nothing was measured.
+    pub(crate) fn measures(&self) -> bool {
+        self.targets.iter().any(|t| !t.pairs.is_empty())
+    }
+
+    /// For review only: legs the limb reader does not know, each as its last bone and the end of its skin. The joint and
+    /// the end are both held against the capsules, with the exclusions `new` uses. The end is one link below its bone.
+    pub(crate) fn watch_ends(&mut self, ends: &[(usize, Vec3)], colliders: &'a [BodyCollider]) {
+        let rest = self.skeleton.compute_world_matrices(&self.skeleton.rest_pose());
+        let default_radius = SELF_COLLISION_DEFAULT_OWN_RADIUS_M * body_scale_from_rest(self.skeleton, &rest);
+        let parent = |b: usize| self.skeleton.bones[b].parent;
+        for (bone, at) in ends.iter().flat_map(|&(b, end)| [(b, Vec3::ZERO), (b, end)]) {
+            let p = rest[bone].transform_point3(at);
+            let own = colliders.iter().find(|c| c.enabled && c.bone_index == bone).map_or(default_radius, |c| c.radius * 0.5);
+            let near = |col: usize| if at == Vec3::ZERO { is_collider_self_or_adjacent(self.skeleton, bone, col) }
+                else { col == bone || parent(bone) == Some(col) || parent(col) == Some(bone) };
+            let pairs = colliders.iter().filter(|c| c.enabled && c.radius > 1e-4 && c.bone_index < rest.len() && !near(c.bone_index))
+                .map(|c| (c, c.radius + own))
+                .filter(|(c, reach)| {
+                    let m = rest[c.bone_index];
+                    p.distance(closest_point_on_segment(p, m.transform_point3(c.offset), m.transform_point3(c.end_offset))) >= *reach
+                }).collect();
+            self.targets.push(CollisionTarget { bone, at, movers: None, pairs });
+        }
     }
 
     /// Read the same rest-pose exclusions and body pairs as the solver, without pushing any joint.
     pub(crate) fn review_depth(&self, world: &[Mat4]) -> Option<(f32, usize, usize)> {
         self.targets.iter().flat_map(|t| {
-            let p = world[t.bone].w_axis.truncate();
+            let p = world[t.bone].transform_point3(t.at);
             t.pairs.iter().map(move |(c, radius)| {
                 let m = world[c.bone_index];
                 let q = closest_point_on_segment(p, m.transform_point3(c.offset), m.transform_point3(c.end_offset));

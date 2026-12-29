@@ -503,8 +503,8 @@ fn measure(
         _ => None,
     };
     let prop = ix.map(|i| &session.props[i]);
-    // A weapon in the skin thrusts with its own ends and faces. They move with one bone, like a prop.
-    let skinned = if kind == "thrust" && prop.is_none() && p.get("bone").is_none() { session.skinned_weapon() } else { None };
+    // A weapon in the skin cuts and thrusts with its own ends and faces. They move with one bone, like a prop.
+    let skinned = if matches!(kind, "thrust" | "sweep") && prop.is_none() && p.get("bone").is_none() { session.skinned_weapon() } else { None };
     let bone = if let Some(v) = p.get("bone") {
         session.resolve_bone(v)?
     } else {

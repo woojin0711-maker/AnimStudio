@@ -269,11 +269,11 @@ impl AnimApp {
                 input[*k] = json!(list[draft.selections[i]].0);
             }
             let is_attack = matches!(input["action"].as_str(), Some("slash" | "thrust" | "strike"));
-            if input["action"] == "strike" {
+            if input["action"] == "strike" || input["action"] == "thrust" && input["rig"] == "multiped" {
                 let bone = self.render_opts.selected_bone.zip(self.model.as_ref()).and_then(|(b, m)| m.skeleton.bones.get(b)).map(|b| b.name.clone());
                 ui.label(format!("{}: {}", t("때리는 본", "Striking bone"), bone.as_deref().unwrap_or(t("없음", "None"))))
-                    .on_hover_text(t("뷰포트나 본 목록에서 지금 고른 본으로 때리는지 검사합니다. 주먹이면 손, 발차기면 발을 고르세요.",
-                        "The bone picked in the viewport or list. Pick the hand for a punch, the foot for a kick."));
+                    .on_hover_text(t("뷰포트나 본 목록에서 지금 고른 본으로 때리는지 검사합니다. 주먹이면 손, 발차기면 발, 거미가 침으로 찌르면 침의 끝 본을 고르세요.",
+                        "The bone picked in the viewport or list. Pick the hand for a punch, the foot for a kick, the last bone of the sting for a spider's thrust."));
                 input["strike_bone"] = json!(bone);
             }
             if is_attack && !slash {

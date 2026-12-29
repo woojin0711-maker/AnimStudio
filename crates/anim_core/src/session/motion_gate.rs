@@ -23,6 +23,25 @@ pub(super) enum Scope {
     Accessory,
 }
 
+/// Lowest point of a body in the air above the floor the model stands on, in % of its height.
+pub(super) const NO_STING: &str = "다족형의 찌르기에는 침·뿔·다리처럼 몸에서 뻗어 나온 본을 적으세요. 머리나 몸통으로 들이받으면 strike로 만드세요.";
+const MIN_CLEARANCE_PCT: f32 = 15.;
+/// Turn of each wing within any second of the clip, in degrees.
+const MIN_WING_BEAT_DEG: f32 = 20.;
+const MIN_FLIGHT_MPS: f32 = 0.1;
+/// Style rules about footfalls. A body in the air makes none.
+const FOOTFALL_RULES: [&str; 7] = ["step_length", "cadence", "rhythm_cv", "support_diff", "lift", "leg_participation", "bounce"];
+
+/// Style rules read from arms, shoulders, chest and head. A body built without arms owes only those it has the bones for.
+const UPPER_RULES: [&str; 18] = ["arm_open", "arm_asym", "arm_swing", "elbow", "wrist", "fist", "shoulder_bob", "shoulder_diff", "shoulder_lift",
+    "chest_tilt", "torso_turn", "lean", "head_bob", "head_chest", "head_down", "head_tilt", "gaze", "gaze_changes"];
+
+/// A winged body whose feet touch the floor on no frame of its idle or its way. That alone earns nothing: it is then held
+/// to `flight_checks`, and any other rig, or one step on the floor, to the checks of the ground.
+fn airborne(q: &Request, m: &Samples, scope: Scope) -> bool {
+    scope == Scope::Motion && m.rig == "winged" && (q.gait() || q.action == "idle") && m.max("grounded") == Some(0.)
+}
+
 pub(super) fn carries_travel(q: &Request, m: &Samples) -> bool {
     if q.ground_speed_mps.is_some_and(|v| v > 0.) {
         return false;
@@ -226,9 +245,30 @@ impl Evaluation {
             1.,
         );
     }
-    fn styles(&mut self, b: &Brief, m: &Samples, scope: Scope) {
+    /// What keeps a body up when nothing stands on the floor.
+    fn flight_checks(&mut self, q: &Request, m: &Samples, carries_travel: bool) {
+        self.check("balance", "flight_clearance_pct", m.min("clearance"), [MIN_CLEARANCE_PCT, 10000.], "P1",
+            "발이 바닥에 닿지 않는데 날고 있다고 볼 만큼 떠 있지도 않습니다. 몸을 더 띄우거나 발을 디디세요.");
+        self.check("delivery", "wing_beat_deg", m.min("wing_beat"), [MIN_WING_BEAT_DEG, 180.1], "P1",
+            "떠 있는 동안 날개가 멈춰 있습니다. 양쪽 날개를 1초 안에 한 번 이상 치게 하세요.");
+        if q.gait() {
+            let speed = if carries_travel { m.max("travel").map(|v| v / m.duration) } else { q.ground_speed_mps };
+            self.check("intent", "flight_speed_mps", speed, [MIN_FLIGHT_MPS, 100.], "P1", if speed.is_none() {
+                "제자리에서 나는 이동은 게임에서 움직이는 속도(ground_speed_mps)를 입력해야 합니다."
+            } else {
+                "날아서 이동하는 속도가 없습니다."
+            });
+        }
+    }
+    fn styles(&mut self, b: &Brief, m: &Samples, scope: Scope, airborne: bool) {
         self.style = json!({});
         for (id, r) in &b.rules {
+            if airborne && !r.required && FOOTFALL_RULES.contains(&id.as_str()) {
+                continue;
+            }
+            if m.armless && !r.required && !m.rows.contains_key(id.as_str()) && UPPER_RULES.contains(&id.as_str()) {
+                continue;
+            }
             // A body that stands still has no rhythm to read. What was asked for by name is still owed.
             if scope != Scope::Motion && !r.required && !m.rows.contains_key(id.as_str()) {
                 continue;
@@ -548,12 +588,15 @@ impl AnimSession {
     pub(super) fn lock_motion_style(&mut self, input: &Value) -> Result<Value, String> {
         let b = style::resolve(input)?;
         let q = &b.request;
-        if matches!(q.action.as_str(), "slash" | "thrust" | "guard")
+        if matches!(q.action.as_str(), "slash" | "thrust" | "guard") && !q.body_thrust()
             && self.model.as_ref().is_some_and(|m| motion_samples::review_rig(&m.skeleton).kind != "human") {
-            return Err("검격·찌르기·방어는 현재 사람형의 손과 무기만 지원합니다. / Human rig required.".into());
+            return Err("검격·방어와 무기 찌르기는 현재 사람형의 손과 무기만 지원합니다. 다족형이 침이나 다리로 찌르면 rig에 multiped와 strike_bone을 적으세요. / Human rig required.".into());
         }
         if let Some(bone) = &q.strike_bone {
-            self.resolve_moving_point(&json!(bone))?;
+            let at = self.resolve_moving_point(&json!(bone))?.0;
+            if q.body_thrust() && !self.model.as_ref().is_some_and(|m| motion_samples::can_sting(&m.skeleton, at)) {
+                return Err(NO_STING.into());
+            }
         }
         let st = self
             .current_stack()
@@ -643,7 +686,12 @@ impl AnimSession {
         } else {
             self.motion_warnings()
         };
-        let thrust = q.action == "thrust";
+        let sting = q.body_thrust();
+        if sting && !q.strike_bone.as_deref().and_then(|b| self.resolve_bone(&json!(b)).ok())
+            .is_some_and(|b| self.model.as_ref().is_some_and(|m| motion_samples::can_sting(&m.skeleton, b))) {
+            return Ok(unable(NO_STING));
+        }
+        let thrust = q.action == "thrust" && !sting;
         if thrust {
             let review = crate::attack::review(
                 self,
@@ -657,7 +705,7 @@ impl AnimSession {
                 Err(err) => return Ok(unable(&err)),
             }
         }
-        let strike = q.action == "strike";
+        let strike = q.action == "strike" || sting;
         if strike {
             match self.strike_contact(q.strike_bone.as_deref().unwrap_or_default(), &json!(q.target), None) {
                 Ok(v) => {
@@ -735,6 +783,8 @@ impl AnimSession {
             e.source("body", "joint_limits", |x| {
                 x.starts_with("body.") || x == "check_body_limits"
             });
+        }
+        if !m.animal && !m.armless {
             e.source("delivery", "upper_body", |x| {
                 matches!(
                     x,
@@ -821,7 +871,11 @@ impl AnimSession {
                 e.check("intent", "strike_start_overlap", Some(u8::from(c["touching_at_start"] == true) as f32), [0., 0.], "P0",
                     "시작할 때 이미 목표에 닿아 있습니다.");
                 e.check("intent", "strike_speed", number("first_speed_m_s"),
-                    [q.min_speed_mps.unwrap_or(production::MIN_STRIKE_MPS), 10000.], "P1", "닿는 순간의 속도가 부족합니다.");
+                    [q.min_speed_mps.unwrap_or(if sting { production::MIN_THRUST_MPS } else { production::MIN_STRIKE_MPS }), 10000.], "P1", "닿는 순간의 속도가 부족합니다.");
+                if sting {
+                    e.check("intent", "tip", number("tip_along"), [production::MIN_TIP_ALONG, 10.], "P1", "찌르는 끝이 목표에 먼저 닿아야 합니다.");
+                    e.check("intent", "thrust_forward", c["direction_ruf"][2].as_f64().map(|x| x as f32), [0.5, 1.001], "P1", "목표를 향해 뻗는지 확인하세요.");
+                }
                 e.check("intent", "strike_closing_m_s", number("closing_speed_m_s"), [0.01, 10000.], "P1",
                     "닿는 순간 목표 쪽으로 움직이지 않습니다.");
                 if let Some(w) = q.hit_window {
@@ -1007,7 +1061,12 @@ impl AnimSession {
                 );
             }
         }
-        if !matches!(m.rig, "flying" | "nonhuman") && !q.gait() && matches!(q.action.as_str(), "idle" | "guard") {
+        let carries_travel = carries_travel(q, &m);
+        let airborne = airborne(q, &m, scope);
+        if airborne {
+            e.flight_checks(q, &m, carries_travel);
+        }
+        if !airborne && !matches!(m.rig, "flying" | "nonhuman") && !q.gait() && matches!(q.action.as_str(), "idle" | "guard") {
             e.check(
                 "balance",
                 "balance_pct",
@@ -1052,8 +1111,7 @@ impl AnimSession {
             );
         }
         let mut slide_report = Value::Null;
-        let carries_travel = carries_travel(q, &m);
-        if q.gait() {
+        if q.gait() && !airborne {
             let unknown_speed = q.ground_speed_mps.is_none() && !carries_travel;
             let mut samples: Vec<_> = m.rows.get("slide").into_iter().flatten()
                 .filter(|_| !unknown_speed)
@@ -1119,8 +1177,8 @@ impl AnimSession {
                 "P2",
                 "팔다리 주요 관절의 움직임이 부족합니다.",
             );
-            // This reads limbs only, and a bite moves none. A strike has to prove its speed below.
-            if q.action != "strike" {
+            // This reads limbs only, and a bite moves none. A strike has to prove its speed below, and a flight its wings.
+            if !strike && !airborne {
                 e.check(
                     "intent",
                     "motion",
@@ -1169,6 +1227,14 @@ impl AnimSession {
                 [50., 100.],
                 "P1",
                 "정면 방어에서 한 손 이상이 골반 앞과 위를 막는지 확인하세요.",
+            ),
+            "gesture" if m.armless => e.check(
+                "intent",
+                "body_speed",
+                m.max("peak_speed"),
+                [0.05, 10000.],
+                "P1",
+                "손이 없는 몸이라 몸 전체를 봤지만 움직이는 곳이 없습니다.",
             ),
             "gesture" if !m.animal => e.check(
                 "intent",
@@ -1280,7 +1346,7 @@ impl AnimSession {
             "선택한 카메라에서 무기 또는 주 동작 부위의 가림을 확인하세요.",
         );
         if let Some(b) = &style {
-            e.styles(b, &m, scope);
+            e.styles(b, &m, scope, airborne);
         }
         if scope == Scope::Motion
             && !slash
@@ -1369,6 +1435,9 @@ impl AnimSession {
         }
         base["style"] = json!(style);
         base["visibility"] = m.visibility.take();
+        if airborne {
+            base["flight"] = json!({"min_clearance_pct":m.min("clearance"),"wing_beat_deg":m.min("wing_beat")});
+        }
         base["measurements"] = json!({"checked_props":m.prop_indices,"embedded_weapons":m.embedded_weapons,"detected_rig":m.rig,"height_m":m.height,"feet":m.limbs,"steps":m.steps,"weapon_hand":m.weapon,"collision_peak":m.collision,"fps":fps,"duration_s":d,"peak_time_s":m.max("peak_time"),"peak_speed":m.max("peak_speed"),"double_support_pct":m.mean("double_support")});
         Ok(e.finish(base, finalize, q.min_score))
     }
@@ -1485,7 +1554,7 @@ mod tests {
             m.push(id, 0, 1000.);
         }
         let mut e = Evaluation::default();
-        e.styles(&b, &m, Scope::Motion);
+        e.styles(&b, &m, Scope::Motion, false);
         let messages = e
             .issues
             .iter()
@@ -1570,7 +1639,7 @@ mod tests {
             for (key, _, _) in GROUPS {
                 e.mark(key, "positive", true, Some(100.), true, json!(1), 100.);
             }
-            e.styles(&b, &m, Scope::Motion);
+            e.styles(&b, &m, Scope::Motion, false);
             let result = e.finish(json!({}), true, None);
             assert_eq!(result["status"], expected);
             assert!(result["score"].as_f64().unwrap() > 99.);

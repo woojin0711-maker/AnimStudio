@@ -241,8 +241,9 @@ impl AnimSession {
             return Ok(g.finish(false, &p, &contact));
         }
         // The preview picker may fall back to a hidden prop. Completion
-        // requires a visible blade attached to a hand or one of its children.
-        let held = self.model.as_ref().and_then(|m| {
+        // requires a visible blade attached to a hand or one of its children,
+        // or without any prop a blade that is part of the skin of a hand.
+        let prop = self.model.as_ref().and_then(|m| {
             let s = &m.skeleton;
             let i = pick_weapon(s, self.props.iter().map(|p| (p.socket_bone, p.visible)))?;
             let prop = &self.props[i];
@@ -253,8 +254,13 @@ impl AnimSession {
                     .any(|&hand| crate::anatomy::under(s, prop.socket_bone, hand)))
             .then_some(i)
         });
-        match self.weapon() {
-            Ok(Some(w)) if held.is_some() && w.edge.is_some() => {
+        let held = match self.weapon() {
+            Ok(None) => self.skinned_weapon().map(|w| w.0),
+            Ok(w) => w.filter(|_| prop.is_some()),
+            Err(_) => None,
+        };
+        match held {
+            Some(w) if w.edge.is_some() => {
                 let request = json!({"kind":"sweep","hit_time":d/2.,"start_time":0.,"end_time":d,"slash_full_contact":true,"target":p["target"],"cut_edge":p["cut_edge"]});
                 match crate::attack::review(self, &request) {
                     Ok(r) => {
@@ -312,9 +318,10 @@ impl AnimSession {
     }
 
     fn read_warnings(&mut self, g: &mut Gate) -> Result<(), String> {
-        let nonhuman = self.model.as_ref().is_some_and(|m| {
+        let (nonhuman, armless) = self.model.as_ref().map_or((false, false), |m| {
             let asked = self.current_stack().and_then(|st| st.motion_style.as_ref()?["request"]["rig"].as_str());
-            motion_samples::review_rig(&m.skeleton).asked(&m.skeleton, asked).kind != "human"
+            let rig = motion_samples::review_rig(&m.skeleton).asked(&m.skeleton, asked);
+            (rig.kind != "human", rig.armless)
         });
         // Explicit two-hand locks use the animated prop samples in motion_gate.
         // Do not run a second, unwindowed test against the static socket.
@@ -331,7 +338,7 @@ impl AnimSession {
             "analyze_upper_body",
             "analyze_dynamics",
         ] {
-            if nonhuman && tool != "analyze_dynamics" { continue; }
+            if nonhuman && tool != "analyze_dynamics" || armless && tool == "analyze_upper_body" { continue; }
             let args = if tool == "analyze_dynamics" && self.weapon().ok().flatten().is_some() {
                 json!({"strike_bone":"prop_tip"})
             } else if tool == "analyze_upper_body" {

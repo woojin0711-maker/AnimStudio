@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 /// Limits below were set from 280 delivered clips (2026-12-28), see docs/설명서/내보내기검사.md.
 const MIN_SLASH_MPS: f32 = 8.;
-const MIN_THRUST_MPS: f32 = 2.5;
+pub(super) const MIN_THRUST_MPS: f32 = 2.5;
+/// How far out on the weapon, or on the sting, a thrust has to land.
+pub(super) const MIN_TIP_ALONG: f32 = 0.9;
 pub(super) const MIN_STRIKE_MPS: f32 = 2.;
 const MIN_QUALITY: f64 = 75.;
 const MIN_GENRE: f64 = 45.;
@@ -36,7 +38,7 @@ const THROW_S: f64 = 0.1;
 /// Every delivered clip reads 0. The elbow's reading turns with the forearm, so it stays advice.
 const MAX_REVERSED_KNEE_DEG: f64 = 10.;
 /// Raise this when a check or a limit changes: every earlier pass becomes void.
-const POLICY: u32 = 6;
+const POLICY: u32 = 8;
 const MAX_TARGET_RADIUS: f32 = 0.6;
 const MAX_TARGET_SPAN: f32 = 2.5;
 const MAX_FLOOR_SHIFT_M: f32 = 0.1;
@@ -550,11 +552,17 @@ impl Form {
                 let asked = h.min_speed_mps.or(locked.filter(|_| same));
                 no(asked.is_none_or(|v| !(floor..=100.).contains(&v)), &format!("hits {n}번: {own}의 접촉 속도 기준(min_speed_mps)은 {floor} m/s 이상으로 정하세요."));
                 let bone = h.strike_bone.as_deref().or(q.strike_bone.as_deref());
+                let sting = own == "thrust" && q.stings();
+                no(own == "thrust" && q.animal() && !sting, &format!("hits {n}번: 비사람형의 찌르기는 다족형(multiped)만 됩니다. 머리나 몸으로 들이받으면 strike로 만드세요."));
                 no(own == "strike" && bone.is_none(), &format!("hits {n}번 strike_bone: 때리는 본 이름이나 prop_tip을 쓰세요."));
+                // Read from the hit alone: the lock holds one bone, and must not lend it to a hit that named none.
+                no(sting && h.strike_bone.is_none(), &format!("hits {n}번 strike_bone: 다족형의 찌르기에는 타격마다 찌르는 본을 적으세요."));
+                no(sting && h.strike_bone.as_deref().is_some_and(|b| b == "prop_tip" || scene.skeleton.find_bone_by_name(b).is_some_and(|i| !motion_samples::can_sting(scene.skeleton, i))),
+                    &format!("hits {n}번 strike_bone: {}", motion_gate::NO_STING));
                 no(h.strike_bone.as_deref().is_some_and(|b| !scene.has(b)), &format!("hits {n}번 strike_bone: 이 모델에 없는 본이거나 붙인 무기가 없습니다."));
                 no(h.weapon_end.as_deref().is_some_and(|e| !matches!(e, "tip" | "butt") || own != "strike" || bone != Some("prop_tip")),
                     &format!("hits {n}번 weapon_end: strike_bone이 prop_tip인 타격에서 tip이나 butt를 씁니다."));
-                no(own != "strike" && h.strike_bone.is_some(), &format!("hits {n}번 strike_bone은 strike에만 씁니다."));
+                no(own != "strike" && !sting && h.strike_bone.is_some(), &format!("hits {n}번 strike_bone은 strike와 다족형의 thrust에만 씁니다."));
                 // The butt of a spear has no edge. That it is the butt that lands is measured below the hand.
                 no(own == "strike" && h.weapon_end.as_deref() != Some("butt") && bone.is_some_and(|b| scene.blade(b)), "날 있는 무기의 공격은 strike가 아니라 slash 또는 thrust로 만드세요. 자루 끝으로 때리면 weapon_end를 butt로 적으세요.");
                 if h.simultaneous_both {
@@ -929,6 +937,8 @@ impl AnimSession {
                 armed.push((h, saved_prop_weapon(p, Some(s))?.edge.is_some()));
             }
         }
+        // A blade that is part of the skin is one as well.
+        let own_blade = self.skinned_weapon().filter(|w| w.0.edge.is_some()).and_then(|w| hand_of(w.0.bone));
         let unit = crate::anatomy::physical_metres_per_unit(s);
         let low = model.compute_bounds().0.y * unit;
         let rig = motion_samples::review_rig(s);
@@ -943,7 +953,7 @@ impl AnimSession {
             arm_gun: guns.iter().any(|&b| hand_of(b).is_some()),
             meshes: &model.primitives,
             loaded: weapons.into_iter().chain(self.props.iter().filter(|p| p.visible).map(|p| p.socket_bone)).collect(),
-            blades: armed.iter().filter(|a| a.1).map(|a| a.0).collect(),
+            blades: armed.iter().filter(|a| a.1).map(|a| a.0).chain(own_blade).collect(),
             skeleton: s,
             slash_speed: st.slash_intent.as_ref().and_then(|v| v["min_speed_mps"].as_f64()).map(|v| v as f32),
             duration: st.duration(),
@@ -1029,6 +1039,12 @@ impl AnimSession {
         let mut form = Form::read(params)?;
         if form.style.get("loop_required").is_none_or(Value::is_null) {
             form.style["loop_required"] = json!(form.looping);
+        }
+        // Each hit of a creature names its own sting. The lock keeps the first one.
+        if form.style["action"] == "thrust" && form.style["rig"] == "multiped" && form.style.get("strike_bone").is_none_or(Value::is_null) {
+            if let Some(b) = form.hits().iter().find_map(|h| h.strike_bone.clone()) {
+                form.style["strike_bone"] = json!(b);
+            }
         }
         let request = style::resolve(&form.style)?.request;
         let st = self.current_stack().ok_or("먼저 클립을 만드세요.")?;
@@ -1184,6 +1200,7 @@ impl AnimSession {
 
     fn fill_rows(&mut self, form: &Form, q: &Request, rows: &mut Vec<Value>, score: &mut Value) -> Result<(), String> {
         let human = !q.animal();
+        let armless = motion_samples::review_rig(&self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton).armless;
         let scope = form.scope();
         // `finalize_motion` runs everything `validate_motion` does and, for a slash, `finalize_slash` too.
         let verdict = self.motion_verdict_of(true, &json!({}), scope)?;
@@ -1202,6 +1219,10 @@ impl AnimSession {
             }
             if !human && check != "analyze_dynamics" {
                 rows.push(row(check, label, "not_applicable", Value::Null, "사람형 전용 검사입니다. 비사람형은 finalize_motion의 다리 길이·겹침·바닥 검사를 받습니다.", vec![]));
+                continue;
+            }
+            if check == "analyze_upper_body" && armless {
+                rows.push(row(check, label, "not_applicable", Value::Null, "팔과 손이 없는 두 발 몸입니다. 다리·바닥·반복·튐·타격은 그대로 검사합니다.", vec![]));
                 continue;
             }
             let mut bad = list(&|i| i["source"] == check);
@@ -1256,7 +1277,11 @@ impl AnimSession {
         if q.rig.as_deref() == Some("nonhuman") {
             rows.push(row("support", "지지발", "not_applicable", Value::Null, "디딜 다리가 없는 뼈대입니다. 바닥 관통은 표면 전체를 0mm로 잽니다.", vec![]));
         }
-        if q.rig.as_deref() == Some("nonhuman") || scope != Scope::Motion {
+        let airborne = verdict["flight"].is_object();
+        if airborne {
+            rows.push(row("support", "지지발", "not_applicable", Value::Null, "발이 한 번도 닿지 않는 비행입니다. 떠 있는 높이와 날갯짓을 대신 잽니다.", vec![]));
+        }
+        if airborne || q.rig.as_deref() == Some("nonhuman") || scope != Scope::Motion {
             let gap = self.floor_gap()?;
             let mut r = judged("floor_contact", "바닥 관통", Some(gap.depth_mm), |v| v <= FLOOR_MM, "0mm", "몸의 표면이 바닥 아래로 내려갑니다.");
             if let Some(p) = r["problems"].get_mut(0) {
@@ -1276,7 +1301,7 @@ impl AnimSession {
         };
         let mut review = crate::motion_review::review(self, &json!({"bone":focus}))?;
         // That reading follows limbs. Where the parts that move are none, every bone is followed.
-        if scope == Scope::Accessory || q.rig.as_deref() == Some("nonhuman") || crate::limbs::read_body(s).limbs.is_empty() {
+        if airborne || armless || scope == Scope::Accessory || q.rig.as_deref() == Some("nonhuman") || crate::limbs::read_body(s).limbs.is_empty() {
             if let Some(t) = self.local_turns()?.into_iter().max_by(|a, b| a.fastest.total_cmp(&b.fastest)).filter(|t| t.fastest > 0.) {
                 review["current"]["fastest_joint"] = json!({"bone":s.bones[t.bone].name,"degrees_per_second":t.fastest,"frame":t.frame});
             }
@@ -1481,7 +1506,7 @@ impl AnimSession {
         for (n, h) in form.hits().iter().enumerate() {
             let own = h.kind.as_deref().unwrap_or(&form.attack_type);
             let target = h.target.clone().unwrap_or_else(|| json!(q.target));
-            let bone = h.strike_bone.clone().or_else(|| q.strike_bone.clone()).filter(|_| own == "strike");
+            let bone = h.strike_bone.clone().or_else(|| q.strike_bone.clone()).filter(|_| own == "strike" || own == "thrust" && q.stings());
             let other = bone.as_deref().filter(|_| h.simultaneous_both).map(|b|
                 h.other_side(s, b, &target).ok_or("simultaneous_both: 반대쪽 본을 찾지 못했습니다.")).transpose()?;
             sides.push((n, h, own, bone, target, h.simultaneous_both.then_some("strike_bone")));
@@ -1547,7 +1572,7 @@ impl AnimSession {
                 }
             };
             let weapon = if own != "strike" || bone == Some("prop_tip") { self.held_weapon()? } else { None };
-            if own == "strike" {
+            if own == "strike" || bone.is_some() {
                 contact = self.strike_contact(bone.unwrap_or_default(), &target, Some((h.time_s - HIT_WINDOW_S, h.time_s + HIT_WINDOW_S)))?;
             }
             if own != "slash" {
@@ -1558,7 +1583,9 @@ impl AnimSession {
                 } else {
                     need("first_speed_m_s", contact["first_speed_m_s"].as_f64(), speed, "닿는 순간의 속도가 부족합니다.");
                     if own == "thrust" {
-                        need("tip", Some(if contact["first_part"] == "tip" { contact["position_along_shaft"].as_f64().unwrap_or(0.) } else { 0. }), 0.9, "무기 끝이 먼저 닿아야 합니다.");
+                        let along = if bone.is_some() { contact["tip_along"].as_f64() }
+                            else { Some(contact["position_along_shaft"].as_f64().filter(|_| contact["first_part"] == "tip").unwrap_or(0.)) };
+                        need("tip", along, f64::from(MIN_TIP_ALONG), "찌르는 끝이 먼저 닿아야 합니다.");
                         need("thrust_forward", contact["direction_ruf"][2].as_f64(), 0.5, "목표 쪽으로 뻗지 않습니다.");
                     } else {
                         need("closing_speed_m_s", contact["closing_speed_m_s"].as_f64(), 0.01, "닿는 순간 목표 쪽으로 움직이지 않습니다.");
@@ -1615,7 +1642,8 @@ impl AnimSession {
                 let apart = first.zip(contact["first_s"].as_f64()).map(|(a, b)| (a - b).abs());
                 rows.push(tag(judged("simultaneous", "양쪽 동시 타격", apart, |v| v <= BOTH_SIDES_S + 1e-6, "0.05초 이하", "두 쪽이 함께 닿지 않습니다. 한쪽이 닿지 않거나 늦습니다.")));
             }
-            if own != "strike" {
+            // The expert attacks are swings and thrusts of a hand. Nothing there compares with a sting.
+            if own != "strike" && bone.is_none() {
                 // Each blow is read in its own window: a good first cut does not speak for a bad second one.
                 rows.push(tag(match self.score_active(&json!({"hit_start":(h.time_s - HIT_WINDOW_S).max(0.),"hit_end":h.time_s + HIT_WINDOW_S})) {
                     Ok(v) => judged("score_motion", "공격 품질 점수", v["total"].as_f64(), |v| v >= MIN_MELEE, "45점 이상", "전문가 공격과 비교한 점수가 낮습니다."),

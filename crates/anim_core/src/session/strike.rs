@@ -60,6 +60,12 @@ impl AnimSession {
             }
             lines.iter().map(|l| l.ends.map(|p| world[l.bone].transform_point3(p) * unit)).collect()
         };
+        // Where a spike ends: the skin furthest from the joint of the part that was named.
+        let rest = s.compute_world_matrices(&s.rest_pose());
+        let part = self.resolve_bone(&name).ok().and_then(|root| {
+            let far = |l: &Line| rest[l.bone].transform_point3(l.ends[0]).distance(rest[root].w_axis.truncate());
+            Some((root, lines.iter().max_by(|a, b| far(a).total_cmp(&far(b)))?))
+        });
         let start = s.compute_world_matrices(&st.evaluate(s, 0.))[hub].w_axis.truncate() * unit;
         let foot = target.foot(s, start);
 
@@ -85,11 +91,20 @@ impl AnimSession {
                 let v = (p - a0.lerp(b0, along)) / dt as f32;
                 let toward = (Vec3::new(foot.x, p.y, foot.z) - start.with_y(p.y)).normalize_or_zero();
                 let inward = (axis - p).try_normalize().unwrap_or(toward);
+                let way = v.normalize_or_zero();
+                let tip_along = part.as_ref().map(|(root, l)| {
+                    let world = s.compute_world_matrices(&st.evaluate(s, t));
+                    let from = world[*root].w_axis.truncate() * unit;
+                    let line = world[l.bone].transform_point3(l.ends[0]) * unit - from;
+                    (p - from).dot(line) / line.length_squared().max(1e-12)
+                });
                 return Ok(json!({
                     "any": true, "touching_at_start": false, "first_s": t, "first_frame": (t * fps).round(), "min_gap_m": 0.,
                     "first_part": s.bones[lines[k].bone].name, "first_speed_m_s": v.length(),
                     // From the butt (0) to the tip (1) of a held weapon.
                     "position_along_shaft": prop.is_some().then_some(1. - along),
+                    // From the joint (0) to the furthest skin (1) of the body part, and the way it moves: right, up, forward.
+                    "tip_along": tip_along, "direction_ruf": [way.dot(toward.cross(Vec3::Y)), way.y, way.dot(toward)],
                     "closing_speed_m_s": v.dot(inward).max(v.dot(toward)), "point_m": p.to_array(),
                 }));
             }

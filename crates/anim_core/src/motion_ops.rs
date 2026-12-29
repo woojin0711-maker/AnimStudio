@@ -1547,6 +1547,63 @@ pub(crate) fn blade_span(model: &Model) -> Option<(Vec3, f32)> {
     begins.map(|i| (way, i as f32 / SLICES as f32))
 }
 
+/// `blade_edge_spec` for a weapon that is part of a character's skin: its cutting edge, and whether the other side cuts too.
+/// Such a mesh follows no axis and holds pieces of the hand, so every way across it is tried. A blade is one along most of
+/// its reach: sharp in front of a thick back, or flat with two thin sides. The jaw of a wrench, the scoop of a shovel and
+/// the stock of a rifle are flat too, but only on 5 of the 13 cuts at most, where the dagger measured had 12.
+// shortcut: the head of an axe is too short to count, so its cut stays unmeasured. Name the edge on the model if one comes.
+pub(crate) fn skinned_edge(tip: Vec3, butt: Vec3, vertices: &[Vec3], faces: &[[usize; 3]]) -> Option<(Vec3, bool)> {
+    const CUTS: usize = 13;
+    const SHARP: f32 = 0.5;
+    const BLUNT: f32 = 0.75;
+    let long = (tip - butt).try_normalize()?;
+    let (side, up) = long.any_orthonormal_pair();
+    let used = || faces.iter().flatten().map(|&i| (vertices[i] - butt).dot(long));
+    let (lo, hi) = used().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+    let cuts: Vec<Vec<Vec3>> = (0..CUTS).map(|k| {
+        let at = hi * (0.35 + 0.05 * k as f32);
+        faces.iter().flat_map(|f| [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])]).filter_map(|(a, b)| {
+            let (p, q) = (vertices[a] - butt, vertices[b] - butt);
+            let (x, y) = (p.dot(long), q.dot(long));
+            ((x <= at) != (y <= at)).then(|| p.lerp(q, (at - x) / (y - x)))
+        }).collect()
+    }).collect();
+    let range = |points: &mut dyn Iterator<Item = f32>| points.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+    // For each way across: how many cuts are a blade towards it, how clearly, and where their edges lie.
+    let (mut single, mut double) = ((0, 0f32, Vec3::ZERO), (0, 0f32, Vec3::ZERO));
+    for deg in (0..360).step_by(2) {
+        let (y, x) = (deg as f32).to_radians().sin_cos();
+        let way = side * x + up * y;
+        let across = long.cross(way);
+        let (mut one, mut two) = ((0, 0f32, Vec3::ZERO), (0, 0f32, Vec3::ZERO));
+        for cut in &cuts {
+            let ((back, front), (a, b)) = (range(&mut cut.iter().map(|p| p.dot(way))), range(&mut cut.iter().map(|p| p.dot(across))));
+            let (width, thick) = (front - back, b - a);
+            if !(width > 0. && thick > 0.) {
+                continue;
+            }
+            let margin = |at: f32| range(&mut cut.iter().filter(|p| (p.dot(way) - at).abs() <= 0.08 * width).map(|p| p.dot(across)));
+            let (edge, spine) = (margin(front), margin(back));
+            let (sharp, blunt) = ((edge.1 - edge.0) / thick, (spine.1 - spine.0) / thick);
+            // From the middle of one side to the middle of the other: a diamond looks as flat some 13° off its edges.
+            let along = (way * width + across * (edge.0 + edge.1 - spine.0 - spine.1) * 0.5).normalize();
+            if width >= 0.5 * thick && sharp <= SHARP && blunt >= BLUNT {
+                one = (one.0 + 1, one.1 + blunt - sharp, one.2 + along);
+            }
+            if width >= 2. * thick && (thick <= 0.04 * (hi - lo) || sharp.max(blunt) <= SHARP) {
+                two = (two.0 + 1, two.1 + width / thick, two.2 + along);
+            }
+        }
+        for (best, new) in [(&mut single, one), (&mut double, two)] {
+            if (new.0, new.1) > (best.0, best.1) {
+                *best = new;
+            }
+        }
+    }
+    let (most, both) = if single.0 >= double.0 { (single, false) } else { (double, true) };
+    (3 * most.0 >= 2 * CUTS).then(|| most.2.try_normalize()).flatten().map(|edge| (edge, both))
+}
+
 fn mesh_edge(model: &Model) -> Option<(Vec3, bool)> {
     let (lo, hi) = model.compute_bounds();
     let long = (hi - lo).max_position();
@@ -2285,6 +2342,26 @@ mod tests {
     use super::*;
     use std::f32::consts::FRAC_PI_4;
 
+    #[test]
+    fn a_blade_in_the_skin_is_told_from_a_club_at_any_angle() {
+        let spin = |deg: f32| Quat::from_axis_angle(Vec3::Z, deg.to_radians());
+        // A straight bar of one cross-section, 0.4 long from z 0.1, turned about its length.
+        let bar = |shape: &[[f32; 2]], deg: f32| {
+            let n = shape.len();
+            let points: Vec<Vec3> = [0.1, 0.5].iter().flat_map(|&z| shape.iter().map(move |p| spin(deg) * Vec3::new(p[0], p[1], z))).collect();
+            let faces: Vec<_> = (0..n).flat_map(|i| { let j = (i + 1) % n; [[i, j, n + i], [j, n + j, n + i]] }).collect();
+            skinned_edge(Vec3::Z * 0.5, Vec3::ZERO, &points, &faces)
+        };
+        let round: Vec<[f32; 2]> = (0..16).map(|k| { let (y, x) = (k as f32 * std::f32::consts::TAU / 16.).sin_cos(); [x * 0.015, y * 0.015] }).collect();
+        for deg in [0., 37., 145., 290.] {
+            let knife = bar(&[[0.03, 0.], [-0.03, 0.01], [-0.03, -0.01]], deg).unwrap();
+            assert!(!knife.1 && knife.0.angle_between(spin(deg) * Vec3::X) < 5f32.to_radians(), "{deg}: {knife:?}");
+            let dagger = bar(&[[0.03, 0.], [0., 0.008], [-0.03, 0.], [0., -0.008]], deg).unwrap();
+            assert!(dagger.1 && dagger.0.dot(spin(deg) * Vec3::X).abs() > 0.995, "{deg}: {dagger:?}");
+            assert!(bar(&round, deg).is_none(), "round pole at {deg}");
+            assert!(bar(&[[0.02, 0.015], [-0.02, 0.015], [-0.02, -0.015], [0.02, -0.015]], deg).is_none(), "square bar at {deg}");
+        }
+    }
     #[test]
     fn stitch_cut_only_inside_the_clip() {
         let mut a = Clip::new_empty("a", 2.0, 30.0);

@@ -108,6 +108,106 @@ pub fn grown(weapon: &str, hand: &str, ends: bool) -> Model {
     boxes(&draft, "Armed")
 }
 
+/// A bird of prey with its wings half open.
+pub fn bird() -> Model {
+    let mut draft = rig::RigDraft { joints: vec![], mirror_x: None };
+    joints(&mut draft, &[("root", None, [0.; 3]), ("pelvis", Some("root"), [0., 0.6, -0.09]), ("spine_01", Some("pelvis"), [0., 0.76, -0.02]),
+        ("spine_02", Some("spine_01"), [0., 0.94, 0.05]), ("neck_01", Some("spine_02"), [0., 1.11, 0.12]), ("head", Some("neck_01"), [0., 1.23, 0.18])]);
+    for (side, x) in [("l", 1.), ("r", -1.)] {
+        let n = |name: &str| name.replace('*', side);
+        joints(&mut draft, &[(&n("wing_*_01"), Some("spine_02"), [0.15 * x, 1.08, 0.04]), (&n("wing_*_02"), Some(&n("wing_*_01")), [0.31 * x, 1.05, 0.]),
+            (&n("wing_*_03"), Some(&n("wing_*_02")), [0.7 * x, 1.1, 0.]), (&n("thigh_*"), Some("pelvis"), [0.12 * x, 0.55, 0.05]),
+            (&n("calf_*"), Some(&n("thigh_*")), [0.13 * x, 0.3, 0.02]), (&n("foot_*"), Some(&n("calf_*")), [0.14 * x, 0.05, 0.1])]);
+    }
+    boxes(&draft, "Falcon")
+}
+
+/// A spider on eight legs with a needle in front.
+pub fn spider() -> Model {
+    let mut draft = rig::RigDraft { joints: vec![], mirror_x: None };
+    joints(&mut draft, &[("root", None, [0.; 3]), ("body", Some("root"), [0., 0.3, 0.]), ("head", Some("body"), [0., 0.36, 0.22]),
+        ("stinger_01", Some("body"), [0., 0.2, 0.26]), ("stinger_02", Some("stinger_01"), [0., 0.2, 0.49])]);
+    for (side, x) in [("l", 1.), ("r", -1.)] {
+        for (k, z, far) in [(1, 0.21, 0.51), (2, 0.12, 0.24), (3, -0.12, -0.24), (4, -0.21, -0.51)] {
+            let n = |i: usize| format!("leg_{side}{k}_0{i}");
+            let wide = if k == 1 || k == 4 { 0.4 } else { 0.57 };
+            joints(&mut draft, &[(&n(1), Some("body"), [0.2 * x, 0.19, z]), (&n(2), Some(&n(1)), [0.7 * wide * x, 0.36, (z + far) / 2.]), (&n(3), Some(&n(2)), [wide * x, 0.03, far])]);
+        }
+    }
+    let mut model = boxes(&draft, "Spider");
+    let needle = model.skeleton.find_bone_by_name("stinger_02").unwrap() as u32;
+    for v in model.primitives.iter_mut().flat_map(|p| &mut p.vertices) {
+        // A needle is long and thin.
+        if u32::from(v.joints[0]) == needle && v.position[2] > 0.495 { v.position[2] += 0.15; }
+    }
+    (model.bounds_min, model.bounds_max) = model.compute_bounds();
+    model
+}
+
+/// A bell that walks on two boots: `human` legs and not one arm. `horns` puts a pair out to its sides.
+pub fn bell(horns: bool) -> Model {
+    let mut draft = rig::RigDraft { joints: vec![], mirror_x: None };
+    joints(&mut draft, &[("root", None, [0.; 3]), ("Hips", Some("root"), [0., 0.8, 0.]), ("Bell", Some("Hips"), [0., 0.95, 0.])]);
+    for (side, x) in [("L", 1.), ("R", -1.)] {
+        let n = |name: &str| format!("{name}_{side}");
+        joints(&mut draft, &[(&n("thigh"), Some("Hips"), [0.2 * x, 0.75, 0.]), (&n("calf"), Some(&n("thigh")), [0.2 * x, 0.42, 0.03]), (&n("foot"), Some(&n("calf")), [0.2 * x, 0.06, 0.])]);
+        if horns { joints(&mut draft, &[(&n("horn"), Some("Bell"), [0.5 * x, 1.2, 0.])]); }
+    }
+    boxes(&draft, "BellPenitent")
+}
+
+/// A machine on four legs of two bones each, which branch from its chassis.
+pub fn chassis() -> Model {
+    let mut draft = rig::RigDraft { joints: vec![], mirror_x: None };
+    joints(&mut draft, &[("root", None, [0.; 3]), ("body", Some("root"), [0., 0.46, 0.]), ("head", Some("body"), [0., 0.97, 0.])]);
+    for (side, x) in [("l", 1.), ("r", -1.)] {
+        for (end, z) in [("front", 1.), ("back", -1.)] {
+            let n = |i: usize| format!("leg_{end}_{side}_0{i}");
+            joints(&mut draft, &[(&n(1), Some("body"), [0.51 * x, 0.35, 0.39 * z]), (&n(2), Some(&n(1)), [0.92 * x, 0.39, 0.6 * z])]);
+        }
+    }
+    let mut model = boxes(&draft, "Amalgam");
+    let bones = model.skeleton.bones.clone();
+    for v in model.primitives.iter_mut().flat_map(|p| &mut p.vertices) {
+        let name = &bones[v.joints[0] as usize].name;
+        let p = &mut v.position;
+        if name == "body" {
+            // A hull that is wide enough to run a leg into.
+            (p[0], p[2]) = (p[0] * 15., p[2] * 15.);
+        } else if name.ends_with("_02") && p[0].abs() > 0.94 {
+            // The lower leg stands on the floor.
+            p[1] = 0.;
+        }
+    }
+    (model.bounds_min, model.bounds_max) = model.compute_bounds();
+    model
+}
+
+/// `grown` with a knife along the marks: a thick back, and an edge towards `deg` around the blade (0 is up, 90 the left).
+pub fn knife(deg: f32) -> Model {
+    let mut model = grown("weapon_l", "hand_l", true);
+    let s = &model.skeleton;
+    let world = s.compute_world_matrices(&s.rest_pose());
+    let at = |name: &str| (s.find_bone_by_name(name).unwrap(), world[s.find_bone_by_name(name).unwrap()].w_axis.truncate());
+    let ((bone, _), (_, a), (_, b)) = (at("weapon_l"), at("weapon_l_a"), at("weapon_l_b"));
+    let own: Vec<u32> = (0..s.bones.len()).filter(|&i| s.bones[i].name.starts_with("weapon_l")).map(|i| i as u32).collect();
+    let mesh = &mut model.primitives[0];
+    let gone: Vec<bool> = mesh.vertices.iter().map(|v| own.contains(&u32::from(v.joints[0]))).collect();
+    mesh.indices = mesh.indices.chunks_exact(3).filter(|t| !gone[t[0] as usize]).flatten().copied().collect();
+    let (long, edge) = ((b - a).normalize(), Quat::from_axis_angle((a - b).normalize(), deg.to_radians()) * Vec3::Y);
+    let across = long.cross(edge);
+    let first = mesh.vertices.len() as u32;
+    for end in [a, b] {
+        for p in [edge * 0.03, across * 0.01 - edge * 0.03, across * -0.01 - edge * 0.03] {
+            mesh.vertices.push(SkinnedVertex { position: (end + p).to_array(), normal: [0., 1., 0.], uv: [0.; 2], joints: [bone as _, 0, 0, 0], weights: [1., 0., 0., 0.] });
+        }
+    }
+    for t in [[0, 1, 2], [3, 5, 4], [0, 3, 4], [0, 4, 1], [1, 4, 5], [1, 5, 2], [2, 5, 3], [2, 3, 0]] {
+        mesh.indices.extend(t.map(|k| first + k));
+    }
+    model
+}
+
 /// Keys as `(bone, frame, turn in degrees about world X, Y, Z)` added to the rest pose at 60 fps.
 pub fn session(model: Model, name: &str, frames: u32, keys: &[(&str, u32, [f32; 3])]) -> AnimSession {
     let mut s = AnimSession { model: Some(model), ..Default::default() };
@@ -116,6 +216,18 @@ pub fn session(model: Model, name: &str, frames: u32, keys: &[(&str, u32, [f32; 
     s.working_pose = s.model.as_ref().unwrap().skeleton.rest_pose();
     key(&mut s, keys);
     s
+}
+
+/// Moves a bone off its rest place, along the axes of the world: `(frame, metres)`.
+pub fn shift(s: &mut AnimSession, bone: &str, keys: &[(u32, [f32; 3])]) {
+    let skeleton = &s.model.as_ref().unwrap().skeleton;
+    let b = skeleton.find_bone_by_name(bone).unwrap();
+    let rest = skeleton.bones[b].rest_local;
+    let world = skeleton.compute_world_matrices(&skeleton.rest_pose());
+    let parent = skeleton.bones[b].parent.map_or(Quat::IDENTITY, |p| Quat::from_mat4(&world[p]));
+    for &(frame, by) in keys {
+        s.stacks[0].base.set_bone_key(b, f64::from(frame) / 60., Transform { translation: rest.translation + parent.inverse() * Vec3::from(by), ..rest }, 1e-4);
+    }
 }
 
 pub fn key(s: &mut AnimSession, keys: &[(&str, u32, [f32; 3])]) {

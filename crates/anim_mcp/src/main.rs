@@ -213,11 +213,11 @@ fn style_schema() -> Value {
         "hit_window":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0},"description":"첫 접촉 허용 또는 방어 구간 [시작 초, 끝 초]. 양손 무기의 기본 파지 구간입니다."},
         "grip_window":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0},"description":"두 손으로 잡아야 하는 구간 [시작 초, 끝 초]. 타격 구간보다 우선합니다. 둘 다 없으면 실제로 잡은 구간만 검사합니다."},
         "target":{"type":"object","description":"검격·찌르기·타격 목표 distance(m), angle(도), height, radius(m)"},
-        "strike_bone":{"type":"string","description":"action이 strike일 때 때리는 본 이름. 날 없는 둔기를 손에 들었으면 prop_tip."},
+        "strike_bone":{"type":"string","description":"action이 strike이거나 다족형(multiped)의 thrust일 때 때리는 본 이름. 날 없는 둔기를 손에 들었으면 prop_tip(strike만). 침·뿔·다리로 찌르면 그 끝 본. 머리·몸통은 strike로 냅니다."},
         "min_score":{"type":"number","minimum":0,"maximum":100},"min_speed_mps":{"type":"number"},
         "direction":{"type":"string","enum":["any","left","right","up","down"]},"cut_edge":{"type":"string","enum":["outer","inner"],"description":"낫은 명시한 blade_edge가 안쪽을 향하는 외날(double_edged=false, grip_edge_side=inner)이면 inner를 씁니다. 칼등은 허용하지 않습니다."},
         "event_s":{"type":"number","description":"피격의 충격 시각(초). 반응 시작 전의 고요한 자세부터 검사용 클립을 잡으세요."},
-        "ground_speed_mps":{"type":"number","description":"제자리 이동에 더할 캐릭터 이동 속도(m/s). 루트 이동이 이미 있으면 0."},
+        "ground_speed_mps":{"type":"number","description":"제자리 이동에 더할 캐릭터 이동 속도(m/s). 루트 이동이 이미 있으면 0. 날개형이 뜬 채 제자리에서 나는 이동은 게임의 실제 속도를 꼭 적으세요."},
         "ground_angle":{"type":"number","description":"추가 이동 방향(도). 정면 0, 오른쪽 90."},
         "floor_y":{"type":"number","description":"바닥 높이(m)"},"view":{"type":"object","description":"검사 카메라 yaw, pitch(도)"}
     }})
@@ -722,13 +722,13 @@ fn tool_definitions() -> Value {
                 "required": ["purpose", "attack_type", "loop", "style"],
                 "properties": {
                     "purpose": { "type": "string", "description": "누가 왜 무엇을 하는지 10자 이상의 문장. 예: 앞에 선 기사의 목을 노려 오른쪽에서 크게 벤다" },
-                    "attack_type": { "type": "string", "enum": anim_core::session::ATTACK_TYPES.iter().map(|c| c.0).collect::<Vec<_>>(), "description": "slash 날로 베기, thrust 끝으로 찌르기, strike 맨손·발·몸통·물기·발톱·둔기, ranged 사격·투척(shots 필수), setup 쏘거나 때리지 않는 예고·조준 대기·장전·마무리, special 소환·분사, none 공격 아님" },
+                    "attack_type": { "type": "string", "enum": anim_core::session::ATTACK_TYPES.iter().map(|c| c.0).collect::<Vec<_>>(), "description": "slash 날로 베기, thrust 끝으로 찌르기(다족형은 침·뿔·다리 본을 타격마다 strike_bone에 적음, 그 밖의 비사람형은 안 됨), strike 맨손·발·몸통·물기·발톱·둔기, ranged 사격·투척(shots 필수), setup 쏘거나 때리지 않는 예고·조준 대기·장전·마무리, special 소환·분사, none 공격 아님" },
                     "loop": { "type": "boolean", "description": "반복해서 재생할 동작인가. style.loop_required와 같아야 하며, 생략하면 그 값이 자동으로 들어갑니다. true면 접수할 때 클립의 반복 재생도 켜져 저장됩니다." },
                     "hits": { "type": "array", "description": "slash, thrust, strike에 필수. 때리는 순간마다 하나씩 시각 순서로 적습니다. 연타와 사격 뒤 총검은 모든 타격을 적으세요. 타임라인에 WeaponTrace, HitBox, Hit_1 같은 타격 마커가 있으면 마커마다 하나씩 있어야 합니다.", "items": { "type": "object", "properties": {
                         "time_s": { "type": "number", "description": "처음 닿을 시각(초). 앞뒤 0.1초 안에 닿아야 합니다." },
                         "type": { "type": "string", "enum": ["slash", "thrust", "strike"], "description": "생략하면 attack_type" },
                         "target": { "type": "object", "description": "생략하면 style.target" },
-                        "strike_bone": { "type": "string", "description": "때리는 본 이름 또는 prop_tip" }, "min_speed_mps": { "type": "number" }, "direction": { "type": "string" },
+                        "strike_bone": { "type": "string", "description": "때리는 본 이름 또는 prop_tip. strike와 다족형의 thrust에 씁니다. 다족형의 thrust는 타격마다 꼭 적습니다" }, "min_speed_mps": { "type": "number" }, "direction": { "type": "string" },
                         "weapon_end": { "type": "string", "enum": ["tip", "butt"], "description": "prop_tip으로 때릴 때 먼저 닿을 쪽. 생략하면 tip, 자루나 개머리판이면 butt. 날 있는 무기는 butt일 때만 strike로 받고, 손보다 뒤쪽이 먼저 닿아야 합니다. 날 쪽은 무기 메시에서 읽으므로 tip_end를 뒤집어도 바뀌지 않고, 서로 다르면 막습니다." },
                         "simultaneous_both": { "type": "boolean", "description": "strike에서 양손이나 양발이 마커 하나 안에서 함께 때릴 때 true. 두 쪽 모두 자기 목표에 정한 속도로 닿아야 하고, 닿는 시각 차이는 0.05초까지입니다." },
                         "other_bone": { "type": "string", "description": "simultaneous_both일 때 반대쪽 본. 생략하면 strike_bone의 좌우 짝" },

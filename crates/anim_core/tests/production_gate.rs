@@ -1485,3 +1485,290 @@ fn an_edged_weapon_strikes_with_its_butt_only() {
     // A staff has no edge, and either end is a club.
     for end in [Value::Null, json!("butt")] { call(&mut holder("Atk_Punch", "staff"), "submit_production_intent", form(end)).unwrap(); }
 }
+
+fn codes(s: &mut AnimSession, check: &str) -> Vec<String> {
+    check_row(s, check).1["problems"].as_array().unwrap().iter().map(|p| p["code"].as_str().unwrap().to_string()).collect()
+}
+
+/// A bird held `up` metres off the ground, whose wings sweep `beat` degrees either way twice in two seconds.
+fn flight(action: &str, speed: Option<f32>, up: f32, beat: f32) -> AnimSession {
+    let mut form = idle_form("winged", "none");
+    form["style"]["action"] = json!(action);
+    if let Some(v) = speed { form["style"]["ground_speed_mps"] = json!(v); }
+    let mut s = made(bird(), if action == "idle" { "Idle" } else { "Walk_Fwd" }, 120, &[("head", 0, [0.; 3]), ("head", 60, [0., 4., 0.]), ("head", 120, [0.; 3])], form);
+    for f in (0..=120).step_by(5) {
+        let a = beat * (f as f32 / 60. * std::f32::consts::TAU).sin();
+        key(&mut s, &[("wing_l_01", f, [0., 0., a]), ("wing_r_01", f, [0., 0., -a])]);
+    }
+    shift(&mut s, "pelvis", &[(0, [0., up, 0.]), (30, [0., up + 0.02, 0.]), (60, [0., up, 0.]), (90, [0., up + 0.02, 0.]), (120, [0., up, 0.])]);
+    s
+}
+
+#[test]
+fn a_bird_in_the_air_is_held_to_its_flight_instead_of_its_feet() {
+    for (action, speed) in [("idle", None), ("walk", Some(2.2))] {
+        let mut s = flight(action, speed, 0.5, 35.);
+        passed(&mut s);
+        assert_eq!(check_row(&mut s, "support").1["status"], "not_applicable");
+        assert_eq!(check_row(&mut s, "floor_contact").1["status"], "passed");
+    }
+    let refuse = |name: &str, mut s: AnimSession, code: &str| {
+        let c = codes(&mut s, "finalize_motion");
+        assert!(c.iter().any(|c| c == code), "{name}: {c:?}");
+        never_leaves(&mut s, name);
+    };
+    refuse("stiff_wings", flight("idle", None, 0.5, 0.), "wing_beat_deg");
+    refuse("too_low", flight("idle", None, 0.1, 35.), "flight_clearance_pct");
+    refuse("no_speed", flight("walk", None, 0.5, 35.), "flight_speed_mps");
+    refuse("standing_still", flight("walk", Some(0.), 0.5, 35.), "flight_speed_mps");
+    let mut one_wing = flight("idle", None, 0.5, 35.);
+    key(&mut one_wing, &(0..=120).step_by(5).map(|f| ("wing_r_01", f, [0.; 3])).collect::<Vec<_>>());
+    refuse("one_wing", one_wing, "wing_beat_deg");
+    // Through the floor.
+    let mut sunk = flight("idle", None, 0.5, 35.);
+    shift(&mut sunk, "pelvis", &[(60, [0., -0.2, 0.])]);
+    assert!(failed(&mut sunk).contains(&"finalize_motion".to_string()));
+    never_leaves(&mut sunk, "sunk_bird");
+}
+
+#[test]
+fn nothing_that_walks_gets_off_the_ground_by_hovering() {
+    for (rig, model, hip) in [("human", human(), "pelvis"), ("quadruped", beast(), "pelvis"), ("multiped", spider(), "body"), ("quadruped", chassis(), "body")] {
+        let name = model.name.clone();
+        for (action, clip) in [("idle", "Idle"), ("walk", "Walk_Fwd")] {
+            let mut form = idle_form(rig, "none");
+            form["style"]["action"] = json!(action);
+            if action == "walk" { form["style"]["ground_speed_mps"] = json!(1.); }
+            let mut s = made(model.clone(), clip, 120, &[], form);
+            shift(&mut s, hip, &[(0, [0., 0.5, 0.]), (60, [0., 0.52, 0.]), (120, [0., 0.5, 0.])]);
+            let (clip, row) = check_row(&mut s, "finalize_motion");
+            assert!(clip["status"] != "passed" && row["status"] != "passed", "{name} {action}: {row:#}");
+            never_leaves(&mut s, &format!("hover_{name}_{action}"));
+        }
+        // Nor by calling itself a bird.
+        assert!(call(&mut session(model, "Idle", 120, &[]), "submit_production_intent", idle_form("winged", "none")).unwrap_err().contains("style.rig"), "{name}");
+    }
+}
+
+#[test]
+fn a_leg_run_into_the_body_is_measured_on_every_rig() {
+    const SWAY: &[(&str, u32, [f32; 3])] = &[("head", 0, [0.; 3]), ("head", 60, [2., 3., 0.]), ("head", 120, [0.; 3])];
+    passed(&mut made(chassis(), "Idle", 120, SWAY, idle_form("quadruped", "none")));
+    let leg = [("leg_front_l_01", 0, [0.; 3]), ("leg_front_l_01", 50, [-50., -150., 0.]), ("leg_front_l_01", 70, [-50., -150., 0.]), ("leg_front_l_01", 120, [0.; 3])];
+    let mut s = made(chassis(), "Idle", 120, &[SWAY, &leg].concat(), idle_form("quadruped", "none"));
+    let c = codes(&mut s, "finalize_motion");
+    assert!(c.contains(&"penetration_cm".to_string()), "{c:?}");
+    never_leaves(&mut s, "leg_in_hull");
+    // A person keeps the limits of a person.
+    let arm = [("upperarm_r", 0, [0.; 3]), ("upperarm_r", 60, [-35., 0., 40.]), ("upperarm_r", 120, [0.; 3]),
+        ("lowerarm_r", 0, [0.; 3]), ("lowerarm_r", 60, [-20., 115., 0.]), ("lowerarm_r", 120, [0.; 3])];
+    let mut s = made(human(), "Idle", 120, &[IDLE, &arm].concat(), idle_form("human", "none"));
+    shift(&mut s, "lowerarm_r", &[(60, [0.3, 0., 0.])]);
+    let c = codes(&mut s, "finalize_motion");
+    assert!(c.contains(&"penetration_cm".to_string()), "{c:?}");
+    never_leaves(&mut s, "arm_in_chest");
+}
+
+fn sting_form(rig: &str) -> Value {
+    json!({"purpose":"앞에 선 적의 몸통에 침을 깊이 찔러 넣는다","attack_type":"thrust","loop":false,"hits":[{"time_s":0.6,"strike_bone":"stinger_02","min_speed_mps":2.5}],
+        "style":{"preset":"civilian","action":"thrust","rig":rig,"weapon":"none","target":{"distance":1.1,"angle":0,"height":[0.05,1.0],"radius":0.2}}})
+}
+/// The needle goes back, then `reach` metres out of the body between frames 30 and `until`.
+fn sting(reach: f32, until: u32, form: Value) -> AnimSession {
+    let mut s = made(spider(), "Atk_Inject", 90, &[("head", 0, [0.; 3]), ("head", 24, [-6., 0., 0.]), ("head", 38, [5., 0., 0.]), ("head", 90, [0.; 3])], form);
+    shift(&mut s, "stinger_01", &[(0, [0.; 3]), (24, [0., 0., -0.1]), (30, [0., 0., -0.1]), (until, [0., 0., reach]), (until + 6, [0., 0., reach]), (88, [0.; 3])]);
+    s
+}
+
+#[test]
+fn a_creature_stings_with_the_part_it_names() {
+    let mut s = sting(0.36, 39, sting_form("multiped"));
+    let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+    assert_eq!(v["status"], "passed", "{:#}", v["clips"][0]["checks"]);
+    for (name, reach, until, code) in [("sting_short", 0.1, 39, "contact"), ("sting_slow", 0.36, 60, "contact")] {
+        let mut s = sting(reach, until, sting_form("multiped"));
+        assert!(codes(&mut s, "hit_contact").contains(&code.to_string()), "{name}");
+        never_leaves(&mut s, name);
+    }
+    // In time, but pushed rather than stabbed.
+    let mut s = sting(0.26, 39, sting_form("multiped"));
+    shift(&mut s, "stinger_01", &[(30, [0., 0., 0.18]), (39, [0., 0., 0.3])]);
+    assert!(codes(&mut s, "hit_contact").contains(&"first_speed_m_s".to_string()));
+    never_leaves(&mut s, "pushed");
+    // The needle lies across the way it goes: its flank lands, not its end.
+    let mut s = sting(0.5, 39, sting_form("multiped"));
+    key(&mut s, &[("stinger_02", 0, [0.; 3]), ("stinger_02", 24, [0., 90., 0.]), ("stinger_02", 60, [0., 90., 0.]), ("stinger_02", 90, [0.; 3])]);
+    assert!(codes(&mut s, "hit_contact").contains(&"tip".to_string()));
+    never_leaves(&mut s, "flat_needle");
+
+    let refuse = |model: anim_core::Model, form: Value, word: &str| {
+        let e = ask(model, "Atk_Inject", form).err().unwrap();
+        assert!(e.contains(word), "{word}: {e}");
+    };
+    let mut open = sting_form("multiped");
+    open["hits"][0].as_object_mut().unwrap().remove("strike_bone");
+    refuse(spider(), open, "strike_bone");
+    // A person needs a weapon to thrust, and cannot borrow the rule of the beasts.
+    let mut hand = sting_form("human");
+    hand["hits"][0]["strike_bone"] = json!("hand_r");
+    refuse(human(), hand.clone(), "충돌");
+    hand["hits"][0].as_object_mut().unwrap().remove("strike_bone");
+    refuse(human(), hand, "충돌");
+    let mut beast = sting_form("multiped");
+    beast["hits"][0]["strike_bone"] = json!("hand_r");
+    refuse(human(), beast, "style.rig");
+}
+
+#[test]
+fn only_a_many_legged_creature_stabs_and_not_with_its_head_or_body() {
+    let refuse = |model: anim_core::Model, form: Value, word: &str| {
+        let e = ask(model, "Atk_Inject", form.clone()).err().unwrap_or_else(|| panic!("taken: {form}"));
+        assert!(e.contains(word), "{word}: {e}");
+    };
+    // A hound, a hawk and a drone ram. Naming the bone in the style, or only the hit a thrust, opens no side door.
+    for (model, rig, bone) in [(beast as fn() -> anim_core::Model, "quadruped", "head"), (beast, "quadruped", "neck_01"), (bird, "winged", "head"), (drone, "flying", "turret"), (plant, "nonhuman", "bloom")] {
+        let mut form = sting_form(rig);
+        form["hits"][0]["strike_bone"] = json!(bone);
+        refuse(model(), form.clone(), "다족형");
+        form["style"]["strike_bone"] = json!(bone);
+        refuse(model(), form.clone(), "다족형");
+        (form["attack_type"], form["style"]["action"], form["hits"][0]["type"]) = (json!("strike"), json!("strike"), json!("thrust"));
+        refuse(model(), form.clone(), "다족형(multiped)만");
+        (form["attack_type"], form["style"]["action"], form["style"]["rig"]) = (json!("thrust"), json!("thrust"), json!("multiped"));
+        form["hits"][0].as_object_mut().unwrap().remove("type");
+        refuse(model(), form, "style.rig");
+        let mut s = session(model(), "Atk_Inject", 90, &[]);
+        let mut style = sting_form(rig)["style"].clone();
+        style["strike_bone"] = json!(bone);
+        assert!(call(&mut s, "lock_motion_style", style).unwrap_err().contains("다족형"), "{rig}");
+    }
+    for bone in ["head", "body", "root", "prop_tip"] {
+        let mut form = sting_form("multiped");
+        form["hits"][0]["strike_bone"] = json!(bone);
+        refuse(spider(), form, "뻗어 나온 본");
+    }
+    let mut style = sting_form("multiped")["style"].clone();
+    style["strike_bone"] = json!("head");
+    assert!(call(&mut session(spider(), "Atk_Inject", 90, &[]), "lock_motion_style", style).unwrap_err().contains("뻗어 나온 본"));
+    let mut leg = sting_form("multiped");
+    leg["hits"][0]["strike_bone"] = json!("leg_l1_03");
+    ask(spider(), "Atk_Inject", leg).unwrap();
+}
+
+#[test]
+fn every_sting_names_its_own_part() {
+    let mut form = sting_form("multiped");
+    form["hits"] = json!([{"time_s":0.6,"strike_bone":"stinger_02","min_speed_mps":2.5}, {"time_s":1.6,"strike_bone":"stinger_02","min_speed_mps":2.5}]);
+    let twice = |form: Value| {
+        let mut s = made(spider(), "Atk_Jab2", 150, &[("head", 0, [0.; 3]), ("head", 24, [-6., 0., 0.]), ("head", 38, [5., 0., 0.]), ("head", 84, [-6., 0., 0.]), ("head", 98, [5., 0., 0.]), ("head", 150, [0.; 3])], form);
+        shift(&mut s, "stinger_01", &[(0, [0.; 3]), (24, [0., 0., -0.1]), (30, [0., 0., -0.1]), (39, [0., 0., 0.36]), (45, [0., 0., 0.36]),
+            (84, [0., 0., -0.1]), (90, [0., 0., -0.1]), (99, [0., 0., 0.36]), (105, [0., 0., 0.36]), (148, [0.; 3])]);
+        s
+    };
+    let mut s = twice(form.clone());
+    let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+    assert_eq!(v["status"], "passed", "{:#}", v["clips"][0]["checks"]);
+    for k in 0..2 {
+        let mut open = form.clone();
+        open["hits"][k].as_object_mut().unwrap().remove("strike_bone");
+        let word = format!("hits {}번 strike_bone", k + 1);
+        // The bone of the other blow, or of the style, is not lent to this one.
+        for lent in [Value::Null, json!("stinger_02")] {
+            open["style"]["strike_bone"] = lent;
+            let e = ask(spider(), "Atk_Jab2", open.clone()).err().unwrap();
+            assert!(e.contains(&word) && !e.contains(&format!("hits {}번", 2 - k)), "{e}");
+        }
+        // Nor after the intent was taken.
+        let mut s = twice(form.clone());
+        s.stacks[0].production_intent.as_mut().unwrap()["form"]["hits"][k].as_object_mut().unwrap().remove("strike_bone");
+        let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+        assert!(v["clips"][0]["failed"].as_array().unwrap().contains(&json!("intent")) && v.to_string().contains(&word), "{v:#}");
+        never_leaves(&mut s, &format!("sting_unnamed_{k}"));
+    }
+}
+
+/// A turn of the whole body from right to left with the arm out, so that a knife whose edge looks left cuts.
+fn cut(deg: f32) -> AnimSession {
+    let form = json!({"purpose":"앞에 선 적의 옆구리를 단검으로 크게 벤다","attack_type":"slash","loop":false,"hits":[{"time_s":0.8,"min_speed_mps":8}],
+        "style":{"preset":"knight","action":"slash","rig":"human","weapon":"left","min_speed_mps":8,"target":{"distance":0.75,"height":[0.3,1.7],"radius":0.22}}});
+    made(knife(deg), "Atk_Finisher", 90, &[("root", 0, [0.; 3]), ("root", 41, [0., -100., 0.]), ("root", 52, [0., 60., 0.]), ("root", 90, [0., 60., 0.])], form)
+}
+
+#[test]
+fn a_knife_in_the_skin_cuts_with_its_edge_and_is_no_club() {
+    let mut s = cut(90.);
+    let row = check_row(&mut s, "hit_contact").1;
+    assert_eq!(row["status"], "passed", "{row:#}");
+    assert!(row["measured"]["first_side"] == "outer" && row["measured"]["edge_error_deg"].as_f64().unwrap() < 15., "{row:#}");
+    for (name, deg, side) in [("flat_up", 0., "flat"), ("flat_down", 180., "flat"), ("back", 270., "back_spine")] {
+        let mut s = cut(deg);
+        let row = check_row(&mut s, "hit_contact").1;
+        assert_eq!((&row["status"], &row["measured"]["first_side"]), (&json!("failed"), &json!(side)), "{name} {row:#}");
+        never_leaves(&mut s, name);
+    }
+    let mut s = cut(65.);
+    assert_eq!(codes(&mut s, "hit_contact"), ["edge_error_deg"]);
+    never_leaves(&mut s, "leaning_edge");
+
+    let mut club = punch_form();
+    club["style"]["weapon"] = json!("left");
+    for bone in ["weapon_l", "weapon_l_b", "hand_l"] {
+        club["style"]["strike_bone"] = json!(bone);
+        assert!(ask(knife(90.), "Atk_Punch", club.clone()).err().unwrap().contains("날 있는 무기"), "{bone}");
+    }
+    // A square stick is a club, and a bare hand cuts nothing.
+    club["style"]["strike_bone"] = json!("weapon_l");
+    ask(grown("weapon_l", "hand_l", true), "Atk_Punch", club).unwrap();
+    let mut slash = json!({"purpose":"앞에 선 적의 옆구리를 막대로 크게 벤다","attack_type":"slash","loop":false,"hits":[{"time_s":0.8,"min_speed_mps":8}],
+        "style":{"preset":"knight","action":"slash","rig":"human","weapon":"left","min_speed_mps":8,"target":{"distance":0.75,"height":[0.3,1.7],"radius":0.22}}});
+    let mut s = made(grown("weapon_l", "hand_l", true), "Atk_Finisher", 90, &[("root", 0, [0.; 3]), ("root", 41, [0., -100., 0.]), ("root", 52, [0., 60., 0.])], slash.clone());
+    assert!(codes(&mut s, "finalize_motion").contains(&"weapon".to_string()));
+    never_leaves(&mut s, "stick_as_knife");
+    slash["style"]["weapon"] = json!("none");
+    ask(human(), "Atk_Finisher", slash).err().unwrap();
+}
+
+const SWING: &[(&str, u32, [f32; 3])] = &[("Bell", 0, [0.; 3]), ("Bell", 45, [0., 0., 3.]), ("Bell", 90, [0.; 3]), ("Bell", 135, [0., 0., -3.]), ("Bell", 180, [0.; 3])];
+
+#[test]
+fn a_body_built_without_arms_owes_only_what_it_has() {
+    let idle = |extra: &[(&str, u32, [f32; 3])]| made(bell(false), "Idle", 180, &[SWING, extra].concat(), idle_form("human", "none"));
+    let mut s = idle(&[]);
+    passed(&mut s);
+    assert_eq!(check_row(&mut s, "analyze_upper_body").1["status"], "not_applicable");
+    assert_eq!(check_row(&mut s, "check_body_limits").1["status"], "passed");
+    let refuse = |name: &str, mut s: AnimSession, code: &str| {
+        let c = codes(&mut s, "finalize_motion");
+        assert!(c.iter().any(|c| c == code), "{name}: {c:?}");
+        never_leaves(&mut s, name);
+    };
+    // Everything below and around the missing arms is still owed.
+    let mut hover = idle(&[]);
+    shift(&mut hover, "Hips", &[(0, [0., 0.3, 0.]), (180, [0., 0.3, 0.])]);
+    refuse("bell_hover", hover, "support_pct");
+    let mut slide = idle(&[]);
+    shift(&mut slide, "Hips", &[(0, [0.; 3]), (20, [0.6, 0., 0.]), (180, [0.; 3])]);
+    refuse("bell_slide", slide, "slip_cm_30fps");
+    let mut pop = idle(&[("Bell", 60, [0., 60., 0.]), ("Bell", 61, [0.; 3])]);
+    assert!(failed(&mut pop).contains(&"review_motion".to_string()));
+    never_leaves(&mut pop, "bell_pop");
+    refuse("bell_open_loop", idle(&[("Bell", 180, [0., 0., 12.])]), "max_rot_diff_deg");
+    let mut sunk = idle(&[]);
+    shift(&mut sunk, "Hips", &[(0, [0.; 3]), (90, [0., -0.1, 0.]), (180, [0.; 3])]);
+    refuse("bell_sunk", sunk, "floor_cm");
+}
+
+#[test]
+fn arms_nobody_named_are_still_arms() {
+    // The same arms under names that say nothing, and a pair of horns that could be some.
+    let mut nameless = human();
+    for (i, b) in nameless.skeleton.bones.iter_mut().enumerate() {
+        if ["clavicle", "arm", "hand"].iter().any(|k| b.name.contains(k)) { b.name = format!("part_{i}"); }
+    }
+    for (name, model, top) in [("nameless", nameless, "head"), ("horned", bell(true), "Bell")] {
+        let mut s = made(model, "Idle", 120, &[(top, 0, [0.; 3]), (top, 60, [0., 3., 0.]), (top, 120, [0.; 3])], idle_form("human", "none"));
+        assert_ne!(check_row(&mut s, "analyze_upper_body").1["status"], "not_applicable", "{name}");
+    }
+    let mut s = made(human(), "Idle", 120, IDLE, idle_form("human", "none"));
+    assert_eq!(check_row(&mut s, "analyze_upper_body").1["status"], "passed");
+}

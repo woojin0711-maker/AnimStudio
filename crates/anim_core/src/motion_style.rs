@@ -297,7 +297,8 @@ pub struct Request {
     pub min_speed_mps: Option<f32>,
     pub cut_edge: Option<String>,
     pub direction: Option<String>,
-    /// The bone that hits, or `prop_tip` for a blunt held weapon. Only for `strike`.
+    /// The bone that hits, or `prop_tip` for a blunt held weapon. For `strike`, and for the sting, horn or leg of a
+    /// `body_thrust`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strike_bone: Option<String>,
 }
@@ -313,6 +314,13 @@ impl Request {
             self.rig.as_deref(),
             Some("quadruped" | "winged" | "multiped" | "flying" | "nonhuman")
         )
+    }
+    /// Stabs with a part of the body. Only creatures on many legs do: a hound or a toad rams with its head, which is a strike.
+    pub fn stings(&self) -> bool {
+        self.rig.as_deref() == Some("multiped")
+    }
+    pub fn body_thrust(&self) -> bool {
+        self.stings() && self.action == "thrust"
     }
     /// Stands on no leg: nothing about steps, support or balance can be asked of it.
     pub fn footless(&self) -> bool {
@@ -404,13 +412,14 @@ pub(crate) fn resolve_bands(input: &Value, legacy: bool) -> Result<Brief, String
             "피격 시각 또는 이동 속도 조건 충돌 / Invalid hit time or ground velocity.".into(),
         );
     }
-    let attack = matches!(q.action.as_str(), "slash" | "thrust");
-    let strike = q.action == "strike";
+    // A sting has no grip and no edge to read, so it follows the rules of a strike.
+    let strike = q.action == "strike" || q.body_thrust();
+    let attack = matches!(q.action.as_str(), "slash" | "thrust") && !strike;
     if q.strike_bone.as_deref().is_some_and(|b| b.trim().is_empty()) || q.strike_bone.is_some() != strike {
-        return Err("몸·둔기 타격에는 strike_bone(때리는 본 이름, 둔기는 prop_tip)이 필요하고 다른 동작에는 쓸 수 없습니다. / strike_bone belongs to strike.".into());
+        return Err("몸·둔기 타격과 다족형의 찌르기에는 strike_bone(때리는 본 이름, 둔기는 prop_tip)이 필요하고 다른 동작에는 쓸 수 없습니다. / strike_bone belongs to strike and to the thrust of a multiped rig.".into());
     }
     if q.animal() && (attack || q.action == "guard") {
-        return Err("검격·찌르기·방어는 현재 사람형의 손과 무기만 지원합니다. / Slash, thrust and guard require a human rig.".into());
+        return Err("검격·방어는 사람형의 손과 무기만, 찌르기는 사람형의 무기와 다족형의 침·다리만 지원합니다. 머리나 몸으로 들이받으면 strike를 고르세요. / Slash and guard require a human rig, thrust a human or multiped one.".into());
     }
     if (!attack && !strike && (q.target.is_some() || q.min_speed_mps.is_some()))
         || (!attack && !strike && q.action != "guard" && q.hit_window.is_some())
