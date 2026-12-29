@@ -10,9 +10,46 @@ use crate::{
 };
 use glam::Mat4;
 
+#[derive(Default, Clone)]
+pub(super) struct Side {
+    pub knee: f32,
+    pub thigh: f32,
+    pub elbow: f32,
+    pub swing: f32,
+    pub ankle: Vec3,
+    pub ball: Option<Vec3>,
+    pub sole: Option<f32>,
+    pub arm: Quat,
+    pub clavicle: Option<Quat>,
+    pub occupied: bool,
+    pub support: Option<Vec3>,
+}
+impl Side {
+    pub fn planted(&self) -> bool {
+        self.sole.is_some_and(|y| y <= 0.03)
+    }
+}
+#[derive(Default, Clone)]
+pub(super) struct Frame {
+    pub t: f32,
+    pub hip: Vec3,
+    pub root: Vec3,
+    pub chest: Quat,
+    pub turn: f32,
+    pub width: f32,
+    pub facing_width: f32,
+    pub side: [Side; 2],
+    pub pose_deg: f32,
+    pub body_floor_m: Option<f32>,
+}
+
 #[derive(Default)]
 pub(super) struct Samples {
     pub rows: BTreeMap<&'static str, Vec<(usize, f32)>>,
+    pub frames: Vec<Frame>,
+    pub hip_width: f32,
+    pub lateral: Vec3,
+    pub ground_velocity: Vec3,
     pub duration: f32,
     pub fps: f32,
     pub steps: Vec<usize>,
@@ -422,6 +459,23 @@ pub(super) struct FloorGap {
     pub frame: usize,
 }
 
+fn lowest_surface(model: &Model, skin: &[Mat4]) -> Result<f32, String> {
+    let mut low = f32::INFINITY;
+    for v in model.primitives.iter().flat_map(|p| &p.vertices) {
+        let p = Vec3::from(v.position);
+        let mut y = 0.;
+        for k in (0..4).filter(|&k| v.weights[k] > 0.) {
+            let m = skin.get(v.joints[k] as usize).ok_or("모델 표면의 본 연결을 확인하세요.")?;
+            y += (m.x_axis.y * p.x + m.y_axis.y * p.y + m.z_axis.y * p.z + m.w_axis.y) * v.weights[k];
+        }
+        if !y.is_finite() {
+            return Err("모델 표면의 위치를 계산할 수 없습니다.".into());
+        }
+        low = low.min(y);
+    }
+    if low.is_finite() { Ok(low) } else { Err("바닥과 비교할 모델 표면이 없습니다.".into()) }
+}
+
 impl AnimSession {
     /// The weapon in the skin that has marks at both ends, with its vertices in the space of its bone and its faces.
     /// Its edge is read from that surface.
@@ -460,28 +514,12 @@ impl AnimSession {
         let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
         let s = &model.skeleton;
         let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
-        let lowest = |skin: &[Mat4]| -> Result<f32, String> {
-            let mut low = f32::INFINITY;
-            for v in model.primitives.iter().flat_map(|p| &p.vertices) {
-                let p = Vec3::from(v.position);
-                let mut y = 0.;
-                for k in (0..4).filter(|&k| v.weights[k] > 0.) {
-                    let m = skin.get(v.joints[k] as usize).ok_or("모델 표면의 본 연결을 확인하세요.")?;
-                    y += (m.x_axis.y * p.x + m.y_axis.y * p.y + m.z_axis.y * p.z + m.w_axis.y) * v.weights[k];
-                }
-                if !y.is_finite() {
-                    return Err("모델 표면의 위치를 계산할 수 없습니다.".into());
-                }
-                low = low.min(y);
-            }
-            if low.is_finite() { Ok(low) } else { Err("바닥과 비교할 모델 표면이 없습니다.".into()) }
-        };
         let skin = |pose: &[Transform]| -> Vec<Mat4> { s.compute_world_matrices(pose).iter().zip(&s.bones).map(|(w, b)| *w * b.inverse_bind).collect() };
-        let floor = lowest(&skin(&s.rest_pose()))?;
+        let floor = lowest_surface(model, &skin(&s.rest_pose()))?;
         let fps = f64::from(st.fps());
         let mut worst = (f32::INFINITY, 0);
         for i in 0..=(st.duration() * fps).round() as usize {
-            let low = lowest(&skin(&st.evaluate(s, (i as f64 / fps).min(st.duration()))))?;
+            let low = lowest_surface(model, &skin(&st.evaluate(s, (i as f64 / fps).min(st.duration()))))?;
             if low < worst.0 {
                 worst = (low, i);
             }
@@ -668,6 +706,7 @@ impl AnimSession {
         let speed = q.ground_speed_mps.unwrap_or(0.);
         let heading = q.ground_angle.unwrap_or(0.).to_radians();
         let travel = (fw * heading.cos() + right * heading.sin()) * speed;
+        out.ground_velocity = travel;
         let mut last_motion = None;
         let mut prior_hips = None;
 
@@ -703,6 +742,54 @@ impl AnimSession {
             .iter()
             .position(|l| left(l.part))
             .zip(feet.iter().position(|l| !left(l.part)));
+        let mut root = hub;
+        while let Some(parent) = s.bones[root].parent { root = parent; }
+        let mut foot_skin = [Vec::new(), Vec::new()];
+        if !out.animal {
+            let (a, b) = pair.ok_or("양쪽 다리를 찾을 수 없습니다.")?;
+            let hips = pos(bind[feet[b].joints[0]]) - pos(bind[feet[a].joints[0]]);
+            out.hip_width = hips.length() * unit;
+            out.lateral = flat(hips).try_normalize().ok_or("고관절 축을 확인하세요.")?;
+            if out.hip_width < 0.001 || !out.hip_width.is_finite() || (!out.armless && q.action == "run"
+                && (chest.is_none() || [true,false].iter().any(|&side| !arms.iter().any(|l| left(l.part)==side)))) {
+                return Err("고관절 폭 또는 달리기 팔·흉곽 본을 확인하세요.".into());
+            }
+            for l in feet {
+                let vertices = &mut foot_skin[usize::from(!left(l.part))];
+                for v in model.primitives.iter().flat_map(|p| &p.vertices) {
+                    let weight = (0..4).filter(|&k| {
+                        let j = v.joints[k] as usize;
+                        j == l.end() || Some(j) == l.tip
+                    }).map(|k| v.weights[k]).sum::<f32>();
+                    if weight > 0.5 {
+                        if (v.weights.iter().sum::<f32>()-1.).abs() > 0.0001 || v.weights.iter().any(|&x| !x.is_finite() || x < 0.) {
+                            return Err("발 스킨 가중치를 확인하세요.".into());
+                        }
+                        vertices.push(v);
+                    }
+                }
+            }
+        }
+        let gun = if out.animal { Vec::new() } else { gun_bones(model) };
+        let line = shaft(model, &embedded).or_else(|| {
+            // A skinned stock can have no authored endpoints. Use its longest local axis.
+            embedded.iter().find_map(|x| {
+                hand(x.bone)?;
+                let (lo,hi) = hulls[x.bone].iter().fold((Vec3::INFINITY,Vec3::NEG_INFINITY),
+                    |(a,b),&v| (a.min(v),b.max(v)));
+                let axis = (hi-lo).max_position();
+                let mut butt = (lo+hi)*0.5;
+                let mut tip = butt;
+                butt[axis]=lo[axis];
+                tip[axis]=hi[axis];
+                ((hi-lo)[axis]*unit>=0.22).then_some(Weapon {bone:x.bone,butt,tip,edge:None,double_edged:false})
+            })
+        });
+        let mut joints: Vec<_> = feet.iter().chain(arms.iter().copied()).flat_map(|l| l.joints.iter().copied()).collect();
+        joints.extend(s.bones.iter().enumerate().filter_map(|(j,b)| (Some(j)==chest || b.name.to_ascii_lowercase().contains("spine")).then_some(j)));
+        joints.sort_unstable();
+        joints.dedup();
+        let mut prev_rot: Vec<Quat> = Vec::new();
         for (i, &t) in times.iter().enumerate() {
             let pose = st.evaluate(s, t);
             let w = s.compute_world_matrices(&pose);
@@ -713,7 +800,7 @@ impl AnimSession {
             }
             let p = |b: usize| pos(w[b]) * unit;
             let delta = |b: usize| rot(w[b]) * rot(bind[b]).inverse();
-            if !embedded.is_empty() {
+            if !embedded.is_empty() || !out.animal {
                 skin.clear();
                 skin.extend(w.iter().zip(&s.bones).map(|(world, bone)| *world * bone.inverse_bind));
                 for weapon in &mut embedded {
@@ -726,6 +813,16 @@ impl AnimSession {
             }
             let hip = p(hub);
             hips.push(hip);
+            let mut frame = Frame { t:t as f32, root:p(root), hip, ..Default::default() };
+            if !out.animal {
+                if let Some(c) = chest {
+                    frame.chest = rot(w[hub]).inverse() * rot(w[c]);
+                }
+                frame.turn = wrap(axis(delta(hub) * f0) - axis(f0));
+                let now: Vec<_> = joints.iter().map(|&j| pose[j].rotation).collect();
+                frame.pose_deg = now.iter().zip(&prev_rot).map(|(a,b)| a.angle_between(*b).to_degrees()).sum();
+                prev_rot = now;
+            }
 
             if let Some(prev_hip) = prior_hips {
                 let v = hip.distance(prev_hip) * fps;
@@ -816,6 +913,34 @@ impl AnimSession {
             for (k, l) in arms.iter().enumerate() {
                 let (a, b, c) = (l.joints[0], l.joints[1], l.end());
                 shoulders.push(p(a));
+                let arm = &mut frame.side[usize::from(!left(l.part))];
+                arm.arm = pose[a].rotation;
+                arm.clavicle = l.carrier.map(|b| pose[b].rotation);
+                arm.elbow = bend(p(a),p(b),p(c));
+                arm.swing = (p(b)-p(a)).dot(f0).atan2(p(a).y-p(b).y).to_degrees();
+                arm.occupied = equipment.iter().any(|(_,pr,..)| crate::anatomy::under(s,pr.socket_bone,a))
+                    || embedded.iter().map(|x| x.bone).chain(gun.iter().copied()).any(|j| crate::anatomy::under(s,j,a));
+                // A declared hand alone cannot exempt a free arm. Track the wrist in the other hand's weapon frame.
+                if !arm.occupied {
+                    let mut support = |m:Mat4, butt:Vec3, tip:Vec3| {
+                        let v = tip-butt;
+                        let hand = p(c)-butt;
+                        let u = hand.dot(v)/v.length_squared().max(1e-8);
+                        if v.length() >= 0.22 && hand.distance(v*u.clamp(0.,1.)) <= 0.14 {
+                            arm.support = Some(rot(m).inverse()*hand);
+                        }
+                    };
+                    if let Some(x) = line {
+                        let m = w[x.bone];
+                        support(m, m.transform_point3(x.butt)*unit, m.transform_point3(x.tip)*unit);
+                    }
+                    for (_,pr,track,raw,..) in &equipment {
+                        if hand(pr.socket_bone).is_none() { continue; }
+                        let m = w[pr.socket_bone] * track.and_then(|tr| PropTrack::sample_keys(&tr.keys,t))
+                            .unwrap_or(pr.local_offset).to_mat4();
+                        support(m, m.transform_point3(raw.butt)*unit, m.transform_point3(raw.tip)*unit);
+                    }
+                }
                 if equipment.iter().any(|(_, pr, ..)| crate::anatomy::under(s, pr.socket_bone, c)) || q.weapon() == "two_hand" {
                     continue;
                 }
@@ -880,6 +1005,10 @@ impl AnimSession {
                     .distance(pos(bind[feet[b].joints[usize::from(rig.compact)]]))
                     * unit;
                 let distance = (p(feet[b].end()) - p(feet[a].end())).dot(right);
+                if !out.animal {
+                    frame.width = (p(feet[b].end()) - p(feet[a].end())).dot(out.lateral) / out.hip_width;
+                    frame.facing_width = distance / out.hip_width;
+                }
                 if width > 0.001 {
                     out.push("width", i, 100. * distance / width);
                 }
@@ -934,7 +1063,27 @@ impl AnimSession {
                 out.push("lift", i, 100. * y / h);
                 let stance = y <= if prev[k] { 0.024 * h } else { 0.016 * h };
                 let knee = bend(a, b, c);
-                if q.gait() && !out.animal && l.joints.len() == 3 {
+                if !out.animal {
+                    let side = usize::from(!left(l.part));
+                    let leg = &mut frame.side[side];
+                    leg.thigh = (b-a).dot(f0).atan2(a.y-b.y).to_degrees();
+                    leg.knee = knee;
+                    leg.ankle = c;
+                    leg.ball = toe;
+                    for v in &foot_skin[side] {
+                        let mut level = 0.;
+                        for j in 0..4 {
+                            if v.weights[j] > 0. {
+                                let m = skin.get(v.joints[j] as usize).ok_or("발 스킨 본 누락")?;
+                                level += m.transform_point3(Vec3::from(v.position)).y * v.weights[j];
+                            }
+                        }
+                        let y = (level - lo.y) * unit;
+                        if !y.is_finite() { return Err("발 스킨 높이를 계산할 수 없습니다.".into()); }
+                        leg.sole = Some(leg.sole.map_or(y, |min| min.min(y)));
+                    }
+                }
+                if !out.animal && l.joints.len() == 3 {
                     let reach = a.distance(c) / (a.distance(b) + b.distance(c)).max(1e-6);
                     out.knees[usize::from(!left(l.part))].push((knee, reach));
                 }
@@ -988,6 +1137,23 @@ impl AnimSession {
                 }
                 last_feet[k] = contact;
                 prev[k] = stance;
+            }
+            if !out.animal {
+                if !frame.t.is_finite() || out.frames.last().is_some_and(|prev| prev.t >= frame.t)
+                    || !frame.pose_deg.is_finite() || !frame.hip.is_finite() || !frame.root.is_finite()
+                    || frame.side.iter().any(|x| !x.knee.is_finite() || !x.elbow.is_finite() || !x.swing.is_finite() || !x.thigh.is_finite()) {
+                    return Err("자세 또는 표본 시각이 잘못되었습니다.".into());
+                }
+                // A lifted pair of feet does not imply flight during a roll or a get-up.
+                // Use the same rest floor as the soles, excluding the root control at ground level.
+                if !q.gait() && !frame.side.iter().any(Side::planted) {
+                    frame.body_floor_m = if model.primitives.is_empty() {
+                        joints.iter().filter(|&&j| j != root).map(|&j| p(j).y - floor).reduce(f32::min)
+                    } else {
+                        Some((lowest_surface(model, &skin)? - lo.y) * unit)
+                    };
+                }
+                out.frames.push(frame);
             }
             out.push("grounded", i, if planted > 0 { 100. } else { 0. });
             out.push("double_support", i, if planted >= 2 { 100. } else { 0. });

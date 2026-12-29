@@ -367,7 +367,10 @@ impl Evaluation {
             _ => 4,
         });
         let n = self.issues.iter().filter(|i| i["blocking"] == true).count();
-        let status = if self.issues.iter().any(|i| i["severity"] == "UNVERIFIED") {
+        // A missing sole on a skeleton-only preview cannot undo a known failed strike.
+        let known_failure = self.issues.iter().any(|i| matches!(i["severity"].as_str(), Some("P0" | "P1")));
+        let status = if self.issues.iter().any(|i| i["severity"] == "UNVERIFIED"
+            && !(known_failure && matches!(i["code"].as_str(), Some("sole_skin" | "foot_contact")))) {
             "unverified"
         } else if n > 0 {
             "blocked"
@@ -388,6 +391,581 @@ impl Evaluation {
         base["checks"] = json!(self.checks);
         base
     }
+}
+
+use super::motion_samples::{Frame, Side};
+
+fn flat_delta(v: Vec3) -> Vec3 {
+    Vec3::new(v.x, 0., v.z)
+}
+fn spread(v: impl Iterator<Item = f32>) -> f32 {
+    let (lo, hi) = v.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| {
+        (a.min(x), b.max(x))
+    });
+    hi - lo
+}
+fn unwrapped(v: impl Iterator<Item = f32>) -> Vec<f32> {
+    let mut a = 0.;
+    v.map(|x| {
+        a += (x - a + 180.).rem_euclid(360.) - 180.;
+        a
+    })
+    .collect()
+}
+fn correlation(a: &[f32], b: &[f32]) -> Option<f32> {
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let (x, y) = (mean(a), mean(b));
+    let (mut ab, mut aa, mut bb) = (0., 0., 0.);
+    for (&u, &v) in a.iter().zip(b) {
+        ab += (u - x) * (v - y);
+        aa += (u - x).powi(2);
+        bb += (v - y).powi(2);
+    }
+    (aa * bb > 1e-6).then(|| (ab / (aa * bb).sqrt()).clamp(-1., 1.))
+}
+fn duration(f: &[Frame]) -> f32 {
+    f.last().unwrap().t - f[0].t
+}
+fn sustained(f: &[Frame], predicate: impl Fn(&Frame) -> bool) -> f32 {
+    let (mut best, mut t) = (0f32, 0.);
+    for w in f.windows(2) {
+        t = if predicate(&w[0]) {
+            t + w[1].t - w[0].t
+        } else {
+            0.
+        };
+        best = best.max(t);
+    }
+    best
+}
+fn braced(f: &[Frame], j: usize) -> bool {
+    if f[0].side[j].occupied {
+        return true;
+    }
+    let wrists: Vec<_> = f.iter().filter_map(|x| x.side[j].support).collect();
+    if wrists.len() * 5 < f.len() * 4 {
+        return false;
+    }
+    let center = wrists.iter().copied().sum::<Vec3>() / wrists.len() as f32;
+    wrists.iter().filter(|v| v.distance(center) <= 0.08).count() * 5 >= f.len() * 4
+}
+fn run_cycle(f: &[Frame], issues: &mut Vec<Value>) -> Value {
+    let mut rigid = true;
+    let mut arms = vec![];
+    let mut chest = 0f32;
+    for (i, a) in f.iter().enumerate() {
+        for b in &f[..i] {
+            chest = chest.max(a.chest.angle_between(b.chest).to_degrees());
+        }
+    }
+    for j in 0..2 {
+        let arm = unwrapped(f.iter().map(|x| x.side[j].swing));
+        let leg = unwrapped(f.iter().map(|x| x.side[j].thigh));
+        let elbow = f
+            .windows(2)
+            .map(|w| (w[0].side[j].elbow + w[1].side[j].elbow) * 0.5 * duration(w))
+            .sum::<f32>()
+            / duration(f);
+        let range = spread(f.iter().map(|x| x.side[j].elbow));
+        let swing = spread(arm.iter().copied());
+        let r = correlation(&arm, &leg);
+        let held = braced(f, j);
+        rigid &= held && swing < 18. && range < 8.;
+        let data = json!({"side":(["left","right"][j]),"start_s":f[0].t,"end_s":f.last().unwrap().t,"occupied":held,"elbow_mean_deg":elbow,"elbow_range_deg":range,"swing_deg":swing,"r":r,"limit":{"mean_deg":25,"swing_deg":18,"in_phase":0.4}});
+        if !held {
+            if elbow < 25. || swing < 18. || r.is_some_and(|x| x >= 0.4) {
+                issues.push(issue(
+                    "run_arm",
+                    "P1",
+                    "달릴 때 빈 팔꿈치를 굽히고 같은 쪽 다리와 반대로 크게 흔드세요.",
+                    data.clone(),
+                ));
+            } else if r.is_none_or(|x| x > -0.4) {
+                issues.push(issue(
+                    "run_phase",
+                    "P2",
+                    "팔과 다리의 반대 박자를 확인하세요.",
+                    data.clone(),
+                ));
+            }
+        }
+        arms.push(data);
+    }
+    let data = json!({"arms":arms,"chest_deg":chest,"limit":[18,8,4]});
+    if rigid && chest < 4. {
+        issues.push(issue(
+            "run_braced",
+            "P1",
+            "양손을 쓰는 동안 양팔과 가슴이 한 주기 내내 굳었습니다.",
+            data.clone(),
+        ));
+    }
+    data
+}
+fn lateral_walk(m: &Samples, q: &Request, named: bool, looping: bool) -> bool {
+    if m.animal {
+        return false;
+    }
+    if q.needs_crossing() || named {
+        return true;
+    }
+    if !looping || q.action != "walk" {
+        return false;
+    }
+    let lateral = |v: Vec3| v.dot(m.lateral).abs() > flat_delta(v).length() * 0.819;
+    let drift = m.frames.last().unwrap().hip - m.frames[0].hip;
+    let alternating = (0..2).all(|j| {
+        m.frames
+            .windows(2)
+            .any(|w| !w[0].side[j].planted() && w[1].side[j].planted())
+    });
+    q.ground_angle
+        .is_some_and(|a| a.to_radians().sin().abs() >= 0.819)
+        || alternating
+            && (flat_delta(drift).length() >= 0.1 && lateral(drift) || {
+                let stride = |x: &Frame| x.side[0].ankle - x.side[1].ankle;
+                let v = spread(m.frames.iter().map(|x| stride(x).dot(m.lateral)));
+                v > 0.1
+                    && v > 1.43
+                        * spread(
+                            m.frames
+                                .iter()
+                                .map(|x| stride(x).dot(m.lateral.cross(Vec3::Y))),
+                        )
+            })
+}
+fn gait_cycles(
+    m: &Samples,
+    run: bool,
+    lateral: bool,
+    looping: bool,
+    issues: &mut Vec<Value>,
+) -> Value {
+    let frames = &m.frames;
+    let mut observations = vec![];
+    let mut cuts = (0..2)
+        .map(|j| {
+            let mut cuts = vec![];
+            for (i, w) in frames.windows(2).enumerate() {
+                if !w[0].side[j].planted()
+                    && w[1].side[j].planted()
+                    && cuts
+                        .last()
+                        .is_none_or(|&last: &usize| w[1].t - frames[last].t >= if run { 0.40 } else { 0.20 })
+                {
+                    cuts.push(i + 1);
+                }
+            }
+            cuts
+        })
+        .max_by_key(Vec::len)
+        .unwrap();
+    let mut f = frames.clone();
+    if looping && cuts.len() > 1 && frames[cuts[0]].t + duration(frames)
+        - frames[*cuts.last().unwrap()].t < if run { 0.40 } else { 0.20 } {
+        cuts.pop();
+    }
+    if cuts.len() < 2 {
+        cuts = vec![0, f.len() - 1];
+    } else if looping {
+        let end = f.len() - 1;
+        for x in &frames[1..=cuts[0]] {
+            let mut next = x.clone();
+            next.t += duration(frames);
+            f.push(next);
+        }
+        cuts.push(end + cuts[0]);
+    } else {
+        if f[cuts[0]].t >= 0.2 {
+            cuts.insert(0, 0);
+        } else {
+            cuts[0] = 0;
+        }
+        if duration(&f[*cuts.last().unwrap()..]) >= 0.2 {
+            cuts.push(f.len() - 1);
+        } else {
+            *cuts.last_mut().unwrap() = f.len() - 1;
+        }
+    }
+    for w in cuts.windows(2) {
+        let cycle = &f[w[0]..=w[1]];
+        if cycle.len() < 2 {
+            continue;
+        }
+        let mut data =
+            json!({"start_s":cycle[0].t,"end_s":cycle.last().unwrap().t,"hip_m":m.hip_width});
+        if run && !m.armless {
+            data["run"] = run_cycle(cycle, issues);
+        }
+        if lateral {
+            let positive = sustained(cycle, |x| x.width >= 0.05);
+            let negative = sustained(cycle, |x| x.width <= -0.05);
+            let lift = cycle
+                .iter()
+                .any(|x| x.side[0].planted() != x.side[1].planted());
+            let yaw = cycle.iter().map(|x| x.turn).sum::<f32>() / cycle.len() as f32;
+            data["cross"] = json!({"positive_s":positive,"negative_s":negative,"lift":lift,"min_ratio":cycle.iter().map(|x|x.width).reduce(f32::min),"facing_min":cycle.iter().map(|x|x.facing_width).reduce(f32::min),"turn_deg":yaw,"exempt":m.hip_width>=0.35,"limit":[0.05,0.05]});
+            if m.hip_width < 0.35 && (positive < 0.04999 || negative < 0.04999 || !lift) {
+                issues.push(issue(
+                    "cross",
+                    "P1",
+                    "매 주기 한 발을 들어 양쪽 발목 순서를 바꾸고 다시 벌리세요.",
+                    data.clone(),
+                ));
+            }
+            if !(20. ..=35.).contains(&yaw.abs()) {
+                issues.push(issue(
+                    "side_turn",
+                    "P2",
+                    "골반을 이동 방향으로 20~35도 돌려 보세요.",
+                    data.clone(),
+                ));
+            }
+        }
+        observations.push(data);
+    }
+    json!(observations)
+}
+
+fn points(x: &Side) -> [Vec3; 2] {
+    [x.ankle, x.ball.unwrap_or(x.ankle)]
+}
+// Apply the gait velocity residual separately to each support phase. A second
+// stationary foot must not hide a drag, nor can a return cancel the outward slip.
+fn treadmill_slip(f: &[Frame], travel: Vec3) -> (Option<f32>, f32) {
+    let mut worst = None::<f32>;
+    let mut longest = 0f32;
+    for j in 0..2 {
+        let mut measured = false;
+        for stance in f.split(|x| !x.side[j].planted()).filter(|w| w.len() >= 4) {
+            // Skip takeoff and landing intervals, as in the gait sampler.
+            let mut fast = 0.;
+            let mut residuals: Vec<_> = stance.windows(4).map(|w| {
+                let dt = w[2].t - w[1].t;
+                let v = flat_delta(w[2].side[j].ankle - w[1].side[j].ankle) / dt;
+                let slip = (v + travel).length() * 100. / 30.;
+                // A short drag can occupy less than half a long support phase.
+                fast = if slip >= 2. - 1e-5 { fast + dt } else { 0. };
+                longest = longest.max(fast);
+                slip
+            }).collect();
+            residuals.sort_by(f32::total_cmp);
+            let n = residuals.len();
+            let median = (residuals[(n - 1) / 2] + residuals[n / 2]) * 0.5;
+            worst = Some(worst.unwrap_or_default().max(median));
+            measured = true;
+        }
+        if !measured && travel.length_squared() > 0. {
+            return (None, longest);
+        }
+    }
+    (worst, longest)
+}
+
+fn skate(f: &[Frame], issues: &mut Vec<Value>) {
+    if !(0..2).any(|j| f.windows(2).filter(|w| w.iter().all(|x| x.side[j].planted()))
+        .map(|w| flat_delta(w[1].side[j].ankle - w[0].side[j].ankle).length()).sum::<f32>() >= 0.10) {
+        return;
+    }
+    // Keep contact boundaries per foot. Test every subinterval, including returns to the start.
+    for group in 0..3 {
+        let mut start = 0;
+        let mut best = 0.;
+        let mut data = Value::Null;
+        for (end, x) in f.iter().enumerate() {
+            if !(0..2)
+                .filter(|&j| group == 2 || group == j)
+                .all(|j| x.side[j].planted())
+            {
+                start = end + 1;
+                continue;
+            }
+            if end <= start {
+                continue;
+            }
+            if group == 2 {
+                for i in start..end {
+                    for body in [x.hip - f[i].hip, x.root - f[i].root] {
+                        let d = flat_delta(body);
+                        if d.length() < 0.2 || d.length() <= best {
+                            continue;
+                        }
+                        let axis = d.normalize();
+                        let shifts: [f32; 4] = std::array::from_fn(|k| {
+                            (points(&x.side[k / 2])[k % 2] - points(&f[i].side[k / 2])[k % 2])
+                                .dot(axis)
+                        });
+                        if shifts.iter().all(|&v| v >= 0.1) {
+                            best = d.length();
+                            data = json!({"frame":i,"start_s":f[i].t,"end_s":x.t,"body_m":best,"ankle_ball_lr_m":shifts,"limit":[0.2,0.1]});
+                        }
+                    }
+                }
+            } else {
+                let j = group;
+                let mut path = [0f32; 2];
+                let mut fast = 0.;
+                let mut longest = 0f32;
+                for i in (start..end).rev() {
+                    let dt = f[i + 1].t - f[i].t;
+                    let delta: [Vec3; 2] = std::array::from_fn(|k| {
+                        flat_delta(points(&f[i + 1].side[j])[k] - points(&f[i].side[j])[k])
+                    });
+                    for k in 0..2 {
+                        path[k] += delta[k].length();
+                    }
+                    fast = if delta.iter().all(|v| v.length() >= 0.6 * dt - 1e-6)
+                        && delta[0].dot(delta[1]) > 0.
+                    {
+                        fast + dt
+                    } else {
+                        0.
+                    };
+                    longest = longest.max(fast);
+                    if longest < 0.09999 || path.iter().any(|&v| v < 0.2) {
+                        continue;
+                    }
+                    let net: [Vec3; 2] = std::array::from_fn(|k| {
+                        flat_delta(points(&x.side[j])[k] - points(&f[i].side[j])[k])
+                    });
+                    let axis = (net[0] + net[1]).normalize_or_zero();
+                    let shared = net[0].dot(axis).min(net[1].dot(axis));
+                    if shared >= 0.1 && shared > best && net[0].dot(net[1]) > 0. {
+                        best = shared;
+                        data = json!({"frame":i,"side":(["left","right"][j]),"start_s":f[i].t,"end_s":x.t,"path_m":path,"shared_m":shared,"fast_s":longest,"limit":[0.2,0.1,0.6,0.1]});
+                    }
+                }
+            }
+        }
+        if best > 0. {
+            issues.push(if group == 2 {
+                issue("double_skate", "P0", "양발이 닿은 채 몸과 양쪽 발목·발볼이 함께 밀립니다.", data)
+            } else {
+                issue("foot_skate", "P1", "디딘 발목과 발볼이 같은 방향으로 계속 밀립니다.", data)
+            });
+        }
+    }
+}
+
+fn movement(f: &[Frame]) -> f32 {
+    let last = f.last().unwrap();
+    flat_delta(last.hip - f[0].hip)
+        .length()
+        .max(flat_delta(last.root - f[0].root).length())
+}
+fn frozen(f: &[Frame], issues: &mut Vec<Value>) {
+    for (i, x) in f.iter().enumerate() {
+        let end = f.partition_point(|p| p.t < x.t + 0.2 - 1e-5);
+        if end >= f.len() {
+            break;
+        }
+        let w = &f[i..=end];
+        let distance = movement(w);
+        if distance < 0.15 {
+            continue;
+        }
+        let pose = w[1..].iter().map(|p| p.pose_deg).sum::<f32>();
+        let knees = [0, 1].map(|j| spread(w.iter().map(|p| p.side[j].knee)));
+        let rise = spread(w.iter().map(|p| p.hip.y));
+        if pose < 18. && rise < 0.01 && knees.iter().all(|&a| a < 3.) {
+            issues.push(issue("frozen_travel","P0","이동 중 팔다리와 척추가 멈춰 있습니다.",json!({"frame":i,"start_s":x.t,"end_s":f[end].t,"distance_m":distance,"pose_deg":pose,"knees_deg":knees,"rise_m":rise,"limit":[0.15,18,3,0.01]})));
+            break;
+        }
+    }
+}
+fn push_and_land(
+    f: &[Frame],
+    start: usize,
+    peak: usize,
+    end: usize,
+    air: bool,
+    issues: &mut Vec<Value>,
+) -> Value {
+    let from = f.partition_point(|x| x.t < f[start].t - 0.30 - 1e-5);
+    let to = f.partition_point(|x| x.t <= f[end].t + 0.20 + 1e-5);
+    let mut push = false;
+    let mut absorb = false;
+    let mut sides = vec![];
+    for j in 0..2 {
+        let knee = |i: usize| f[i].side[j].knee;
+        let mut best = [0f32; 3];
+        let mut landing = [0f32; 2];
+        let mut heel = 0f32;
+        // The loaded leg must still be planted at compression. Extension must precede flight.
+        let launch = if air { start } else { peak };
+        for k in from..=launch {
+            if !f[k].side[j].planted() {
+                continue;
+            }
+            let release = (k..=launch)
+                .find(|&i| !f[i].side[j].planted())
+                .unwrap_or(launch);
+            let straight = (k..=release)
+                .min_by(|&a, &b| knee(a).total_cmp(&knee(b)))
+                .unwrap();
+            let extension = knee(k) - knee(straight);
+            let pitch = |i: usize| {
+                let leg = &f[i].side[j];
+                leg.ankle.y - leg.ball.unwrap_or(leg.ankle).y
+            };
+            for i in (from..k).rev() {
+                if !f[i].side[j].planted() {
+                    break;
+                }
+                let bend = knee(k) - knee(i);
+                let drop = f[i].hip.y - f[k].hip.y;
+                let ok = bend >= 8. && drop >= 0.02 && extension >= 10.;
+                if ok
+                    || !push && bend + extension + drop * 100. > best[0] + best[2] + best[1] * 100.
+                {
+                    best = [bend, drop, extension];
+                    heel = pitch(straight) - pitch(k);
+                }
+                push |= ok;
+            }
+        }
+        let contact = if air {
+            end
+        } else {
+            (peak..=end)
+                .find(|&i| i > 0 && !f[i - 1].side[j].planted() && f[i].side[j].planted())
+                .unwrap_or(peak)
+        };
+        for i in contact..to {
+            if !f[i].side[j].planted() {
+                break;
+            }
+            let bend = knee(i) - knee(contact);
+            let drop = f[contact].hip.y - f[i].hip.y;
+            if bend > landing[0] {
+                landing = [bend, drop];
+            }
+            if bend >= 8. && drop >= 0.02 {
+                absorb = true;
+                landing = [bend, drop];
+                break;
+            }
+        }
+        sides.push(json!({"side":(["left","right"][j]),"load_deg_m_extend_deg":best,"heel_over_ball_delta_m":heel,"contact_s":f[contact].t,"absorb_deg_m":landing}));
+    }
+    let clearance = air.then(|| f[start..=end].iter().filter_map(|x| x.body_floor_m).reduce(f32::max)).flatten();
+    let data = json!({"whole_body_clearance_m":clearance,"start_s":f[start].t,"peak_s":f[peak].t,"end_s":f[end].t,"airborne":air,"frame":peak,"push":push,"absorb":absorb,"legs":sides,"limit":[8,0.02,10,8,0.02]});
+    if !push || !absorb {
+        issues.push(issue(
+            "propulsion",
+            "P1",
+            if clearance.is_some_and(|y| y > 0.02) {
+                "발뿐 아니라 전신이 바닥에서 떠 있습니다. 구르기·기상은 등이나 손의 접지를, 도약은 추진과 착지 굽힘을 확인하세요."
+            } else {
+                "지지 무릎으로 낮추고 바닥을 민 뒤 착지한 무릎으로 충격을 받으세요."
+            },
+            data.clone(),
+        ));
+    }
+    for i in from..end {
+        let k = f.partition_point(|x| x.t < f[i].t + 0.13 - 1e-5);
+        if k > end {
+            break;
+        }
+        let w = &f[i..=k];
+        for j in 0..2 {
+            let leg = w.iter().all(|x| x.side[j].planted() && x.side[j].knee < 5.);
+            let arm = !braced(w, j) && w.iter().all(|x| x.side[j].elbow < 5.);
+            if leg || arm {
+                issues.push(issue("limb_lock",if !push || !absorb {"P1"}else{"P2"},"급이동 중 굳은 빈 팔 또는 지지 무릎을 확인하세요.",json!({"side":(["left","right"][j]),"arm":arm,"leg":leg,"start_s":f[i].t,"end_s":f[k].t,"limit":[0.13,5],"push":push,"absorb":absorb})));
+                return data;
+            }
+        }
+    }
+    data
+}
+fn propulsion(f: &[Frame], explicit: bool, issues: &mut Vec<Value>) -> Value {
+    let mut events = vec![];
+    let mut flights = vec![];
+    let body_support = |x: &Frame| x.body_floor_m.is_some_and(|y| y <= 0.02);
+    let grounded = |x: &Frame| x.side.iter().any(Side::planted) || body_support(x);
+    let mut i = 1;
+    while i < f.len() {
+        if grounded(&f[i]) || !grounded(&f[i - 1]) {
+            i += 1;
+            continue;
+        }
+        let start = i - 1;
+        while i < f.len() && !grounded(&f[i]) {
+            i += 1;
+        }
+        let end = i.min(f.len() - 1);
+        if duration(&f[start..=end]) < 0.05 {
+            continue;
+        }
+        let from = f.partition_point(|x| x.t < f[start].t - 0.30);
+        let peak = (start..=end)
+            .max_by(|&a, &b| f[a].hip.y.total_cmp(&f[b].hip.y))
+            .unwrap();
+        let rise = |body: fn(&Frame) -> f32| {
+            let mut low = f32::INFINITY;
+            f[from..=end]
+                .iter()
+                .map(|x| {
+                    low = low.min(body(x));
+                    body(x) - low
+                })
+                .fold(0., f32::max)
+        };
+        if rise(|x| x.hip.y).max(rise(|x| x.root.y)) >= 0.05 || movement(&f[from..=end]) >= 0.30 {
+            events.push(push_and_land(f, start, peak, end, true, issues));
+            flights.push((start, end));
+        }
+    }
+    // Split horizontal bursts at rests and reversals, even when the final displacement is zero.
+    let mut bursts = vec![];
+    for root in [false, true] {
+        let pos = |i: usize| if root { f[i].root } else { f[i].hip };
+        let velocity = |i: usize| flat_delta(pos(i) - pos(i - 1)) / (f[i].t - f[i - 1].t);
+        let mut i = 1;
+        while i < f.len() {
+            let axis = velocity(i).normalize_or_zero();
+            if velocity(i).length() < 0.12 || !velocity(i).is_finite() {
+                i += 1;
+                continue;
+            }
+            let start = i - 1;
+            let mut peak = i;
+            while i < f.len() && velocity(i).dot(axis) > 0.10 {
+                if velocity(i).length() > velocity(peak).length() {
+                    peak = i;
+                }
+                i += 1;
+            }
+            let end = i - 1;
+            if flat_delta(pos(end) - pos(start)).length() < 0.30
+                || flights
+                    .iter()
+                    .chain(&bursts)
+                    .any(|&(a, b)| start < b && end > a)
+            {
+                continue;
+            }
+            let speed = velocity(peak).length();
+            let rapid = speed >= 1.2
+                && (start == 0
+                    || (start + 1..=peak).any(|k| {
+                        let prev = f.partition_point(|x| x.t < f[k].t - 0.10);
+                        velocity(k).dot(axis)
+                            - if prev == 0 {
+                                0.
+                            } else {
+                                velocity(prev).dot(axis)
+                            }
+                            >= 0.65
+                    }));
+            if (rapid || explicit && speed >= 0.55) && !body_support(&f[peak]) {
+                events.push(push_and_land(f, start, peak, end, false, issues));
+                bursts.push((start, end));
+            }
+        }
+    }
+    json!(events)
 }
 
 // Interpolate the same 33, 67 and 100 ms history at any sampling rate.
@@ -570,7 +1148,8 @@ pub(super) fn weaker(old: &Value, new: &Value) -> bool {
     let resolve = |lock: &Value| style::resolve_for(&lock["request"],
         lock["intent"]["form"]["attack_type"].as_str().unwrap_or("none"));
     let (Ok(before), Ok(after)) = (resolve(old), resolve(new)) else { return true };
-    if (before.request.needs_crossing() && !after.request.needs_crossing())
+    if (before.request.noble_walk() && !after.request.noble_walk())
+        || (before.request.needs_crossing() && !after.request.needs_crossing())
         || (before.request.arm_posture == style::ArmPosture::Relaxed && before.request.arm_posture != after.request.arm_posture)
         || lower(a,b,"min_score") || lower(a,b,"min_speed_mps")
         || (a["loop_required"] == true && b["loop_required"] != true)
@@ -650,6 +1229,12 @@ impl AnimSession {
         if !(1.0..=240.).contains(&fps) || !(least..=7200.).contains(&(d * fps as f64)) {
             return Ok(unable("4~7200 프레임, 1~240 fps 범위를 확인하세요."));
         }
+        let explicit = st.explicit_move();
+        let setup_loop = st.base.looping && st.production_intent.as_ref().is_some_and(|intent| {
+            intent["form"]["attack_type"] == "setup" && intent["form"]["loop"] == true
+        });
+        let named = st.named_side_walk();
+        let looping = st.base.looping;
         let slash = st.slash_intent.is_some();
         let style = match st.motion_style.as_ref() {
             Some(v) => {
@@ -666,6 +1251,7 @@ impl AnimSession {
                 let matches_lock = |brief: &Brief| serde_json::to_value(&brief.rules).ok() == saved_rules;
                 if saved.version != 1
                     || !(matches_lock(&b)
+                        || style::resolve_bands(&v["request"], Some(kind), false).as_ref().is_ok_and(matches_lock)
                         || (matches!(kind, "ranged" | "special") && style::resolve(&v["request"]).as_ref().is_ok_and(matches_lock))
                         || [false, true].into_iter().any(|legacy|
                             style::resolve_bands(&v["request"], None, legacy).as_ref().is_ok_and(matches_lock)))
@@ -747,6 +1333,62 @@ impl AnimSession {
             issues: base["issues"].as_array().cloned().unwrap_or_default(),
             ..Default::default()
         };
+        let lateral = lateral_walk(&m,q,named,looping || q.loop_required == Some(true));
+        let treadmill = setup_loop && !m.animal && !m.frames.is_empty() && m.frames.iter().all(|x| {
+            flat_delta(x.hip - m.frames[0].hip).length() < 0.10
+                && flat_delta(x.root - m.frames[0].root).length() < 0.10
+        });
+        if !m.animal {
+            if (q.gait() || lateral || !matches!(q.action.as_str(),"idle"|"guard")) && m.frames[0].side.iter().any(|x|x.sole.is_none()) {
+                e.issues.push(issue("sole_skin","UNVERIFIED","양쪽 발 스킨을 확인하세요.",Value::Null));
+            }
+            if lateral || q.action == "run" {
+                base["cycles"] = gait_cycles(&m,q.action == "run",lateral,looping,&mut e.issues);
+            }
+            if !q.gait() {
+                frozen(&m.frames,&mut e.issues);
+                let moving = m.frames.iter().any(|x| flat_delta(x.hip-m.frames[0].hip).length().max(flat_delta(x.root-m.frames[0].root).length()) >= 0.1);
+                if explicit || q.action != "death" {
+                    if moving && m.frames[0].side.iter().any(|x| x.ball.is_none() || x.sole.is_none()) {
+                        e.issues.push(issue("foot_contact","UNVERIFIED","발볼 본과 발 스킨을 확인하세요.",Value::Null));
+                    }
+                    if treadmill {
+                        let (slip, fast) = treadmill_slip(&m.frames, m.ground_velocity);
+                        base["planted_slip"] = json!({"worst_stance_median":slip,"ground_speed_mps":q.ground_speed_mps,"fast_s":fast});
+                        if fast >= 0.09999 && slip.is_some_and(|v| v <= 1.) {
+                            e.issues.push(issue("planted_drift", "P1",
+                                "지면 속도를 반영한 뒤에도 지지발이 0.1초 이상 계속 밀립니다.",
+                                json!({"fast_s":fast,"limit_cm_30fps":2.})));
+                        }
+                        e.check("balance", "planted_slip_cm_30fps", slip,
+                            [0., planted_slip_limit_cm(q, &m, false)], "P1",
+                            "제자리 돌진의 지지발 속도와 방향을 ground_speed_mps, ground_angle에 맞추세요.");
+                    } else {
+                        skate(&m.frames,&mut e.issues);
+                    }
+                    base["propulsion"] = propulsion(&m.frames, explicit || q.action == "jump", &mut e.issues);
+                }
+                if matches!(q.action.as_str(),"strike"|"slash"|"thrust") {
+                    let path:Vec<_>=m.frames.iter().map(|x|(x.t,x.pose_deg)).collect();
+                    for (n, intended, actual) in self.blow_times(q,impact)? {
+                        if let Some(mut data)=crate::dynamics::timing_defects(&path,actual) {
+                            data["hit"]=json!(n);
+                            data["intended_s"]=json!(intended);
+                            e.issues.push(issue("hit_timing","P1","이 타격의 예비 동작·가속·여운 중 두 가지 이상이 부족합니다.",data));
+                        }
+                    }
+                }
+            }
+            if !m.armless && !matches!(q.action.as_str(),"idle"|"death") {
+                for j in 0..2 {
+                    let arm:Vec<_>=m.frames.iter().filter_map(|x| Some((x.t,x.side[j].arm,x.chest,x.side[j].clavicle?))).collect();
+                    if let Some(mut data)=crate::upper_body::isolated_arm(&arm) {
+                        data["side"]=json!((["left","right"][j]));
+                        e.issues.push(issue("isolated_arm","P1","몸통과 쇄골은 굳고 상박만 일정한 속도로 돕니다.",data));
+                    }
+                }
+            }
+        }
         if q.gait() {
             if !m.animal && m.surface.is_none() {
                 e.issues.push(issue("surface_unmeasured", "P2", "표면 겹침 미측정. 팔다리와 연결된 메시를 확인하세요.", Value::Null));
@@ -1078,7 +1720,7 @@ impl AnimSession {
         if airborne {
             e.flight_checks(q, &m, carries_travel);
         }
-        if !airborne && !matches!(m.rig, "flying" | "nonhuman") && !q.gait() && matches!(q.action.as_str(), "idle" | "guard") {
+        if !airborne && !treadmill && !matches!(m.rig, "flying" | "nonhuman") && !q.gait() && matches!(q.action.as_str(), "idle" | "guard") {
             e.check(
                 "balance",
                 "balance_pct",
@@ -1167,18 +1809,7 @@ impl AnimSession {
                 "P1",
                 "보행의 지지 구간이 부족합니다.",
             );
-            if q.needs_crossing() {
-                e.check(
-                    "intent",
-                    "cross",
-                    m.rows
-                        .get("width")
-                        .and_then(|v| v.iter().map(|x| x.1).reduce(f32::min)),
-                    [-1000., -0.001],
-                    "P1",
-                    "귀족 옆걸음에서 양쪽 발목이 한 번 이상 교차해야 합니다.",
-                );
-            }
+
         }
         if scope == Scope::Motion && q.action != "idle" && q.action != "guard" {
             e.check(
@@ -1358,7 +1989,13 @@ impl AnimSession {
             "선택한 카메라에서 무기 또는 주 동작 부위의 가림을 확인하세요.",
         );
         if let Some(b) = &style {
-            e.styles(b, &m, scope, airborne);
+            if lateral && b.rules.contains_key("width") {
+                let mut side = b.clone();
+                side.rules.remove("width");
+                e.styles(&side, &m, scope, airborne);
+            } else {
+                e.styles(b, &m, scope, airborne);
+            }
         }
         if scope == Scope::Motion
             && !slash
@@ -1502,7 +2139,7 @@ mod tests {
                 if matches!(action, "thrust" | "strike") { input["target"] = json!({"distance":1.0}); }
                 if action == "strike" { input["strike_bone"] = json!("hand_r"); }
                 let b = style::resolve(&input).unwrap();
-                assert_eq!(b.request.needs_crossing(), noble && action == "side_step");
+                assert_eq!(b.request.needs_crossing(), action == "side_step");
                 if b.request.needs_crossing() {
                     assert!(!b.rules.contains_key("width"));
                     continue;
@@ -1713,5 +2350,249 @@ mod tests {
         let r = e.finish(json!({}), true, Some(81.));
         assert_eq!(r["status"], "blocked");
         assert_eq!(r["issues"][0]["code"], "score_target");
+    }
+}
+
+#[cfg(test)]
+mod policy_ten {
+    use super::*;
+    fn samples(fps: usize) -> Vec<Frame> {
+        (0..=fps)
+            .map(|i| {
+                let t = i as f32 / fps as f32;
+                let mut x = Frame {
+                    t,
+                    ..Default::default()
+                };
+                for j in 0..2 {
+                    let scale = if j == 0 { 1. } else { -1. };
+                    let v = scale * (t * std::f32::consts::TAU).sin() * 20.;
+                    x.side[j] = Side {
+                        sole: Some(0.),
+                        ball: Some(Vec3::Z * 0.1),
+                        knee: 16.,
+                        elbow: 42.,
+                        swing: v,
+                        thigh: -v,
+                        ..Default::default()
+                    };
+                }
+                x
+            })
+            .collect()
+    }
+    fn has(v: &[Value], code: &str) -> bool {
+        v.iter().any(|x| x["code"] == code && x["blocking"] == true)
+    }
+    #[test]
+    fn free_arms_and_a_real_support_are_distinct() {
+        for fps in [30, 60, 120] {
+            let mut f = samples(fps);
+            let mut v = vec![];
+            run_cycle(&f, &mut v);
+            assert!(v.is_empty());
+            for x in &mut f {
+                x.side[0].thigh = x.side[0].swing;
+            }
+            run_cycle(&f, &mut v);
+            assert!(has(&v, "run_arm"));
+            for x in &mut f {
+                x.side[0].swing = 0.;
+                x.side[0].elbow = 10.;
+                x.side[0].support = Some(Vec3::X);
+                x.side[1].occupied = true;
+            }
+            v.clear();
+            run_cycle(&f, &mut v);
+            assert!(v.is_empty());
+            for x in &mut f {
+                x.side[1].swing = 0.;
+            }
+            run_cycle(&f, &mut v);
+            assert!(has(&v, "run_braced"));
+            for x in &mut f {
+                x.side[0].support = Some(Vec3::X * x.t);
+            }
+            assert!(!braced(&f, 0));
+        }
+    }
+    #[test]
+    fn jump_lands_on_the_bent_leg_and_a_bow_is_not_a_jump() {
+        for fps in [30, 60, 120] {
+            let mut f = samples(fps);
+            for x in &mut f {
+                let t = x.t;
+                let load =
+                    (1. - (t - 0.2).abs() / 0.1).max(0.) + (1. - (t - 0.8).abs() / 0.1).max(0.);
+                x.hip.y = -0.05 * load;
+                for l in &mut x.side {
+                    l.knee += 20. * load;
+                }
+            }
+            let mut v = vec![];
+            assert_eq!(propulsion(&f, false, &mut v), json!([]));
+            for x in &mut f {
+                if x.t > 0.3 && x.t < 0.7 {
+                    x.hip.y = 0.12;
+                    for l in &mut x.side {
+                        l.sole = Some(0.12);
+                    }
+                }
+                x.hip.z = -0.55 * ((x.t - 0.3) / 0.4).clamp(0., 1.);
+            }
+            let r = propulsion(&f, true, &mut v);
+            assert_eq!(r[0]["push"], true, "{r}");
+            assert_eq!(r[0]["absorb"], true);
+            assert!(!has(&v, "propulsion"));
+            for x in &mut f {
+                for l in &mut x.side {
+                    l.knee = 2.;
+                }
+            }
+            propulsion(&f, true, &mut v);
+            assert!(has(&v, "propulsion") && has(&v, "limb_lock"));
+        }
+    }
+    #[test]
+    fn frozen_return_and_pivot_use_independent_world_points() {
+        for fps in [30, 60, 120] {
+            let mut f = samples(fps);
+            for x in &mut f {
+                x.hip.z = 0.5 - (x.t - 0.5).abs();
+                x.pose_deg = if x.t < 0.5 { 15. } else { 0. };
+                x.side[0].ankle = Vec3::Z * x.hip.z;
+            }
+            let mut v = vec![];
+            frozen(&f, &mut v);
+            assert!(has(&v, "frozen_travel"));
+            skate(&f, &mut v);
+            assert!(!has(&v, "foot_skate"));
+            for x in &mut f {
+                x.side[0].ball = Some(x.hip);
+            }
+            skate(&f, &mut v);
+            assert!(has(&v, "foot_skate") && !has(&v, "double_skate"));
+            for x in &mut f {
+                x.side[1] = x.side[0].clone();
+            }
+            skate(&f, &mut v);
+            assert!(has(&v, "double_skate"));
+            for x in &mut f {
+                for s in &mut x.side {
+                    s.sole = Some(if x.t > 0.01 && x.t < 0.99 { 0.1 } else { 0. });
+                }
+            }
+            v.clear();
+            skate(&f, &mut v);
+            assert!(v.is_empty());
+        }
+    }
+    #[test]
+    fn treadmill_requires_matching_ground_velocity_on_each_leg() {
+        for fps in [30, 60, 120] {
+            let mut f = samples(fps);
+            for x in &mut f {
+                for leg in &mut x.side {
+                    leg.ankle.z = -3.6 * x.t;
+                }
+            }
+            assert!(treadmill_slip(&f, Vec3::Z * 3.6).0.unwrap() < 0.01);
+            for speed in [0., 1.8, -3.6] {
+                assert!(treadmill_slip(&f, Vec3::Z * speed).0.unwrap() > 1.);
+            }
+            for x in &mut f {
+                x.side[1].ankle.z = 0.;
+            }
+            assert!(treadmill_slip(&f, Vec3::Z * 3.6).0.unwrap() > 1.);
+            for x in &mut f {
+                x.side[0].ankle.z = (x.t - 0.2).clamp(0., 0.25);
+            }
+            let (median, fast) = treadmill_slip(&f, Vec3::ZERO);
+            assert_eq!(median, Some(0.));
+            assert!(fast > 0.2);
+        }
+    }
+
+    #[test]
+    fn a_supported_roll_is_distinct_from_whole_body_flight() {
+        let mut f = samples(60);
+        for x in &mut f {
+            if (0.2..0.8).contains(&x.t) {
+                x.hip.y = 0.1;
+                x.body_floor_m = Some(0.01);
+                for leg in &mut x.side {
+                    leg.sole = Some(0.3);
+                }
+            }
+        }
+        let mut v = vec![];
+        assert_eq!(propulsion(&f, false, &mut v), json!([]));
+        for x in &mut f {
+            if x.body_floor_m.is_some() {
+                x.body_floor_m = Some(0.025);
+            }
+        }
+        propulsion(&f, false, &mut v);
+        assert!(v.iter().any(|i| i["code"] == "propulsion" && i["message"].as_str().unwrap().contains("전신")));
+    }
+
+    #[test]
+    fn every_stride_must_cross_except_large_rigs() {
+        let mut m = Samples {
+            frames: samples(120),
+            hip_width: 0.20,
+            lateral: Vec3::X,
+            ..Default::default()
+        };
+        for x in &mut m.frames {
+            let t = x.t % 0.5;
+            x.width = if t < 0.20 { -0.10 } else { 0.20 };
+            if t > 0.3 {
+                x.side[0].sole = Some(0.08);
+            }
+        }
+        let mut v = vec![];
+        gait_cycles(&m, false, true, true, &mut v);
+        assert!(!has(&v, "cross"));
+        for x in &mut m.frames[60..] {
+            x.width = 0.2;
+        }
+        gait_cycles(&m, false, true, true, &mut v);
+        assert!(has(&v, "cross"));
+        m.hip_width = 0.35;
+        v.clear();
+        gait_cycles(&m, false, true, true, &mut v);
+        assert!(!has(&v, "cross"));
+    }
+    #[test]
+    fn isolated_rotation_and_hit_timing_need_combined_evidence() {
+        for fps in [30, 60, 120] {
+            let f = samples(fps);
+            let mut a: Vec<_> = f
+                .iter()
+                .map(|x| {
+                    (
+                        x.t,
+                        Quat::from_rotation_x(x.t * 3.),
+                        Quat::IDENTITY,
+                        Quat::IDENTITY,
+                    )
+                })
+                .collect();
+            assert!(crate::upper_body::isolated_arm(&a).is_some());
+            for x in &mut a {
+                x.2 = x.1;
+            }
+            assert!(crate::upper_body::isolated_arm(&a).is_none());
+            let mut path: Vec<_> = f.iter().map(|x| (x.t, 1.)).collect();
+            assert!(crate::dynamics::timing_defects(&path, 0.5).is_none());
+            for x in &mut path {
+                if x.0 > 0.5 && x.0 <= 0.6 {
+                    x.1 = 0.;
+                }
+            }
+            assert!(crate::dynamics::timing_defects(&path, 0.5).is_some());
+            assert!(crate::dynamics::timing_defects(&path, 0.9).is_none());
+        }
     }
 }

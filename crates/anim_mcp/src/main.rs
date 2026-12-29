@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use anim_core::session::contract::{Contract, Failure, REQUEST};
 use anim_core::session::{is_room_tool, room_name, stand_only_with_tracks, ClipMerge, RoomStore, RoomView, MAIN_ROOM};
 use anim_core::{save_project, AnimSession, RpcRequest, RpcResponse};
 use serde_json::{json, Value};
@@ -1816,9 +1817,21 @@ fn with_scene(mut tools: Value) -> Value {
     tools
 }
 
+fn forbidden(name: &str) -> bool {
+    name.starts_with("export_") || matches!(name,
+        "submit_production_intent" | "lock_motion_style" | "lock_slash" | "batch_export"
+        | "new_clip" | "rename_clip" | "delete_clip" | "duplicate_clip" | "trim_clip"
+        | "save_anim_preset" | "save_mesh_preset"
+        | "stitch_clips" | "apply_anim_preset" | "retime_segments" | "copy_range"
+        | "load_model" | "open_project" | "create_room" | "merge_room_clips" | "close_room"
+        | "attach_prop" | "detach_prop" | "set_prop_transform" | "set_joint_limit" | "set_main_joint"
+        | "add_marker" | "load_anim" | "retarget_anim")
+}
+
 /// The server's side of one client's work.
 #[derive(Default)]
 struct Server {
+    contract: Option<Contract>,
     session: AnimSession,
     /// The scene `session` holds, once a worker has named one.
     scene: Option<String>,
@@ -1979,6 +1992,9 @@ impl Server {
 
     /// Runs one tool in the window if one is open, else here.
     fn call_tool(&mut self, name: &str, args: &Value, scene: Option<&str>) -> Result<Value, String> {
+        if self.contract.is_some() && forbidden(name) {
+            return Err(format!("계약 모드에서 사용할 수 없는 도구입니다({name}). {REQUEST}."));
+        }
         let tools = tool_definitions();
         let tool = tools.as_array().into_iter().flatten().find(|t| t["name"] == name).ok_or_else(|| format!("없는 도구입니다: {name}"))?;
         check_args(&tool["inputSchema"], args).map_err(|e| format!("{name}: {e}"))?;
@@ -2006,6 +2022,18 @@ impl Server {
         // Looking straight down the camera has no up side left, so stop just short of it.
         if let Some(p) = args["pitch"].as_f64() {
             args["pitch"] = json!(p.clamp(-1.55, 1.55));
+        }
+        if let Some(contract) = &self.contract {
+            if scene.is_some() { return Err("계약 모드에는 장면이 하나뿐입니다. scene을 빼세요.".into()); }
+            if name == "capture_viewport" { return capture_headless(&self.session, &args); }
+            if name == "list_rooms" { return self.room_tool(name, &args); }
+            let mut value = self.session.edit_contract(name, &args)?;
+            if matches!(name, "get_production_status" | "get_scene_info") {
+                if let (Some(o), Some(meta)) = (value.as_object_mut(), contract.metadata.as_object()) {
+                    o.extend(meta.clone());
+                }
+            }
+            return Ok(value);
         }
         self.next_rpc_id += 1;
         let req = RpcRequest { scene: scene.map(str::to_owned), id: self.next_rpc_id, method: name.to_string(), params: args.clone() };
@@ -2041,6 +2069,9 @@ impl Server {
         for (i, c) in calls.iter().enumerate() {
             let name = c["name"].as_str().unwrap_or("");
             let mut given = if c["arguments"].is_null() { json!({}) } else { c["arguments"].clone() };
+            if self.contract.is_some() && forbidden(name) {
+                return Err(format!("{}번째 호출({name})은 계약 모드에서 사용할 수 없습니다. {REQUEST}.", i + 1));
+            }
             if let Some(key) = anim_core::session::export_target(name, &given) {
                 let place = staged.place(given[key].as_str().unwrap_or_default())
                     .map_err(|e| format!("{}번째 호출({name})의 저장 자리를 준비하지 못했습니다. 파일은 하나도 만들지 않았습니다: {e}", i + 1))?;
@@ -2081,9 +2112,16 @@ impl Server {
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "animstudio-mcp", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": INSTRUCTIONS
+                "instructions": if self.contract.is_some() {
+                    "계약 모드입니다. get_scene_info에서 고정된 클립을 확인하고 select_clip으로 고르세요. 키를 편집하고 run_production_checks로 확인한 뒤 save_project로 저장하세요. 출고는 지휘자가 --verify로 진행합니다. 계약 변경을 지휘자(기획자)에게 요청하세요."
+                } else { INSTRUCTIONS }
             }),
             "ping" => json!({}),
+            "tools/list" if self.contract.is_some() => {
+                let mut tools = tool_definitions();
+                tools.as_array_mut().unwrap().retain(|t| !forbidden(t["name"].as_str().unwrap_or_default()));
+                json!({ "tools": tools })
+            }
             "tools/list" => json!({ "tools": with_scene(tool_definitions()) }),
             "tools/call" => {
                 let args = if params["arguments"].is_null() { json!({}) } else { params["arguments"].clone() };
@@ -2151,11 +2189,67 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+fn start(server: &mut Server, args: Vec<String>) -> Result<Option<Value>, Failure> {
+    let fail = |code, message: &str| (code, json!({"status":"error","code":code,"error":message}));
+    let mut flags = HashMap::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(k) = iter.next() {
+        if !matches!(k, "--verify" | "--contract" | "--contract-sha256" | "--project" | "--out" | "--clip") || flags.contains_key(k) {
+            return Err(fail(2, &format!("알 수 없거나 중복된 옵션: {k}")));
+        }
+        let v = if k == "--verify" { "" } else {
+            iter.next().filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(||fail(if k == "--contract-sha256" {3} else {2}, &format!("{k} 값 누락")))?
+        };
+        flags.insert(k, v);
+    }
+    let get = |k: &str| flags.get(k).copied();
+    let path = get("--contract").ok_or_else(||fail(2, "--contract가 필요합니다."))?;
+    let verify = get("--verify").is_some();
+    let project = get("--project").map(std::path::Path::new);
+    let out = get("--out").map(std::path::Path::new);
+    let expected = get("--contract-sha256");
+    let preflight = verify && project.is_none() && out.is_none() && get("--clip").is_none();
+    if !preflight && expected.is_none() { return Err(fail(3, "--contract-sha256이 필요합니다.")); }
+    if !preflight && verify && project.is_none() { return Err(fail(6, "--project가 필요합니다.")); }
+    if (!preflight && verify && out.is_none()) || (!verify && (out.is_some() || get("--clip").is_some())) {
+        return Err(fail(2, "출고에는 --verify --project 파일 --out 폴더 [--clip 이름]을 함께 쓰세요."));
+    }
+    let tools = tool_definitions();
+    let schema = &tools.as_array().unwrap().iter().find(|t| t["name"] == "attach_prop").unwrap()["inputSchema"];
+    let mut contract = Contract::load(path.as_ref(), expected, project, get("--clip"), |args| {
+        check_args(schema, args)?;
+        if args.as_object().unwrap().keys().any(|k| schema["properties"].get(k).is_none()) || !args["builtin"].is_null() {
+            return Err("해시가 있는 파일 소품의 attach_prop 인자만 허용합니다.".into());
+        }
+        Ok(())
+    })?;
+    if preflight {
+        contract.metadata["status"] = json!("passed");
+        return Ok(Some(contract.metadata));
+    }
+    if let Some(out) = out { return contract.verify(out).map(Some); }
+    server.session = std::mem::take(&mut contract.session);
+    server.contract = Some(contract);
+    Ok(None)
+}
+
 fn main() {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut server = Server::default();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        match start(&mut server, args) {
+            Ok(None) => {}
+            Ok(Some(result)) => { println!("{result}"); return; }
+            Err((code, result)) => {
+                println!("{result}");
+                std::process::exit(code);
+            }
+        }
+    }
 
     for line in stdin.lock().lines() {
         let Ok(line) = line else {

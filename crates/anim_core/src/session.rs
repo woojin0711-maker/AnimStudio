@@ -2,6 +2,7 @@ mod slash;
 mod motion_gate;
 mod motion_samples;
 mod production;
+pub mod contract;
 mod strike;
 pub use production::{export_target, ATTACK_TYPES, EFFECTS};
 mod surface;
@@ -1108,6 +1109,10 @@ impl AnimSession {
 
     /// Live expert edits must not restart a correction owned by the simple UI.
     pub fn execute_rpc_in_mode(&mut self, method: &str, params: &Value, expert: bool) -> Result<Value, String> {
+        self.execute_inner(method, params, expert, false)
+    }
+
+    fn execute_inner(&mut self, method: &str, params: &Value, expert: bool, contracted: bool) -> Result<Value, String> {
         self.use_own_limits();
         if matches!(method, "get_joint_limit" | "set_joint_limit") {
             return self.joint_settings(params, method == "set_joint_limit");
@@ -1148,7 +1153,11 @@ impl AnimSession {
             self.stacks[i].set_auto_fix_muted(true);
             self.sync_working_pose();
         }
-        let mut out = self.run_tool(method, params);
+        let mut out = if contracted && matches!(method, "compose_motion" | "refine_motion" | "make_gait") {
+            self.run_method_inner(method, params, true)
+        } else {
+            self.run_tool(method, params)
+        };
         match fixing {
             Some(i) if out.is_ok() && self.history.revision() != before => {
                 // The step was recorded with the fix hidden; undo has to bring it back shown.
@@ -1218,6 +1227,10 @@ impl AnimSession {
     }
 
     fn run_method(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.run_method_inner(method, params, false)
+    }
+
+    fn run_method_inner(&mut self, method: &str, params: &Value, contracted: bool) -> Result<Value, String> {
         match method {
             "submit_production_intent" => self.submit_production_intent(params),
             "run_production_checks" => self.run_production_checks(params),
@@ -2790,7 +2803,7 @@ impl AnimSession {
                 let start = stack.evaluate(&model.skeleton, plan["start_time"].as_f64().unwrap_or(0.0));
                 let fps = plan["fps"].as_f64().unwrap_or(60.0).clamp(10.0, 120.0) as f32;
                 let (clip, report) = crate::gait::make_gait_with_weapon(&model.skeleton, &start, plan, fps, &protected, if plan["two_handed"].is_object() || plan["two_handed"] == true { self.weapon()? } else { None })?;
-                let (idx, duration) = self.place_composed(Some(base), clip, method);
+                let (idx, duration) = self.place_generated(base, clip, method, contracted)?;
                 Ok(json!({ "clip_index": idx, "base_clip": base, "duration": duration, "fps": fps, "report": report }))
             }
             "hold_with_both_hands" => {
@@ -3035,7 +3048,7 @@ impl AnimSession {
                     let prop = self.props.iter().find(|p| p.socket_bone == w.bone && p.visible);
                     report.start_pose["blade_edge_local"] = json!(prop.and_then(|p| local_edge(p, w.edge?)));
                 }
-                let (idx, duration) = self.place_composed(Some(base), clip, method);
+                let (idx, duration) = self.place_generated(base, clip, method, contracted)?;
                 let quality = self.score_active(&json!({ "weapon_end": plan["weapon_end"] })).ok().map(to_work_on);
                 let mut intent = self.read_back(plan);
                 if let Some(review) = &mut intent {
@@ -3079,7 +3092,7 @@ impl AnimSession {
                     params["keep"].as_f64().unwrap_or(1.0).clamp(0.0, 10.0),
                     params["seed"].as_u64().unwrap_or(1),
                 )?;
-                let (idx, duration) = self.place_composed(Some(base), r.clip, method);
+                let (idx, duration) = self.place_generated(base, r.clip, method, contracted)?;
                 let round = |x: f64| (x * 10.0).round() / 10.0;
                 let quality = serde_json::to_value(r.quality).ok().filter(|q| !q.is_null()).map(to_work_on);
                 let intent = self.read_back(&r.plan);

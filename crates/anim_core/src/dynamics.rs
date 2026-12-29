@@ -135,6 +135,39 @@ pub struct DynamicsReport {
     pub twist_order_warnings: Vec<TwistOrderWarning>,
 }
 
+// Each sample contains the angular path since the previous sample, in degrees.
+// Clip the boundary intervals instead of assuming a fixed number of frames.
+pub(crate) fn timing_defects(samples: &[(f32, f32)], at: f32) -> Option<serde_json::Value> {
+    if samples.first()?.0 > at - 0.2 + 1e-5 || samples.last()?.0 < at + 0.1 - 1e-5 {
+        return None;
+    }
+    let measure = |a: f32, b: f32| {
+        let mut sum = 0.;
+        let mut peak = 0f32;
+        for pair in samples.windows(2) {
+            let l = pair[0].0;
+            let (r, angle) = pair[1];
+            let overlap = r.min(b) - l.max(a);
+            if overlap > 1e-6 {
+                let speed = angle / (r - l);
+                sum += speed * overlap;
+                peak = peak.max(speed);
+            }
+        }
+        (sum, peak)
+    };
+    let (drive, peak) = measure(at - 0.2, at);
+    let before = measure(at - 0.1, at).0;
+    let after = measure(at, at + 0.1).0;
+    let windup = measure(at - 0.3, at - 0.1).0;
+    if drive < 1. || before < 1. {
+        return None;
+    }
+    let ratio = peak * 0.2 / drive;
+    let defects = [ratio < 1.5, after < before * 0.12, windup < before * 0.12];
+    (defects.iter().filter(|&&x|x).count()>=2).then(||serde_json::json!({"contact_s":at,"peak_over_mean":ratio,"windup_deg":windup,"before_deg":before,"after_deg":after,"defects":defects,"limit":[1.5,0.12,0.12]}))
+}
+
 /// Index of the first largest value, `None` when nothing moves.
 fn peak(speeds: &[f32]) -> Option<usize> {
     let mut best = None;

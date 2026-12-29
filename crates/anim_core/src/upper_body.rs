@@ -13,6 +13,42 @@ use glam::{Mat4, Quat, Vec3};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Use local rotations so turning the entire character cannot mask a rigid shoulder.
+pub(crate) fn isolated_arm(samples: &[(f32, Quat, Quat, Quat)]) -> Option<Value> {
+    for (i, &(start, _, _, _)) in samples.iter().enumerate() {
+        let k = samples.partition_point(|x| x.0 < start + 0.2 - 1e-5);
+        if k >= samples.len() {
+            break;
+        }
+        let w = &samples[i..=k];
+        if w.len() < 3 {
+            continue;
+        }
+        let mut spine = 0.;
+        let mut collar = 0.;
+        let mut distance = 0.;
+        let mut square = 0.;
+        for pair in w.windows(2) {
+            let (s, a, b, c) = pair[0];
+            let (t, d, e, f) = pair[1];
+            let angle = a.angle_between(d).to_degrees();
+            distance += angle;
+            square += angle * angle / (t - s);
+            spine += b.angle_between(e).to_degrees();
+            collar += c.angle_between(f).to_degrees();
+        }
+        let time = w.last().unwrap().0 - start;
+        let mean = distance / time;
+        let cv = (square / time - mean * mean).max(0.).sqrt() / mean.max(1e-5);
+        if mean >= 120. && cv < 0.10 && spine < 3. && collar < 2. {
+            return Some(
+                json!({"frame":i,"start_s":start,"end_s":start+time,"spine_deg":spine,"clavicle_deg":collar,"upper_deg_s":mean,"cv":cv,"limit":[3,2,120,0.1]}),
+            );
+        }
+    }
+    None
+}
+
 type Pose = Vec<Transform>;
 type Result<T> = std::result::Result<T, String>;
 const SIDES: [&str; 2] = ["right_arm", "left_arm"];

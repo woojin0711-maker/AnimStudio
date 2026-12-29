@@ -129,7 +129,21 @@ fn policy_eight_stance_is_verified_but_not_used_for_scoring() {
 }
 
 #[test]
-fn only_noble_side_steps_require_a_crossing() {
+fn named_and_legacy_walk_cannot_bypass_side_steps() {
+    let mut form = idle_form("human", "none");
+    form["style"]["action"] = json!("walk");
+    form["style"]["ground_speed_mps"] = json!(0.);
+    let mut fresh = session(human(), "Walk_Right", 120, &[]);
+    assert!(call(&mut fresh, "submit_production_intent", form.clone()).unwrap_err().contains("side_step"));
+    let mut old = made(human(), "Walk_Fwd", 120, IDLE, form);
+    old.stacks[0].base.name = "Walk_Left".into();
+    let report = call(&mut old, "finalize_motion", json!({})).unwrap();
+    assert!(report["issues"].as_array().unwrap().iter().any(|i|i["code"]=="cross" && i["blocking"]==true));
+    assert!(report["style_results"]["width"].is_null());
+}
+
+#[test]
+fn all_normal_sized_side_steps_require_a_crossing() {
     for preset in ["noble", "duelist", "courtier", "civilian", "knight", "assassin", "berserker", "golem"] {
         let mut form = idle_form("human", "none");
         form["style"]["preset"] = json!(preset);
@@ -139,7 +153,7 @@ fn only_noble_side_steps_require_a_crossing() {
         let v = call(&mut s, "validate_motion", json!({})).unwrap();
         let issues = v["issues"].as_array().unwrap();
         let blocked = |code| issues.iter().any(|i| i["code"] == code && i["severity"] == "P1");
-        assert_eq!(blocked("cross"), matches!(preset, "noble" | "courtier" | "duelist"), "{preset} {issues:?}");
+        assert!(blocked("cross"), "{preset} {issues:?}");
         assert!(blocked("steps"), "a stationary clip must still fail: {preset}");
     }
 }
@@ -1505,7 +1519,20 @@ fn an_edged_weapon_strikes_with_its_butt_only() {
         let row = v["clips"][0]["checks"].as_array().unwrap().iter().find(|r| r["check"] == "hit_contact").unwrap().clone();
         row["problems"].as_array().unwrap().iter().map(|p| p["code"].as_str().unwrap().to_string()).collect()
     };
-    for tip_end in [Value::Null, json!("+y")] { passed(&mut lunge(true, tip_end, "strike")); }
+    // Correct butt contact still passes. This fixture translates a frozen, planted body 1.6 m.
+    for tip_end in [Value::Null, json!("+y")] {
+        let mut s = lunge(true, tip_end, "strike");
+        let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+        let rows = v["clips"][0]["checks"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["check"] == "hit_contact" && r["status"] == "passed"));
+        let bad: Vec<_> = rows.iter().flat_map(|r| r["problems"].as_array().unwrap()).collect();
+        for code in ["frozen_travel", "double_skate"] {
+            assert!(bad.iter().any(|p| p["code"] == code && p["severity"] == "P0"));
+        }
+        assert!(bad.iter().all(|p| matches!(p["code"].as_str(),
+            Some("frozen_travel" | "double_skate" | "foot_skate" | "propulsion" | "limb_lock"))), "{bad:?}");
+        never_leaves(&mut s, "planted_butt_lunge");
+    }
     // The same blow with the blade. Calling the blade the butt, or the width of the weapon its length, changes nothing.
     for tip_end in [Value::Null, json!("+y"), json!("-y"), json!("+x"), json!("-x")] {
         let mut s = lunge(false, tip_end.clone(), "strike");
@@ -1805,4 +1832,37 @@ fn arms_nobody_named_are_still_arms() {
     }
     let mut s = made(human(), "Idle", 120, IDLE, idle_form("human", "none"));
     assert_eq!(check_row(&mut s, "analyze_upper_body").1["status"], "passed");
+}
+
+#[test]
+fn reactions_cannot_hide_evasion_and_walking_cannot_hide_a_run() {
+    for action in ["hit", "death"] {
+        for name in ["Evade_BackStep", "Dodge", "Leap", "Dash", "Retreat", "Jump", "백스텝"] {
+            let mut s = session(human(), name, 60, &[]);
+            let mut f = gesture_form("none", "none");
+            f["style"]["action"] = json!(action);
+            assert!(call(&mut s, "submit_production_intent", f).unwrap_err().contains("hit 또는 death"), "{name}");
+        }
+    }
+    let mut s = session(human(), "Run_Fwd", 60, &[]);
+    let mut f = idle_form("human", "none");
+    f["style"]["action"] = json!("walk");
+    f["style"]["ground_speed_mps"] = json!(1.8);
+    assert!(call(&mut s, "submit_production_intent", f.clone()).unwrap_err().contains("run으로"));
+    f["style"]["action"] = json!("run");
+    call(&mut s, "submit_production_intent", f).unwrap();
+}
+
+#[test]
+fn setup_loop_cannot_declare_motion_over_stationary_feet() {
+    let mut f = setup_form(true);
+    f["style"]["ground_speed_mps"] = json!(3.6);
+    let mut s = made(human(), "Atk_BoilerCharge_Loop", 60, CHARGE, f.clone());
+    let v = call(&mut s, "run_production_checks", json!({})).unwrap();
+    assert_ne!(v["status"], "passed");
+    assert!(v.to_string().contains("planted_slip_cm_30fps"), "{v}");
+    f["loop"] = json!(false);
+    f["style"]["loop_required"] = json!(false);
+    let mut s = session(human(), "Atk_Ready", 60, &[]);
+    assert!(call(&mut s, "submit_production_intent", f).is_err());
 }

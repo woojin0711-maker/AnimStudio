@@ -15,6 +15,7 @@ pub mod constraints;
 pub mod curve;
 pub mod dynamics;
 pub mod gait;
+pub mod hash;
 pub mod history;
 pub mod humanize;
 pub mod intent;

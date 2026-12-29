@@ -38,7 +38,7 @@ const THROW_S: f64 = 0.1;
 /// Every delivered clip reads 0. The elbow's reading turns with the forearm, so it stays advice.
 const MAX_REVERSED_KNEE_DEG: f64 = 10.;
 /// Raise this when a check or a limit changes: every earlier pass becomes void.
-const POLICY: u32 = 9;
+pub(super) const POLICY: u32 = 10;
 const MAX_TARGET_RADIUS: f32 = 0.6;
 const MAX_TARGET_SPAN: f32 = 2.5;
 const MAX_FLOOR_SHIFT_M: f32 = 0.1;
@@ -106,6 +106,7 @@ const SPREAD: &[&str] = &["spray", "mist", "분사"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct NameSense {
+    run: bool,
     attack: bool,
     melee: bool,
     /// It names a weapon but no blow, so it may be a blow or a summoned one.
@@ -143,6 +144,12 @@ fn matches_word(token: &str, word: &str) -> bool {
     doubled || ((matches!(word, "atk" | "attack") || word.len() >= 5) && token.starts_with(word) && !matches!(&token[word.len()..], "r" | "er" | "ers" | "rs"))
 }
 
+fn explicit_move(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace(['_', '-', ' '], "");
+    ["backstep", "jump", "leap", "dash", "evade", "dodge", "retreat",
+     "백스텝", "도약", "대시", "회피", "점프", "후퇴"].iter().any(|word| name.contains(word))
+}
+
 /// Reads what a clip name promises. The word that comes first decides: `Hit_Slash` is a reaction, `Slash_Hit` a blow.
 fn read_name(name: &str, model: Option<&str>) -> NameSense {
     // A character called AttackDrone does not make its idle an attack.
@@ -172,7 +179,9 @@ fn read_name(name: &str, model: Option<&str>) -> NameSense {
     let empower = attack && act.is_none() && rest.join("_").replace("power_up", "powerup").split('_').all(|t| EMPOWER.contains(&t));
     let spread = at(SPREAD).is_some() && rest.iter().all(|t| *t == "shot" || SPREAD.contains(t));
     let pair = blows == 2 && at(&["double", "twin"]).is_some() && at(&["twice", "combo", "연타"]).is_none();
-    NameSense { pair, cruise, empower, spread, pose: ends(&["pose", "포즈", "자세"]), attack, melee, armed: attack && !melee && at(WEAPON).is_some(), shot: attack && at(SHOT).is_some(), burst: attack && at(&["burst"]).is_some(),
+    let run = !attack && tokens.iter().enumerate().any(|(i, w)| reaction.is_none_or(|r| i < r)
+        && matches!(w.as_str(), "run" | "running" | "sprint" | "달리기"));
+    NameSense { run, pair, cruise, empower, spread, pose: ends(&["pose", "포즈", "자세"]), attack, melee, armed: attack && !melee && at(WEAPON).is_some(), shot: attack && at(SHOT).is_some(), burst: attack && at(&["burst"]).is_some(),
         stage: ends(STAGE) && last(STAGE).is_some_and(|s| act.is_none_or(|a| s > a)), blows }
 }
 
@@ -470,6 +479,9 @@ impl Form {
         let named = |rule: &dyn Fn(&NameSense) -> bool| names.iter().zip(&sense).find(|(_, s)| rule(s)).map(|(n, _)| n.as_str()).unwrap_or_default();
         let shown = named(&|s| s.attack);
         let attack = sense.iter().any(|s| s.attack);
+        no(matches!(action, "hit" | "death") && names.iter().any(|n| explicit_move(n)),
+            "백스텝·도약·회피·대시 동작을 hit 또는 death로 접수할 수 없습니다.");
+        no(action != "run" && !q.animal() && sense.iter().any(|s| s.run), "달리기 이름에는 style.action을 run으로 제출하세요.");
         let events = &scene.events;
         // The run of a charge is no blow yet, as long as nothing on the timeline says that anything lands or flies.
         let quiet = !events.combat_end && events.traces.is_empty() && events.blows.is_empty() && events.shots.is_empty() && events.effects == 0;
@@ -826,6 +838,17 @@ impl LayerStack {
         Some(format!("되돌리기로 전에 접수한 의도보다 {word} 조건이 약해졌습니다. redo로 되살리거나, 마지막에 접수한 조건 이상으로 다시 제출하세요."))
     }
 
+    pub(super) fn explicit_move(&self) -> bool {
+        self.known_names().iter().any(|n| explicit_move(n))
+    }
+
+    pub(super) fn named_side_walk(&self) -> bool {
+        self.known_names().iter().any(|n| {
+            let words = crate::ik::tokenize_bone_name(n);
+            words.iter().any(|w| w == "walk") && words.iter().any(|w| matches!(w.as_str(), "left" | "right"))
+        })
+    }
+
     fn known_names(&self) -> Vec<String> {
         let old = self.lock_history.iter().filter(|e| e["event"] == "rename").filter_map(|e| e["from"].as_str().map(str::to_string));
         std::iter::once(self.base.name.clone()).chain(old).collect()
@@ -849,6 +872,11 @@ fn judged(check: &str, label: &str, value: Option<f64>, ok: impl Fn(f64) -> bool
 /// What to change in the clip. Never how to change the limit.
 fn remake(code: &str) -> &'static str {
     match code {
+        "cross" => "매 주기 한 발을 들어 양 발목이 교차한 뒤 다시 벌어지게 하세요.",
+        "run_arm" | "run_braced" => "빈 팔꿈치를 굽혀 같은 쪽 다리와 반대로 흔들고, 양손 지지 때는 가슴과 팔로 반동을 받으세요.",
+        "frozen_travel" | "propulsion" | "limb_lock" => "무릎을 굽혀 낮춘 뒤 바닥을 밀고 착지한 다리로 충격을 흡수하세요.",
+        "double_skate" | "foot_skate" => "디딘 발목과 발볼을 고정하고 옮길 발은 먼저 드세요.",
+        "isolated_arm" | "hit_timing" => "몸통부터 당기고 타격 직전에 가속한 뒤 반동을 이어 주세요.",
         "miss" | "strike_gap_m" | "tip" | "surface" | "contact" => "refine_motion의 hits나 steps로 몸을 더 보내고, 타격 시각의 손·발 키가 목표에 닿게 다시 만드세요.",
         "first_speed_m_s" | "strike_speed" | "thrust_speed" | "sustained_m_s" | "closing_speed_m_s" | "follow_m" => "준비 자세를 더 크게 잡고 타격 직전 구간을 짧게 해 닿는 순간의 속도를 높이세요.",
         "cut_edge" | "edge_error_deg" | "back_edge" | "flat_edge" => "당기는 구간에서 손목과 무기 방향을 미리 돌려 앞날이 목표를 향하게 하세요.",
@@ -1006,7 +1034,7 @@ impl AnimSession {
         }
         let mut out = Digest(Default::default());
         // Two clips that look the same are still two clips: each has its own receipt.
-        serde_json::to_writer(&mut out, &(scene, st.receipt, &st, &props)).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut out, &(POLICY, scene, st.receipt, &st, &props)).map_err(|e| e.to_string())?;
         Ok(out.0.finish())
     }
 
@@ -1054,6 +1082,9 @@ impl AnimSession {
         // Before the lock a slash is held to the speed in the form; afterwards to the locked one.
         scene.slash_speed = scene.slash_speed.or(request.min_speed_mps);
         let mut wrong = form.conflicts(request, &st.known_names(), &scene, false);
+        if !request.animal() && st.named_side_walk() && request.action != "side_step" {
+            wrong.push("Walk_Left/Right는 style.action을 side_step으로 제출하세요.".into());
+        }
         wrong.extend(self.lock_differs(st, &form.style));
         let accepted = st.accepted_forms();
         if let Some(word) = accepted.iter().find_map(|old| form.relaxes(old)) {
@@ -1211,7 +1242,10 @@ impl AnimSession {
         let list = |pick: &dyn Fn(&Value) -> bool| -> Vec<Value> {
             blocking.iter().filter(|i| pick(i)).map(|i| {
                 let data = if i["data"].is_object() { i["data"].clone() } else { json!({"value":i["data"]}) };
-                problem(i["code"].as_str().unwrap_or_default(), i["message"].as_str().unwrap_or_default(), &data)
+                let mut p = problem(i["code"].as_str().unwrap_or_default(), i["message"].as_str().unwrap_or_default(), &data);
+                p["severity"] = i["severity"].clone();
+                p["data"] = data;
+                p
             }).collect()
         };
         for (check, label) in [("check_body_limits", "신체 한계"), ("analyze_upper_body", "상체"), ("analyze_dynamics", "연속성·힘 전달")] {
@@ -1497,6 +1531,69 @@ impl AnimSession {
             rows.push(r);
         }
         Ok(())
+    }
+
+    pub(super) fn blow_times(
+        &self,
+        q: &Request,
+        impact: Option<f32>,
+    ) -> Result<Vec<(usize, f32, f32)>, String> {
+        let st = self.current_stack().ok_or("활성 클립 없음")?;
+        let stop = |time: f64| {
+            st.markers.iter().any(|m| {
+                let name = m.name.to_ascii_lowercase().replace([' ', '_', '-'], "");
+                (name.contains("hitstop") || name.contains("히트스톱"))
+                    && m.time <= time + 0.1
+                    && m.end_time.unwrap_or(m.time) >= time - 0.1
+            })
+        };
+        let Some(intent) = &st.production_intent else {
+            return Ok(impact
+                .filter(|&t| !stop(t as f64))
+                .map(|t| (1, t, t))
+                .into_iter()
+                .collect());
+        };
+        let form = Form::read(&intent["form"])?;
+        let mut times = vec![];
+        for (n, h) in form.hits().iter().enumerate() {
+            let own = h.kind.as_deref().unwrap_or(&form.attack_type);
+            let target = h.target.clone().unwrap_or_else(|| json!(q.target));
+            let contact = if own == "strike" || own == "thrust" && q.stings() {
+                self.strike_contact(
+                    h.strike_bone
+                        .as_deref()
+                        .or(q.strike_bone.as_deref())
+                        .unwrap_or_default(),
+                    &target,
+                    Some((h.time_s - HIT_WINDOW_S, h.time_s + HIT_WINDOW_S)),
+                )?
+            } else {
+                let mut ask = json!({"kind":if own=="slash"{"sweep"}else{"thrust"},"hit_time":h.time_s,"target":target});
+                if h.weapon_end.as_deref() == Some("butt") {
+                    ask["weapon_end"] = json!("butt");
+                }
+                if own == "slash" {
+                    ask["cut_edge"] = json!(st
+                        .slash_intent
+                        .as_ref()
+                        .and_then(|v| v["cut_edge"].as_str())
+                        .unwrap_or("outer"));
+                }
+                crate::attack::review(self, &ask)?["surface_contact"].clone()
+            };
+            if let Some(t) = contact["first_s"].as_f64() {
+                if !stop(t)
+                    && !form
+                        .hits()
+                        .iter()
+                        .any(|other| other.time_s > h.time_s && other.time_s - t <= 0.20)
+                {
+                    times.push((n + 1, h.time_s as f32, t as f32));
+                }
+            }
+        }
+        Ok(times)
     }
 
     /// Every blow in the form gets its own window. No blow can stand in for another.
@@ -1858,6 +1955,10 @@ impl AnimSession {
         clips.iter().map(|&i| Ok((i, self.production_fingerprint(i, scene)?))).collect()
     }
 
+    pub(super) fn contract_attack_name(&self, file: &str) -> bool {
+        read_name(file, self.model.as_ref().map(|m| m.name.as_str())).attack
+    }
+
     /// Stops an automated export before any file or folder is touched, and says which states it approved.
     fn production_gate(&self, method: &str, params: &Value) -> Result<Vec<(usize, u64)>, String> {
         let chosen = match method {
@@ -2192,6 +2293,39 @@ mod tests {
         assert_eq!(status["clips"][0]["status"], "unverified");
         assert!(status["clips"][0]["checks"][0]["problems"][0]["message"].as_str().unwrap().contains("pole.glb"), "{status}");
         assert_ne!(call(&mut s, "run_production_checks", json!({})).unwrap()["status"], "passed");
+    }
+
+    #[test]
+    fn policy_nine_side_step_requires_an_exact_rule_match() {
+        let mut form = idle_form("human", "none");
+        form["style"]["preset"] = json!("civilian");
+        form["style"]["action"] = json!("side_step");
+        form["style"]["ground_speed_mps"] = json!(0.);
+        let mut s = made(human(), "Walk_Left", 120, IDLE, form);
+        let lock = s.stacks[0].motion_style.as_mut().unwrap();
+        let b = style::resolve_bands(&lock["request"], Some("none"), false).unwrap();
+        assert!(b.rules.contains_key("width"));
+        lock["rules"] = json!(b.rules);
+        let v = call(&mut s, "validate_motion", json!({})).unwrap();
+        assert!(v["style_results"]["width"].is_null());
+        assert!(v["issues"].as_array().unwrap().iter().any(|x| x["code"] == "cross"));
+        s.stacks[0].motion_style.as_mut().unwrap()["rules"]["width"]["limit"][1] = json!(262.);
+        assert_eq!(call(&mut s, "validate_motion", json!({})).unwrap()["status"], "unverified");
+    }
+
+    #[test]
+    fn policy_ten_rejects_a_previously_cached_clip_digest() {
+        assert_eq!(POLICY, 10);
+        let s = session(human(), "Idle", 60, IDLE);
+        let scene = s.production_scene_digest().unwrap();
+        let mut old = Digest(Default::default());
+        let mut st = s.stacks[0].clone();
+        st.active_layer = None;
+        serde_json::to_writer(&mut old, &(scene, st.receipt, &st, &s.props)).unwrap();
+        let previous = old.0.finish();
+        remember(previous, json!({"status":"passed"}));
+        assert_ne!(s.production_fingerprint(0, scene).unwrap(), previous);
+        assert_ne!(s.production_status()["clips"][0]["can_export"], true);
     }
 
     #[test]

@@ -329,13 +329,13 @@ impl Request {
     pub fn gait(&self) -> bool {
         matches!(self.action.as_str(), "walk" | "run" | "side_step")
     }
-    fn noble_walk(&self) -> bool {
+    pub(crate) fn noble_walk(&self) -> bool {
         !self.animal()
             && matches!(self.preset.as_str(), "noble" | "courtier" | "duelist")
             && matches!(self.action.as_str(), "walk" | "side_step")
     }
     pub(crate) fn needs_crossing(&self) -> bool {
-        self.noble_walk() && self.action == "side_step"
+        !self.animal() && self.action == "side_step"
     }
     pub fn grip_required(&self) -> Option<[f32; 2]> {
         if self.weapon() == "two_hand" { self.grip_window.or(self.hit_window) } else { None }
@@ -372,7 +372,11 @@ pub fn resolve(input: &Value) -> Result<Brief, String> {
 
 // Ranged and special attacks share their style action with ordinary gestures and idles.
 pub(crate) fn resolve_for(input: &Value, attack_type: &str) -> Result<Brief, String> {
-    resolve_bands(input, Some(attack_type), false)
+    let mut b = resolve_bands(input, Some(attack_type), false)?;
+    if b.request.needs_crossing() {
+        b.rules.remove("width");
+    }
+    Ok(b)
 }
 
 // None reproduces pre-policy-9 locks for integrity checks only, never for scoring.
@@ -418,7 +422,9 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
     if q.event_s
         .is_some_and(|v| q.action != "hit" || !(0.0..=q.duration_s.unwrap_or(7200.)).contains(&v))
         || q.ground_speed_mps
-            .is_some_and(|v| !q.gait() || !(0.0..=100.).contains(&v))
+            .is_some_and(|v| !(0.0..=100.).contains(&v)
+                || !(q.gait() || attack_type == Some("setup") && q.loop_required == Some(true)
+                    && matches!(q.action.as_str(), "gesture" | "idle") && !q.animal()))
         || q.ground_angle
             .is_some_and(|v| q.ground_speed_mps.is_none() || !(-180.0..=180.).contains(&v))
     {
@@ -947,7 +953,7 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
             arm,
         );
         let old_width = attack_type.is_none() || q.preset == "golem" || q.build.as_deref() == Some("giant");
-        if q.action != "side_step" || (!old_width && !q.needs_crossing()) {
+        if q.action != "side_step" || (!old_width && !q.noble_walk()) {
             let (width, pad) = if old_width {
                 (ranges[4], 12.)
             } else if q.noble_walk() {
