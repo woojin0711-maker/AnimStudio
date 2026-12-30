@@ -421,7 +421,7 @@ fn to_work_on(mut quality: Value) -> Value {
     quality
 }
 
-fn batch_config(params: &Value) -> Result<BatchExportConfig, String> {
+pub fn batch_config(params: &Value) -> Result<BatchExportConfig, String> {
     let format = match params["format"].as_str().unwrap_or("glb").to_ascii_lowercase().as_str() {
         "glb" => BatchExportFormat::Glb,
         "fbx_unreal" | "unreal" => BatchExportFormat::FbxUnreal,

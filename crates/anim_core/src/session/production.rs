@@ -785,6 +785,11 @@ pub(super) fn carry_receipt(number: u64) -> u64 {
 }
 
 impl LayerStack {
+    /// The live receipt is never restored from a project file or an old model response.
+    pub fn has_chat_intent(&self) -> bool {
+        receipt_of(self).is_some() && self.production_intent.as_ref().is_some_and(|v| v["before_edit"] == true)
+    }
+
     /// Renaming an attack does not turn it into something else, whoever renames it.
     pub fn rename(&mut self, to: &str) {
         let from = std::mem::replace(&mut self.base.name, to.to_string());

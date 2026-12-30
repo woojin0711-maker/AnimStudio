@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Action {
+    ToggleAgentChat,
     Help,
     Save,
     SaveAs,
@@ -105,6 +106,7 @@ pub const GROUPS: &[(&str, &[(Action, &str, &[&str])])] = &[
             (CopyPoseAll, "포즈 복사 (전신)", &["Ctrl+Shift+C"]),
             (PastePose, "포즈 붙여넣기", &["Ctrl+V"]),
             (PastePoseFlipped, "포즈 대칭 붙여넣기", &["Ctrl+Shift+V"]),
+            (ToggleAgentChat, "에이전트 채팅", &["Ctrl+Shift+J"]),
             (Help, "도움말", &["F1"]),
         ],
     ),
@@ -240,7 +242,7 @@ pub fn group_name(group: &'static str) -> &'static str {
 impl Action {
     // Holding a toggle key must not generate a stream of alternating changes and undo entries.
     fn allows_repeat(self) -> bool {
-        !matches!(self, TogglePinSelected | ToggleSymmetry | ToggleGizmoSpace | ToggleGizmoSnap
+        !matches!(self, ToggleAgentChat | TogglePinSelected | ToggleSymmetry | ToggleGizmoSpace | ToggleGizmoSnap
             | ToggleJointLimits | ToggleFullBodyPull | ToggleAutoKey | ResetPoseAll | PlayReverse
             | TogglePingPong | ToggleLoop | ToggleWorkRange | ToggleLayerSolo | ToggleLayersBypass
             | ToggleConstraintsBypass | ToggleMesh | ToggleBones | ToggleControls | ToggleCom
@@ -261,6 +263,7 @@ impl Action {
             Self::CopyPoseAll => "Copy full pose",
             Self::PastePose => "Paste pose",
             Self::PastePoseFlipped => "Paste mirrored pose",
+            Self::ToggleAgentChat => "Agent chat",
             Self::Help => "Help",
             Self::SelectAll => "Select/deselect all bones",
             Self::Deselect => "Deselect",
@@ -605,6 +608,11 @@ impl Shortcuts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_chat_does_not_repeat() {
+        assert!(!Action::ToggleAgentChat.allows_repeat());
+    }
 
     #[test]
     fn unset_actions_are_inert_and_rebindable_and_legacy_pin_chords_are_respected() {

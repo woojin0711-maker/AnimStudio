@@ -2,6 +2,7 @@
 // without its exit autosave. Debug builds keep it for logs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent_chat;
 mod app;
 mod simple_mode_ui;
 mod constraints_ui;

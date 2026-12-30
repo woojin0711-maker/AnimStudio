@@ -86,6 +86,8 @@ use anim_core::RpcRequest;
 
 #[path = "rooms.rs"]
 mod rooms;
+#[path = "agent_editor.rs"]
+mod agent_editor;
 
 const KEY_EPS: f64 = 1e-3;
 
@@ -150,6 +152,10 @@ impl Default for GhostSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct UiPrefs {
+    #[serde(default)]
+    chat_left: bool,
+    #[serde(default)]
+    chat_open: bool,
     #[serde(default)]
     mode: Option<UiMode>,
     camera_nav_mode: CameraNavMode,
@@ -224,6 +230,7 @@ impl Default for UiPrefs {
             room_gizmo_sizes: BTreeMap::new(),
             show_display_toggles: true,
             show_camera_tools: true,
+            chat_left: false, chat_open: false,
             hidden_features: Vec::new(),
             shortcuts: Shortcuts::default(),
             floor_bake_auto_reduce: true,
@@ -517,6 +524,7 @@ fn part_name(p: BodyPartGroup, four_legged: bool) -> &'static str {
 // Pins are editor state. Keep their undo entries small and independent of the project snapshot.
 #[derive(Clone)]
 enum EditorStep {
+    Chat(Vec<(String, UndoStep)>),
     Project(UndoStep),
     Pins(std::collections::BTreeSet<usize>),
 }
@@ -598,6 +606,10 @@ impl ReviewState {
 }
 
 pub struct AnimApp {
+    chat: crate::agent_chat::Chat,
+    chat_room: u64,
+    chat_generation: u64,
+    chat_records: Option<Vec<(String,UndoStep)>>,
     model: Option<Model>,
     bone_hulls: Vec<Vec<Vec3>>,
     model_path: Option<PathBuf>,
@@ -862,6 +874,9 @@ impl AnimApp {
             model_path: None,
             project_path: None,
             window: None,
+            chat:crate::agent_chat::Chat::new(),
+            chat_room:agent_editor::room_id(),
+            chat_generation:0,chat_records:None,
             room_name: name,
             room_limits: Default::default(),
             room_overrides: Default::default(),
@@ -1289,21 +1304,28 @@ impl AnimApp {
         export_glb(path, model, &[]).map_err(|e| e.to_string())
     }
 
-    fn write_snapshot(&self, path: &Path, mut proj: AnimProject, work: Option<(u64, &str)>) -> Result<AnimProject, String> {
+    // Approval cards and the writer must agree on the companion path, including copy collisions.
+    fn snapshot_rig(&self, path: &Path, source: &Path, autosave: bool) -> (PathBuf, bool) {
         let mut rig = rig_glb_path(path);
-        let source = PathBuf::from(&proj.model_path);
         // A.json and A.animproj.json otherwise resolve to the same companion file.
-        if work.is_none() && same_path(&source, &rig) && self.project_path.as_ref().is_some_and(|p| !same_path(p, path)) {
+        if !autosave && same_path(source, &rig) && self.project_path.as_ref().is_some_and(|p| !same_path(p, path)) {
             rig = path.with_added_extension("rig.glb");
-        } else if work.is_none()
-            && owned_rig(&source)
+        } else if !autosave
+            && owned_rig(source)
             && self.project_path.as_ref().is_some_and(|p| same_path(p, path))
-            && same_path(&source, &path.with_added_extension("rig.glb"))
+            && same_path(source, &path.with_added_extension("rig.glb"))
         {
-            rig = source.clone();
+            rig = source.to_path_buf();
         }
         let bake = self.rig_ui.unsaved;
-        let stage = bake || (owned_rig(&source) && !same_path(&source, &rig));
+        let stage = bake || (owned_rig(source) && !same_path(source, &rig));
+        (rig,stage)
+    }
+
+    fn write_snapshot(&self, path: &Path, mut proj: AnimProject, work: Option<(u64, &str)>) -> Result<AnimProject, String> {
+        let source = PathBuf::from(&proj.model_path);
+        let (rig, stage) = self.snapshot_rig(path,&source,work.is_some());
+        let bake = self.rig_ui.unsaved;
         if stage {
             proj.model_path = std::path::absolute(&rig).map_err(|e| e.to_string())?.display().to_string();
             if bake {
@@ -1833,6 +1855,12 @@ impl AnimApp {
     fn run_action(&mut self, action: Action, ctx: &egui::Context) {
         use std::f32::consts::{FRAC_PI_2, PI};
         match action {
+            Action::ToggleAgentChat => {
+                if self.shown(Feature::AgentChat){
+                    self.prefs.chat_open = !self.prefs.chat_open;
+                    self.persist_ui_prefs();
+                }
+            }
             Action::Help => self.help_ui.open = !self.help_ui.open,
             Action::Save => self.quick_save_project(),
             Action::SaveAs => self.save_project_dialog(),
@@ -3403,6 +3431,10 @@ impl AnimApp {
     fn window_menu(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         ui.strong(t("패널", "Panels"));
+        let visible=self.shown(Feature::AgentChat);
+        changed |= ui.add_enabled(visible,egui::Checkbox::new(&mut self.prefs.chat_open,t("에이전트 채팅","Agent chat")))
+            .on_hover_text(t("현재 작업실에서 AI와 대화하는 창을 열거나 접습니다.","Open or collapse chat for the current room."))
+            .on_disabled_hover_text(t("창의 기능 고르기에서 에이전트 채팅을 켜세요.","Enable Agent chat in Choose Features.")).changed();
         changed |= ui
             .checkbox(&mut self.prefs.show_outliner, t("본 목록 · 본 정보 (왼쪽)", "Skeleton · Bone Inspector (left)"))
             .on_hover_text("왼쪽의 본 목록과 고른 본의 위치·회전·크기 칸을 보이거나 숨깁니다. 화면을 넓게 쓰고 싶을 때 숨깁니다.")
@@ -3459,6 +3491,7 @@ impl AnimApp {
 
     /// A mode left on inside a hidden tool could not be turned off again.
     fn stop_hidden_features(&mut self) {
+        if !self.shown(Feature::AgentChat){self.chat.cancel();}
         if !self.basic() && !self.shown(Feature::PhysicsTab) {
             self.physics_ui.live_preview = false;
             self.physics_ui.show_colliders = false;
@@ -5370,6 +5403,7 @@ impl AnimApp {
     }
 
     fn record_project(&mut self, label: impl Into<String>, step: UndoStep) {
+        if let Some(rows)=&mut self.chat_records { rows.push((label.into(),step));return; }
         self.history.record(label, EditorStep::Project(step));
     }
 
@@ -5457,6 +5491,7 @@ impl AnimApp {
 
     /// Another model or project is open: the steps of the last one mean nothing in it.
     fn forget_history(&mut self) {
+        self.chat_generation=self.chat_generation.wrapping_add(1);
         self.clear_prop_target();
         self.simple.reset_project();
         self.history.clear();
@@ -5696,30 +5731,13 @@ impl AnimApp {
         self.step_history_from(undo, false)
     }
 
-    fn step_history_from(&mut self, undo: bool, mcp: bool) -> Option<String> {
-        // First, or a change of this very frame would be lost instead of undone.
-        self.track_side_edits();
-        self.abandon_clip_edits(self.active_stack);
-        let (label, step) = self.history.take(undo)?;
-        let (clip, dur) = (self.active_stack, self.current_stack().map(|s| s.duration()));
-        self.status_msg = format!("{}: {label}", if undo { t("되돌림", "Undo") } else { t("다시 실행", "Redo") });
-        let step = match step {
-            EditorStep::Project(step) => step,
-            EditorStep::Pins(mut pins) => {
-                self.stop_playing();
-                std::mem::swap(&mut self.kinematics.pinned, &mut pins);
-                self.sync_pin_modes();
-                self.history.put_back(undo, label.clone(), EditorStep::Pins(pins));
-                self.edit_run = None;
-                return Some(label);
-            }
-        };
+    fn prepare_simple_history(&mut self, step: &UndoStep, label: &str, undo: bool) {
         self.simple.invalidate();
         self.simple.edit = None;
         self.simple.manual = false;
-        if let UndoStep::Clips { at, remove: 1, ref insert, .. } = step {
+        if let UndoStep::Clips { at, remove: 1, insert, .. } = step {
             if let [restored] = insert.as_slice() {
-                let c = self.simple.clips.entry(at).or_default();
+                let c = self.simple.clips.entry(*at).or_default();
                 c.last_auto_fix_report = None;
                 c.inspection = None;
                 c.findings = None;
@@ -5731,6 +5749,31 @@ impl AnimApp {
                 }
             }
         }
+    }
+
+    fn step_history_from(&mut self, undo: bool, mcp: bool) -> Option<String> {
+        // First, or a change of this very frame would be lost instead of undone.
+        self.track_side_edits();
+        self.abandon_clip_edits(self.active_stack);
+        let (label, step) = self.history.take(undo)?;
+        let (clip, dur) = (self.active_stack, self.current_stack().map(|s| s.duration()));
+        self.status_msg = format!("{}: {label}", if undo { t("되돌림", "Undo") } else { t("다시 실행", "Redo") });
+        let step = match step {
+            EditorStep::Chat(steps) => {
+                self.undo_chat(undo,label.clone(),steps);
+                return Some(label)
+            }
+            EditorStep::Project(step) => step,
+            EditorStep::Pins(mut pins) => {
+                self.stop_playing();
+                std::mem::swap(&mut self.kinematics.pinned, &mut pins);
+                self.sync_pin_modes();
+                self.history.put_back(undo, label.clone(), EditorStep::Pins(pins));
+                self.edit_run = None;
+                return Some(label);
+            }
+        };
+        self.prepare_simple_history(&step, &label, undo);
         let reverse = self.apply_step(step);
         if let UndoStep::Clips { at, remove: 1, ref insert, .. } = reverse {
             if let ([previous], Some(current)) = (insert.as_slice(), self.stacks.get_mut(at)) {
@@ -6361,6 +6404,7 @@ impl AnimApp {
             let only_reads = matches!(
                 req.method.as_str(),
                 "get_scene_info"
+                    | "get_key_tangent" | "analyze_dynamics"
                     | "get_auto_fix"
                     | "get_main_joints"
                     | "get_joint_limit"
@@ -6382,8 +6426,7 @@ impl AnimApp {
                     | "list_keys"
                     | "list_constraints"
                     | "list_morphs"
-                    | "rename_clip"
-            ) || (req.method == "export_notifies" && req.params["auto_draft"] == true && req.params["apply_to_clip"] != true);
+            ) || (req.method=="rename_clip" && self.chat_records.is_none()) || (req.method == "export_notifies" && req.params["auto_draft"] == true && req.params["apply_to_clip"] != true);
             if req.method == "set_joint_limit" {
                 self.track_side_edits();
             }
@@ -6759,6 +6802,7 @@ impl AnimApp {
 
 impl eframe::App for AnimApp {
     fn on_exit(&mut self) {
+        self.chat.cancel();
         self.stash_parked_rooms();
         // Unsaved work stays in the autosave and is offered back on the next start. Kept even with
         // Auto Save off and after "don't save": this is the only copy.
@@ -6775,6 +6819,7 @@ impl eframe::App for AnimApp {
     /// Also runs while the window is minimized, when `ui` does not: an agent's call must not wait.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_rpc_requests(ctx, frame.wgpu_render_state());
+        self.chat_logic(ctx, frame.wgpu_render_state());
         // A restart after an update does not ask: it offers the autosave back by itself.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close_confirmed
@@ -7142,12 +7187,13 @@ impl eframe::App for AnimApp {
                 });
         }
 
+        let chat_replaces = self.chat_panel(ui);
         // Right panel: Layers & Pose | Physics | Studio Tools (resizable & scrollable)
         let mut pending_physics_action: Option<PhysicsUiAction> = None;
         let mut pending_bone_edit: Option<BoneEdit> = None;
         let mut pending_prod_action: Option<ProductionUiAction> = None;
         let mut pending_rig_action: Option<RigUiAction> = None;
-        if self.basic() || self.prefs.show_right_panel {
+        if chat_replaces!=Some(false) && (self.basic() || self.prefs.show_right_panel) {
             egui::Panel::right("layers_panel")
                 .resizable(true)
                 .default_size(335.0)
@@ -7407,7 +7453,7 @@ impl eframe::App for AnimApp {
         }
 
         // Left panel: Skeleton Outliner + Editable Bone Inspector (resizable)
-        if self.basic() || self.prefs.show_outliner {
+        if chat_replaces!=Some(true) && (self.basic() || self.prefs.show_outliner) {
             egui::Panel::left("outliner_panel")
                 .resizable(true)
                 .default_size(270.0)

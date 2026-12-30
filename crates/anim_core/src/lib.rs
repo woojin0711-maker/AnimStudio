@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+pub mod tools;
 // The tests inside the crate share their fixtures with the ones outside it.
 #[cfg(test)]
 extern crate self as anim_core;

@@ -158,6 +158,9 @@ impl AnimApp {
         let mut blocked = std::collections::BTreeSet::<String>::new();
         while let Some(call) = pending.pop_front() {
             let req = &call.req;
+            if self.window.as_ref().unwrap().rpc.busy(){
+                let _=call.reply.send(crate::rpc::busy_response(req.id));continue;
+            }
             let target = req
                 .scene
                 .as_deref()
@@ -355,7 +358,7 @@ impl AnimApp {
         }
     }
 
-    fn route_rpc(&mut self, req: &RpcRequest, rs: Option<&egui_wgpu::RenderState>) -> RpcResponse {
+    pub(super) fn route_rpc(&mut self, req: &RpcRequest, rs: Option<&egui_wgpu::RenderState>) -> RpcResponse {
         let response = |result: Result<Value, String>| match result {
             Ok(result) => RpcResponse {
                 id: req.id,
@@ -417,6 +420,7 @@ impl AnimApp {
         let Some(mut next) = self.window.as_mut().unwrap().parked.remove(name) else {
             return;
         };
+        self.chat.clear();
         self.stop_playing();
         self.abandon_clip_edits(self.active_stack);
         self.finish_weight_stroke();
@@ -440,6 +444,7 @@ impl AnimApp {
             ($($field:ident),*) => { $(std::mem::swap(&mut self.$field, &mut next.$field);)* };
         }
         keep!(
+            chat,
             window,
             merge_dialog,
             prefs,

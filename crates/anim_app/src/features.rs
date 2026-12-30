@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 /// Parts of the editor the user can hide in Window > 기능 고르기.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Feature {
+    AgentChat,
     Rooms,
     LayersTab,
     PoseTools,
@@ -54,7 +55,7 @@ impl Feature {
     pub fn is_expert_only(self) -> bool {
         !matches!(
             self,
-            Feature::Rooms
+            Feature::Rooms | Feature::AgentChat
                 | Feature::PoseTools
                 | Feature::LayersTab
                 | Feature::WorkRange
@@ -77,6 +78,7 @@ impl Feature {
 
 /// 일반 모드는 `hidden_features`를 건드리지 않고 전문가 기능만 가린다.
 pub fn is_feature_shown(mode: UiMode, hidden_features: &[Feature], f: Feature) -> bool {
+    if f == Feature::AgentChat { return !hidden_features.contains(&f); }
     match mode {
         UiMode::Expert => !hidden_features.contains(&f),
         UiMode::Simple => !f.is_expert_only(),
@@ -115,6 +117,7 @@ const GROUPS: &[(&str, &[(Feature, &str)])] = &[
     (
         "뷰포트 · 타임라인",
         &[
+            (Feature::AgentChat, "에이전트 채팅"),
             (Feature::Rooms, "작업실 탭"),
             (Feature::StageTools, "뷰포트 위 줄: 펜슬·게임뷰·NLA·참고 이미지"),
             (Feature::LayersTab, "타임라인: 레이어 고르기"),
@@ -135,6 +138,7 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
             let mut on = !hidden.contains(f);
             let lock = locked.filter(|(l, _)| l == f && on);
             let label = match *f {
+                Feature::AgentChat => crate::lang::t("에이전트 채팅", "Agent chat"),
                 Feature::Rooms => crate::lang::t("작업실 탭", "Room tabs"),
                 Feature::MotionReview => crate::lang::t("검수 탭: 동작 스타일과 완성도", "Review: Style and quality"),
                 Feature::NotifyDraft => crate::lang::t("검수 탭: 전투 알림 초안", "Review: Combat notify draft"),
@@ -144,6 +148,9 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
                 _ => *label,
             };
             let mut r = ui.add_enabled(lock.is_none(), egui::Checkbox::new(&mut on, label));
+            if *f == Feature::AgentChat {
+                r = r.on_hover_text(crate::lang::t("두 모드에서 채팅을 표시합니다. 숨기면 진행 중인 요청도 중지합니다.", "Show chat in both modes. Hiding stops pending requests."));
+            }
             if *f == Feature::Rooms {
                 r = r.on_hover_text(crate::lang::t("여러 작업을 오갈 때 쓰는 맨 위 작업실 탭 줄을 보이거나 숨깁니다.", "Show or hide the room tabs at the top of the window."));
             }
