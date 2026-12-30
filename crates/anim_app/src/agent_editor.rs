@@ -107,14 +107,21 @@ impl AnimApp {
         self.chat.sync(&stamp);
         let action = panel
             .resizable(true)
-            .default_size(340.)
-            .min_size(240.)
-            .max_size((width - 400.).clamp(240., 640.))
+            .default_size(420.)
+            .min_size(300.)
+            .max_size((width - 400.).clamp(300., 640.))
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
                 self.chat.draw(ui, &summary)
             })
             .inner;
+        if self.prefs.chat_no_log == self.chat.autosave
+            || self.prefs.chat_review_secs != self.chat.approval_secs as u16
+        {
+            self.prefs.chat_no_log = !self.chat.autosave;
+            self.prefs.chat_review_secs = self.chat.approval_secs as u16;
+            self.persist_ui_prefs();
+        }
         match action {
             Intent::Flip | Intent::Collapse => {
                 if matches!(action, Intent::Flip) {
@@ -330,8 +337,16 @@ impl AnimApp {
                 return Err("file type".into());
             }
         }
-        if n == "capture_viewport" && !a["path"].is_string() {
-            return Err("select a PNG or GIF output path".into());
+        if n == "capture_viewport" {
+            let pixels = a["width"].as_u64().unwrap_or(1280).clamp(64, 4096)
+                * a["height"].as_u64().unwrap_or(720).clamp(64, 4096);
+            if pixels * a["times"].as_array().map_or(1, |x| x.len() as u64) > 64 * 1024 * 1024
+                && !a["path"]
+                    .as_str()
+                    .is_some_and(|x| x.to_ascii_lowercase().ends_with(".gif"))
+            {
+                return Err("캡처 크기 또는 장수를 줄이세요".into());
+            }
         }
         if n == "save_project" || n == "batch_export" {
             ask |= self.files_need_review(&self.chat_files(n, a)?);
@@ -384,8 +399,19 @@ impl AnimApp {
         }
         let mut end = None;
         while let Ok(e) = run.events.try_recv() {
+            if run.bus.stopped() && !matches!(&e, Event::End(_)) {
+                if let Event::Call(p) = e {
+                    p.reject()
+                }
+                continue;
+            }
             match e {
-                Event::Status(s) => run.status = s,
+                Event::Status(s) => {
+                    run.status = s;
+                    self.chat.message("status", s)
+                }
+                Event::Assistant(s) => self.chat.message("assistant_message", &s),
+                Event::Blocked(n, args, s) => self.chat.record("tool_blocked", &n, &args, &s, 0),
                 Event::End(result) => {
                     end = Some(result);
                     break;
@@ -395,6 +421,11 @@ impl AnimApp {
                         p.reject();
                         continue;
                     }
+                    p.expires =
+                        Instant::now() + Duration::from_secs(self.chat.approval_secs as u64);
+                    self.chat.tool_start = Some(Instant::now());
+                    self.chat
+                        .record("tool_proposed", &p.name, &p.args, "진행 중", 0);
                     match self.preflight(&p.name, &p.args).and_then(|ask| {
                         p.files = self.chat_files(&p.name, &p.args)?;
                         Ok(ask)
@@ -412,14 +443,9 @@ impl AnimApp {
                             run.pending = Some(p)
                         }
                         Err(e) => {
-                            let _ = p.reply.try_send(Err(e));
-                            self.chat.log.push(
-                                t(
-                                    "인자나 경로가 안전하지 않아 차단했습니다.",
-                                    "Blocked invalid arguments or path.",
-                                )
-                                .into(),
-                            );
+                            let msg = crate::agent_chat::describe::blocked(&p.name, &e);
+                            self.chat.record("tool_blocked", &p.name, &p.args, &msg, 0);
+                            let _ = p.reply.try_send(Err(msg));
                         }
                     }
                 }
@@ -431,15 +457,22 @@ impl AnimApp {
                 || !p.alive.load(Ordering::Acquire)
                 || now >= p.expires
             {
+                self.chat
+                    .record("tool_approval", &p.name, &p.args, "만료 또는 중지", 0);
+                self.chat
+                    .record("tool_result", &p.name, &p.args, "거절 · 만료 또는 중지", 0);
                 p.reject()
             } else if !run.approved {
                 run.pending = Some(p)
             } else {
+                self.chat
+                    .record("tool_approval", &p.name, &p.args, "허용", 0);
                 let result = match self.review_project_refs(&mut p) {
                     Err(e) => Err(e),
                     Ok(true) => {
                         run.approved = false;
-                        p.expires = Instant::now() + Duration::from_secs(45);
+                        p.expires =
+                            Instant::now() + Duration::from_secs(self.chat.approval_secs as u64);
                         run.status = t("참조 파일 승인 대기", "Review referenced files");
                         run.pending = Some(p);
                         self.prefs.chat_open = true;
@@ -457,12 +490,23 @@ impl AnimApp {
                         self.run_chat_tool(&p.name, &p.args, rs, &mut run.grouped, &p.files)
                     }
                 };
-                let status = if result.is_ok() {
-                    t("완료", "Done")
-                } else {
-                    t("실행하지 못했습니다", "Failed")
+                let detail = match &result {
+                    Ok(v) if v["png_base64"].is_string() => "완료 · PNG".into(),
+                    Ok(v) => format!(
+                        "완료 · {}",
+                        crate::agent_chat::describe::summarize_tool_result(&p.name, v)
+                    ),
+                    Err(e) => format!("실패 · {e}"),
                 };
-                self.chat.log.push(format!("{} · {status}", p.name));
+                self.chat.record(
+                    "tool_result",
+                    &p.name,
+                    &p.args,
+                    &detail,
+                    self.chat
+                        .tool_start
+                        .map_or(0, |at| at.elapsed().as_millis()),
+                );
                 run.stamp = self.stamp();
                 let _ = p.reply.try_send(result);
             }
@@ -600,7 +644,12 @@ impl AnimApp {
         } else if !reads {
             *grouped = false
         }
-        let response = self.route_rpc(&req, rs);
+        let inline = n == "capture_viewport" && args.get("path").is_none();
+        let response = if inline {
+            self.capture_rpc(req.id, &req.params, rs, true)
+        } else {
+            self.route_rpc(&req, rs)
+        };
         if let Some((skel, pose)) = before.filter(|_| response.ok) {
             let next = self.working_pose.clone();
             let changed: Vec<_> = pose
@@ -645,8 +694,16 @@ impl AnimApp {
         if tools::completion_rejected(n, &response.result) {
             return Err(paths::diagnostic("production", response.result));
         }
+        if inline {
+            return Ok(response.result);
+        }
         let result = paths::sanitize(response.result);
         if result.to_string().len() > 32768 {
+            if n == "get_scene_info" {
+                return Ok(
+                    json!({"truncated":true,"note":"narrow the query","model":result.get("model").filter(|v|!v.is_null()).map(|m|json!({"name":m["name"],"bone_count":m["bone_count"]})),"clip_count":result["clips"].as_array().map_or(0,Vec::len),"play_time":result["play_time"]}),
+                );
+            }
             return Ok(json!({"truncated":true,"note":"narrow the query"}));
         }
         Ok(result)
@@ -677,6 +734,39 @@ mod tests {
             started: Instant::now(),
         });
         bus
+    }
+    #[test]
+    fn three_pathless_captures_reach_review() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        let bus = setup(&mut app);
+        for view in ["front", "left", "right"] {
+            let rx = bus
+                .propose(
+                    "capture_viewport".into(),
+                    json!({"view":view,"scene":null,"path":null}),
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .unwrap();
+            app.chat_logic(&bus.ctx, None);
+            let p = app.chat.run.as_mut().unwrap().pending.take().unwrap();
+            assert!(p.expires.duration_since(Instant::now()).as_secs() > 175);
+            p.reject();
+            assert!(rx.recv().unwrap().is_err());
+        }
+        let rx = bus
+            .propose(
+                "capture_viewport".into(),
+                json!({"path":"bad.png"}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        let msg = rx.recv().unwrap().unwrap_err();
+        assert!(msg.contains("경로") && msg.contains("capture_viewport"));
+        assert_eq!(app.chat.log.last().unwrap()["summary"], msg);
     }
     #[test]
     fn approval_expiry_stale_and_grouped_undo() {

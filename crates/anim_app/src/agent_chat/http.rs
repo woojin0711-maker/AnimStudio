@@ -212,6 +212,59 @@ fn parse(p: Provider, v: &Value) -> Option<(Value, String, Vec<Call>)> {
     }
     Some((turn, text, calls))
 }
+fn authenticate(req: &Request, mut b: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    if !req.key.is_empty() {
+        b = match req.provider {
+            Provider::Gemini => b.header("x-goog-api-key", &req.key),
+            Provider::Anthropic => b
+                .header("x-api-key", &req.key)
+                .header("anthropic-version", "2023-06-01"),
+            _ => b.bearer_auth(&req.key),
+        };
+    }
+    b
+}
+pub(super) fn list_models(req: &Request) -> Option<Value> {
+    let mut url = endpoint(req, false)?;
+    {
+        let mut path = url.path_segments_mut().ok()?;
+        path.pop();
+        if req.provider != Provider::Anthropic {
+            path.pop();
+        }
+        path.push("models");
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?
+        .block_on(async {
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .ok()?;
+            let mut res = authenticate(req, client.get(url))
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = res.chunk().await.ok()? {
+                if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk)
+            }
+            let result = anim_core::tools::bridge::unique_json(&bytes).ok()?;
+            if !req.key.is_empty() && result.to_string().contains(&req.key) {
+                return None;
+            }
+            Some(result)
+        })
+}
 async fn post(
     req: &Request,
     bus: &Bus,
@@ -227,16 +280,8 @@ async fn post(
         if bus.stopped() {
             return Err("cancelled".into());
         }
-        let mut b = client.post(url.clone()).json(body);
-        if !req.key.is_empty() {
-            b = match req.provider {
-                Provider::Gemini => b.header("x-goog-api-key", &req.key),
-                Provider::Anthropic => b
-                    .header("x-api-key", &req.key)
-                    .header("anthropic-version", "2023-06-01"),
-                _ => b.bearer_auth(&req.key),
-            };
-        }
+        let b = client.post(url.clone()).json(body);
+        let b = authenticate(req, b);
         let res = b.send().await;
         if attempt < 2
             && match &res {
@@ -320,6 +365,7 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
     let mut ids = std::collections::HashSet::new();
     let mut denied = Vec::new();
     let mut count = 0;
+    let mut image_bytes = 0;
     for _ in 0..8 {
         let defs = declarations(p, &names);
         let body = match p {
@@ -331,7 +377,7 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
                 json!({"model":req.model,"messages":messages,"stream":false,"tools":defs,"tool_choice":"auto"})
             }
         };
-        if body.to_string().len() > 512 * 1024 {
+        if body.to_string().len() > 512 * 1024 + image_bytes {
             return Err(invalid.into());
         }
         bus.send(Event::Status(t(
@@ -342,6 +388,9 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
         let (turn, text, calls) = parse(p, &response).ok_or(invalid)?;
         if calls.is_empty() {
             return Ok(text);
+        }
+        if !text.trim().is_empty() {
+            bus.send(Event::Assistant(text));
         }
         count += calls.len();
         if count > 24 {
@@ -369,11 +418,16 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
         messages.push(turn);
         let mut results = vec![];
         let mut fresh = Vec::new();
+        let mut images = Vec::new();
         for c in calls {
             if bus.stopped() {
                 return Err(invalid.into());
             }
-            let signature = (c.name.clone(), c.args.clone());
+            let signature = (
+                c.name.clone(),
+                anim_core::tools::chat_args(&c.name, c.args.clone())
+                    .unwrap_or_else(|_| c.args.clone()),
+            );
             let mut result = if denied.contains(&signature) {
                 Err(DENIED.to_string())
             } else {
@@ -400,6 +454,30 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
                     admit_page(p, &mut names, &mut fresh, &c.args, page);
                 }
             }
+            if c.name == "capture_viewport" {
+                if let Ok(v) = &mut result {
+                    if let Some(png) = v
+                        .get_mut("png_base64")
+                        .map(Value::take)
+                        .and_then(|x| x.as_str().map(str::to_owned))
+                    {
+                        if image_bytes + png.len() > 4 * 1024 * 1024 {
+                            result = Err(
+                                "화면 전송 한도 초과 · 새 대화에서 더 작은 이미지로 시도하세요."
+                                    .into(),
+                            );
+                        } else {
+                            image_bytes += png.len();
+                            v["image"] = json!("attached");
+                            images.push(match p{
+                                Provider::Gemini=>json!({"inlineData":{"mimeType":"image/png","data":png}}),
+                                Provider::Anthropic=>json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}),
+                                _=>json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{png}")}})
+                            });
+                        }
+                    }
+                }
+            }
             let failed = result.is_err();
             let v = match result {
                 Ok(v) => json!({"result":v}),
@@ -413,6 +491,13 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
                 }
                 Provider::Anthropic=>results.push(json!({"type":"tool_result","tool_use_id":c.id,"content":v.to_string(),"is_error":failed})),
                 _=>messages.push(json!({"role":"tool","tool_call_id":c.id,"content":v.to_string()})),
+            }
+        }
+        if !images.is_empty() {
+            if matches!(p, Provider::Gemini | Provider::Anthropic) {
+                results.extend(images)
+            } else {
+                messages.push(json!({"role":"user","content":images}))
             }
         }
         if !results.is_empty() {
@@ -720,4 +805,44 @@ mod tests {
         assert!(!err.contains("key-canary"));
         assert!(err.contains("401"));
     }
+}
+
+#[test]
+fn model_list_loopback_get_uses_only_base_and_auth() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut req = Request {
+        provider: Provider::Local,
+        key: "mock-key".into(),
+        base: format!("http://{}/v1", listener.local_addr().unwrap()),
+        model: "test".into(),
+        timeout: 5,
+        prompt: "never send this".into(),
+        cli_config: None,
+    };
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let head = BufReader::new(&stream)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            head.starts_with("GET /v1/models HTTP/1.1")
+                && head.contains("Bearer mock-key")
+                && !head.contains("never send")
+        );
+        let data = r#"{"data":[{"id":"local"}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{data}",
+            data.len()
+        )
+        .unwrap();
+    });
+    assert_eq!(list_models(&req).unwrap()["data"][0]["id"], "local");
+    server.join().unwrap();
+    req.base = "http://example.org/v1".into();
+    assert!(list_models(&req).is_none());
 }

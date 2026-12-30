@@ -87,10 +87,11 @@ mod win {
 }
 fn executable(p: Provider) -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    let name = if p == Provider::Codex {
-        "codex.exe"
-    } else {
-        "claude.exe"
+    let name = match p {
+        Provider::Codex => "codex.exe",
+        Provider::Claude => "claude.exe",
+        Provider::Agy => "agy.exe",
+        _ => return None,
     };
     let mut candidates = Vec::new();
     if let Some(home) = home {
@@ -100,6 +101,9 @@ fn executable(p: Provider) -> Option<PathBuf> {
         ]);
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if p == Provider::Agy {
+            candidates.push(PathBuf::from(&local).join("agy/bin").join(name));
+        }
         candidates.push(
             PathBuf::from(local)
                 .join("Microsoft/WinGet/Links")
@@ -113,7 +117,11 @@ fn executable(p: Provider) -> Option<PathBuf> {
         let sub = if p == Provider::Codex {
             "Codex"
         } else {
-            "Claude"
+            if p == Provider::Agy {
+                "agy"
+            } else {
+                "Claude"
+            }
         };
         candidates.push(PathBuf::from(root).join(sub).join(name));
     }
@@ -121,13 +129,20 @@ fn executable(p: Provider) -> Option<PathBuf> {
         let npm=PathBuf::from(appdata).join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc");
         candidates.extend([npm.join("bin/codex.exe"), npm.join("codex/codex.exe")]);
     }
+    if let Some(dir) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(dir).join("npm").join(name));
+    }
+    let known = candidates.len();
     if let Some(path) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&path).map(|d| d.join(name)));
     }
     let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
-    candidates.into_iter().find(|f| eligible(f, &cwd))
+    candidates
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, f)| eligible(&f, &cwd, i < known).then_some(f))
 }
-fn eligible(f: &std::path::Path, cwd: &std::path::Path) -> bool {
+fn eligible(f: &std::path::Path, cwd: &std::path::Path, known: bool) -> bool {
     if !f.is_absolute() || f.to_string_lossy().starts_with(['\\', '/']) && cfg!(windows) {
         return false;
     }
@@ -135,7 +150,16 @@ fn eligible(f: &std::path::Path, cwd: &std::path::Path) -> bool {
     let outside = |p: &std::path::Path| {
         p.canonicalize().is_ok_and(|p| {
             let lower = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-            !lower(&p).starts_with(lower(cwd))
+            if known {
+                let parent = if p.is_file() {
+                    p.parent().unwrap_or(&p)
+                } else {
+                    &p
+                };
+                lower(parent) != lower(cwd)
+            } else {
+                !lower(&p).starts_with(lower(cwd))
+            }
         })
     };
     f.parent().is_some_and(outside) && f.is_file() && outside(f)
@@ -168,36 +192,50 @@ fn clean(cmd: &mut Command) {
         }
     }
 }
+// Windows can retain the child's working directory briefly after job close.
+// Reap on timeout and polling errors before WorkingDir attempts removal.
+fn wait_for_probe(
+    child: &mut std::process::Child,
+    job: impl Sized,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => break,
+        }
+    }
+    drop(job);
+    let _ = child.wait();
+    None
+}
 pub fn probe() -> Receiver<String> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut lines = vec![];
-        for p in [Provider::Codex, Provider::Claude] {
+        for p in [Provider::Codex, Provider::Claude, Provider::Agy] {
             let version = (|| {
                 let path = executable(p)?;
                 let mut cmd = Command::new(&path);
                 clean(&mut cmd);
+                let dir = WorkingDir::create()?;
+                cmd.current_dir(&dir.path);
                 cmd.arg("--version")
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null());
-                let (mut child, _job) = win::spawn(&mut cmd)?;
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_secs(6) {
-                    if let Some(exit) = child.try_wait().ok()? {
-                        if !exit.success() {
-                            return None;
-                        }
-                        let mut s = String::new();
-                        child.stdout.take()?.take(256).read_to_string(&mut s).ok()?;
-                        let ver = s.split_whitespace().find(|x| {
-                            x.contains('.') && x.chars().all(|c| c.is_ascii_digit() || c == '.')
-                        })?;
-                        return Some(format!("{ver}\n{}", path.display()));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+                let (mut child, job) = win::spawn(&mut cmd)?;
+                if !wait_for_probe(&mut child, job, Duration::from_secs(6))?.success() {
+                    return None;
                 }
-                None
+                let mut s = String::new();
+                child.stdout.take()?.take(256).read_to_string(&mut s).ok()?;
+                let ver = s.split_whitespace().find(|x| {
+                    x.contains('.') && x.chars().all(|c| c.is_ascii_digit() || c == '.')
+                })?;
+                Some(format!("{ver}\n{}", path.display()))
             })();
             lines.push(format!(
                 "{}  {}",
@@ -258,6 +296,30 @@ fn configure(
             cmd.arg("--model").arg(&req.model);
         }
         cmd.arg("-");
+    } else if req.provider == Provider::Agy {
+        // agy 1.6.4 rejects mcpServers in --settings. Its per-user MCP file
+        // is private to this no-server process and contains no credentials.
+        let config = dir.join(".gemini/config");
+        std::fs::create_dir_all(&config).ok()?;
+        let mut file = std::fs::File::create_new(config.join("mcp_config.json")).ok()?;
+        let value = json!({"mcpServers":{"animstudio":{"command":path,"args":["--chat-bridge"],"disabled":false}}});
+        serde_json::to_writer(&mut file, &value).ok()?;
+        for key in [
+            "USERPROFILE",
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TMP",
+            "TEMP",
+        ] {
+            cmd.env(key, dir);
+        }
+        cmd.env_remove("HOMEDRIVE").env_remove("HOMEPATH");
+        cmd.args(["--no-server","--sandbox","--disable-slash-commands","--input-format","stream-json","--output-format","stream-json","--settings"])
+        .arg(json!({"permissions":{"allow":["mcp(animstudio/*)"],"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)"]}}).to_string());
+        if !req.model.is_empty() {
+            cmd.arg("--model").arg(&req.model);
+        }
     } else {
         let config = json!({"mcpServers":{"animstudio":{"type":"stdio","command":path,"args":["--chat-bridge"],"env":{"ANIMSTUDIO_RPC_PORT":port.to_string()}}}});
         cmd.args([
@@ -293,10 +355,44 @@ fn configure(
 struct Stream {
     answer: String,
     done: bool,
+    delta: String,
 }
 impl Stream {
     fn event(&mut self, v: &Value) -> bool {
+        if v["event"] == "step_update" && v["step_update"]["step_type"] == "agent_response" {
+            self.delta
+                .push_str(v["step_update"]["text_delta"].as_str().unwrap_or(""));
+            if v["step_update"]["state"] == "DONE" && !self.delta.trim().is_empty() {
+                self.answer = std::mem::take(&mut self.delta)
+            }
+        } else if v["event"] == "result" {
+            if v["result"]["status"] != "SUCCESS" {
+                return false;
+            }
+            if let Some(text) = v["result"]["response"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                self.answer = text.into();
+            } else if self.answer.trim().is_empty() {
+                self.answer = std::mem::take(&mut self.delta);
+            }
+            self.done = true;
+        }
         match v["type"].as_str() {
+            Some("assistant") => {
+                let text = v["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|x| x["type"] == "text")
+                    .filter_map(|x| x["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.trim().is_empty() {
+                    self.answer = text
+                }
+            }
             Some("item.completed") if v["item"]["type"] == "agent_message" => {
                 self.answer = v["item"]["text"].as_str().unwrap_or("").into()
             }
@@ -306,7 +402,9 @@ impl Stream {
                 if v["is_error"] == true || v["subtype"] != "success" {
                     return false;
                 }
-                self.answer = v["result"].as_str().unwrap_or("").into();
+                if let Some(text) = v["result"].as_str().filter(|s| !s.trim().is_empty()) {
+                    self.answer = text.into();
+                }
                 self.done = true
             }
             _ => {}
@@ -345,7 +443,7 @@ fn process(cmd: &mut Command, prompt: String, bus: &Bus) -> Result<String, Strin
             let Ok(v) = serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')) else {
                 continue;
             };
-            if !v["type"].is_string() {
+            if !v["type"].is_string() && !v["event"].is_string() {
                 continue;
             }
             if tx.send(Some(v)).is_err() {
@@ -355,12 +453,20 @@ fn process(cmd: &mut Command, prompt: String, bus: &Bus) -> Result<String, Strin
     });
     let start = Instant::now();
     let mut state = Stream::default();
+    let mut sent = String::new();
     let result = loop {
         if bus.stopped() || start.elapsed() > Duration::from_secs(900) {
             break Err(fail.into());
         }
         match rx.recv_timeout(Duration::from_millis(40)) {
-            Ok(Some(v)) if state.event(&v) => {}
+            Ok(Some(v)) if state.event(&v) => {
+                if !state.done && !state.answer.trim().is_empty() && sent != state.answer {
+                    sent = state.answer.clone();
+                    if !bus.send(Event::Assistant(sent.chars().take(16384).collect())) {
+                        break Err(fail.into());
+                    }
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(status) = child.try_wait().map_err(|_| fail)? {
@@ -433,7 +539,20 @@ pub fn run(req: &Request, bus: &Bus) -> Result<String, String> {
     let dir = WorkingDir::create().ok_or(fail)?;
     configure(&mut cmd, req, &mcp, &dir.path, *port, token)
         .ok_or_else(|| fail.to_owned())
-        .and_then(|_| process(&mut cmd, req.prompt.clone(), bus))
+        .and_then(|_| {
+            process(
+                &mut cmd,
+                if req.provider == Provider::Agy {
+                    format!(
+                        "{}\n",
+                        json!({"event":"user","message":{"text":req.prompt,"content":req.prompt}})
+                    )
+                } else {
+                    req.prompt.clone()
+                },
+                bus,
+            )
+        })
 }
 
 #[cfg(all(test, windows))]
@@ -451,9 +570,12 @@ mod tests {
             .join(&work.name)
             .join("Program Files/cli.exe");
         let unrelated = std::env::temp_dir().canonicalize().unwrap();
-        assert!(eligible(&raw, &unrelated));
-        assert!(!eligible(&raw, &dir));
-        assert!(!eligible(std::path::Path::new("cli.exe"), &dir));
+        assert!(eligible(&raw, &unrelated, false));
+        assert!(!eligible(&raw, &dir, false));
+        assert!(!eligible(std::path::Path::new("cli.exe"), &dir, false));
+        assert!(eligible(&raw, &dir, true));
+        assert!(eligible(&raw, dir.ancestors().last().unwrap(), true));
+        assert!(!eligible(&raw, &nested, true));
         drop(work);
         assert!(!dir.exists());
     }
@@ -535,4 +657,187 @@ fn cancel_mock_process_with_descendant() {
     });
     assert!(process(&mut mock, "fixture".into(), &bus).is_err());
     assert!(bus.stopped() && start.elapsed() < Duration::from_secs(10));
+}
+
+pub(super) fn agy_models() -> Option<String> {
+    let mut cmd = Command::new(executable(Provider::Agy)?);
+    clean(&mut cmd);
+    let dir = WorkingDir::create()?;
+    cmd.current_dir(&dir.path)
+        .arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (mut child, job) = win::spawn(&mut cmd)?;
+    let reader = child.stdout.take()?;
+    let drain = std::thread::spawn(move || {
+        let mut text = String::new();
+        reader.take(262144).read_to_string(&mut text).ok()?;
+        Some(text)
+    });
+    if !wait_for_probe(&mut child, job, Duration::from_secs(15))?.success() {
+        return None;
+    }
+    drain.join().ok()?
+}
+#[cfg(all(test, windows))]
+#[test]
+fn agy_isolated_mcp_and_stream() {
+    let dir = WorkingDir::create().unwrap();
+    let mut cmd = Command::new("agy.exe");
+    let req = Request {
+        provider: Provider::Agy,
+        key: String::new(),
+        base: String::new(),
+        model: "test".into(),
+        timeout: 30,
+        prompt: "content".into(),
+        cli_config: None,
+    };
+    configure(
+        &mut cmd,
+        &req,
+        std::path::Path::new(r"C:\test\anim_mcp.exe"),
+        &dir.path,
+        3333,
+        "test-token",
+    )
+    .unwrap();
+    let cfg = std::fs::read_to_string(dir.path.join(".gemini/config/mcp_config.json")).unwrap();
+    assert!(cfg.contains("--chat-bridge") && !cfg.contains("test-token"));
+    let args = format!("{:?}", cmd.get_args().collect::<Vec<_>>());
+    assert!(
+        args.contains("command(*)") && args.contains("--no-server") && !args.contains("test-token")
+    );
+    let mut stream = Stream::default();
+    for (delta, state) in [("hel", "ACTIVE"), ("lo", "DONE")] {
+        assert!(stream.event(&json!({"event":"step_update","step_update":{"step_type":"agent_response","text_delta":delta,"state":state}})))
+    }
+    assert_eq!(stream.answer, "hello");
+    assert!(
+        stream.event(&json!({"event":"result","result":{"status":"SUCCESS","response":"final"}}))
+    );
+    assert!(stream.done && stream.answer == "final");
+}
+
+/// Opt-in only. No user data, synthetic loopback GUI and one-time credentials.
+/// Codex and Claude use a nonexistent model. agy initializes on empty NDJSON.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires three installed CLIs and matching debug bridge"]
+fn installed_bridge_handshakes() {
+    use std::net::TcpListener;
+    let mcp = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("anim_mcp.exe");
+    assert!(mcp.is_file());
+    let mut total = 0;
+    for provider in [Provider::Codex, Provider::Claude, Provider::Agy] {
+        let dir = WorkingDir::create().unwrap();
+        let exe = executable(provider).unwrap();
+        let mut cmd = Command::new(&exe);
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let token = secrets::token().unwrap();
+        let req = Request {
+            provider,
+            key: String::new(),
+            base: String::new(),
+            model: if provider == Provider::Agy {
+                String::new()
+            } else {
+                "animstudio-nonexistent-model".into()
+            },
+            timeout: 10,
+            prompt: String::new(),
+            cli_config: None,
+        };
+        configure(&mut cmd, &req, &mcp, &dir.path, port, &token).unwrap();
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut child, job) = win::spawn(&mut cmd).unwrap();
+        if provider != Provider::Agy {
+            child.stdin.take().unwrap().write_all(b"OK\n").unwrap()
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(25) {
+            if let Ok((mut stream, _)) = socket.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let line =
+                    anim_core::tools::bridge::line(&mut BufReader::new(&stream), 1024).unwrap();
+                let frame: Value =
+                    serde_json::from_str(line.strip_prefix("ANIMCHAT/1 ").unwrap()).unwrap();
+                assert!(
+                    frame["kind"] == "Hello"
+                        && frame["token"] == token
+                        && frame["version"] == env!("CARGO_PKG_VERSION")
+                );
+                writeln!(stream, "{}", json!({"seq":0,"ok":true,"value":null})).unwrap();
+                total += 1;
+                println!("{} authenticated", provider.title());
+                break;
+            }
+            if let Some(code) = child.try_wait().unwrap() {
+                println!("{} exited {code}", provider.title());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        drop(job);
+        let _ = child.wait();
+    }
+    assert_eq!(total, 3);
+}
+
+#[test]
+fn stream_keeps_text_on_empty_final_or_repeated_done() {
+    let step = |state: &str, text: &str| json!({"event":"step_update","step_update":{"step_type":"agent_response","state":state,"text_delta":text}});
+    let result = json!({"event":"result","result":{"status":"SUCCESS","response":""}});
+    let mut agy = Stream::default();
+    assert!(agy.event(&step("DONE", "답변")));
+    assert!(agy.event(&step("DONE", "")));
+    assert!(agy.event(&step("DONE", "  ")));
+    assert_eq!(agy.answer, "답변");
+    assert!(agy.event(&result));
+    assert!(agy.done && agy.answer == "답변");
+    let mut active = Stream::default();
+    assert!(active.event(&step("ACTIVE", "아직 ")));
+    assert!(active.event(&step("ACTIVE", "진행 중")));
+    assert!(active.event(&result));
+    assert!(active.done && active.answer == "아직 진행 중");
+    for empty in ["", " \n"] {
+        let mut claude = Stream::default();
+        assert!(claude.event(
+            &json!({"type":"assistant","message":{"content":[{"type":"text","text":"완료"}]}})
+        ));
+        assert!(claude.event(&json!({"type":"result","subtype":"success","result":empty})));
+        assert!(claude.done && claude.answer == "완료");
+    }
+}
+#[cfg(all(test, windows))]
+#[test]
+fn probe_timeout_reaps_child_before_working_directory_cleanup() {
+    let dir = WorkingDir::create().unwrap();
+    let path = dir.path.clone();
+    let mut cmd = Command::new("powershell.exe");
+    clean(&mut cmd);
+    cmd.current_dir(&path).args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Start-Sleep -Seconds 30",
+    ]);
+    let (mut child, job) = win::spawn(&mut cmd).unwrap();
+    assert!(wait_for_probe(&mut child, job, Duration::from_millis(75)).is_none());
+    assert!(child.try_wait().unwrap().is_some());
+    drop(dir);
+    assert!(!path.exists());
 }

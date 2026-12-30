@@ -175,6 +175,7 @@ name = "anim_app"
 version = "1.5.3"
 dependencies = [
  "anim_core",
+ "base64 0.22.1",
  "bytemuck",
  "eframe",
  "glam",
@@ -185,6 +186,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml_edit",
  "windows-sys 0.61.2",
 ]
 

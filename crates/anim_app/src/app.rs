@@ -156,6 +156,8 @@ struct UiPrefs {
     chat_left: bool,
     #[serde(default)]
     chat_open: bool,
+    chat_no_log:bool,
+    chat_review_secs:u16,
     #[serde(default)]
     mode: Option<UiMode>,
     camera_nav_mode: CameraNavMode,
@@ -230,7 +232,7 @@ impl Default for UiPrefs {
             room_gizmo_sizes: BTreeMap::new(),
             show_display_toggles: true,
             show_camera_tools: true,
-            chat_left: false, chat_open: false,
+            chat_left: false, chat_open: false,chat_no_log:false,chat_review_secs:180,
             hidden_features: Vec::new(),
             shortcuts: Shortcuts::default(),
             floor_bake_auto_reduce: true,
@@ -874,7 +876,7 @@ impl AnimApp {
             model_path: None,
             project_path: None,
             window: None,
-            chat:crate::agent_chat::Chat::new(),
+            chat:{let mut c=crate::agent_chat::Chat::new();c.autosave=!prefs.chat_no_log;c.approval_secs=prefs.chat_review_secs.clamp(30,300) as f32;c},
             chat_room:agent_editor::room_id(),
             chat_generation:0,chat_records:None,
             room_name: name,
@@ -6627,6 +6629,9 @@ impl AnimApp {
         params: &serde_json::Value,
         render_state: Option<&egui_wgpu::RenderState>,
     ) -> RpcResponse {
+        self.capture_rpc(id,params,render_state,false)
+    }
+    fn capture_rpc(&self,id:u64,params:&serde_json::Value,render_state:Option<&egui_wgpu::RenderState>,inline:bool)->RpcResponse {
         let Some(rs) = render_state else {
             return RpcResponse {
                 id,
@@ -6775,6 +6780,16 @@ impl AnimApp {
         let rows = (frames.len() as u32).div_ceil(cols);
         let rgba = contact_sheet(&frames, w, h, cols);
         let (w, h) = (w * cols, h * rows);
+        if inline {
+            use base64::Engine;
+            use image::ImageEncoder;
+            let mut png=Vec::new();
+            if let Err(e)=image::codecs::png::PngEncoder::new(&mut png).write_image(&rgba,w,h,image::ExtendedColorType::Rgba8){
+                return fail(e.to_string());
+            }
+            if png.len()>2*1024*1024{return fail("PNG가 2MB를 넘습니다. 크기나 장수를 줄이세요.".into())}
+            return RpcResponse{id,ok:true,error:None,result:serde_json::json!({"png_base64":base64::engine::general_purpose::STANDARD.encode(png),"times":times,"columns":cols,"legend":legend})}
+        }
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
@@ -14312,6 +14327,8 @@ mod tests {
             assert_eq!(review["current"]["props"][0]["socket"], "tip");
             assert_eq!(review["reference"]["clip"], 0);
             let dir = bundle_directory().unwrap();
+            let inline=app.capture_rpc(0,&serde_json::json!({"clip":0,"width":96,"height":96}),Some(&shared_test_render_state()),true);
+            assert!(inline.ok && inline.result["png_base64"].as_str().unwrap().starts_with("iVBOR") && inline.result.get("path").is_none());
             let path = dir.join("take.gif");
             let r = call(&mut app, None, "capture_viewport", json!({
                 "path":path,"clip":0,"width":96,"height":96,"fps":5,"bones":false

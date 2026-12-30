@@ -13,8 +13,10 @@ rfd.workspace = true
 pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
+toml_edit = {version="0.25", default-features=false, features=["parse"]}
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Cryptography","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_SystemInformation","Win32_Security_Cryptography","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp"] }

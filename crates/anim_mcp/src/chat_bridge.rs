@@ -94,7 +94,14 @@ pub fn run() -> io::Result<()> {
                 if answer.seq != seq {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                json!({"content":[{"type":"text","text":answer.value.to_string()}],"isError":!answer.ok})
+                if answer.ok
+                    && params["name"] == "capture_viewport"
+                    && answer.value["png_base64"].is_string()
+                {
+                    json!({"content":[{"type":"image","mimeType":"image/png","data":answer.value["png_base64"]}],"isError":false})
+                } else {
+                    json!({"content":[{"type":"text","text":answer.value.to_string()}],"isError":!answer.ok})
+                }
             }
             _ => {
                 println!(

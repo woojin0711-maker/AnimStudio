@@ -200,6 +200,78 @@ pub fn search(args: &Value) -> Value {
     let results:Vec<_>=hits.iter().skip(offset).take(8).map(|t|json!({"name":t["name"],"description":t["description"].as_str().unwrap_or("").chars().take(130).collect::<String>(),"required":t["inputSchema"]["required"]})).collect();
     json!({"matches":results,"more":offset+results.len()<hits.len()})
 }
+/// Normalize declared fields only. Preserve explicit nullable values (floor_y).
+pub fn chat_args(name: &str, mut args: Value) -> Result<Value, String> {
+    fn clean(s: &Value, v: &mut Value, depth: usize) {
+        if depth > 24 {
+            return;
+        }
+        match v {
+            Value::Object(o) => o.retain(|k, x| {
+                let Some(sub) = s["properties"].get(k) else {
+                    return true;
+                };
+                if x.is_null()
+                    && sub["type"].is_string()
+                    && sub["type"] != "null"
+                    && !s["required"]
+                        .as_array()
+                        .is_some_and(|r| r.iter().any(|n| n == k))
+                {
+                    return false;
+                }
+                clean(sub, x, depth + 1);
+                true
+            }),
+            Value::Array(items) => {
+                for item in items {
+                    clean(&s["items"], item, depth + 1)
+                }
+            }
+            Value::Number(n)
+                if n.is_f64()
+                    && (s["type"] == "integer"
+                        || s["oneOf"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|x| x["type"] == "integer"))
+                        || s["type"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|x| x == "integer"))) =>
+            {
+                if let Some(x) = n.as_f64().filter(|x| x.fract() == 0. && x.abs() <= 1e10) {
+                    *v = json!(x as i64)
+                }
+            }
+            _ => {}
+        }
+    }
+    fn canonical(name: &str, args: &mut Value) {
+        if let Some(o) = args.as_object_mut() {
+            if o.get("scene").is_some_and(|v| v.is_null() || v == "") {
+                o.remove("scene");
+            }
+        }
+        if name == "discover_tools" {
+            clean(&discovery()["inputSchema"], args, 0)
+        } else if let Some(t) = definition(name) {
+            clean(&t["inputSchema"], args, 0)
+        }
+    }
+    canonical(name, &mut args);
+    if name == "batch" {
+        if let Some(calls) = args.get_mut("calls").and_then(Value::as_array_mut) {
+            for c in calls {
+                if let Some(n) = c["name"].as_str().map(str::to_owned) {
+                    if let Some(v) = c.get_mut("arguments") {
+                        canonical(&n, v)
+                    }
+                }
+            }
+        }
+    }
+    validate(name, &args)?;
+    Ok(args)
+}
 pub fn validate(name: &str, args: &Value) -> Result<(), String> {
     if args.to_string().len() > 262144 || !args.is_object() {
         return Err("invalid arguments".into());
@@ -262,7 +334,10 @@ fn strict(s: &Value, v: &Value, d: usize) -> Result<(), String> {
             .is_some_and(|a| !a.iter().any(|k| fits(k.as_str().unwrap_or(""))))
         || s["enum"].as_array().is_some_and(|a| !a.contains(v))
     {
-        return Err("type or enum".into());
+        return Err(format!(
+            "자료형 또는 허용값 확인 {}",
+            s.get("enum").unwrap_or(&s["type"])
+        ));
     }
     match v {
         Value::Object(o) => {
@@ -278,7 +353,7 @@ fn strict(s: &Value, v: &Value, d: usize) -> Result<(), String> {
             }
             for (k, x) in o {
                 if k == "scene" {
-                    return Err("scene".into());
+                    return Err("다른 작업실을 지정할 수 없습니다".into());
                 }
                 // Resource bounds are checked even on open-ended plans.
                 if let Some(num) = x.as_f64() {
@@ -289,7 +364,7 @@ fn strict(s: &Value, v: &Value, d: usize) -> Result<(), String> {
                         || (matches!(k.as_str(), "samples" | "steps" | "iterations" | "count")
                             && num.abs() > 10000.)
                     {
-                        return Err("resource bound".into());
+                        return Err(format!("{k} · 처리 한도 초과"));
                     }
                 }
                 let sub = s["properties"].get(k);
@@ -298,9 +373,23 @@ fn strict(s: &Value, v: &Value, d: usize) -> Result<(), String> {
                         || s["additionalProperties"] == false
                         || (s["properties"].is_object() && s["additionalProperties"] != true))
                 {
-                    return Err("unknown field".into());
+                    return Err(format!(
+                        "알 수 없는 인자 '{}'",
+                        if k.len() <= 48 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            k
+                        } else {
+                            "?"
+                        }
+                    ));
                 }
-                strict(sub.unwrap_or(&Value::Null), x, d + 1)?;
+                strict(sub.unwrap_or(&Value::Null), x, d + 1).map_err(|reason| {
+                    if sub.is_some() {
+                        format!("{k} · {reason}")
+                    } else {
+                        reason
+                    }
+                })?;
             }
         }
         Value::Array(a) => {
@@ -381,6 +470,30 @@ mod tests {
         }
     }
     #[test]
+    fn chat_normalization_preserves_security() {
+        for scene in [Value::Null, json!("")] {
+            assert_eq!(
+                chat_args(
+                    "capture_viewport",
+                    json!({"scene":scene,"path":null,"width":512.0})
+                )
+                .unwrap(),
+                json!({"width":512})
+            );
+        }
+        assert!(chat_args("capture_viewport", json!({"width":512.5})).is_err());
+        assert!(chat_args("get_scene_info", json!({"scene":"other"})).is_err());
+        assert!(chat_args("validate_motion", json!({"foo":null}))
+            .unwrap_err()
+            .contains("foo"));
+        assert!(chat_args("export_fbx", json!({"path":null})).is_err());
+        assert!(chat_args(
+            "batch",
+            json!({"calls":[{"name":"get_scene_info","arguments":{"scene":"other"}}]})
+        )
+        .is_err());
+    }
+    #[test]
     fn strict_arguments() {
         for (n, a) in [
             ("unknown", json!({})),
@@ -397,4 +510,59 @@ mod tests {
             "get_scene_info"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_declared_arguments_are_compatible() {
+    fn sample(schema: &Value) -> Value {
+        if let Some(v) = schema["enum"].get(0) {
+            return v.clone();
+        }
+        if let Some(v) = schema["oneOf"].get(0) {
+            return sample(v);
+        }
+        let kind = schema["type"]
+            .as_str()
+            .or_else(|| schema["type"][0].as_str());
+        match kind {
+            Some("object") => {
+                let mut obj = json!({});
+                for key in schema["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    obj[key] = sample(&schema["properties"][key]);
+                }
+                obj
+            }
+            Some("array") => Value::Array(vec![
+                sample(&schema["items"]);
+                schema["minItems"].as_u64().unwrap_or(1) as usize
+            ]),
+            Some("boolean") => json!(true),
+            Some("integer" | "number") => schema.get("minimum").cloned().unwrap_or(json!(1)),
+            _ => json!("example"),
+        }
+    }
+    let mut count = 0;
+    for t in tools() {
+        let n = t["name"].as_str().unwrap();
+        let schema = &t["inputSchema"];
+        let mut args = sample(schema);
+        for (k, sub) in schema["properties"].as_object().into_iter().flatten() {
+            args[k] = match k.as_str() {
+                "calls" => json!([{"name":"get_scene_info","arguments":{}}]),
+                "keep_clear" => json!([{"path":"asset.glb"}]),
+                "fps" => json!(60),
+                _ => sample(sub),
+            };
+        }
+        let clean = chat_args(n, args.clone()).unwrap_or_else(|e| panic!("{n} {args} {e}"));
+        super::check_args(schema, &clean).unwrap_or_else(|e| panic!("{n} {e}"));
+        count += 1;
+    }
+    assert_eq!(count, 130);
 }
