@@ -147,8 +147,8 @@ cargo run --release -p anim_app
 **새 버전 배포**
 
 1. `Cargo.toml`의 `[workspace.package] version`을 올립니다 (예: `0.2.0`).
-2. 커밋해서 main에 올립니다.
-3. 릴리스 스크립트를 돌립니다.
+2. 작업 지시에 명시된 `main` 반영 승인 근거와 해당 변경의 교차 감사 통과를 확인한 뒤에만 커밋해서 `main`에 올립니다.
+3. 태그 게시와 배포에 대한 승인 근거를 작업 지시에서 확인하고, 배포 대상 커밋이 교차 감사를 통과한 버전과 일치할 때만 이 컴퓨터에서 릴리스 스크립트를 돌립니다.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\release.ps1
@@ -157,9 +157,9 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1
 스크립트가 이 컴퓨터에서 release 테스트와 빌드를 하고, 그 커밋의 CI가 통과했는지 확인한 뒤, 태그를 올리고 `AnimStudio.exe`, `anim_mcp.exe`를 릴리스로 올립니다. 한 번 빌드해 둔 뒤로는 1~2분이면 끝납니다. `gh`(GitHub CLI)에 로그인되어 있어야 합니다.
 
 - 끝에 `-WhatIf`를 붙이면 올리는 것만 빼고 전부 해 봅니다.
-- 커밋 안 된 변경이 있거나, 지금 커밋이 main에 올라가 있지 않거나, 같은 태그가 이미 있으면 멈춥니다.
+- 커밋 안 된 변경이 있거나, 지금 커밋이 main에 올라가 있지 않거나, 같은 태그가 이미 있으면 멈춥니다. 스크립트의 자동 검사는 위 승인·감사 확인을 대신하지 않습니다.
 - 빌드는 `target\dist`에서 합니다. AnimStudio를 켜 둔 채로도 됩니다.
-- 이 컴퓨터에서 못 돌릴 때는 태그를 직접 올린 뒤 GitHub Actions의 release 작업을 손으로 실행합니다. 처음부터 빌드해서 6~10분 걸립니다.
+- 이 컴퓨터에서 못 돌릴 때도 같은 승인·감사 확인을 거쳐 예외 절차가 별도로 허용된 경우에만 태그를 직접 올린 뒤 GitHub Actions의 release 작업을 손으로 실행합니다. 처음부터 빌드해서 6~10분 걸립니다.
 
 ```powershell
 gh workflow run release.yml --ref v0.2.0
