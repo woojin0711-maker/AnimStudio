@@ -199,6 +199,20 @@ fn rolled_bind_and_sloping_clavicle_are_zero_but_relative_overload_remains() {
     assert!(rig.clav(&s.compute_world_matrices(&p), 1, a).0 < -15.);
 }
 
+// Project in the chest frame so lying down does not change shoulder span.
+// Never shrink a thick coat or expand the previous safety envelope.
+fn torso_radius(shoulder: Vec3, up: Vec3, skin_radius: f32) -> f32 {
+    let projected = (shoulder - up * shoulder.dot(up)).length() * 0.52;
+    projected.max(skin_radius).min(shoulder.length() * 0.52)
+}
+
+#[test]
+fn chest_height_does_not_widen_a_slim_torso() {
+    let shoulder = Vec3::new(0.19, 0.24, 0.);
+    assert!((torso_radius(shoulder, Vec3::Y, 0.08) - 0.0988).abs() < 1e-6);
+    assert!((torso_radius(shoulder, Vec3::Y, 0.16) - shoulder.length() * 0.52).abs() < 1e-6);
+}
+
 pub(crate) struct Rig<'a> {
     s: &'a Skeleton,
     metres: f32,
@@ -210,6 +224,7 @@ pub(crate) struct Rig<'a> {
     front: Vec3,
     twists: Vec<TwistBinding>,
     calibration: [Option<Calibration>; 2],
+    torso_skin: Option<f32>,
 }
 impl<'a> Rig<'a> {
     pub(crate) fn new(s: &'a Skeleton) -> Result<Self> {
@@ -242,6 +257,7 @@ impl<'a> Rig<'a> {
             rest,
             front,
             calibration,
+            torso_skin: None,
             hub,
             arms,
             spine: h.spine_chain,
@@ -282,13 +298,14 @@ impl<'a> Rig<'a> {
         let line = pos(w[self.hub]) - top;
         let nearest =
             top + line * ((point - top).dot(line) / line.length_squared().max(1e-7)).clamp(0., 1.);
-        let width = self
+        let up = self.frame(w, self.chest()).up;
+        let radius = self
             .arms
             .iter()
             .flatten()
-            .map(|a| pos(w[a.upper]).distance(top))
+            .map(|a| torso_radius(pos(w[a.upper]) - top, up, self.torso_skin.unwrap_or(f32::INFINITY)))
             .fold(0., f32::max);
-        nearest.distance(point) - width * 0.52
+        nearest.distance(point) - radius
     }
     fn reading(&self, w: &[Mat4], a: &LimbChain) -> Reading {
         let k = usize::from(self.arms[1].as_ref().is_some_and(|l| l.end == a.end));
@@ -1191,7 +1208,32 @@ pub fn analyze_upper_body(
     weapon: Option<Weapon>,
     o: &Value,
 ) -> Result<Value> {
-    let rig = Rig::new(s)?;
+    analyze_with_skin(s, st, weapon, o, None)
+}
+
+pub(crate) fn analyze_with_skin(
+    s: &Skeleton, st: &LayerStack, weapon: Option<Weapon>, o: &Value, model: Option<&crate::mesh::Model>,
+) -> Result<Value> {
+    let mut rig = Rig::new(s)?;
+    if let Some(model) = model {
+        let bottom = pos(rig.rest[rig.hub]);
+        let axis = pos(rig.rest[rig.chest()]) - bottom;
+        let mut radii = Vec::new();
+        if axis.length_squared() > 1e-7 {
+            for v in model.primitives.iter().flat_map(|p| &p.vertices) {
+                let d = Vec3::from(v.position) - bottom;
+                let h = d.dot(axis) / axis.length_squared();
+                if !(0.1..=0.9).contains(&h) { continue; }
+                let weight: f32 = (0..4).filter(|&k| rig.spine.contains(&(v.joints[k] as usize)))
+                    .map(|k| v.weights[k]).sum();
+                if weight >= 0.5 { radii.push((d - axis * h).length()); }
+            }
+        }
+        if radii.len() >= 8 {
+            let index = (radii.len() - 1) * 9 / 10;
+            rig.torso_skin = Some(*radii.select_nth_unstable_by(index, f32::total_cmp).1);
+        }
+    }
     let ts = times(st, o, true)?;
     let zero = st.evaluate(s, 0.);
     check(&zero)?;

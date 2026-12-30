@@ -184,6 +184,7 @@ impl AnimApp {
 
     fn jump_comparison(&mut self) {
         if let Some((start, _)) = self.manifold_range() {
+            self.abandon_clip_edits(self.active_stack);
             self.playing = false;
             self.play_time = start.clamp(0., self.current_stack().unwrap().duration().max(0.));
             self.sync_working_pose();
@@ -507,6 +508,80 @@ fn unit(u: &'static str) -> &'static str {
     }
 }
 
+fn show_conditions(ui: &mut egui::Ui, v: &Value, expert: bool) {
+    let metrics = &v["fixed_metrics"];
+    let activity = &v["auxiliary_activity"];
+    if !metrics.is_object() {
+        return;
+    }
+    let hint = t(
+        "체형과 동작 종류, 길이, 이동 속도가 비슷한 클립의 가운데 90%와 비교합니다. 범위를 벗어나도 내보낼 수 있습니다.",
+        "Compare with the middle 90% for similar builds, actions, lengths and speeds. Differences do not block export.",
+    );
+    ui.strong(t("클립 전체 참고값", "Whole clip guidance"))
+        .on_hover_text(hint);
+    let mut comparable = 0;
+    let mut outside = 0;
+    for a in metrics["axes"].as_array().into_iter().flatten() {
+        let Some((ko, en, u)) = a["id"].as_str().and_then(axis) else {
+            continue;
+        };
+        let state = match a["state"].as_str() {
+            Some("low") => t("낮음", "Low"),
+            Some("high") => t("높음", "High"),
+            Some("within") => t("범위 안", "Within"),
+            Some("missing") => t("측정 불가", "Unavailable"),
+            Some("small_sample") => t("표본 부족", "Too few samples"),
+            _ => t("기준 없음", "No reference"),
+        };
+        let flagged = matches!(a["state"].as_str(), Some("low" | "high"));
+        comparable += usize::from(a["range"].is_array());
+        outside += usize::from(flagged);
+        if !expert && !flagged {
+            continue;
+        }
+        let mut line = format!("{} · {state}", t(ko, en));
+        if expert {
+            if let Some(x) = a["raw"].as_f64() {
+                line.push_str(&format!(" · {x:.2} {}", unit(u)));
+            }
+            if let (Some(lo), Some(hi)) = (a["range"][0].as_f64(), a["range"][1].as_f64()) {
+                line.push_str(&format!(" ({lo:.2}–{hi:.2})"));
+            }
+        }
+        ui.label(line).on_hover_text(hint);
+    }
+    if comparable == 0 {
+        ui.label(t(
+            "네 조건에 맞는 비교 자료가 부족합니다.",
+            "Insufficient matching reference data.",
+        ))
+        .on_hover_text(hint);
+    } else if outside == 0 {
+        ui.label(t(
+            "비교 가능한 항목은 범위 안입니다.",
+            "Comparable values are within range.",
+        ))
+        .on_hover_text(hint);
+    }
+    let mut line = t("부수 본 활동 비중", "Accessory bone activity").to_owned();
+    if let Some(x) = activity["share_pct"].as_f64() {
+        line.push_str(&format!(" {x:.1}%"));
+        if let (Some(lo), Some(hi)) = (
+            activity["reference_pct"][0].as_f64(),
+            activity["reference_pct"][1].as_f64(),
+        ) {
+            line.push_str(&format!(" · {} {lo:.1}–{hi:.1}%", t("참고", "Reference")));
+        }
+    } else {
+        line.push_str(t(" · 측정 불가", " · Unavailable"));
+    }
+    ui.label(line).on_hover_text(t(
+        "손가락과 망토 등 부수 본의 움직임이 전체에서 차지하는 비중입니다. 본 구성에 따라 달라지고 합격 기준으로 쓰지 않습니다.",
+        "Share of motion in fingers, cloth and other extra bones. It depends on the skeleton and does not affect approval.",
+    ));
+}
+
 fn show_advisory(ui: &mut egui::Ui, v: &Value, expert: bool) {
     let Some((start, end)) = interval(v) else {
         return;
@@ -549,6 +624,7 @@ fn show_advisory(ui: &mut egui::Ui, v: &Value, expert: bool) {
             ));
         }
     }
+    show_conditions(ui, v, expert);
     if !expert {
         return;
     }
@@ -703,6 +779,7 @@ mod tests {
             (crate::features::UiMode::Expert, true),
         ] {
             app.ui_mode = mode;
+            app.gizmo_drag_snapshot = Some(app.stacks[0].clone());
             app.playing = true;
             app.play_time = 0.;
             let ctx = egui::Context::default();
@@ -758,6 +835,7 @@ mod tests {
                     ],
                 );
             }
+            assert!(app.gizmo_drag_snapshot.is_none());
             assert!(!app.playing);
             assert_eq!(app.play_time, START);
             assert_eq!(app.history.revision(), revision);
@@ -879,6 +957,9 @@ mod tests {
             for above in [false, true] {
                 let mut v = sample();
                 v["m4"]["above_reference"] = json!(above);
+                v["fixed_metrics"] =
+                    json!({"axes":[{"id":"knee_rom_max","state":"low","raw":1.2,"range":[2,4]}]});
+                v["auxiliary_activity"] = json!({"share_pct":21.5,"reference_pct":[10,25]});
                 let mut out = ctx.run_ui(Default::default(), |ui| show_advisory(ui, &v, expert));
                 out.textures_delta.clear();
                 let text = out
@@ -894,6 +975,8 @@ mod tests {
                     text.contains(t("손 움직임의 매끄러움", "Hand smoothness")),
                     above
                 );
+                assert!(text.contains("21.5%") && text.contains(t("낮음", "Low")));
+                assert_eq!(text.contains("2.00–4.00"), expert);
                 assert_eq!(text.contains("M2"), expert);
                 assert_eq!(text.contains("duration_sensitive"), expert);
                 assert!(text.contains(t("반복 횟수", "Match repetitions")));

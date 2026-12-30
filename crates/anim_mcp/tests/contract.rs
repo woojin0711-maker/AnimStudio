@@ -388,7 +388,7 @@ fn resume_export_receipt_and_native_hashes() {
     check_advisory_independence(&dir, &receipt);
     assert_eq!(receipt["schema"], "anim-receipt/1");
     assert_eq!(receipt["status"], "passed");
-    assert_eq!(receipt["policy"], 11);
+    assert_eq!(receipt["policy"], 12);
     assert_eq!(receipt["contract_sha256"], hash(&dir));
     assert!(!receipt["checks"].as_array().unwrap().is_empty());
     assert!(receipt["clip_fingerprint"].is_string());

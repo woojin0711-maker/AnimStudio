@@ -57,10 +57,50 @@ impl Family {
     }
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Band {
+    pub n: u32,
+    pub p05: f64,
+    pub p95: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reference {
+    pub giant_m: f64,
+    pub duration_s: [f64; 2],
+    pub speed_mps: [f64; 2],
+    pub activity_pct: [f64; 2],
+    pub cells: BTreeMap<String, BTreeMap<String, Band>>,
+}
+
+impl Reference {
+    pub fn valid(&self) -> bool {
+        self.giant_m.is_finite()
+            && self.giant_m > 0.
+            && [self.duration_s, self.speed_mps, self.activity_pct]
+                .iter()
+                .all(|[lo, hi]| 0. <= *lo && lo < hi && hi.is_finite())
+            && self.activity_pct[1] <= 100.
+            && self.cells.iter().all(|(name, cell)| {
+                name.len() <= 128
+                    && cell.iter().all(|(id, b)| {
+                        GLOBAL.contains(&id.as_str())
+                            && b.n > 0
+                            && b.p05.is_finite()
+                            && b.p95.is_finite()
+                            && b.p05 <= b.p95
+                    })
+            })
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct Config {
     columns: Vec<String>,
     window_columns: Vec<String>,
     k: usize,
+    pub conditions_v1: Option<Reference>,
     pub sc: Scale,
     pub wsc: Scale,
     pub family: BTreeMap<String, Family>,
@@ -70,7 +110,8 @@ pub(super) struct Config {
 }
 impl Config {
     fn valid(&self) -> bool {
-        self.columns == GLOBAL
+        self.conditions_v1.as_ref().is_none_or(Reference::valid)
+            && self.columns == GLOBAL
             && self.window_columns == LOCAL
             && self.k == 5
             && self.sc.valid(29)

@@ -59,6 +59,42 @@ fn installed(tag: &str) -> Scratch {
     d
 }
 
+#[test]
+fn conditions_are_optional_and_do_not_change_the_gate() {
+    let _guard = ENV.lock().unwrap();
+    let d = installed("conditions");
+    let mut s = session(human(), "Idle", 120, IDLE);
+    let old = detail(&mut s);
+    assert_eq!(old["fixed_metrics"]["state"], "no_reference");
+    let validate = |s: &mut AnimSession| {
+        let mut v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        v.as_object_mut().unwrap().remove("manifold");
+        v
+    };
+    let baseline = validate(&mut s);
+    let config = d.0.join("gate.json");
+    let mut pack = synthetic();
+    pack["conditions_v1"] = json!({"giant_m":100,"duration_s":[1,4],"speed_mps":[10,20],
+        "activity_pct":[10,90],"cells":{"biped_humanoid/idle/medium/still":{
+            "upperarm_rom_max":{"n":20,"p05":200,"p95":210},
+            "knee_rom_max":{"n":19,"p05":200,"p95":210}}}});
+    fs::write(&config, pack.to_string()).unwrap();
+    let now = detail(&mut s);
+    assert_eq!(now["fixed_metrics"]["state"], "matched", "{now}");
+    let rows = &now["fixed_metrics"]["axes"];
+    assert_eq!(rows[1]["state"], "low");
+    assert_eq!(rows[5]["state"], "small_sample");
+    assert!(rows[5]["range"].is_null());
+    assert_eq!(now["auxiliary_activity"]["reference_pct"], json!([10.,90.]));
+    assert_eq!(now["m4"], old["m4"]);
+    assert_eq!(now["m2"], old["m2"]);
+    assert_eq!(validate(&mut s), baseline);
+    pack["conditions_v1"]["speed_mps"] = json!([3,1]);
+    fs::write(&config, pack.to_string()).unwrap();
+    assert_eq!(detail(&mut s)["reason"], "pack_invalid");
+    assert_eq!(validate(&mut s), baseline);
+}
+
 #[cfg(windows)]
 #[test]
 fn transient_locked_pack_retries_without_replacing_files() {

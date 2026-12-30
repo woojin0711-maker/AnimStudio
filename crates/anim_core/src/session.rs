@@ -1635,7 +1635,7 @@ impl AnimSession {
                 let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
                 let limits = params["apply_limits"].as_bool().unwrap_or(self.ik_limits);
                 if method == "analyze_upper_body" {
-                    return crate::upper_body::analyze_upper_body(skel, st, weapon, params);
+                    return crate::upper_body::analyze_with_skin(skel, st, weapon, params, self.model.as_ref());
                 }
                 if method == "polish_upper_body" {
                     let mut next = st.clone();
@@ -4625,10 +4625,19 @@ mod tests {
 
     #[test]
     fn embedded_weapon_checks_blended_vertices_against_the_requested_floor() {
+        blended_floor("Weapon_R", "embedded_weapon_floor_cm", 0.36, 8.);
+    }
+
+    #[test]
+    fn cape_checks_small_blended_penetrations_even_when_the_sole_passes() {
+        blended_floor("phys_cape_l", "auxiliary_floor_cm", 0.02, 0.5);
+    }
+
+    fn blended_floor(name: &str, code: &str, drop: f32, depth: f64) {
         let mut s = session();
         let model = s.model.as_mut().unwrap();
         let mut bone = model.skeleton.bones[1].clone();
-        bone.name = "Weapon_R".into();
+        bone.name = name.into();
         bone.rest_local.translation.y = 0.5;
         bone.inverse_bind = glam::Mat4::from_translation(-Vec3::Y * 0.5);
         let index = model.skeleton.bones.len();
@@ -4649,7 +4658,7 @@ mod tests {
             morph_targets: vec![],
         });
         let mut low = rest;
-        low.translation.y -= 0.36;
+        low.translation.y -= drop;
         for (t, tf) in [(0., rest), (1., low), (2., rest)] {
             s.stacks[0].base.set_bone_key(index, t, tf, 1e-6);
         }
@@ -4665,12 +4674,12 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|x| x["code"] == "embedded_weapon_floor_cm")
+            .find(|x| x["code"] == code)
             .unwrap();
         assert_eq!(issue["blocking"], true);
-        assert_eq!(issue["data"]["bone"], "Weapon_R");
+        assert_eq!(issue["data"]["bone"], name);
         assert_eq!(issue["data"]["frame"], 30);
-        assert!((issue["data"]["value"].as_f64().unwrap() - 8.).abs() < 1e-4);
+        assert!((issue["data"]["value"].as_f64().unwrap() - depth).abs() < 1e-4);
     }
 
     #[test]

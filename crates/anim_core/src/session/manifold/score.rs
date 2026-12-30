@@ -57,6 +57,63 @@ fn top<const D: usize>(values: &[f64; D], valid: impl Fn(usize) -> bool) -> Vec<
     ids.truncate(2);
     ids
 }
+fn tier(x: f64, [low, high]: [f64; 2], labels: [&'static str; 3]) -> &'static str {
+    labels[usize::from(x >= low) + usize::from(x >= high)]
+}
+
+fn band_state(value: f64, band: Option<&pack::Band>) -> &'static str {
+    if !value.is_finite() {
+        return "missing";
+    }
+    match band {
+        None => "no_reference",
+        Some(b) if b.n < 20 => "small_sample",
+        Some(b) if value < b.p05 => "low",
+        Some(b) if value > b.p95 => "high",
+        _ => "within",
+    }
+}
+
+fn conditions(f: &Features, reference: Option<&pack::Reference>) -> Value {
+    let mut out = json!({"advisory_only": true, "state": "no_reference",
+        "family": f.family, "height_m": f.height_m, "duration_s": f.raw[0],
+        "root_speed_p95_mps": f.speed_p95_mps});
+    let mut cell = None;
+    if let Some(r) = reference {
+        if let Some(family) = f
+            .family
+            .filter(|_| f.height_m >= 0.1 && f.speed_p95_mps.is_finite())
+        {
+            let body = if f.height_m >= r.giant_m {
+                "biped_giant"
+            } else {
+                "biped_humanoid"
+            };
+            let duration = tier(f.raw[0], r.duration_s, ["short", "medium", "long"]);
+            let speed = tier(f.speed_p95_mps, r.speed_mps, ["still", "slow", "fast"]);
+            let key = format!("{body}/{family}/{duration}/{speed}");
+            cell = r.cells.get(&key);
+            out["key"] = json!(key);
+            out["state"] = json!(if cell.is_some() {
+                "matched"
+            } else {
+                "no_match"
+            });
+        } else {
+            out["state"] = json!("unknown_condition");
+        }
+    }
+    let axes: Vec<_> = [20, 8, 10, 6, 13, 14].into_iter().map(|i| {
+        let id = GLOBAL[i];
+        let b = cell.and_then(|v| v.get(id));
+        let raw = f.raw[i];
+        let range = b.filter(|v| v.n >= 20).map(|v| [v.p05, v.p95]);
+        json!({"id":id, "raw":raw, "n":b.map(|v| v.n), "range":range, "state":band_state(raw,b)})
+    }).collect();
+    out["axes"] = json!(axes);
+    out
+}
+
 pub(super) fn analyze(f: Features, p: &ModelPack) -> Result<Value, &'static str> {
     let cfg = &p.config;
     let q: Vec<_> = f
@@ -128,6 +185,10 @@ pub(super) fn analyze(f: Features, p: &ModelPack) -> Result<Value, &'static str>
     out["sample_count"] = json!(f.n);
     out["speed_source"] = json!(f.speed_source);
     out["windows"] = json!({"selected":f.selected,"valid":valid,"dropped":f.selected-valid});
+    out["fixed_metrics"] = conditions(&f, cfg.conditions_v1.as_ref());
+    out["auxiliary_activity"] = json!({"advisory_only":true,
+        "bones":f.extra_count, "share_pct":f.activity_pct,
+        "reference_pct":cfg.conditions_v1.as_ref().map(|r| r.activity_pct)});
     out["m4"] = m4;
     out["m2"] = m2;
     out["notes"] = json!(notes);
@@ -136,6 +197,29 @@ pub(super) fn analyze(f: Features, p: &ModelPack) -> Result<Value, &'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boundaries_and_missing_evidence_do_not_invent_outliers() {
+        for (x, expected) in [(0., "a"), (1., "b"), (2., "c")] {
+            assert_eq!(tier(x, [1., 2.], ["a", "b", "c"]), expected);
+        }
+        let mut b = pack::Band {
+            n: 19,
+            p05: 1.,
+            p95: 2.,
+        };
+        assert_eq!(band_state(3., Some(&b)), "small_sample");
+        b.n = 20;
+        for (v, state) in [
+            (0., "low"),
+            (1., "within"),
+            (2., "within"),
+            (3., "high"),
+            (f64::NAN, "missing"),
+        ] {
+            assert_eq!(band_state(v, Some(&b)), state);
+        }
+        assert_eq!(band_state(0., None), "no_reference");
+    }
     #[test]
     fn exact_across_blocks_and_ties() {
         let mut bank = vec![[2.; 18]; 258];

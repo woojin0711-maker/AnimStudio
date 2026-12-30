@@ -1910,6 +1910,13 @@ impl AnimSession {
         }
         let carries_travel = carries_travel(q, &m);
         let airborne = airborne(q, &m, scope);
+        // Flying, legless and still/accessory clips already use the full surface check.
+        if scope == Scope::Motion && !airborne && !matches!(m.rig, "flying" | "nonhuman")
+            && !m.auxiliary_bones.is_empty()
+        {
+            e.check("balance", "auxiliary_floor_cm", m.max("auxiliary_floor"), [0., 0.], "P0",
+                "망토나 부수 본에 연결된 표면이 바닥을 뚫습니다. 해당 프레임에서 천과 장식을 확인하세요.");
+        }
         if airborne {
             e.flight_checks(q, &m, carries_travel);
         }
@@ -2261,6 +2268,8 @@ impl AnimSession {
                     rows.iter().enumerate().max_by(|(i,a),(j,b)| a.1.total_cmp(&b.1).then(j.cmp(i)))) {
                     if matches!(sample, "weapon_body" | "weapon_floor" | "grip") && !m.prop_indices.is_empty() {
                         issue["data"]["prop_index"] = json!(m.prop_indices[idx % m.prop_indices.len()]);
+                    } else if sample == "auxiliary_floor" && !m.auxiliary_bones.is_empty() {
+                        issue["data"]["bone"] = m.auxiliary_bones[idx % m.auxiliary_bones.len()]["bone"].clone();
                     } else if sample == "embedded_weapon_floor" && !m.embedded_weapons.is_empty() {
                         issue["data"]["bone"] = m.embedded_weapons[idx % m.embedded_weapons.len()]["bone"].clone();
                     }
@@ -2280,7 +2289,7 @@ impl AnimSession {
         if airborne {
             base["flight"] = json!({"min_clearance_pct":m.min("clearance"),"wing_beat_deg":m.min("wing_beat")});
         }
-        base["measurements"] = json!({"sole_depth_cm":m.max("sole_depth"),"hull_depth_cm":m.max("hull_depth"),"checked_props":m.prop_indices,"embedded_weapons":m.embedded_weapons,"detected_rig":m.rig,"height_m":m.height,"feet":m.limbs,"steps":m.steps,"weapon_hand":m.weapon,"collision_peak":m.collision,"fps":fps,"duration_s":d,"peak_time_s":m.max("peak_time"),"peak_speed":m.max("peak_speed"),"double_support_pct":m.mean("double_support")});
+        base["measurements"] = json!({"auxiliary_bones":m.auxiliary_bones,"sole_depth_cm":m.max("sole_depth"),"hull_depth_cm":m.max("hull_depth"),"checked_props":m.prop_indices,"embedded_weapons":m.embedded_weapons,"detected_rig":m.rig,"height_m":m.height,"feet":m.limbs,"steps":m.steps,"weapon_hand":m.weapon,"collision_peak":m.collision,"fps":fps,"duration_s":d,"peak_time_s":m.max("peak_time"),"peak_speed":m.max("peak_speed"),"double_support_pct":m.mean("double_support")});
         Ok(e.finish(base, finalize, q.min_score))
     }
 }

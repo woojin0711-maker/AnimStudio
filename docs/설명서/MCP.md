@@ -766,6 +766,10 @@ validate_motion과 finalize_motion은 lock_history에 잠금·해제·다시 실
 }
 ```
 
+전체 클립의 `fixed_metrics.key`는 체형/동작군/길이/수평 속도 구간입니다. `axes`에서 `id`, `raw`, `range`(P05~P95), `n`, `state`를 확인하세요. 팔꿈치 폭 `elbow_rom_max`가 35°이고 참고 범위가 40~70°라면 `low`입니다. `high`는 상한 초과, `within`은 범위 안, `missing`은 측정 불가, `small_sample`은 20건 미만, `no_reference`는 자료 없음입니다. `auxiliary_activity.share_pct`와 `reference_pct`는 부수 본의 활동 비중과 외부 참고 구간입니다. 둘 다 비차단 안내입니다.
+
+팩 제공자는 `gate.json`에 선택 항목 `conditions_v1`을 넣을 수 있습니다. 키는 큰 이족으로 분류하는 바인드 높이 `giant_m`, 길이(초)·수평 속도 95백분위(m/s)의 두 경계 `duration_s`·`speed_mps`, 비중 구간 `activity_pct`, 조건별 표 `cells`입니다. 경계와 같은 값은 높은 구간에 넣습니다. 예를 들어 `cells["biped_humanoid/walk_fwd/medium/slow"]["elbow_rom_max"]`에 `{"n":30,"p05":40,"p95":70}`을 넣습니다. 체형은 `biped_humanoid` 또는 `biped_giant`, 길이는 `short/medium/long`, 속도는 `still/slow/fast` 중 하나입니다. 조건이 일치하지 않으면 다른 구간으로 대체하지 않습니다. 기존 팩도 그대로 쓸 수 있습니다.
+
 `m4`는 비교 자료와 차이가 가장 큰 구간입니다. 위 예시에서는 시작 1초(0부터 세어 60프레임)부터 마지막 표본 1.467초(88프레임)까지 앞뒤를 함께 재생해 팔꿈치 굽힘과 골반 높이 변화를 살펴보세요. `rms_z`는 차이의 크기만 나타냅니다. `m2`는 전체 클립의 관측값(`raw`)과 동작군 중심(`center`)을 보여 줍니다. `missing`은 측정하지 못한 항목입니다. 반복 동작에 `duration_sensitive`가 표시되면 반복 횟수와 이동 속도를 맞춘 뒤 비교하세요. `speed_source`가 `ground_speed_mps`이면 명시한 속도를 분석에만 더했습니다.
 
 `above_reference`는 자료의 기준을 넘었는지만 알려 줍니다. 점수를 합산하거나 합격 여부로 사용하지 마세요. `partial`은 동작군이 불명확해 전체 비교가 빠진 경우입니다. `unsupported`는 비이족(`non_biped`), 30Hz 환산 15표본 미만(`too_short`), 정지 추정(`static_candidate`), 완전한 구간 없음(`no_complete_window`) 등을 뜻합니다. `unavailable`이면 경로와 파일 두 개(`pack_missing`, `pack_invalid`) 또는 분석 한도(`budget_exceeded`)를 확인하세요.
