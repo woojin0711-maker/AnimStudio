@@ -1910,11 +1910,12 @@ impl AnimSession {
         }
         let carries_travel = carries_travel(q, &m);
         let airborne = airborne(q, &m, scope);
-        // Flying, legless and still/accessory clips already use the full surface check.
+        // Flying rigs are exempt. Airborne winged motion, legless rigs and
+        // still/accessory clips have a separate full-surface production check.
         if scope == Scope::Motion && !airborne && !matches!(m.rig, "flying" | "nonhuman")
             && !m.auxiliary_bones.is_empty()
         {
-            e.check("balance", "auxiliary_floor_cm", m.max("auxiliary_floor"), [0., 0.], "P0",
+            e.check("balance", "auxiliary_floor_cm", m.max("auxiliary_floor"), [0., motion_samples::AUXILIARY_FLOOR_CM], "P0",
                 "망토나 부수 본에 연결된 표면이 바닥을 뚫습니다. 해당 프레임에서 천과 장식을 확인하세요.");
         }
         if airborne {

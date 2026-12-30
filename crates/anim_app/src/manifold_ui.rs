@@ -535,7 +535,7 @@ fn show_conditions(ui: &mut egui::Ui, v: &Value, expert: bool) {
             _ => t("기준 없음", "No reference"),
         };
         let flagged = matches!(a["state"].as_str(), Some("low" | "high"));
-        comparable += usize::from(a["range"].is_array());
+        comparable += usize::from(matches!(a["state"].as_str(), Some("low" | "high" | "within")));
         outside += usize::from(flagged);
         if !expert && !flagged {
             continue;
@@ -577,8 +577,8 @@ fn show_conditions(ui: &mut egui::Ui, v: &Value, expert: bool) {
         line.push_str(t(" · 측정 불가", " · Unavailable"));
     }
     ui.label(line).on_hover_text(t(
-        "손가락과 망토 등 부수 본의 움직임이 전체에서 차지하는 비중입니다. 본 구성에 따라 달라지고 합격 기준으로 쓰지 않습니다.",
-        "Share of motion in fingers, cloth and other extra bones. It depends on the skeleton and does not affect approval.",
+        "망토, 천, 장식 등 부수 본의 움직임이 전체에서 차지하는 비중입니다. 손가락은 전체에만 포함합니다. 본 구성에 따라 달라지고 합격 기준으로 쓰지 않습니다.",
+        "Share of motion in capes, cloth and other accessories. Fingers count only toward the total. It depends on the skeleton and does not affect approval.",
     ));
 }
 
@@ -948,6 +948,22 @@ mod tests {
         assert!(interval(&v).is_some());
         v["windows"]["valid"] = json!(0);
         assert!(interval(&v).is_none());
+    }
+
+    #[test]
+    fn missing_values_with_reference_ranges_are_not_within_range() {
+        let ctx = egui::Context::default();
+        for expert in [false, true] {
+            let v = json!({"fixed_metrics":{"axes":[
+                {"id":"ldlj_mean","state":"missing","raw":null,"range":[1,2]}
+            ]}});
+            let mut out = ctx.run_ui(Default::default(), |ui| show_conditions(ui, &v, expert));
+            out.textures_delta.clear();
+            let has = |label: &str| out.shapes.iter().any(|s|
+                matches!(&s.shape, egui::Shape::Text(x) if x.galley.text().contains(label)));
+            assert!(has(t("비교 자료가 부족합니다", "Insufficient matching reference")));
+            assert!(!has(t("범위 안입니다", "within range")));
+        }
     }
 
     #[test]

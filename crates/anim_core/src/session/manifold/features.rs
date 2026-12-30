@@ -101,7 +101,7 @@ struct Track {
     p: Vec<V>,
     r: Vec<Q>,
 }
-// The reference includes fingers and every bone outside the main body groups.
+// Finger motion contributes to the total only, like the other anatomical groups.
 // Use local rotation and world displacement. Equal time steps cancel in the share.
 fn extra(name: &str) -> bool {
     let name = name
@@ -111,7 +111,8 @@ fn extra(name: &str) -> bool {
         .to_ascii_lowercase();
     !matches!(name.as_str(), "root" | "master")
         && ![
-            "pelvis", "hips", "spine", "neck", "head", "clavicle", "arm", "elbow", "wrist", "hand",
+            "finger", "thumb", "index", "middle", "ring", "pinky", "little", "ball", "hip", "chest",
+            "pelvis", "spine", "neck", "head", "clavicle", "arm", "elbow", "wrist", "hand",
             "shoulder", "thigh", "calf", "foot", "toe", "ankle", "knee", "shin", "leg",
         ]
         .iter()
@@ -749,7 +750,11 @@ mod tests {
     use super::*;
     #[test]
     fn activity_is_a_share_not_a_score() {
-        assert!(extra("phys_cape_c") && extra("finger_l") && !extra("arm_l"));
+        assert!(extra("phys_cape_c") && extra("chain_a_l_01") && extra("weapon_r"));
+        for name in ["finger_l", "Thumb1", "index_01_r", "middle_l", "ring_03", "pinky",
+                     "little", "ball_l", "hip", "hips", "chest", "arm_l"] {
+            assert!(!extra(name), "{name}");
+        }
         assert_eq!(activity_share(4., 1., 2), Some(25.));
         assert_eq!(activity_share(0., 0., 2), None);
         assert_eq!(activity_share(4., 0., 0), None);

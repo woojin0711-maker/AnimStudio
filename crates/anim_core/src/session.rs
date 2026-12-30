@@ -1639,7 +1639,7 @@ impl AnimSession {
                 }
                 if method == "polish_upper_body" {
                     let mut next = st.clone();
-                    let report = crate::upper_body::polish_upper_body(skel, &mut next, weapon, params, limits)?;
+                    let report = crate::upper_body::polish_with_skin(skel, &mut next, weapon, params, limits, self.model.as_ref())?;
                     self.record_history("MCP Polish Upper Body");
                     *self.current_stack_mut().unwrap() = next;
                     self.sync_working_pose();
@@ -4631,6 +4631,60 @@ mod tests {
     #[test]
     fn cape_checks_small_blended_penetrations_even_when_the_sole_passes() {
         blended_floor("phys_cape_l", "auxiliary_floor_cm", 0.02, 0.5);
+    }
+
+    // A rest vertex at y=0 may land one f32 step below the plane after skinning.
+    fn rest_cape(foot_bleed: bool) -> Value {
+        let mut s = session();
+        s.stacks[0] = LayerStack::from_base(Clip::new_empty("Idle", 1., 60.));
+        let model = s.model.as_mut().unwrap();
+        let sk = &mut model.skeleton;
+        let foot = sk.find_bone_by_name("foot_l").unwrap();
+        let bind = sk.compute_world_matrices(&sk.rest_pose());
+        sk.bones[foot].inverse_bind = bind[foot].inverse();
+        let cape = sk.bones.len();
+        let mut bone = sk.bones[1].clone();
+        bone.name = "phys_cape_l_01".into();
+        bone.parent = None;
+        bone.rest_local = Transform::new(Vec3::Y, glam::Quat::IDENTITY, Vec3::ONE);
+        bone.inverse_bind = glam::Mat4::from_translation(-Vec3::Y * (1. + f32::EPSILON));
+        sk.bones.push(bone.clone());
+        bone.name = "chain_b_r_01".into();
+        sk.bones.push(bone);
+        let vertex = |y, a, b| crate::mesh::SkinnedVertex {
+            position: [0., y, 0.], normal: [0., 1., 0.], uv: [0.; 2],
+            joints: [cape as u32, cape as u32 + 1, foot as u32, 0],
+            weights: [a, b, 1. - a - b, 0.],
+        };
+        let vertices = if foot_bleed {
+            vec![vertex(0., 0.01, 0.), vertex(0.6, 1., 0.), vertex(0.8, 0.15, 0.10)]
+        } else {
+            vec![vertex(0., 1., 0.)]
+        };
+        model.primitives.push(crate::mesh::MeshPrimitive {
+            name: "cape".into(), vertices, indices: vec![], material_index: None, morph_targets: vec![],
+        });
+        s.sync_working_pose();
+        s.execute_rpc("lock_motion_style", &json!({"action":"idle","preset":"noble","floor_y":0.})).unwrap();
+        let v = s.execute_rpc("validate_motion", &json!({})).unwrap();
+        assert!(v["checks"].as_array().unwrap().iter().any(|c|
+            c["code"] == "auxiliary_floor_cm" && c["passed"] == true), "{v}");
+        v["measurements"]["auxiliary_bones"][0].clone()
+    }
+
+    #[test]
+    fn unkeyed_cape_rest_roundoff_does_not_count_as_penetration() {
+        let a = rest_cape(false);
+        assert_eq!(a["vertex_count"], 1);
+        assert_eq!(a["below_floor_frames"], 0);
+    }
+
+    #[test]
+    fn one_percent_cape_bleed_is_ignored_but_combined_quarter_counts() {
+        let a = rest_cape(true);
+        assert_eq!(a["vertex_count"], 2);
+        assert_eq!(a["below_floor_frames"], 0);
+        assert!(a["min_clearance_cm"].as_f64().unwrap() > 59.);
     }
 
     fn blended_floor(name: &str, code: &str, drop: f32, depth: f64) {

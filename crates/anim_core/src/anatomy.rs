@@ -1812,7 +1812,7 @@ impl Hits {
                 let run = &frames[i..=e];
                 let &(f, value, limit, backward) = run
                     .iter()
-                    .max_by(|a, b| weight(kind, a.1, a.2).total_cmp(&weight(kind, b.1, b.2)))
+                    .max_by(|a, b| weight(kind, a.3.unwrap_or(a.1), a.2).total_cmp(&weight(kind, b.3.unwrap_or(b.1), b.2)))
                     .unwrap_or(&run[0]);
                 let (time, from, until) = (times[f], times[run[0].0], times[run[run.len() - 1].0]);
                 let message = match kind {
@@ -1836,7 +1836,7 @@ impl Hits {
                     "bone" => format!("{time:.2}초: {joint} 뼈 길이가 {value:.0}% 달라집니다. 뼈는 늘지 않습니다."),
                     _ => format!("{time:.2}초: 몸 전체가 {what} {value:.1}g. 한계는 {limit:.1}g입니다."),
                 };
-                out.push((weight(kind, value, limit), Finding { kind, joint: joint.clone(), what: what.clone(), value, limit, time, from, until, message }));
+                out.push((weight(kind, backward.unwrap_or(value), limit), Finding { kind, joint: joint.clone(), what: what.clone(), value, limit, time, from, until, message }));
                 i = e + 1;
             }
         }
@@ -1862,6 +1862,18 @@ fn torque_readout(value: f32, limit: f32) -> (String, String) {
 // convention (knee flexion is slot 2 internally), even on a rolled rig.
 fn elbow_backward_deg(direction: Vec3, front: Vec3) -> f32 {
     (-direction.dot(front)).clamp(0., 1.).asin().to_degrees()
+}
+
+#[test]
+fn elbow_findings_rank_the_true_backward_angle_within_and_across_runs() {
+    let mut hits = Hits::default();
+    for (f, projected, actual) in [(0, 80., 14.8), (1, 45., 45.), (3, 90., 20.)] {
+        hits.record("range", "arm", "뒤로 꺾임", f, projected, 0., Some(actual));
+    }
+    let rows = hits.findings(&[0., 1., 2., 3.]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].time, rows[1].time), (1., 3.));
+    assert!(rows[0].message.contains("45.00도"));
 }
 
 #[test]

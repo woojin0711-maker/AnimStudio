@@ -1214,19 +1214,38 @@ pub fn analyze_upper_body(
 pub(crate) fn analyze_with_skin(
     s: &Skeleton, st: &LayerStack, weapon: Option<Weapon>, o: &Value, model: Option<&crate::mesh::Model>,
 ) -> Result<Value> {
+    let rig = review_rig(s, model)?;
+    analyze_rig(&rig, st, weapon, o)
+}
+
+// Mesh positions can be in a different bind space. Use the same blended
+// skin matrices as the renderer before measuring distance to the rest spine.
+fn review_rig<'a>(s: &'a Skeleton, model: Option<&crate::mesh::Model>) -> Result<Rig<'a>> {
     let mut rig = Rig::new(s)?;
     if let Some(model) = model {
+        let skin: Vec<_> = rig.rest.iter().zip(&s.bones)
+            .map(|(world, bone)| *world * bone.inverse_bind).collect();
         let bottom = pos(rig.rest[rig.hub]);
         let axis = pos(rig.rest[rig.chest()]) - bottom;
         let mut radii = Vec::new();
         if axis.length_squared() > 1e-7 {
             for v in model.primitives.iter().flat_map(|p| &p.vertices) {
-                let d = Vec3::from(v.position) - bottom;
-                let h = d.dot(axis) / axis.length_squared();
-                if !(0.1..=0.9).contains(&h) { continue; }
+                let point = Vec3::from(v.position);
+                if !point.is_finite() { continue; }
                 let weight: f32 = (0..4).filter(|&k| rig.spine.contains(&(v.joints[k] as usize)))
                     .map(|k| v.weights[k]).sum();
-                if weight >= 0.5 { radii.push((d - axis * h).length()); }
+                if !weight.is_finite() || weight < 0.5 { continue; }
+                let Some(p) = (0..4).try_fold(Vec3::ZERO, |sum, k| {
+                    let w = v.weights[k];
+                    if w == 0. { return Some(sum); }
+                    if !w.is_finite() || w < 0. { return None; }
+                    Some(sum + skin.get(v.joints[k] as usize)?.transform_point3(point) * w)
+                }) else { continue };
+                let d = p - bottom;
+                let h = d.dot(axis) / axis.length_squared();
+                if !(0.1..=0.9).contains(&h) { continue; }
+                let radius = (d - axis * h).length();
+                if radius.is_finite() { radii.push(radius); }
             }
         }
         if radii.len() >= 8 {
@@ -1234,6 +1253,11 @@ pub(crate) fn analyze_with_skin(
             rig.torso_skin = Some(*radii.select_nth_unstable_by(index, f32::total_cmp).1);
         }
     }
+    Ok(rig)
+}
+
+fn analyze_rig(rig: &Rig<'_>, st: &LayerStack, weapon: Option<Weapon>, o: &Value) -> Result<Value> {
+    let s = rig.s;
     let ts = times(st, o, true)?;
     let zero = st.evaluate(s, 0.);
     check(&zero)?;
@@ -1564,13 +1588,20 @@ pub fn polish_upper_body(
     o: &Value,
     limits: bool,
 ) -> Result<Value> {
-    let rig = Rig::new(s)?;
+    polish_with_skin(s, st, weapon, o, limits, None)
+}
+
+pub(crate) fn polish_with_skin(
+    s: &Skeleton, st: &mut LayerStack, weapon: Option<Weapon>, o: &Value,
+    limits: bool, model: Option<&crate::mesh::Model>,
+) -> Result<Value> {
+    let rig = review_rig(s, model)?;
     let name = o["layer_name"].as_str().unwrap_or("UpperBody Polish");
     let ts = times(st, o, false)?;
     let lo = ts[0];
     let hi = *ts.last().unwrap();
     let blend = n(o, "blend_sec", 0.08).max(0.) as f64;
-    let before = analyze_upper_body(s, st, weapon, o)?["upper_body_score"].clone();
+    let before = analyze_rig(&rig, st, weapon, o)?["upper_body_score"].clone();
     let mut work = st.clone();
     if let Some(idx) = work.layers.iter().position(|l| l.name == name) {
         if work.layers[idx].is_auto_fix || work.layers[idx].mode != crate::LayerMode::Override {
@@ -1805,7 +1836,7 @@ pub fn polish_upper_body(
         layer.clip.interpolation = crate::clip::Interpolation::Linear;
         bones = names(s, &layer.bone_mask);
     }
-    let after = analyze_upper_body(s, &work, weapon, o)?["upper_body_score"].clone();
+    let after = analyze_rig(&rig, &work, weapon, o)?["upper_body_score"].clone();
     *st = work;
     Ok(
         json!({"before_score":before,"after_score":after,"changed_bones":bones,"keyed_frames":if keys>0{ts.len()}else{0},"layer_index":idx,"layer_name":name,"max_hand_shift_m":max_miss,"clamped":clamped,"skipped_arms":skipped}),
