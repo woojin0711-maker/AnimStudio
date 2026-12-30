@@ -33,6 +33,7 @@ pub enum Feature {
     SlashReview,
     MotionReview,
     ManifoldReview,
+    NotifyDraft,
     ProductionGate,
 }
 
@@ -68,6 +69,7 @@ impl Feature {
                 | Feature::SlashReview
                 | Feature::MotionReview
                 | Feature::ManifoldReview
+                | Feature::NotifyDraft
                 | Feature::ProductionGate
         )
     }
@@ -90,6 +92,7 @@ const GROUPS: &[(&str, &[(Feature, &str)])] = &[
             (Feature::FingerGrip, "포즈 탭: 손 모양"),
             (Feature::ChainPoser, "포즈 탭: 등·꼬리 굽히기"),
             (Feature::MotionReview, "검수 탭: 동작 스타일과 완성도"),
+            (Feature::NotifyDraft, "검수 탭: 전투 알림 초안"),
             (Feature::ManifoldReview, "검수 탭: 움직임 비교"),
             (Feature::ProductionGate, "검수 탭: 제작 의도와 전체 검사"),
             (Feature::SlashReview, "검수 탭: 검격 완성 조건"),
@@ -134,6 +137,7 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
             let label = match *f {
                 Feature::Rooms => crate::lang::t("작업실 탭", "Room tabs"),
                 Feature::MotionReview => crate::lang::t("검수 탭: 동작 스타일과 완성도", "Review: Style and quality"),
+                Feature::NotifyDraft => crate::lang::t("검수 탭: 전투 알림 초안", "Review: Combat notify draft"),
                 Feature::ManifoldReview => crate::lang::t("검수 탭: 움직임 비교", "Review: Motion comparison"),
                 Feature::ProductionGate => crate::lang::t("검수 탭: 제작 의도와 전체 검사", "Review: Intent and full check"),
                 Feature::SlashReview => crate::lang::t("검수 탭: 검격 완성 조건", "Review: Slash requirements"),
@@ -145,6 +149,9 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
             }
             if *f == Feature::MotionReview {
                 r = r.on_hover_text(crate::lang::t("스타일을 고르고 동작이 조건을 지켰는지 확인하는 칸을 보이거나 숨깁니다.", "Show or hide style and quality checks."));
+            }
+            if *f == Feature::NotifyDraft {
+                r = r.on_hover_text(crate::lang::t("공격과 발소리 시점을 찾아 표시하는 칸을 보이거나 숨깁니다.", "Show or hide attack and footstep suggestions."));
             }
             if *f == Feature::ManifoldReview {
                 r = r.on_hover_text(crate::lang::t("비교 자료와 가장 다른 구간을 찾는 칸과 시간 막대의 띠를 보이거나 숨깁니다.", "Show or hide motion comparison and its timeline band."));

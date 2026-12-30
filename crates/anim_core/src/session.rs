@@ -1,3 +1,4 @@
+pub mod notify_draft;
 mod manifold;
 pub use manifold::{ManifoldPack, GLOBAL as MANIFOLD_GLOBAL, LOCAL as MANIFOLD_LOCAL};
 mod slash;
@@ -1146,7 +1147,7 @@ impl AnimSession {
             // These tools read the base pose and write a different clip. Never
             // refresh, remove or mute the base's own corrections in the process.
             .filter(|_| !matches!(method, "lock_slash" | "lock_motion_style" | "submit_production_intent" | "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
-                | "compose_motion" | "refine_motion" | "make_gait" | "new_clip"));
+                | "compose_motion" | "refine_motion" | "make_gait" | "new_clip" | "export_notifies"));
         // Only restore a layer this call actually hid. Bypass and solo can
         // already have disabled the correction before the RPC started.
         let muted = fixing.filter(|&i| AUTO_FIX_MUTED_EDITS.contains(&method)
@@ -4010,6 +4011,15 @@ impl AnimSession {
                 Ok(json!({ "exported_count": files.len(), "clips": clips, "files": files }))
             }
             "export_notifies" => {
+                if params.get("auto_draft").is_some_and(|v| !v.is_boolean()) {
+                    return Err("auto_draft는 true 또는 false로 지정하세요.".into());
+                }
+                if params["auto_draft"] == true {
+                    return self.export_notify_draft(params);
+                }
+                if ["preset", "target_fps", "offsets_ms", "apply_to_clip", "clear_auto_draft"].iter().any(|k| params.get(k).is_some()) {
+                    return Err("초안 옵션에는 auto_draft:true가 필요합니다.".into());
+                }
                 let (stacks, _) = self.clips_to_export(params)?;
                 let text = export_engine_notifies_json(&stacks);
                 if let Some(p) = params["path"].as_str() {

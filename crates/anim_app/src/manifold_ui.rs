@@ -686,6 +686,7 @@ mod tests {
         app.record_clip("key", app.stacks[0].clone());
         app.stacks[0].key_active(0, 0.5, Transform::IDENTITY, 0.0001);
         app.stacks[0].markers.push(Marker {
+            auto_draft: false,
             time: 0.4,
             name: "keep".into(),
             end_time: Some(1.2),

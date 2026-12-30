@@ -316,7 +316,7 @@ fn an_attack_stays_an_attack_under_a_stage_name_or_as_special() {
     for name in ["Atk_Ready", "Flourish"] {
         for (marker, end) in [("WeaponTrace", Some(0.6)), ("몽타주 · WeaponTrace 2", None), ("Trace1Start", None), ("hit_window", Some(0.6))] {
             let mut s = session(human(), name, 90, &[]);
-            s.stacks[0].markers = vec![anim_core::layer::Marker { time: 0.4, name: marker.into(), end_time: end }];
+            s.stacks[0].markers = vec![anim_core::layer::Marker { auto_draft: false, time: 0.4, name: marker.into(), end_time: end }];
             for kind in ["setup", "special", "none"] {
                 let e = call(&mut s, "submit_production_intent", gesture_form(kind, "none")).unwrap_err();
                 assert!(e.contains("마커"), "{name} {marker} {kind}: {e}");

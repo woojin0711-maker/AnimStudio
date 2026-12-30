@@ -57,6 +57,8 @@ mod slash_review;
 mod motion_review_ui;
 #[path = "manifold_ui.rs"]
 mod manifold_ui;
+#[path = "notify_ui.rs"]
+mod notify_ui;
 use crate::gizmo::{
     apply_gizmo_delta_to_pose, draw_and_interact_gizmo, draw_control_points,
     draw_pinned_bone_markers, GizmoDragDelta, GizmoMode, GizmoOutcome, GizmoSettings, GizmoSpace,
@@ -536,6 +538,7 @@ struct ReviewState {
     slash: slash_review::SlashReview,
     motion: motion_review_ui::MotionPanel,
     manifold: manifold_ui::Panel,
+    notify: notify_ui::Panel,
     production: production_panel::ProductionPanel,
     /// A stand-in enemy is drawn, and the attack is judged against it.
     target_on: bool,
@@ -565,6 +568,7 @@ impl Default for ReviewState {
             slash: Default::default(),
             motion: Default::default(),
             manifold: Default::default(),
+            notify: Default::default(),
             production: Default::default(),
             target_on: false,
             distance: 1.5,
@@ -5996,6 +6000,7 @@ impl AnimApp {
         ui.separator();
         self.motion_review_panel(ui);
         self.manifold_panel(ui);
+        self.notify_panel(ui);
         self.production_panel(ui);
         if self.shown(Feature::SlashReview) {
             self.draw_slash_review(ui, has_clip);
@@ -6378,7 +6383,7 @@ impl AnimApp {
                     | "list_constraints"
                     | "list_morphs"
                     | "rename_clip"
-            );
+            ) || (req.method == "export_notifies" && req.params["auto_draft"] == true && req.params["apply_to_clip"] != true);
             if req.method == "set_joint_limit" {
                 self.track_side_edits();
             }
@@ -6490,7 +6495,12 @@ impl AnimApp {
                             }
                             self.record_time_edit(label, at, clip, layout);
                         } else {
+                            let pending = self.simple.edit;
                             self.record_clip(label, clip);
+                            if method == "export_notifies" {
+                                // Timing annotations never request a pose correction.
+                                self.simple.edit = pending;
+                            }
                         }
                     }
                 }
@@ -10755,6 +10765,7 @@ impl AnimApp {
                 if let Some((i, name)) = rename {
                     self.record_run(("marker name", i), "마커 이름");
                     if let Some(st) = self.current_stack_mut() {
+                        st.markers[i].auto_draft = false;
                         st.markers[i].name = name;
                     }
                 }
@@ -15956,6 +15967,7 @@ impl AnimApp {
                     let Some(idx) = self.active_stack.filter(|&i| i < self.stacks.len()) else {
                         if i == 4 {
                             self.manifold_panel(ui);
+                            self.notify_panel(ui);
                         }
                         ui.label(t("동작을 먼저 여세요.", "Open a clip first."));
                         return;
@@ -16297,6 +16309,7 @@ impl AnimApp {
     fn simple_review(&mut self, ui: &mut egui::Ui, idx: usize) {
         self.motion_review_panel(ui);
         self.manifold_panel(ui);
+        self.notify_panel(ui);
         self.production_panel(ui);
         if self.shown(Feature::SlashReview) {
             egui::CollapsingHeader::new(t("검격 검사", "Check slash")).show(ui, |ui| {

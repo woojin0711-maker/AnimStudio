@@ -1528,12 +1528,19 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_notifies",
-            "description": "타임라인의 점·구간 마커를 언리얼/유니티용 AnimNotify/AnimationEvent JSON으로 내보냅니다. path를 주면 파일로 저장하고, 생략하면 JSON을 바로 돌려줍니다. 파일로 저장할 때는 run_production_checks를 통과한 클립만 됩니다.",
+            "description": "타임라인의 점·구간 마커를 언리얼/유니티용 AnimNotify/AnimationEvent JSON으로 내보냅니다. path를 주면 파일로 저장하고, 생략하면 JSON을 바로 돌려줍니다. auto_draft:true로 60fps 동작을 분석해 수동 마커와 전투 초안(draft:true)을 돌려줍니다. 연타·지연 공격·실제 판정은 육안과 게임 엔진 테스트로 조정하세요. apply_to_clip:true는 path 없이 활성 클립의 자동 초안만 교체합니다(undo 가능). 파일로 저장할 때는 run_production_checks를 통과한 클립만 됩니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "clips": { "type": "array" }
+                    "clips": { "type": "array", "items": { "oneOf": [{"type":"integer","minimum":0},{"type":"string"}] } },
+                    "auto_draft": { "type":"boolean", "default":false },
+                    "preset": { "type":"string", "enum":["fast_pressure","heavy_deliberate","custom"], "default":"fast_pressure" },
+                    "apply_to_clip": { "type":"boolean", "default":false },
+                    "clear_auto_draft": { "type":"boolean", "description":"apply_to_clip과 함께 자동 초안만 지웁니다." },
+                    "target_fps": { "type":"number", "minimum":1, "maximum":240, "description":"출력 프레임 수. 생략하면 클립 FPS, 알 수 없으면 60." },
+                    "offsets_ms": { "type":"object", "additionalProperties":false, "description":"custom 전용. attack은 속력 피크, footstep은 접지, 나머지 시점은 판정 시작 기준입니다. duration은 길이입니다. 생략한 값은 쾌속 압박을 따릅니다.",
+                        "properties": notify_timing_schema() }
                 }
             }
         },
@@ -1787,6 +1794,15 @@ fn check_value(name: &str, want: &Value, v: &Value) -> Result<(), String> {
     }
 }
 
+fn notify_timing_schema() -> Value {
+    let mut fields = json!(anim_core::session::notify_draft::Timing::default());
+    for (name, value) in fields.as_object_mut().unwrap() {
+        let min = if name.ends_with("_duration") { 1 } else { -5000 };
+        *value = json!({"type":"number", "minimum":min, "maximum":5000, "default":value});
+    }
+    fields
+}
+
 /// Numbers to four decimals: a tenth of a millimetre. The digits beyond are noise from 32-bit floats,
 /// and made up more than half of what an AI had to read. Quaternions keep six: at four, the angle
 /// between two equal ones comes out as much as 2 degrees.
@@ -1796,7 +1812,8 @@ fn round_numbers(v: &mut Value) {
 
 fn round_to(v: &mut Value, unit: f64) {
     // Keep exact advisory times and contributions, including inside a batch.
-    if v.get("schema").and_then(Value::as_str) == Some("manifold-advisory/1") { return; }
+    if v.get("schema").and_then(Value::as_str) == Some("manifold-advisory/1")
+        || v.get("format").and_then(Value::as_str) == Some("AnimNotifyDraft_v1") { return; }
     match v {
         Value::Array(a) => a.iter_mut().for_each(|x| round_to(x, unit)),
         Value::Object(o) => o.iter_mut().for_each(|(k, x)| round_to(x, if k.contains("quat") { 1e6 } else { unit })),

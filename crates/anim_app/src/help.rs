@@ -8,7 +8,7 @@ use crate::shortcuts::{Shortcuts, GROUPS};
 const TUTORIAL: &str = include_str!("../../../docs/튜토리얼.md");
 const EXAMPLES: &str = include_str!("help_examples.md");
 /// One file per category, in the order of the tree.
-const MANUAL: [&str; 27] = [
+const MANUAL: [&str; 28] = [
     include_str!("../../../docs/설명서/화면.md"),
     include_str!("../../../docs/설명서/본과_포즈.md"),
     include_str!("../../../docs/설명서/표정과_음성.md"),
@@ -36,6 +36,7 @@ const MANUAL: [&str; 27] = [
     include_str!("../../../docs/설명서/용어.md"),
     include_str!("../../../docs/설명서/동작시안.md"),
     include_str!("../../../docs/설명서/공격시안.md"),
+    include_str!("../../../docs/설명서/전투알림초안.md"),
 ];
 const READING_WIDTH: f32 = 760.0;
 
@@ -628,7 +629,8 @@ mod tests {
 
     #[test]
     fn comparison_manual_is_available() {
-        assert_eq!(MANUAL.len(), 27);
+        assert_eq!(MANUAL.len(), 28);
+        assert!(pages().iter().any(|p| p.category == "전투 알림 초안" && p.body.contains("56프레임")));
         assert!(MANUAL.iter().all(|md| !md.trim().is_empty()));
         assert!(pages().iter().any(|page| page.category == "움직임 비교" && page.body.contains("1.00초")));
     }
@@ -638,7 +640,7 @@ mod tests {
         let categories: Vec<&[Page]> = pages().chunk_by(|a, b| a.category == b.category).collect();
         // The manual, the tutorial, the examples and the shortcut list, each under its own name.
         assert_eq!(categories.len(), MANUAL.len() + 3);
-        assert_eq!(categories.len(), 30);
+        assert_eq!(categories.len(), 31);
         for name in ["동작 스타일", "동작 완성도", "제작 의도와 내보내기 검사"] {
             assert!(categories.iter().any(|group| group[0].category == name));
         }

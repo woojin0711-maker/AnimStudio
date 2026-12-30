@@ -1159,7 +1159,7 @@ mod tests {
         st.layers[0].clip = layer_clip;
         st.layers[0].active_range = Some((1.0, 1.4));
         st.layers[0].weight_keys = vec![(0.0, 0.0), (2.0, 1.0)];
-        st.markers = [0.2, 1.2].map(|time| Marker { time, name: "m".into(), end_time: None }).to_vec();
+        st.markers = [0.2, 1.2].map(|time| Marker { auto_draft: false, time, name: "m".into(), end_time: None }).to_vec();
         st.active_layer = Some(0);
         st.morph_tracks.insert("jawOpen".into(), vec![(0.0, 0.0), (1.2, 1.0), (2.0, 0.0)]);
         let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} != {b}");
@@ -1630,7 +1630,7 @@ mod insert_range_tests {
         st.add_layer("l", LayerMode::Additive);
         st.layers[0].clip = slide(0.5);
         st.layers[0].active_range = Some((0.5, 1.2));
-        st.markers = vec![crate::layer::Marker { time: 1.8, name: "m".into(), end_time: None }];
+        st.markers = vec![crate::layer::Marker { auto_draft: false, time: 1.8, name: "m".into(), end_time: None }];
         st.morph_tracks.insert("jawOpen".into(), vec![(0.0, 0.0), (0.8, 1.0), (2.0, 0.0)]);
         let skel = Skeleton {
             fbx_frames: false,

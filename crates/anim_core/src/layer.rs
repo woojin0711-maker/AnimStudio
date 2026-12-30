@@ -84,6 +84,9 @@ pub(crate) fn weight_curve_at(keys: &[(f64, f32)], t: f64) -> f32 {
 /// A named point (or `[time, end_time]` range / NotifyState) on the timeline, kept sorted by time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
+    /// Generated suggestions are replaceable. A user-authored marker never needs a reserved name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_draft: bool,
     pub time: f64,
     pub name: String,
     /// Optional end time for range markers / engine AnimNotifyState (e.g. Hitbox Active window).
@@ -277,6 +280,7 @@ impl LayerStack {
         self.markers.insert(
             pos,
             Marker {
+                auto_draft: false,
                 time: time.max(0.0),
                 name: name.into(),
                 end_time: None,
@@ -293,6 +297,7 @@ impl LayerStack {
         self.markers.insert(
             pos,
             Marker {
+                auto_draft: false,
                 time: a,
                 name: name.into(),
                 end_time: (b > a + 1e-4).then_some(b),
