@@ -58,7 +58,7 @@ fn standalone_bridge_round_trip_and_cancel() {
                 serde_json::to_string(&Reply {
                     seq: 1,
                     ok: true,
-                    value: json!({"room":"fixture"})
+                    value: json!({"room":"fixture","issues":["x".repeat(500*1024)]})
                 })
                 .unwrap()
             )
@@ -68,10 +68,18 @@ fn standalone_bridge_round_trip_and_cancel() {
             serde_json::from_str(&bridge::line(&mut output, 1024 * 1024).unwrap()).unwrap();
         assert_eq!(v["id"], i);
         if i == 1 {
-            assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 130)
+            let catalog = v["result"]["tools"].as_array().unwrap();
+            assert_eq!(catalog.len(), 130);
+            assert!(catalog
+                .iter()
+                .filter(|t| !anim_core::session::is_room_tool(t["name"].as_str().unwrap()))
+                .all(|t| t["inputSchema"]["properties"]["scene"]["type"] == "string"));
         }
         if i == 2 {
-            assert!(v.to_string().contains("fixture"))
+            let text = v["result"]["content"][0]["text"].as_str().unwrap();
+            let report: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(report["room"], "fixture");
+            assert_eq!(report["issues"][0].as_str().unwrap().len(), 500 * 1024);
         }
     }
     writeln!(input, "{}", json!({"method":"notifications/cancelled"})).unwrap();

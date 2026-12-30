@@ -13911,7 +13911,7 @@ fn install_korean_fonts(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
-    fn shared_test_render_state() -> egui_wgpu::RenderState {
+    pub(super) fn shared_test_render_state() -> egui_wgpu::RenderState {
         static SHARED: std::sync::OnceLock<egui_wgpu::RenderState> = std::sync::OnceLock::new();
         SHARED
             .get_or_init(|| {

@@ -361,6 +361,9 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
     } else {
         json!({"role":"user","content":req.prompt})
     }];
+    if matches!(p, Provider::OpenAI | Provider::Local) {
+        messages.insert(0, json!({"role":"system","content":EDITOR_POLICY}));
+    }
     let mut names: Vec<String> = PINNED.into_iter().map(str::to_owned).collect();
     let mut ids = std::collections::HashSet::new();
     let mut denied = Vec::new();
@@ -369,9 +372,11 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
     for _ in 0..8 {
         let defs = declarations(p, &names);
         let body = match p {
-            Provider::Gemini => json!({"contents":messages,"tools":defs}),
+            Provider::Gemini => {
+                json!({"systemInstruction":{"parts":[{"text":EDITOR_POLICY}]},"contents":messages,"tools":defs})
+            }
             Provider::Anthropic => {
-                json!({"model":req.model,"messages":messages,"max_tokens":4096,"tools":defs})
+                json!({"system":EDITOR_POLICY,"model":req.model,"messages":messages,"max_tokens":4096,"tools":defs})
             }
             _ => {
                 json!({"model":req.model,"messages":messages,"stream":false,"tools":defs,"tool_choice":"auto"})
@@ -585,6 +590,7 @@ mod tests {
                 for step in 0..2 {
                     let (mut s, _) = socket.accept().unwrap();
                     let (head, body) = request(&s);
+                    assert!(body.to_string().contains("130개 전체 도구"));
                     let header = head.to_ascii_lowercase();
                     assert!(!body.to_string().contains("key-canary"));
                     match p {

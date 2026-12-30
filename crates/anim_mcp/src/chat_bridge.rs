@@ -75,7 +75,7 @@ pub fn run() -> io::Result<()> {
         };
         let result = match msg["method"].as_str() {
             Some("initialize") => {
-                json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"animstudio-chat","version":env!("CARGO_PKG_VERSION")},"instructions":"Active room only. Submit production intent before editing. Run production checks before export."})
+                json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"animstudio-chat","version":env!("CARGO_PKG_VERSION")},"instructions":"All 130 AnimStudio tools are available via GUI permissions even with a read-only shell. Edit existing clips directly, then validate. Use scene only for existing rooms. Submit production intent before creating new motion and pass production checks before export."})
             }
             Some("ping") => json!({}),
             Some("tools/list") => json!({"tools":tools()}),

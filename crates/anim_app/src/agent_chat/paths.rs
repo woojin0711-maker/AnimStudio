@@ -98,23 +98,33 @@ pub fn granted(p: &Path, grants: &[PathBuf]) -> bool {
         .iter()
         .any(|g| safe(g) && (p == g || g.is_dir() && p.starts_with(g)))
 }
+/// Only a complete local path in the current user message grants that exact target.
+/// Directory-wide grants require the folder picker.
+pub fn explicit(path: &Path, question: &str) -> bool {
+    let boundary =
+        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | '“' | '”');
+    let text = question.replace('\\', "/");
+    let target = path.to_string_lossy().replace('\\', "/");
+    !target.is_empty()
+        && safe(path)
+        && text.match_indices(&target).any(|(i, _)| {
+            let before = text[..i].chars().next_back();
+            let after = text[i + target.len()..].chars().next();
+            match before {
+                Some('“') => after == Some('”'),
+                Some('"' | '\'' | '`') => before == after,
+                _ => before.is_none_or(boundary) && after.is_none_or(boundary),
+            }
+        })
+}
+
 pub fn diagnostic(kind: &str, value: Value) -> String {
-    let mut value = sanitize(value);
-    if let Some(clips) = value["clips"].as_array() {
-        let failures:Vec<_>=clips.iter()
-            .filter(|c|c["status"]!="passed")
-            .take(16)
-            .map(|clip|{
-                let issues:Vec<_>=clip["checks"].as_array().into_iter().flatten()
-                    .filter(|x|x["status"]!="passed")
-                    .map(|x|serde_json::json!({"check":x["check"],"problems":x["problems"]}))
-                    .take(8).collect();
-                serde_json::json!({"clip":clip["clip"],"status":clip["status"],"failed":clip["failed"],"issues":issues})
-            })
-            .collect();
-        if !failures.is_empty() {
-            value = serde_json::json!({"status":value["status"],"clips":failures})
-        }
+    let value = sanitize(value);
+    if kind == "production" {
+        return format!(
+            "production: {}",
+            super::result::bounded(value, super::result::limit(false) - 12)
+        );
     }
     let mut text = format!("{kind}: {value}");
     if text.len() > 4096 {

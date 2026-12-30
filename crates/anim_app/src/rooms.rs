@@ -295,7 +295,7 @@ impl AnimApp {
 
     // The IK solver reads thread-local overrides. Scope them around *all* parked operations,
     // including save, side-history tracking and undo. No active editor fields are borrowed.
-    fn in_background<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn in_background<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
         debug_assert!(self.window.is_none());
         let visible_limits = Limits::current();
         self.room_limits.clone().install();

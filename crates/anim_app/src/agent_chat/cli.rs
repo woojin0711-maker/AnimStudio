@@ -265,6 +265,7 @@ fn configure(
         .env("ANIMSTUDIO_CHAT_TOKEN", token);
     let path = mcp.to_str()?;
     if req.provider == Provider::Codex {
+        // Restrict shell and filesystem access. MCP permission is decided by the editor.
         cmd.args([
             "exec",
             "--json",
@@ -276,6 +277,8 @@ fn configure(
             "read-only",
             "--skip-git-repo-check",
         ]);
+        cmd.arg("-c")
+            .arg(format!("developer_instructions={}", json!(EDITOR_POLICY)));
         for setting in [
             "approval_policy=\"never\"",
             "web_search=\"disabled\"",
@@ -333,6 +336,8 @@ fn configure(
             "--restricted",
             "--tools",
             "",
+            "--append-system-prompt",
+            EDITOR_POLICY,
             "--strict-mcp-config",
             "--mcp-config",
         ])
@@ -613,10 +618,15 @@ mod tests {
                     && !args.contains("bridge-canary")
                     && !args.contains("secret-canary")
             );
+            assert!(args.contains("130개 전체 도구"));
             if provider == Provider::Codex {
+                assert!(args.contains("read-only") && args.contains("default_tools_approval_mode"));
                 for blocked in ["shell_tool", "unified_exec", "computer_use"] {
                     assert!(args.contains(&format!("features.{blocked}=false")));
                 }
+            }
+            if provider == Provider::Claude {
+                assert!(args.contains("mcp__animstudio__*"));
             }
             assert!(!cmd
                 .get_envs()

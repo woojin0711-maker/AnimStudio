@@ -177,7 +177,17 @@ pub fn invocation_risk(name: &str, args: &Value) -> Option<ToolRisk> {
 }
 pub fn tools() -> &'static [Value] {
     static LIST: OnceLock<Value> = OnceLock::new();
-    LIST.get_or_init(tool_definitions).as_array().unwrap()
+    LIST.get_or_init(|| {
+        let mut catalog = tool_definitions();
+        for tool in catalog.as_array_mut().unwrap() {
+            if !crate::session::is_room_tool(tool["name"].as_str().unwrap()) {
+                tool["inputSchema"]["properties"]["scene"] = json!({
+                    "type":"string","description":"기존 작업실 이름. 생략하면 현재 작업실에서 실행합니다."
+                });
+            }
+        }
+        catalog
+    }).as_array().unwrap()
 }
 pub fn definition(name: &str) -> Option<&'static Value> {
     tools().iter().find(|t| t["name"] == name)
@@ -353,7 +363,10 @@ fn strict(s: &Value, v: &Value, d: usize) -> Result<(), String> {
             }
             for (k, x) in o {
                 if k == "scene" {
-                    return Err("다른 작업실을 지정할 수 없습니다".into());
+                    if d != 0 {
+                        return Err("묶음의 작업실은 batch에 지정하세요.".into());
+                    }
+                    crate::session::room_name(x.as_str().ok_or("scene")?)?;
                 }
                 // Resource bounds are checked even on open-ended plans.
                 if let Some(num) = x.as_f64() {
@@ -482,7 +495,8 @@ mod tests {
             );
         }
         assert!(chat_args("capture_viewport", json!({"width":512.5})).is_err());
-        assert!(chat_args("get_scene_info", json!({"scene":"other"})).is_err());
+        assert!(chat_args("get_scene_info", json!({"scene":"other"})).is_ok());
+        assert!(chat_args("get_scene_info", json!({"scene":"bad\nroom"})).is_err());
         assert!(chat_args("validate_motion", json!({"foo":null}))
             .unwrap_err()
             .contains("foo"));

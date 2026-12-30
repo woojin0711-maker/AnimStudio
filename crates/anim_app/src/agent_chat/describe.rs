@@ -180,7 +180,8 @@ pub fn blocked(name: &str, reason: &str) -> String {
         "invalid batch" => "지원하지 않는 묶음 형식입니다",
         "file type" => "이 도구에서 지원하지 않는 확장자",
         "send separately" => "묶음에서 사용할 수 없습니다. 따로 요청하세요.",
-        "chat cannot access another room" => "다른 작업실에 접근할 수 없습니다.",
+        "unknown room" => "작업실 목록에서 기존 작업실을 고르거나 먼저 만들어 주세요.",
+        "active room" => "현재 작업실은 닫을 수 없습니다. 다른 작업실로 전환한 뒤 요청하세요.",
         "invalid arguments" => "인자 형식 또는 크기 확인",
         "unknown tool" => "등록되지 않은 도구",
         x => x,
@@ -270,11 +271,107 @@ pub fn summarize_tool_result(name: &str, v: &Value) -> String {
             v["play_time"].as_f64().unwrap_or_default()
         );
     }
-    if name == "run_production_checks" {
-        if let Some(items) = v["clips"].as_array() {
+    let count = |key: &str| v[key].as_array().map(Vec::len);
+    match name {
+        "get_production_status" | "run_production_checks" => {
+            let Some(items) = v["clips"].as_array() else {
+                return "클립 검사 결과 없음".into();
+            };
             let ok = items.iter().filter(|x| x["status"] == "passed").count();
-            return format!("통과 {ok}/{} · 미통과 {}개", items.len(), items.len() - ok);
+            let mut parts = vec![format!("통과 {ok}/{}", items.len())];
+            for (key, label) in [
+                ("no_intent", "미인증(접수 필요)"),
+                ("not_checked", "검사 필요"),
+                ("unverified", "미확인"),
+                ("failed", "실패"),
+            ] {
+                let n = items.iter().filter(|x| x["status"] == key).count();
+                if n > 0 {
+                    parts.push(format!("{label} {n}개"));
+                }
+            }
+            return parts.join(" · ");
         }
+        "validate_motion" => {
+            let state = match v["status"].as_str() {
+                Some("passed" | "finalized") => "통과",
+                Some("blocked" | "failed") => "미통과",
+                _ => "미확인",
+            };
+            let mut line = state.to_owned();
+            if let Some(n) = count("issues").or_else(|| count("problems")) {
+                line += &format!(" · 지적 {n}건");
+            }
+            if let Some(n) = v["blocking_count"].as_u64() {
+                line += &format!(" · 차단 {n}건");
+            }
+            return line;
+        }
+        "score_motion" => {
+            let mut parts = Vec::new();
+            if let Some(total) = v["total"].as_f64() {
+                parts.push(format!("총점 {total:.0}"));
+            }
+            for (key, label) in [
+                ("contact", "접지"),
+                ("flow", "흐름"),
+                ("size", "크기"),
+                ("weight", "무게감"),
+                ("tempo", "박자"),
+            ] {
+                if let Some(x) = v["groups"][key].as_f64() {
+                    parts.push(format!("{label} {x:.0}"));
+                }
+            }
+            return if parts.is_empty() {
+                "점수 없음".into()
+            } else {
+                parts.join(" · ")
+            };
+        }
+        "check_body_limits" => {
+            let (Some(frames), Some(counts)) = (v["frames"].as_u64(), v["counts"].as_object())
+            else {
+                return "신체 한계 측정값 없음".into();
+            };
+            let n: u64 = counts.values().filter_map(Value::as_u64).sum();
+            let note = if v["partial_rig"] == true {
+                " · 일부 본만 검사"
+            } else {
+                ""
+            };
+            return format!("{frames}프레임 · 한계 위반 {n}건{note}");
+        }
+        "analyze_upper_body" => {
+            let mut line = "상체".to_owned();
+            if let Some(x) = v["upper_body_score"].as_f64() {
+                line += &format!(" {x:.0}점");
+            }
+            if let Some(n) = count("issues") {
+                line += &format!(" · 지적 {n}건");
+            }
+            return line;
+        }
+        "sample_bone_curve" => {
+            let n = v["bones"]
+                .as_object()
+                .map(|o| o.len())
+                .or_else(|| count("bones"))
+                .unwrap_or_default();
+            return format!("본 {n}개 궤적 측정 완료");
+        }
+        "check_loop" => {
+            if let (Some(m), Some(deg)) =
+                (v["max_pos_diff_m"].as_f64(), v["max_rot_diff_deg"].as_f64())
+            {
+                return format!(
+                    "처음과 끝의 최대 차이 · 위치 {:.2}cm · 회전 {deg:.2}°",
+                    m * 100.
+                );
+            }
+            return "반복 연결 측정값 없음".into();
+        }
+        _ => {}
     }
     fields(v)
 }
@@ -316,4 +413,52 @@ fn korean_schema_reasons_keep_the_field_path() {
         korean_schema_error("알 수 없는 인자 'foo'"),
         "알 수 없는 인자 'foo'"
     );
+}
+
+#[test]
+fn korean_motion_summaries_use_report_fields() {
+    for (name, value, expected) in [
+        (
+            "get_production_status",
+            json!({"clips":[{"status":"passed"},{"status":"no_intent"}]}),
+            "통과 1/2 · 미인증(접수 필요) 1개",
+        ),
+        (
+            "run_production_checks",
+            json!({"clips":[{"status":"failed"}]}),
+            "통과 0/1 · 실패 1개",
+        ),
+        (
+            "validate_motion",
+            json!({"status":"blocked","issues":[{}],"blocking_count":1}),
+            "미통과 · 지적 1건 · 차단 1건",
+        ),
+        (
+            "score_motion",
+            json!({"total":77.1,"groups":{"contact":100,"size":46,"flow":85}}),
+            "총점 77 · 접지 100 · 흐름 85 · 크기 46",
+        ),
+        (
+            "check_body_limits",
+            json!({"frames":61,"counts":{"range":2,"rig":1}}),
+            "61프레임 · 한계 위반 3건",
+        ),
+        (
+            "analyze_upper_body",
+            json!({"upper_body_score":90,"issues":[{},{}]}),
+            "상체 90점 · 지적 2건",
+        ),
+        (
+            "sample_bone_curve",
+            json!({"bones":{"root":{},"neck":{}}}),
+            "본 2개 궤적 측정 완료",
+        ),
+        (
+            "check_loop",
+            json!({"max_pos_diff_m":0.012,"max_rot_diff_deg":2.5}),
+            "처음과 끝의 최대 차이 · 위치 1.20cm · 회전 2.50°",
+        ),
+    ] {
+        assert_eq!(summarize_tool_result(name, &value), expected);
+    }
 }

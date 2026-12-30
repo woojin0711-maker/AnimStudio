@@ -37,16 +37,16 @@ fn title(p: Permission) -> &'static str {
 fn scope(p: Permission) -> &'static str {
     match p {
         Permission::Auto => t(
-            "조회와 되돌릴 수 있는 편집은 바로 합니다. 삭제와 파일 작업은 매번 묻습니다.",
-            "Read and edit directly. Ask before deletion or file access.",
+            "현재 작업실의 일반 편집은 바로 합니다. 다른 작업실 편집, 삭제와 파일 작업은 매번 묻습니다.",
+            "Ask before editing other rooms, deleting or accessing files.",
         ),
         Permission::Manual => t(
             "조회까지 한 번씩 확인합니다.",
             "Ask before every tool, including reads.",
         ),
         Permission::AllowAll => t(
-            "삭제와 지정한 파일 변경도 다시 묻지 않습니다.",
-            "Allow deletion and changes to selected files without prompting.",
+            "삭제와 질문에 적거나 선택한 파일의 변경도 다시 묻지 않습니다.",
+            "Allow deletion and changes to files selected or named in the question without prompting.",
         ),
     }
 }
@@ -467,6 +467,24 @@ impl Chat {
                         describe::label(&call.name)
                     }
                 ));
+                for (key, label) in [
+                    ("scene", t("대상 작업실", "Target room")),
+                    ("clone_from", t("복제 원본", "Clone from")),
+                    ("from_room", t("가져올 작업실", "Source room")),
+                    ("to_room", t("받을 작업실", "Destination room")),
+                    ("name", t("대상 작업실", "Target room")),
+                ] {
+                    if key == "name" && !matches!(call.name.as_str(), "create_room" | "close_room")
+                    {
+                        continue;
+                    }
+                    let room = call.args[key].as_str().or_else(|| {
+                        (key == "to_room" && call.name == "merge_room_clips").then_some("main")
+                    });
+                    if let Some(room) = room {
+                        ui.add(egui::Label::new(format!("{label} · {room}")).wrap());
+                    }
+                }
                 ui.small(t(
                     "파일 변경은 되돌릴 수 없습니다.",
                     "File changes cannot be undone.",
@@ -1112,7 +1130,6 @@ fn long_chat_approval_click_reaches_fixed_button() {
             revision: 0,
             clip: None,
             layer: None,
-            time: 0.,
             bones: vec![],
             primary: None,
             options: [false; 3],
@@ -1120,13 +1137,18 @@ fn long_chat_approval_click_reaches_fixed_button() {
         cli: false,
         pending: Some(proposal),
         approved: false,
-        grouped: false,
+        grouped: None,
         status: "",
         started: Instant::now(),
     });
     for _ in 0..40 {
         chat.message("assistant_message", &"long text\n".repeat(25))
     }
+    click_approval(&mut chat, &ctx);
+}
+
+#[cfg(test)]
+pub(crate) fn click_approval(chat: &mut Chat, ctx: &egui::Context) {
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300., 250.));
     let mut pos = egui::Pos2::ZERO;
     for stage in 0..3 {
@@ -1154,7 +1176,7 @@ fn long_chat_approval_click_reaches_fixed_button() {
         );
         frame.textures_delta.clear();
     }
-    assert!(chat.run.unwrap().approved);
+    assert!(chat.run.as_ref().unwrap().approved);
 }
 
 #[test]

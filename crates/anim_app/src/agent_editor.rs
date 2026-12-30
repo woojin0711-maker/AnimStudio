@@ -42,7 +42,6 @@ impl AnimApp {
             revision: self.history.revision(),
             clip: self.active_stack,
             layer: self.current_stack().and_then(|s| s.active_layer),
-            time: self.play_time,
             bones: self.render_opts.selected_bones.iter().copied().collect(),
             primary: self.render_opts.selected_bone,
             options: [self.basic(), self.symmetry, self.kinematics.apply_limits],
@@ -168,62 +167,37 @@ fn classify(name: &str) -> Option<ToolRisk> {
         tools::risk(name)
     }
 }
-fn motion_edit(n: &str) -> bool {
-    matches!(
-        n,
-        "set_bone_pose"
-            | "pose_upper_body"
-            | "polish_upper_body"
-            | "solve_ik"
-            | "delete_keys"
-            | "reduce_keys"
-            | "extract_root_motion"
-            | "bake_layers"
-            | "pin_bone_range"
-            | "snap_to_floor"
-            | "align_bone"
-            | "mirror_pose"
-            | "smooth_range"
-            | "fix_flips"
-            | "trim_clip"
-            | "edit_curves"
-            | "set_interpolation"
-            | "set_key_kind"
-            | "retime_segments"
-            | "make_seamless_loop"
-            | "make_in_place"
-            | "apply_anim_preset"
-            | "auto_foot_lock"
-            | "copy_range"
-            | "compose_motion"
-            | "refine_motion"
-            | "apply_body_limits"
-            | "set_prop_bone_pose"
-            | "curl_fingers"
-            | "stitch_clips"
-            | "bake_spring_physics"
-            | "keep_above_floor"
-            | "make_gait"
-            | "hold_with_both_hands"
-            | "set_key_ease"
-            | "set_key_tangent"
-            | "fit_speed_bezier"
-            | "apply_hitstop"
-            | "offset_chain_keys"
-            | "push_pull_pose"
-            | "bake_auto_twist"
-            | "bake_constraints"
-            | "set_morph"
-            | "auto_blink"
-            | "auto_lipsync"
-            | "apply_finger_grip"
-            | "apply_chain_curve"
-            | "bake_auto_physics"
-            | "apply_style_transfer"
-            | "smart_inbetween"
-    )
-}
 impl AnimApp {
+    fn chat_target(&self, args: &Value) -> Result<&Self, String> {
+        match args["scene"].as_str() {
+            None => Ok(self),
+            Some(name) => self
+                .room(anim_core::session::room_name(name)?)
+                .ok_or_else(|| "unknown room".into()),
+        }
+    }
+    // Bind approval to participating editors even when a room is recreated under the same name.
+    fn approval_rooms(&self, name: &str, args: &Value) -> Vec<(String, TargetStamp)> {
+        let keys: &[&str] = match name {
+            "create_room" => &["clone_from"],
+            "close_room" => &["name"],
+            "merge_room_clips" => &["from_room", "to_room"],
+            _ => &["scene"],
+        };
+        keys.iter()
+            .filter_map(|&key| {
+                let name = args[key]
+                    .as_str()
+                    .or_else(|| (key == "to_room").then_some(MAIN_ROOM))?;
+                let room = self.room(anim_core::session::room_name(name).ok()?)?;
+                (room.chat_room != self.chat_room).then(|| (room.room_name.clone(), room.stamp()))
+            })
+            .collect()
+    }
+    fn covered(&self, path: &std::path::Path) -> bool {
+        paths::granted(path, &self.chat.grants)
+            || paths::explicit(path, &self.chat.current_question)
+    }
     fn chat_files(&self, n: &str, a: &Value) -> Result<Vec<paths::FileStamp>, String> {
         if n == "batch" {
             let mut files = Vec::new();
@@ -232,22 +206,23 @@ impl AnimApp {
             }
             return Ok(files);
         }
+        let target = self.chat_target(a)?;
         let mut files = paths::targets(a)?;
         if n == "save_project" {
             let path = files.first().ok_or("project path")?;
-            let source = self.model_path.as_deref().ok_or("model")?;
-            let (rig, stage) = self.snapshot_rig(path, source, false);
+            let source = target.model_path.as_deref().ok_or("model")?;
+            let (rig, stage) = target.snapshot_rig(path, source, false);
             if stage {
                 files.push(rig);
-                if !self.rig_ui.unsaved {
+                if !target.rig_ui.unsaved {
                     files.push(source.to_path_buf());
                 }
             }
         }
         if n == "batch_export" {
-            let model = self.model.as_ref().ok_or("model")?;
+            let model = target.model.as_ref().ok_or("model")?;
             // Match production's clip selection and template expansion without copying the model.
-            let names: Vec<_> = self.stacks.iter().map(|s| s.base.name.as_str()).collect();
+            let names: Vec<_> = target.stacks.iter().map(|s| s.base.name.as_str()).collect();
             let clips: Vec<_> = if let Some(list) = a["clips"].as_array() {
                 list.iter()
                     .map(|v| {
@@ -281,10 +256,35 @@ impl AnimApp {
             .chat
             .permission
             .needs_approval(tools::invocation_risk(n, a));
-        if matches!(n, "close_room" | "merge_room_clips")
-            || (n == "create_room" && a.get("clone_from").is_some_and(|r| r != &self.room_name))
-        {
-            return Err("chat cannot access another room".into());
+        let target = self.chat_target(a)?;
+        if target.chat_room != self.chat_room && classify(n) != Some(ToolRisk::ReadOnly) {
+            ask |= self.chat.permission != tools::Permission::AllowAll;
+        }
+        let existing = |key: &str| -> Result<&str, String> {
+            let name = anim_core::session::room_name(a[key].as_str().unwrap_or(MAIN_ROOM))?;
+            self.room(name).ok_or("unknown room")?;
+            Ok(name)
+        };
+        match n {
+            "create_room" => {
+                let name = anim_core::session::room_name(a["name"].as_str().ok_or("name")?)?;
+                if self
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.running.contains_key(name))
+                {
+                    return Err("busy".into());
+                }
+                if a.get("clone_from").is_some() {
+                    existing("clone_from")?;
+                }
+            }
+            "close_room" if existing("name")? == self.room_name => return Err("active room".into()),
+            "merge_room_clips" => {
+                existing("from_room")?;
+                existing("to_room")?;
+            }
+            _ => {}
         }
         if n == "apply_anim_preset" && !a["id"].as_str().is_some_and(paths::safe_id) {
             return Err("preset id".into());
@@ -295,6 +295,7 @@ impl AnimApp {
                     name,
                     "load_model"
                         | "open_project"
+                        | "create_room"
                         | "close_room"
                         | "merge_room_clips"
                         | "undo"
@@ -312,7 +313,7 @@ impl AnimApp {
             if !paths::safe(&p) {
                 return Err("blocked path".into());
             }
-            let covered = paths::granted(&p, &self.chat.grants);
+            let covered = self.covered(&p);
             ask |= !covered || self.chat.permission != tools::Permission::AllowAll;
             let ext = p
                 .extension()
@@ -349,14 +350,26 @@ impl AnimApp {
             }
         }
         if n == "save_project" || n == "batch_export" {
-            ask |= self.files_need_review(&self.chat_files(n, a)?);
+            let files = self.chat_files(n, a)?;
+            // A named batch directory authorizes only the outputs computed for this call.
+            // FileStamp has already checked each expanded path, including existing links.
+            let batch_outputs = n == "batch_export"
+                && files.first().is_some_and(|dir| {
+                    self.covered(&dir.path)
+                        && files[1..]
+                            .iter()
+                            .all(|f| f.path.parent() == Some(&dir.path))
+                });
+            if !batch_outputs {
+                ask |= self.files_need_review(&files);
+            }
         }
         Ok(ask)
     }
     fn files_need_review(&self, files: &[paths::FileStamp]) -> bool {
         let mut ask = false;
         for file in files {
-            let covered = paths::granted(&file.path, &self.chat.grants);
+            let covered = self.covered(&file.path);
             ask |= !covered || self.chat.permission != tools::Permission::AllowAll;
         }
         ask
@@ -387,10 +400,7 @@ impl AnimApp {
             return;
         };
         let now = Instant::now();
-        let mut stamp = self.stamp();
-        if self.playing {
-            stamp.time = run.stamp.time;
-        }
+        let stamp = self.stamp();
         if !self.shown(Feature::AgentChat)
             || run.stamp != stamp
             || run.started.elapsed() > Duration::from_secs(900)
@@ -428,6 +438,7 @@ impl AnimApp {
                         .record("tool_proposed", &p.name, &p.args, "진행 중", 0);
                     match self.preflight(&p.name, &p.args).and_then(|ask| {
                         p.files = self.chat_files(&p.name, &p.args)?;
+                        p.rooms = self.approval_rooms(&p.name, &p.args);
                         Ok(ask)
                     }) {
                         Ok(ask) => {
@@ -456,6 +467,7 @@ impl AnimApp {
                 || run.bus.stopped()
                 || !p.alive.load(Ordering::Acquire)
                 || now >= p.expires
+                || p.rooms != self.approval_rooms(&p.name, &p.args)
             {
                 self.chat
                     .record("tool_approval", &p.name, &p.args, "만료 또는 중지", 0);
@@ -480,23 +492,31 @@ impl AnimApp {
                         ctx.request_repaint();
                         return;
                     }
-                    Ok(false)
-                        if run.stamp.time != self.play_time
-                            && classify(&p.name) != Some(ToolRisk::ReadOnly) =>
-                    {
-                        Err("pause playback first".into())
-                    }
                     Ok(false) => {
                         self.run_chat_tool(&p.name, &p.args, rs, &mut run.grouped, &p.files)
                     }
                 };
-                let detail = match &result {
-                    Ok(v) if v["png_base64"].is_string() => "완료 · PNG".into(),
-                    Ok(v) => format!(
-                        "완료 · {}",
-                        crate::agent_chat::describe::summarize_tool_result(&p.name, v)
+                use crate::agent_chat::{
+                    describe::summarize_tool_result,
+                    result::{bounded, limit},
+                };
+                let budget = limit(run.cli);
+                let (detail, result) = match result {
+                    Ok(v) if p.name == "capture_viewport" && v["png_base64"].is_string() => {
+                        ("완료 · PNG".into(), Ok(v))
+                    }
+                    Ok(v) if tools::completion_rejected(&p.name, &v) => {
+                        let detail = format!("실패 · {}", summarize_tool_result(&p.name, &v));
+                        (
+                            detail,
+                            Err(format!("production: {}", bounded(v, budget - 12))),
+                        )
+                    }
+                    Ok(v) => (
+                        format!("완료 · {}", summarize_tool_result(&p.name, &v)),
+                        Ok(bounded(v, budget)),
                     ),
-                    Err(e) => format!("실패 · {e}"),
+                    Err(e) => (format!("실패 · {e}"), Err(e)),
                 };
                 self.chat.record(
                     "tool_result",
@@ -536,7 +556,7 @@ impl AnimApp {
         n: &str,
         args: &Value,
         rs: Option<&egui_wgpu::RenderState>,
-        grouped: &mut bool,
+        grouped: &mut Option<u64>,
         approved: &[paths::FileStamp],
     ) -> Result<Value, String> {
         self.preflight(n, args)?;
@@ -547,64 +567,89 @@ impl AnimApp {
             return Ok(tools::guide(args));
         }
         let reads = classify(n) == Some(ToolRisk::ReadOnly);
-        if !reads && self.playing {
-            return Err("pause playback first".into());
+        if !reads {
+            self.prepare_chat_edit()?;
         }
         if n == "batch" {
             let mut stage = anim_core::io::staged::Staged::default();
             let mut out = vec![];
             for (name, mut a) in children(args) {
+                if let Some(scene) = args.get("scene") {
+                    if !anim_core::session::is_room_tool(name) {
+                        a["scene"] = scene.clone();
+                    }
+                }
                 if let Some(k) = anim_core::session::export_target(name, &a) {
                     a[k] = json!(stage
                         .place(a[k].as_str().unwrap())
                         .map_err(|_| "output path")?);
                 }
                 let mut v = self.run_chat_tool(name, &a, rs, grouped, approved)?;
+                if tools::completion_rejected(name, &v) {
+                    return Err(paths::diagnostic("production", v));
+                }
                 stage.restore(&mut v);
                 out.push(v);
             }
             stage.commit().map_err(|_| "commit failed")?;
             return Ok(Value::Array(out));
         }
-        if !reads
-            && (self.timeline_key_action.is_some()
-                || self.gizmo_drag_snapshot.is_some()
-                || self.prop_drag.is_some()
-                || self.arc_base.is_some()
-                || self.arc_drag_key.is_some()
-                || self.constraints_ui.is_dragging()
-                || self.pose_run_base.is_some()
-                || self.picker_studio_ui.active_blend.is_some()
-                || self.rig_ui.stroke_before.is_some()
-                || self.rig_ui.draft.is_some()
-                || self.close_prompt
-                || self.overwrite_prompt)
+        let target = self.chat_target(args)?;
+        if target.chat_room != self.chat_room {
+            let name = target.room_name.clone();
+            let room = self.window.as_mut().unwrap().parked.get_mut(&name).unwrap();
+            return room.in_background(|room| {
+                if !reads {
+                    room.prepare_chat_edit()?;
+                    room.room_activity = true;
+                }
+                room.run_local_chat_tool(n, args, rs, grouped, approved)
+            });
+        }
+        self.run_local_chat_tool(n, args, rs, grouped, approved)
+    }
+
+    fn prepare_chat_edit(&mut self) -> Result<(), String> {
+        if self.timeline_key_action.is_some()
+            || self.gizmo_drag_snapshot.is_some()
+            || self.prop_drag.is_some()
+            || self.arc_base.is_some()
+            || self.arc_drag_key.is_some()
+            || self.constraints_ui.is_dragging()
+            || self.pose_run_base.is_some()
+            || self.picker_studio_ui.active_blend.is_some()
+            || self.rig_ui.stroke_before.is_some()
+            || self.rig_ui.draft.is_some()
+            || self.close_prompt
+            || self.overwrite_prompt
         {
             return Err("busy".into());
         }
+        if self.playing {
+            self.stop_playing();
+        }
+        Ok(())
+    }
+
+    fn run_local_chat_tool(
+        &mut self,
+        n: &str,
+        args: &Value,
+        rs: Option<&egui_wgpu::RenderState>,
+        grouped: &mut Option<u64>,
+        approved: &[paths::FileStamp],
+    ) -> Result<Value, String> {
+        let reads = classify(n) == Some(ToolRisk::ReadOnly);
         paths::check_source(n, args, approved)?;
         if self.kinematics.apply_limits && args["apply_limits"] == false {
             return Err("joint limits enabled".into());
         }
         let symmetric = self.symmetry && matches!(n, "set_bone_pose" | "solve_ik");
-        if self.symmetry
-            && matches!(
-                n,
-                "pose_upper_body"
-                    | "align_bone"
-                    | "pin_bone_range"
-                    | "push_pull_pose"
-                    | "apply_chain_curve"
-                    | "apply_finger_grip"
-                    | "curl_fingers"
-            )
-        {
-            return Err("unsupported symmetric edit".into());
-        }
-        if motion_edit(n) && !self.current_stack().is_some_and(|st| st.has_chat_intent()) {
-            return Err("submit_production_intent on an empty baseline before editing".into());
-        }
         let mut params = tools::normalize(args);
+        // scene is routing metadata, not a core argument (production forms are strict).
+        if let Some(o) = params.as_object_mut() {
+            o.remove("scene");
+        }
         if self.symmetry && n == "set_main_joint" {
             params["mirror"] = json!(true)
         }
@@ -642,7 +687,7 @@ impl AnimApp {
             self.edit_run = None;
             self.chat_records = Some(Vec::new());
         } else if !reads {
-            *grouped = false
+            *grouped = None
         }
         let inline = n == "capture_viewport" && args.get("path").is_none();
         let response = if inline {
@@ -674,7 +719,9 @@ impl AnimApp {
             let steps = self.chat_records.take().unwrap();
             if !steps.is_empty() {
                 let mut all = Vec::new();
-                if *grouped && matches!(self.history.last(), Some(EditorStep::Chat(_))) {
+                if *grouped == Some(self.chat_room)
+                    && matches!(self.history.last(), Some(EditorStep::Chat(_)))
+                {
                     if let Some((_, EditorStep::Chat(rows))) = self.history.take(true) {
                         all = rows
                     }
@@ -682,7 +729,7 @@ impl AnimApp {
                 all.extend(steps);
                 self.history
                     .record(t("에이전트 채팅", "Agent chat"), EditorStep::Chat(all));
-                *grouped = true;
+                *grouped = Some(self.chat_room);
             }
         }
         if !response.ok {
@@ -691,22 +738,10 @@ impl AnimApp {
                 json!(response.error.as_deref().unwrap_or("tool failed")),
             ));
         }
-        if tools::completion_rejected(n, &response.result) {
-            return Err(paths::diagnostic("production", response.result));
-        }
         if inline {
             return Ok(response.result);
         }
-        let result = paths::sanitize(response.result);
-        if result.to_string().len() > 32768 {
-            if n == "get_scene_info" {
-                return Ok(
-                    json!({"truncated":true,"note":"narrow the query","model":result.get("model").filter(|v|!v.is_null()).map(|m|json!({"name":m["name"],"bone_count":m["bone_count"]})),"clip_count":result["clips"].as_array().map_or(0,Vec::len),"play_time":result["play_time"]}),
-                );
-            }
-            return Ok(json!({"truncated":true,"note":"narrow the query"}));
-        }
-        Ok(result)
+        Ok(paths::sanitize(response.result))
     }
 }
 
@@ -729,7 +764,7 @@ mod tests {
             cli: false,
             pending: None,
             approved: false,
-            grouped: false,
+            grouped: None,
             status: "",
             started: Instant::now(),
         });
@@ -831,10 +866,11 @@ mod tests {
                 "set_bone_pose",
                 &json!({"bone":"root","translation":[1,0,0]}),
                 None,
-                &mut false,
+                &mut None,
                 &[]
             )
-            .is_err());
+            .is_ok());
+        assert_eq!(app.working_pose[0].translation.x, 1.);
     }
     fn fixture_file(tag: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -882,7 +918,7 @@ mod tests {
                     mode != tools::Permission::AllowAll
                 );
                 assert_eq!(
-                    app.run_chat_tool(name, &v, None, &mut false, &files)
+                    app.run_chat_tool(name, &v, None, &mut None, &files)
                         .unwrap_err(),
                     "use embedded assets"
                 );
@@ -906,7 +942,7 @@ mod tests {
                 "get_bone_pose",
                 &json!({"bone":"absent_bone_901"}),
                 None,
-                &mut false,
+                &mut None,
                 &[],
             )
             .unwrap_err();
@@ -914,13 +950,24 @@ mod tests {
             reason.starts_with("editor:") && reason.len() > 12,
             "{reason}"
         );
-        let report = app
-            .run_chat_tool("run_production_checks", &json!({}), None, &mut false, &[])
-            .unwrap_err();
+        let bus = setup(&mut app);
+        let rx = bus
+            .propose(
+                "run_production_checks".into(),
+                json!({}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        let report = rx.try_recv().unwrap().unwrap_err();
         assert!(
-            report.starts_with("production:") && report.contains("failed") && report.len() <= 4096,
+            report.starts_with("production:") && report.contains("failed") && report.len() <= 65536,
             "{report}"
         );
+        assert!(app.chat.log.last().unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .contains("통과 0/1"));
     }
     #[test]
     fn room_and_joint_permissions() {
@@ -1026,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn playback_drags_and_symmetric_upper_body_block_edits() {
+    fn drags_still_protect_playing_editor() {
         let _lock = super::super::tests::TEST_DEVICE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1036,14 +1083,12 @@ mod tests {
                 "add_marker",
                 &json!({"name":"a","time":0.0}),
                 None,
-                &mut false,
+                &mut None,
                 &[],
             )
             .unwrap_err()
         };
         app.playing = true;
-        assert_eq!(edit(&mut app), "pause playback first");
-        app.playing = false;
         app.arc_drag_key = Some((0, 0., Vec3::ZERO, egui::Pos2::ZERO, egui::Vec2::ZERO));
         assert_eq!(edit(&mut app), "busy");
         app.arc_drag_key = None;
@@ -1059,13 +1104,379 @@ mod tests {
         app.picker_studio_ui.active_blend = Some((0, 0.5));
         assert_eq!(edit(&mut app), "busy");
         app.picker_studio_ui.active_blend = None;
-        app.symmetry = true;
-        assert_eq!(
-            app.run_chat_tool("pose_upper_body", &json!({}), None, &mut false, &[])
-                .unwrap_err(),
-            "unsupported symmetric edit"
-        );
+        assert!(app.playing);
         assert!(app.stacks[0].markers.is_empty());
+    }
+
+    #[test]
+    fn playing_auto_approval_click_survives_time_and_pauses_for_edit() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        app.playing = true;
+        let bus = setup(&mut app);
+        let rx = bus
+            .propose(
+                "batch".into(),
+                json!({"calls":[{"name":"add_marker","arguments":{"name":"mark","time":0.5}}]}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        let expiry = app
+            .chat
+            .run
+            .as_ref()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .expires;
+        for frame in 1..=300 {
+            app.play_time = (frame % 120) as f64 / 60.;
+            app.chat_logic(&bus.ctx, None);
+        }
+        assert!(app.playing && app.stacks[0].markers.is_empty() && !bus.stopped());
+        assert_eq!(
+            app.chat
+                .run
+                .as_ref()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .expires,
+            expiry
+        );
+        crate::agent_chat::click_approval(&mut app.chat, &bus.ctx);
+        app.chat_logic(&bus.ctx, None);
+        rx.try_recv().unwrap().unwrap();
+        assert!(!app.playing);
+        assert_eq!(app.stacks[0].markers.len(), 1);
+    }
+
+    #[test]
+    fn playing_allow_all_duplicate_seek_capture_and_submit() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        let rs = super::super::tests::shared_test_render_state();
+        app.chat.permission = tools::Permission::AllowAll;
+        let bus = setup(&mut app);
+        for (name, args) in [
+            ("get_scene_info", json!({})),
+            ("duplicate_clip", json!({"name":"Idle"})),
+            ("set_time", json!({"time":0.5})),
+            ("capture_viewport", json!({"width":64,"height":64})),
+            (
+                "submit_production_intent",
+                json!({"purpose":"적이 없는 동안 숨을 고르며 주위를 살피는 대기 동작","attack_type":"none","loop":true,
+                "style":{"preset":"beast","action":"idle","rig":"nonhuman","weapon":"none"}}),
+            ),
+        ] {
+            app.playing = true;
+            let rx = bus
+                .propose(name.into(), args, Arc::new(AtomicBool::new(true)))
+                .unwrap();
+            app.chat_logic(&bus.ctx, Some(&rs));
+            let v = rx
+                .try_recv()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(app.playing, name == "get_scene_info", "{name}");
+            match name {
+                "duplicate_clip" => assert_eq!(app.stacks.len(), 2),
+                "set_time" => assert_eq!(app.play_time, 0.5),
+                "capture_viewport" => {
+                    assert!(v["png_base64"].as_str().unwrap().starts_with("iVBOR"))
+                }
+                "submit_production_intent" => assert_eq!(v["status"], "submitted"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn existing_clip_edit_preserves_core_export_gate() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        app.chat.permission = tools::Permission::AllowAll;
+        app.run_chat_tool(
+            "set_bone_pose",
+            &json!({"bone":"root","translation":[1,0,0]}),
+            None,
+            &mut None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(app.working_pose[0].translation.x, 1.);
+        let dir = fixture_file("batch_output");
+        app.chat.current_question = dir.display().to_string();
+        assert!(!app
+            .preflight("batch_export", &json!({"out_dir":dir}))
+            .unwrap());
+        for ext in ["fbx", "glb", "bvh", "usda", "batch"] {
+            let path = fixture_file(ext).with_extension(ext);
+            let (name, args) = if ext == "batch" {
+                ("batch_export".into(), json!({"out_dir":path}))
+            } else {
+                (format!("export_{ext}"), json!({"path":path}))
+            };
+            let e = app
+                .run_chat_tool(&name, &args, None, &mut None, &[])
+                .unwrap_err();
+            assert!(
+                e.contains("submit_production_intent") && !path.exists(),
+                "{name}: {e}"
+            );
+        }
+    }
+
+    fn required_example(schema: &Value) -> Value {
+        if let Some(first) = schema["enum"].get(0) {
+            return first.clone();
+        }
+        if let Some(first) = schema["oneOf"].get(0) {
+            return required_example(first);
+        }
+        match schema["type"]
+            .as_str()
+            .or_else(|| schema["type"][0].as_str())
+        {
+            Some("object") => {
+                let mut args = json!({});
+                for key in schema["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    args[key] = required_example(&schema["properties"][key]);
+                }
+                args
+            }
+            Some("array") => Value::Array(vec![
+                required_example(&schema["items"]);
+                schema["minItems"].as_u64().unwrap_or(1) as usize
+            ]),
+            Some("number" | "integer") => schema.get("minimum").cloned().unwrap_or(json!(1)),
+            Some("boolean") => json!(true),
+            _ => json!("root"),
+        }
+    }
+
+    #[test]
+    fn all_130_tools_reach_editor_approval_and_symmetric_tools_dispatch() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        app.symmetry = true;
+        app.run_chat_tool(
+            "create_room",
+            &json!({"name":"other","clone_from":"main"}),
+            None,
+            &mut None,
+            &[],
+        )
+        .unwrap();
+        let folder = fixture_file("tools");
+        app.model_path = Some(folder.join("test.glb"));
+        app.chat.permission = tools::Permission::Manual;
+        let bus = setup(&mut app);
+        let mut reached = std::collections::BTreeSet::new();
+        for tool in tools::tools() {
+            let name = tool["name"].as_str().unwrap();
+            let mut args = required_example(&tool["inputSchema"]);
+            match name {
+                "batch" => args = json!({"calls":[{"name":"get_scene_info"}]}),
+                "batch_export" => args["out_dir"] = json!(folder),
+                "auto_lipsync" => args["wav_path"] = json!(folder.join("voice.wav")),
+                "merge_room_clips" => args["from_room"] = json!("other"),
+                "close_room" => args["name"] = json!("other"),
+                "create_room" => args["name"] = json!("fresh"),
+                _ if args.get("path").is_some() => {
+                    let ext = match name {
+                        "save_project" | "open_project" => "animproj.json",
+                        _ => name.strip_prefix("export_").unwrap_or("glb"),
+                    };
+                    args["path"] = json!(folder.join(format!("test.{ext}")));
+                }
+                _ => {}
+            }
+            let rx = bus
+                .propose(name.into(), args.clone(), Arc::new(AtomicBool::new(true)))
+                .unwrap_or_else(|e| panic!("{name} {args}: {e}"));
+            app.chat_logic(&bus.ctx, None);
+            let pending = app
+                .chat
+                .run
+                .as_mut()
+                .unwrap()
+                .pending
+                .take()
+                .unwrap_or_else(|| panic!("{name} {args}: {:?}", rx.try_recv()));
+            assert_eq!(pending.name, name);
+            pending.reject();
+            assert!(reached.insert(name));
+            if matches!(
+                name,
+                "pose_upper_body"
+                    | "align_bone"
+                    | "pin_bone_range"
+                    | "push_pull_pose"
+                    | "apply_chain_curve"
+                    | "apply_finger_grip"
+                    | "curl_fingers"
+            ) {
+                // The one-bone fixture has no fingers or arms. Missing anatomy must be reported by core.
+                if let Err(e) = app.run_chat_tool(name, &args, None, &mut None, &[]) {
+                    assert!(e.starts_with("editor:"), "{name}: {e}");
+                }
+                app.chat.run.as_mut().unwrap().stamp = app.stamp();
+            }
+        }
+        assert_eq!(reached.len(), 130);
+    }
+
+    #[test]
+    fn room_tools_route_approved_edits_and_keep_room_history() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        app.chat.permission = tools::Permission::AllowAll;
+        let bus = setup(&mut app);
+        let call = |app: &mut AnimApp, name: &str, args: Value| {
+            let rx = bus
+                .propose(name.into(), args, Arc::new(AtomicBool::new(true)))
+                .unwrap();
+            app.chat_logic(&bus.ctx, None);
+            rx.try_recv()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        call(&mut app, "create_room", json!({"name":"empty"}));
+        call(
+            &mut app,
+            "create_room",
+            json!({"name":"A","clone_from":"main"}),
+        );
+        call(
+            &mut app,
+            "create_room",
+            json!({"name":"B","clone_from":"A"}),
+        );
+        let edit = json!({"scene":"B","name":"mark","time":0.5});
+        for mode in [tools::Permission::Auto, tools::Permission::Manual] {
+            app.chat.permission = mode;
+            for (n, args) in [
+                ("create_room", json!({"name":"C"})),
+                ("close_room", json!({"name":"B"})),
+                ("merge_room_clips", json!({"from_room":"B"})),
+                ("add_marker", edit.clone()),
+            ] {
+                assert!(app.preflight(n, &args).unwrap());
+            }
+        }
+        let rx = bus
+            .propose("add_marker".into(), edit, Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert_eq!(
+            app.chat
+                .run
+                .as_ref()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .args["scene"],
+            "B"
+        );
+        crate::agent_chat::click_approval(&mut app.chat, &bus.ctx);
+        app.chat_logic(&bus.ctx, None);
+        rx.try_recv().unwrap().unwrap();
+        app.chat.permission = tools::Permission::AllowAll;
+        assert!(app.stacks[0].markers.is_empty());
+        assert_eq!(app.room("B").unwrap().stacks[0].markers.len(), 1);
+        call(
+            &mut app,
+            "add_marker",
+            json!({"scene":"B","name":"another","time":0.75}),
+        );
+        assert_eq!(app.room("B").unwrap().stacks[0].markers.len(), 2);
+        call(&mut app, "undo", json!({"scene":"B"}));
+        assert!(app.room("B").unwrap().stacks[0].markers.is_empty());
+        call(&mut app, "redo", json!({"scene":"B"}));
+        call(
+            &mut app,
+            "merge_room_clips",
+            json!({"from_room":"B","to_room":"main"}),
+        );
+        assert_eq!(app.stacks[1].markers.len(), 2);
+        app.chat.permission = tools::Permission::Auto;
+        let rx = bus
+            .propose(
+                "close_room".into(),
+                json!({"name":"B"}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        app.window
+            .as_mut()
+            .unwrap()
+            .parked
+            .get_mut("B")
+            .unwrap()
+            .chat_generation += 1;
+        app.chat_logic(&bus.ctx, None);
+        assert!(rx.try_recv().unwrap().is_err() && app.room("B").is_some());
+        app.chat.permission = tools::Permission::AllowAll;
+        call(&mut app, "close_room", json!({"name":"B"}));
+        assert!(app
+            .preflight("get_scene_info", &json!({"scene":"B"}))
+            .is_err());
+        assert!(app.room("B").is_none());
+        assert!(app
+            .preflight("close_room", &json!({"name":"main"}))
+            .is_err());
+        assert_eq!(app.room_name, "main");
+    }
+
+    #[test]
+    fn explicit_local_path_only_skips_allow_all_review_for_exact_target() {
+        let mut app = AnimApp::empty_editor("main".into(), UiPrefs::default());
+        let file = fixture_file("한 글.png");
+        let args = json!({"path":file});
+        app.chat.current_question = format!("저장 \"{}\"", file.display());
+        for mode in [
+            tools::Permission::Auto,
+            tools::Permission::Manual,
+            tools::Permission::AllowAll,
+        ] {
+            app.chat.permission = mode;
+            assert_eq!(
+                app.preflight("capture_viewport", &args).unwrap(),
+                mode != tools::Permission::AllowAll
+            );
+        }
+        app.chat.current_question = format!("저장 \"{} extra.png\"", file.display());
+        assert!(app.preflight("capture_viewport", &args).unwrap());
+        app.chat.current_question = format!("{}.bak", file.display());
+        assert!(app.preflight("capture_viewport", &args).unwrap());
+        app.chat.grants.push(file);
+        assert!(!app.preflight("capture_viewport", &args).unwrap());
+        let unsafe_path = r"C:\ok\..\secret.png";
+        app.chat.current_question = unsafe_path.into();
+        assert!(app
+            .preflight("capture_viewport", &json!({"path":unsafe_path}))
+            .is_err());
     }
 
     #[test]
@@ -1081,7 +1492,7 @@ mod tests {
             "add_marker",
             &json!({"name":"a","time":0.0}),
             None,
-            &mut false,
+            &mut None,
             &[],
         )
         .unwrap();
