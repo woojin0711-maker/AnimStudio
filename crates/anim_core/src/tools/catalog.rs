@@ -1527,6 +1527,382 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "evaluate_motion_quality",
+            "description": "W00 동작 품질 진단 및 전달 왕복 검사기. 전환 경계 각속도 차이(deg/s), 발 밀림(mm·다리길이%), 바닥 관통(mm), 무게중심 지지 다각형 이탈(mm), 무기 파지 오차(mm), 프로젝트·FBX(unreal/unity/both) 왕복 위치·회전 및 1/4프레임 오차를 읽기 전용으로 측정합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "boundary_s": { "type": "number", "minimum": 0.0, "description": "전환 각속도 차이를 잴 경계 시각(초)" },
+                    "bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "floor_y": { "type": "number", "default": 0.0 },
+                    "virtual_ground_vel_mps": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "제자리 보행의 가상 지면 속도 [x,y,z](m/s)" },
+                    "weapon_mass_kg": { "type": "number", "minimum": 0.0, "maximum": 100.0, "default": 0.0 },
+                    "prop_index": { "type": "integer", "minimum": 0 },
+                    "prop_name": { "type": "string" },
+                    "primary_hand": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
+                    "secondary_hand": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
+                    "primary_hand_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "secondary_hand_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "prop_primary_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "grip_windows": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["start_s", "end_s"],
+                            "properties": {
+                                "start_s": { "type": "number", "minimum": 0.0 },
+                                "end_s": { "type": "number", "minimum": 0.0 },
+                                "prop_local_start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "prop_local_end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                            }
+                        }
+                    },
+                    "check_project_roundtrip": { "type": "boolean", "default": true },
+                    "fbx_roundtrip": { "type": "string", "enum": ["unreal", "unity", "both"], "description": "실제 FBX 내보내기·재수입 왕복 오차와 뼈대 보존을 함께 검사합니다." },
+                    "fbx_anim_only": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "motion_quality",
+            "description": "동작 품질 자동 보정 통합 계약(preview/apply/toggle_all/clear_all). 원본 키와 잠근 본을 건드리지 않고 전용 Quality Override 레이어에 기록하며, expected_version으로 미리보기 이후 변경 충돌을 차단합니다. operation: transition, stride, grip, motion_warp, orientation_warp, slope_warp, leaning, hit_reaction, active_ragdoll, look_at, motion_filter, balance, breathing. 작업별 세부 옵션은 최상위(평면) 또는 params 객체(중첩) 어느 쪽에 넣어도 해당 전용 도구 스키마로 동일하게 검증합니다(중복 충돌 금지).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["transition", "stride", "grip", "motion_warp", "orientation_warp", "slope_warp", "leaning", "hit_reaction", "active_ragdoll", "look_at", "motion_filter", "balance", "breathing"] },
+                    "mode": { "type": "string", "enum": ["preview", "apply", "toggle_all", "clear_all"], "default": "preview" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string", "description": "preview가 반환한 input_version. 일치하지 않으면 적용을 거부합니다." },
+                    "enabled": { "type": "boolean", "description": "mode=toggle_all일 때 모든 Quality 레이어를 한 번에 켜거나 끕니다." },
+                    "params": { "type": "object", "additionalProperties": true, "description": "작업별 세부 파라미터 객체(최상위 평면 인자와 동일 스키마로 검증)." }
+                }
+            }
+        },
+        {
+            "name": "inertialize_transition",
+            "description": "W01 전환 관성(Inertialization) 및 속도 연결. 경계 시각 전후의 자세·각속도 끊김을 오버슈트 없이 부드럽게 감쇠해 전용 Quality 레이어에 굽습니다. 타격 창·급정지 보호 구간과 접지 발을 보존합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "boundary_s": { "type": "number", "minimum": 0.0, "default": 0.5, "description": "전환 경계 시각(초)" },
+                    "boundaries_s": { "type": "array", "items": { "type": "number", "minimum": 0.0 }, "description": "여러 경계 시각(초) 목록" },
+                    "decay_s": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.15, "description": "감쇠 시간(초). 0이면 변경 없음." },
+                    "bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "protected_ranges_s": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "description": "타격 창·의도된 급정지 등 보호 구간 [[시작, 끝], ...]" },
+                    "include_root": { "type": "boolean", "default": false },
+                    "velocity_match": { "type": "boolean", "default": true },
+                    "no_overshoot": { "type": "boolean", "default": true },
+                    "preserve_contacts": { "type": "boolean", "default": true },
+                    "floor_y": { "type": "number", "default": 0.0 },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "warp_stride",
+            "description": "W02 접촉 유지 보폭 보정(Stride Warping + Speed Planting). 수동 마커 우선·히스테리시스 자동 접지 판정으로 지지발을 고정하고 유각기 발 보폭을 비율에 맞게 조절합니다. 사람형·사족 모두 지원합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "stride_ratio": { "type": "number", "minimum": 0.3, "maximum": 2.0, "default": 1.0, "description": "목표 보폭 비율(예: 0.9, 1.0, 1.1). 다리 도달 한계를 넘으면 자동 제한 후 보고합니다." },
+                    "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.05 },
+                    "in_place": { "type": "boolean", "default": false, "description": "제자리 보행 여부. true면 virtual_ground_vel_mps 지정 필요." },
+                    "floor_y": { "type": "number", "default": 0.0 },
+                    "virtual_ground_vel_mps": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "enter_height_m": { "type": "number", "minimum": 0.005, "maximum": 0.5, "default": 0.045 },
+                    "exit_height_m": { "type": "number", "minimum": 0.005, "maximum": 0.5, "default": 0.085 },
+                    "enter_speed_mps": { "type": "number", "minimum": 0.01, "maximum": 3.0, "default": 0.28 },
+                    "exit_speed_mps": { "type": "number", "minimum": 0.01, "maximum": 3.0, "default": 0.50 },
+                    "min_stance_s": { "type": "number", "minimum": 0.01, "maximum": 1.0, "default": 0.06 },
+                    "foot_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "manual_contacts": {
+                        "type": "array",
+                        "description": "수동 접지 구간 목록(지정된 발은 자동 히스테리시스 대신 이 구간과 피벗 본을 우선 사용).",
+                        "items": {
+                            "type": "object",
+                            "required": ["bone_index", "start_time", "end_time"],
+                            "properties": {
+                                "bone_index": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
+                                "start_time": { "type": "number", "minimum": 0.0 },
+                                "end_time": { "type": "number", "minimum": 0.0 },
+                                "pivot_bone": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }, { "type": "null" }] }
+                            }
+                        }
+                    },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "bake_weapon_grip_inertia",
+            "description": "W03 무기 관성 + 양손 파지 복원 및 파지 전환 통합. 주손 관성 계산 후 무기 월드 위치를 갱신하고 지정 구간에서만 보조 손 IK를 손잡이에 다시 맞춥니다(한손 무기에 보조 손 강제 없음, 도달 불가 시 차단).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "prop_index": { "type": "integer", "minimum": 0 },
+                    "prop_name": { "type": "string" },
+                    "primary_hand": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
+                    "secondary_hand": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
+                    "primary_hand_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "secondary_hand_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "prop_primary_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "grip_windows": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["start_s", "end_s"],
+                            "properties": {
+                                "start_s": { "type": "number", "minimum": 0.0 },
+                                "end_s": { "type": "number", "minimum": 0.0 },
+                                "prop_local_start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "prop_local_end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.06 }
+                            }
+                        }
+                    },
+                    "enable_inertia": { "type": "boolean", "default": true },
+                    "mass_kg": { "type": "number", "minimum": 0.1, "maximum": 50.0, "default": 2.5 },
+                    "weapon_length_m": { "type": "number", "minimum": 0.15, "maximum": 5.0, "default": 1.2 },
+                    "stiffness": { "type": "number", "minimum": 0.5, "maximum": 500.0 },
+                    "damping_ratio": { "type": "number", "minimum": 0.02, "maximum": 2.5 },
+                    "max_lag_deg": { "type": "number", "minimum": 1.0, "maximum": 90.0 },
+                    "hit_times_s": { "type": "array", "items": { "type": "number", "minimum": 0.0 } },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "check_torso_collision": { "type": "boolean", "default": true },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "warp_motion_target",
+            "description": "Motion Warping: 지정 구간 [start_s, end_s] 동안 루트 이동·회전을 부드러운 최소저크 곡선으로 보정해 목표 좌표(target_pos)와 방향(target_yaw_deg)에 정확히 도달하게 합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "start_s": { "type": "number", "minimum": 0.0 },
+                    "end_s": { "type": "number", "minimum": 0.0 },
+                    "target_pos": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "warp_translation": { "type": "boolean", "default": true },
+                    "warp_y": { "type": "boolean", "default": false },
+                    "target_yaw_deg": { "type": "number", "minimum": -180.0, "maximum": 180.0 },
+                    "preserve_post_offset": { "type": "boolean", "default": true },
+                    "mover_bone": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } }
+                }
+            }
+        },
+        {
+            "name": "warp_orientation",
+            "description": "Orientation Warping: 이동 방향에 맞춰 골반과 하체를 회전(예: 옆걸음 20~35°)하고 척추·머리를 반대 방향으로 보정해 전방 시선과 조준을 유지합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "yaw_deg": { "type": "number", "minimum": -75.0, "maximum": 75.0, "default": 25.0 },
+                    "pelvis_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
+                    "spine_counter_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.75 },
+                    "head_counter_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
+                    "lock_feet": { "type": "boolean", "default": true },
+                    "floor_y": { "type": "number", "default": 0.0 },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "warp_slope",
+            "description": "Slope Warping: 오르막·내리막 경사각(slope_deg)에 맞춰 골반 높이, 양다리 IK, 발목 기울기를 자동 보정합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "slope_deg": { "type": "number", "minimum": -45.0, "maximum": 45.0, "default": 15.0 },
+                    "slope_dir_deg": { "type": "number", "minimum": -180.0, "maximum": 180.0, "default": 0.0 },
+                    "pelvis_adapt": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.85 },
+                    "ankle_align": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.80 },
+                    "floor_y": { "type": "number", "default": 0.0 },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "apply_procedural_lean",
+            "description": "Procedural Leaning: 루트 가감속과 급회전 구심 가속도에서 자연스러운 앞뒤·좌우 몸 기울기를 계산해 척추에 적용합니다(이중 기울기 방지 지원).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "accel_lean_deg": { "type": "number", "minimum": 0.0, "maximum": 45.0, "default": 18.0 },
+                    "turn_lean_deg": { "type": "number", "minimum": 0.0, "maximum": 45.0, "default": 22.0 },
+                    "max_lean_deg": { "type": "number", "minimum": 0.0, "maximum": 60.0, "default": 25.0 },
+                    "smooth_s": { "type": "number", "minimum": 0.0, "maximum": 0.5, "default": 0.12 },
+                    "avoid_double_lean": { "type": "boolean", "default": true },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "generate_hit_reaction",
+            "description": "Procedural Hit Reaction: 피격 부위(chest/head/shoulder_l/shoulder_r/pelvis 또는 본 이름)와 충격 방향·세기에 따라 연쇄 반동과 감쇠 회복 동작을 레이어에 자동 생성합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "hit_region": { "type": "string", "default": "shoulder_r" },
+                    "hit_bone": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
+                    "direction_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "hit_time_s": { "type": "number", "minimum": 0.0, "default": 0.2 },
+                    "strength": { "type": "number", "minimum": 0.1, "maximum": 3.0, "default": 1.0 },
+                    "rise_s": { "type": "number", "minimum": 0.01, "maximum": 1.0, "default": 0.08 },
+                    "recovery_s": { "type": "number", "minimum": 0.03, "maximum": 3.0, "default": 0.38 },
+                    "cascade_delay_s": { "type": "number", "minimum": 0.0, "maximum": 0.2, "default": 0.02 },
+                    "shift_pelvis": { "type": "boolean", "default": true },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "bake_active_ragdoll",
+            "description": "Active Ragdoll(Physical Animation): PD 스프링·감쇠 제어기로 원본 애니메이션 자세를 유지하려 버티면서 중력과 외부 충격(impulse_world)에 반응하는 물리 동작을 레이어에 굽습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "start_s": { "type": "number", "minimum": 0.0 },
+                    "end_s": { "type": "number", "minimum": 0.0 },
+                    "stiffness": { "type": "number", "minimum": 2.0, "maximum": 400.0, "default": 65.0 },
+                    "damping_ratio": { "type": "number", "minimum": 0.1, "maximum": 3.0, "default": 0.85 },
+                    "muscle_strength": { "type": "number", "minimum": 0.05, "maximum": 1.0, "default": 0.75 },
+                    "gravity_scale": { "type": "number", "minimum": 0.0, "maximum": 2.5, "default": 0.35 },
+                    "impulse_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "impulse_time_s": { "type": "number", "minimum": 0.0 },
+                    "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.08 },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "apply_look_at",
+            "description": "Look At / Aim Offset: 3D 목표 좌표(target_world) 또는 조준 각도(aim_yaw_deg, aim_pitch_deg)에 맞춰 척추·목·머리·눈에 시선 회전을 분배합니다(후방 표적 급회전 방지 포함).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "target_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "aim_yaw_deg": { "type": "number", "minimum": -90.0, "maximum": 90.0, "default": 25.0 },
+                    "aim_pitch_deg": { "type": "number", "minimum": -60.0, "maximum": 60.0, "default": 0.0 },
+                    "start_s": { "type": "number", "minimum": 0.0 },
+                    "end_s": { "type": "number", "minimum": 0.0 },
+                    "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.12 },
+                    "spine_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.30 },
+                    "neck_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.25 },
+                    "head_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.45 },
+                    "eye_weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.60 },
+                    "max_yaw_deg": { "type": "number", "minimum": 10.0, "maximum": 130.0, "default": 85.0 },
+                    "max_pitch_deg": { "type": "number", "minimum": 5.0, "maximum": 80.0, "default": 45.0 },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "filter_motion_noise",
+            "description": "One-Euro 속도 적응형 모션 필터링: 저속 구간의 떨림·노이즈만 강하게 줄이고 고속 타격의 최고 속도는 보존합니다(양방향 zero-phase 지원).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "min_cutoff_hz": { "type": "number", "minimum": 0.1, "maximum": 30.0, "default": 2.5 },
+                    "beta": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.35 },
+                    "d_cutoff_hz": { "type": "number", "minimum": 0.1, "maximum": 20.0, "default": 1.0 },
+                    "bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "start_s": { "type": "number", "minimum": 0.0 },
+                    "end_s": { "type": "number", "minimum": 0.0 },
+                    "filter_root": { "type": "boolean", "default": false },
+                    "filter_root_translation": { "type": "boolean", "default": false },
+                    "zero_phase": { "type": "boolean", "default": true },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "balance_center_of_mass",
+            "description": "지지 다각형 기반 무게중심(CoM) 균형 보정: 디딘 발이 이루는 지지 다각형 밖으로 벗어난 무게중심을 안쪽으로 부드럽게 이동시키고 발을 IK로 고정합니다(공중 프레임 자동 제외).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.65 },
+                    "floor_y": { "type": "number", "default": 0.0 },
+                    "weapon_mass_kg": { "type": "number", "minimum": 0.0, "maximum": 100.0, "default": 0.0 },
+                    "lock_feet": { "type": "boolean", "default": true },
+                    "max_shift_m": { "type": "number", "minimum": 0.01, "maximum": 0.5, "default": 0.18 },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "apply_breathing_layer",
+            "description": "독립 호흡·미세 흔들림(Procedural Breathing): 흉곽·쇄골·어깨의 위상차 호흡과 미세한 체중 이동을 전용 레이어에 굽습니다. 루프 정수 주기 맞춤 및 발·손 고정 IK를 지원합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "expected_version": { "type": "string" },
+                    "breaths_per_min": { "type": "number", "minimum": 2.0, "maximum": 120.0, "default": 15.0 },
+                    "chest_deg": { "type": "number", "minimum": 0.0, "maximum": 12.0, "default": 2.8 },
+                    "shoulder_deg": { "type": "number", "minimum": 0.0, "maximum": 10.0, "default": 1.8 },
+                    "sway_m": { "type": "number", "minimum": 0.0, "maximum": 0.08, "default": 0.008 },
+                    "phase_offset": { "type": "number", "minimum": 0.0, "maximum": 6.29, "default": 0.0 },
+                    "seamless_loop": { "type": "boolean", "default": true },
+                    "lock_feet": { "type": "boolean", "default": true },
+                    "lock_hands": { "type": "boolean", "default": false },
+                    "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "apply_limits": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
             "name": "batch",
             "description": "여러 도구를 차례로 한 번에 부릅니다. calls: [{name, arguments}]. 다음 호출이 앞의 답을 봐야 정해지는 것이 아니면 하나씩 부르지 말고 묶으세요(예: solve_ik 키 여러 개, 불러오기와 붙이기와 확인). 하나가 실패하면 거기서 멈춥니다. quiet:true면 마지막 결과와 실패만 돌려줍니다. 내보내기는 모든 호출이 성공한 뒤 한꺼번에 파일이 생기고, 하나라도 실패하면 아무 파일도 남지 않습니다. 그래서 내보낸 파일을 읽는 호출은 다음 batch로 나누세요.",
             "inputSchema": {
@@ -1555,6 +1931,12 @@ fn grip_range_schema() -> Value {
 /// The first thing wrong with `args` against a tool's schema. A misspelt or misshapen argument would
 /// otherwise be dropped without a word, and the call would report success for something else.
 pub fn check_args(schema: &Value, args: &Value) -> Result<(), String> {
+    if schema["properties"].get("operation").is_some()
+        && schema["properties"].get("params").is_some()
+        && schema["properties"].get("expected_version").is_some()
+    {
+        return super::policy::validate_motion_quality_args(args);
+    }
     let given = args.as_object().ok_or("arguments는 객체여야 합니다.")?;
     for k in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         if given.get(k).is_none_or(Value::is_null) {
@@ -1572,12 +1954,19 @@ pub fn check_args(schema: &Value, args: &Value) -> Result<(), String> {
 }
 
 fn check_value(name: &str, want: &Value, v: &Value) -> Result<(), String> {
+    if let Some(choices) = want["oneOf"].as_array() {
+        let ok = choices.iter().filter(|c| check_value(name, c, v).is_ok()).count();
+        if ok != 1 {
+            return Err(format!("{name}: 허용된 형식 중 하나와 일치해야 합니다(받은 값 {v})."));
+        }
+        return Ok(());
+    }
     // `["number", "null"]`: a null argument never gets here, so the first type decides.
     let kind = want["type"].as_str().or(want["type"][0].as_str()).unwrap_or("");
     let fits = match kind {
         "string" => v.is_string(),
         "number" => v.is_number(),
-        "integer" => v.is_u64(),
+        "integer" => v.is_u64() || (want["minimum"].as_f64().is_some_and(|m| m < 0.0) && v.is_i64()),
         "boolean" => v.is_boolean(),
         "array" => v.is_array(),
         "object" => v.is_object(),
@@ -1585,6 +1974,21 @@ fn check_value(name: &str, want: &Value, v: &Value) -> Result<(), String> {
     };
     if !fits {
         return Err(format!("{name}: {kind} 형식이어야 합니다(받은 값 {v})."));
+    }
+    if let Some(num) = v.as_f64() {
+        if !num.is_finite() {
+            return Err(format!("{name}: 유한한 숫자여야 합니다."));
+        }
+        if let Some(min) = want["minimum"].as_f64() {
+            if num < min {
+                return Err(format!("{name}: 최소값 {min} 이상이어야 합니다(받은 값 {v})."));
+            }
+        }
+        if let Some(max) = want["maximum"].as_f64() {
+            if num > max {
+                return Err(format!("{name}: 최대값 {max} 이하이어야 합니다(받은 값 {v})."));
+            }
+        }
     }
     if let Some(choices) = want["enum"].as_array().filter(|c| !c.contains(v)) {
         let names: Vec<&str> = choices.iter().filter_map(Value::as_str).collect();
@@ -1650,4 +2054,14 @@ pub fn normalize(args:&Value)->Value {
             args["pitch"] = json!(p.clamp(-1.55, 1.55));
         }
 args
+}
+
+/// Tool-aware argument normalization: only `capture_viewport` aliases `yaw_deg`/`pitch_deg` into
+/// radian `yaw`/`pitch` camera angles so bone/quality tools with `yaw_deg` never gain spurious `yaw`.
+pub fn normalize_for_tool(name: &str, args: &Value) -> Value {
+    if name == "capture_viewport" {
+        normalize(args)
+    } else {
+        args.clone()
+    }
 }

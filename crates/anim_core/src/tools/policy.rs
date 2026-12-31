@@ -139,6 +139,21 @@ pub const RISKS: &[(&str, ToolRisk)] = &[
     ("score_genre", ReadOnly),
     ("apply_style_transfer", Mutate),
     ("smart_inbetween", Mutate),
+    ("evaluate_motion_quality", ReadOnly),
+    ("motion_quality", Mutate),
+    ("inertialize_transition", Mutate),
+    ("warp_stride", Mutate),
+    ("bake_weapon_grip_inertia", Mutate),
+    ("warp_motion_target", Mutate),
+    ("warp_orientation", Mutate),
+    ("warp_slope", Mutate),
+    ("apply_procedural_lean", Mutate),
+    ("generate_hit_reaction", Mutate),
+    ("bake_active_ragdoll", Mutate),
+    ("apply_look_at", Mutate),
+    ("filter_motion_noise", Mutate),
+    ("balance_center_of_mass", Mutate),
+    ("apply_breathing_layer", Mutate),
     ("batch", DestructiveOrExternal),
 ];
 pub fn risk(name: &str) -> Option<ToolRisk> {
@@ -180,7 +195,7 @@ pub fn definition(name: &str) -> Option<&'static Value> {
 }
 pub fn discovery() -> Value {
     json!({"name":"discover_tools","description":"Find AnimStudio tools by partial English name or Korean description. Use the returned cursor as offset for the next page.",
-       "inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":100},"offset":{"type":"integer","minimum":0,"maximum":130}}}})
+       "inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":100},"offset":{"type":"integer","minimum":0,"maximum":145}}}})
 }
 pub fn search(args: &Value) -> Value {
     let q = args["query"].as_str().unwrap_or("").to_lowercase();
@@ -268,6 +283,139 @@ pub fn chat_args(name: &str, mut args: Value) -> Result<Value, String> {
     validate(name, &args)?;
     Ok(args)
 }
+pub fn normalize_and_validate_motion_quality(
+    args: &Value,
+) -> Result<(String, Option<crate::motion_quality::QualityOp>, Value), String> {
+    if args.to_string().len() > 262144 {
+        return Err("invalid arguments".into());
+    }
+    let obj = args.as_object().ok_or("arguments는 객체여야 합니다.")?;
+    if let Some(sc) = obj.get("scene") {
+        if !sc.is_null() {
+            crate::session::room_name(sc.as_str().ok_or("scene은 문자열이어야 합니다.")?)?;
+        }
+    }
+    let mode = match obj.get("mode") {
+        None | Some(Value::Null) => "preview".to_string(),
+        Some(v) => v
+            .as_str()
+            .ok_or("mode는 문자열이어야 합니다.")?
+            .to_ascii_lowercase(),
+    };
+    if !matches!(mode.as_str(), "preview" | "apply" | "toggle_all" | "clear_all") {
+        return Err(format!(
+            "mode는 preview, apply, toggle_all, clear_all 중 하나여야 합니다: '{mode}'"
+        ));
+    }
+
+    if matches!(mode.as_str(), "toggle_all" | "clear_all") {
+        let mut out = serde_json::Map::new();
+        out.insert("mode".into(), json!(mode));
+        for (k, v) in obj {
+            if v.is_null() || k == "mode" || k == "scene" {
+                continue;
+            }
+            match k.as_str() {
+                "clip_index" => {
+                    if !v.is_u64() {
+                        return Err("clip_index는 0 이상의 정수여야 합니다.".into());
+                    }
+                    out.insert(k.clone(), v.clone());
+                }
+                "enabled" if mode == "toggle_all" => {
+                    if !v.is_boolean() {
+                        return Err("enabled는 true 또는 false여야 합니다.".into());
+                    }
+                    out.insert(k.clone(), v.clone());
+                }
+                "operation" => {
+                    let s = v.as_str().ok_or("operation은 문자열이어야 합니다.")?;
+                    crate::motion_quality::QualityOp::parse(s)?;
+                }
+                _ => {
+                    return Err(format!(
+                        "{mode} 모드에서는 '{k}' 인자를 사용할 수 없습니다."
+                    ));
+                }
+            }
+        }
+        return Ok((mode, None, Value::Object(out)));
+    }
+
+    let op_str = obj
+        .get("operation")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "operation 파라미터가 필요합니다.".to_string())?;
+    let op = crate::motion_quality::QualityOp::parse(op_str)?;
+
+    let mut merged = serde_json::Map::new();
+    for (k, v) in obj {
+        if k == "operation" || k == "params" || k == "scene" || v.is_null() {
+            continue;
+        }
+        merged.insert(k.clone(), v.clone());
+    }
+    if let Some(nested_val) = obj.get("params") {
+        if !nested_val.is_null() {
+            let nested = nested_val
+                .as_object()
+                .ok_or("params는 JSON 객체여야 합니다.")?;
+            for (k, v) in nested {
+                if v.is_null() {
+                    continue;
+                }
+                if matches!(
+                    k.as_str(),
+                    "mode" | "operation" | "params" | "scene" | "clip_index" | "expected_version" | "enabled"
+                ) {
+                    return Err(format!("params 안에 라우팅 인자 '{k}'를 넣을 수 없습니다."));
+                }
+                if merged.contains_key(k) {
+                    return Err(format!(
+                        "중복된 인자 '{k}'가 최상위와 params에 모두 지정되었습니다. 한 곳에만 넣으세요."
+                    ));
+                }
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    if let Some(pid) = merged.remove("prop_id") {
+        if op != crate::motion_quality::QualityOp::Grip {
+            return Err(format!(
+                "prop_id는 grip 작업에서만 사용할 수 있습니다(현재 작업: {}).",
+                op.as_str()
+            ));
+        }
+        if merged.contains_key("prop_index") || merged.contains_key("prop_name") {
+            return Err("prop_id는 prop_index 또는 prop_name과 함께 지정할 수 없습니다.".into());
+        }
+        if let Some(idx) = pid.as_u64() {
+            merged.insert("prop_index".into(), json!(idx));
+        } else if let Some(name) = pid.as_str().filter(|s| !s.trim().is_empty()) {
+            merged.insert("prop_name".into(), json!(name));
+        } else {
+            return Err(format!(
+                "prop_id는 0 이상의 정수 또는 비어 있지 않은 문자열이어야 합니다(받은 값 {pid})."
+            ));
+        }
+    }
+    if merged.contains_key("prop_index") && merged.contains_key("prop_name") {
+        return Err("prop_index와 prop_name을 함께 지정할 수 없습니다. 하나만 지정하세요.".into());
+    }
+
+    merged.insert("mode".into(), json!(mode));
+    let merged_val = Value::Object(merged);
+    let typed_schema = &definition(op.tool_name())
+        .ok_or_else(|| format!("내부 스키마를 찾지 못했습니다: {}", op.tool_name()))?["inputSchema"];
+    strict(typed_schema, &merged_val, 0)?;
+    Ok((mode, Some(op), merged_val))
+}
+
+pub fn validate_motion_quality_args(args: &Value) -> Result<(), String> {
+    normalize_and_validate_motion_quality(args).map(|_| ())
+}
+
 pub fn validate(name: &str, args: &Value) -> Result<(), String> {
     if args.to_string().len() > 262144 || !args.is_object() {
         return Err("invalid arguments".into());
@@ -275,8 +423,17 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
     if name == "discover_tools" {
         return strict(&discovery()["inputSchema"], args, 0);
     }
+    if name == "motion_quality" {
+        return validate_motion_quality_args(args);
+    }
     let schema = &definition(name).ok_or("unknown tool")?["inputSchema"];
     strict(schema, args, 0)?;
+    if matches!(name, "bake_weapon_grip_inertia" | "evaluate_motion_quality")
+        && args.get("prop_index").is_some_and(|v| !v.is_null())
+        && args.get("prop_name").is_some_and(|v| !v.is_null())
+    {
+        return Err("prop_index와 prop_name을 함께 지정할 수 없습니다. 하나만 지정하세요.".into());
+    }
     if let Some(items) = args.get("keep_clear") {
         for item in items.as_array().ok_or("keep_clear")? {
             if item["path"].as_str().is_none_or(|s| s.trim().is_empty()) {
@@ -432,8 +589,8 @@ mod tests {
     fn all_registered_tools_have_a_risk_class() {
         let mut names = std::collections::BTreeSet::new();
         let mut counts = [0usize; 3];
-        assert_eq!(tools().len(), 130);
-        assert_eq!(RISKS.len(), 130);
+        assert_eq!(tools().len(), 145);
+        assert_eq!(RISKS.len(), 145);
         for t in tools() {
             let n = t["name"].as_str().unwrap();
             assert!(names.insert(n));
@@ -441,7 +598,7 @@ mod tests {
             counts[r as usize] += 1;
             assert!(invocation_risk(n, &json!({})).is_some());
         }
-        assert_eq!(counts, [34, 57, 39]);
+        assert_eq!(counts, [35, 71, 39]);
         assert!(validate("unknown", &json!({})).is_err());
     }
     #[test]
@@ -546,6 +703,11 @@ fn catalog_declared_arguments_are_compatible() {
         let schema = &t["inputSchema"];
         let mut args = sample(schema);
         for (k, sub) in schema["properties"].as_object().into_iter().flatten() {
+            if (n == "motion_quality" && k == "enabled")
+                || (matches!(n, "bake_weapon_grip_inertia" | "evaluate_motion_quality") && k == "prop_name")
+            {
+                continue;
+            }
             args[k] = match k.as_str() {
                 "calls" => json!([{"name":"get_scene_info","arguments":{}}]),
                 "keep_clear" => json!([{"path":"asset.glb"}]),
@@ -557,5 +719,5 @@ fn catalog_declared_arguments_are_compatible() {
         super::check_args(schema, &clean).unwrap_or_else(|e| panic!("{n} {e}"));
         count += 1;
     }
-    assert_eq!(count, 130);
+    assert_eq!(count, 145);
 }

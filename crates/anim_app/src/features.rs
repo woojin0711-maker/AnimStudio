@@ -17,6 +17,7 @@ pub enum Feature {
     StyleAi,
     ClipCleanup,
     Humanize,
+    MotionQuality,
     PhysicsTab,
     AutoPhysics,
     TerrainBlocks,
@@ -67,6 +68,7 @@ impl Feature {
                 | Feature::FacialAudio
                 | Feature::StudioTab
                 | Feature::PropGrip
+                | Feature::MotionQuality
                 | Feature::SlashReview
                 | Feature::MotionReview
                 | Feature::ManifoldReview
@@ -103,6 +105,7 @@ const GROUPS: &[(&str, &[(Feature, &str)])] = &[
             (Feature::FacialAudio, "얼굴 탭 (표정·소리·입 모양)"),
             (Feature::ClipCleanup, "다듬기 탭: 클립 정리"),
             (Feature::Humanize, "다듬기 탭: 자연스럽게"),
+            (Feature::MotionQuality, "다듬기 탭: 동작 품질 자동 보정"),
             (Feature::MotionAssist, "다듬기·포즈: 과장/완화·늦게 따라오기·타격 멈춤"),
             (Feature::StyleAi, "다듬기 탭: 스타일 바꾸기·사이 동작"),
             (Feature::FootLock, "다듬기 탭: 자동 발 붙이기"),
@@ -145,6 +148,7 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
                 Feature::ManifoldReview => crate::lang::t("검수 탭: 움직임 비교", "Review: Motion comparison"),
                 Feature::ProductionGate => crate::lang::t("검수 탭: 제작 의도와 전체 검사", "Review: Intent and full check"),
                 Feature::SlashReview => crate::lang::t("검수 탭: 검격 완성 조건", "Review: Slash requirements"),
+                Feature::MotionQuality => crate::lang::t("다듬기 탭: 동작 품질 자동 보정", "Refine: Motion quality polish"),
                 _ => *label,
             };
             let mut r = ui.add_enabled(lock.is_none(), egui::Checkbox::new(&mut on, label));
@@ -168,6 +172,9 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
             }
             if *f == Feature::SlashReview {
                 r = r.on_hover_text(crate::lang::t("검수 탭에서 검격 완성 조건을 정하고 검사하는 칸을 보이거나 숨깁니다.", "Show or hide slash checks in Review."));
+            }
+            if *f == Feature::MotionQuality {
+                r = r.on_hover_text(crate::lang::t("전환 관성, 보폭·방향·경사 보정, 무기 관성+파지 복원, 모션 워핑, 기울기, 피격 반동, 액티브 래그돌, 시선, 떨림 제거, 균형, 호흡 보정 칸을 보이거나 숨깁니다.", "Show or hide the non-destructive Motion Quality polish tools in Refine."));
             }
             if let Some((_, why)) = lock {
                 r.on_disabled_hover_text(why);

@@ -80,7 +80,7 @@ fn standalone_bridge_round_trip_and_cancel() {
         assert_eq!(v["id"], i);
         if i == 1 {
             let catalog = v["result"]["tools"].as_array().unwrap();
-            assert_eq!(catalog.len(), 130);
+            assert_eq!(catalog.len(), 145);
             assert!(catalog
                 .iter()
                 .filter(|t| !anim_core::session::is_room_tool(t["name"].as_str().unwrap()))

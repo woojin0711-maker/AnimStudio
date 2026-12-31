@@ -631,6 +631,7 @@ impl AnimSession {
             format!("MCP {method}"),
             HistorySnapshot {
                 merge: Some(change),
+                clip_index: None,
                 stack: None,
                 props: None,
                 limits: None,

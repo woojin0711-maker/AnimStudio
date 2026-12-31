@@ -73,6 +73,10 @@ use crate::physics_ui::{
 };
 use crate::picker_studio_ui::PickerStudioUiState;
 use crate::preset_drawer::{PresetDrawerAction, PresetDrawerState};
+use crate::motion_quality_ui::{
+    draw_expert_quality_panel, draw_simple_quality_section, MotionQualityUiAction,
+    MotionQualityUiState,
+};
 use crate::production_ui::{draw_production_panel, draw_retarget_settings, ProductionUiAction, ProductionUiState};
 use crate::renderer::{contact_sheet, sheet_cols, RenderOptions, ShadingMode, ViewportRenderer};
 use crate::rig_ui::{draw_rig_panel, RigUiAction, RigUiState, WeightSnapshot};
@@ -737,6 +741,8 @@ pub struct AnimApp {
     symmetry: bool,
     /// The history revision `drop_empty_step` last looked at.
     history_checked: u64,
+    /// History revisions recorded by managed quality / visibility operations (must not detach managed tags).
+    quality_revs: std::collections::BTreeSet<u64>,
     all_bones_selected: bool,
     vp_box_select_start: Option<egui::Pos2>,
     vp_box_select_cur: Option<egui::Pos2>,
@@ -780,6 +786,7 @@ pub struct AnimApp {
 
     right_tab: RightPanelTab,
     physics_ui: PhysicsUiState,
+    motion_quality_ui: MotionQualityUiState,
     production_ui: ProductionUiState,
     attached_props: Vec<AttachedProp>,
     prop_target: Option<(usize, Option<usize>)>,
@@ -987,6 +994,7 @@ impl AnimApp {
             gizmo_drag_start_world: None,
             symmetry: false,
             history_checked: 0,
+            quality_revs: std::collections::BTreeSet::new(),
             all_bones_selected: false,
             vp_box_select_start: None,
             vp_box_select_cur: None,
@@ -1020,6 +1028,7 @@ impl AnimApp {
             review: ReviewState::default(),
             right_tab: RightPanelTab::Pose,
             physics_ui: PhysicsUiState::default(),
+            motion_quality_ui: MotionQualityUiState::default(),
             production_ui: ProductionUiState::default(),
             attached_props: Vec::new(),
             prop_target: None,
@@ -1841,31 +1850,118 @@ impl AnimApp {
         tip
     }
 
+    fn try_edit_layers_checked(
+        &mut self,
+        idx: usize,
+        label: &str,
+        mutate: impl FnOnce(&mut LayerStack) -> bool,
+    ) -> bool {
+        let before = self.stacks[idx].clone();
+        let mut candidate = before.clone();
+        if !mutate(&mut candidate) {
+            return false;
+        }
+        let touched_managed = before.layers.len() != candidate.layers.len()
+            && before
+                .layers
+                .iter()
+                .any(anim_core::motion_quality::is_managed_quality_layer)
+            || before.layers.iter().zip(candidate.layers.iter()).any(|(b, c)| {
+                (anim_core::motion_quality::is_managed_quality_layer(b)
+                    || anim_core::motion_quality::is_managed_quality_layer(c))
+                    && b != c
+            });
+        let skel = self.model.as_ref().map(|m| m.skeleton.clone());
+        match anim_core::motion_quality::sync_affected_quality_layers(
+            skel.as_ref(),
+            &before,
+            &mut candidate,
+            &self.attached_props,
+            &self.physics_ui.colliders,
+            self.kinematics.apply_limits,
+            Some(idx),
+        ) {
+            Ok(replayed) => {
+                self.stacks[idx] = candidate;
+                if touched_managed || replayed {
+                    self.record_quality_clip(label, before);
+                } else {
+                    self.record_clip(label, before);
+                }
+                true
+            }
+            Err(e) => {
+                self.status_msg = format!(
+                    "{}: {}",
+                    t("보정 레이어 변경 차단", "Layer change blocked"),
+                    localize_quality_text(&e)
+                );
+                false
+            }
+        }
+    }
+
+    fn apply_layer_isolation(&mut self, idx: usize, op: anim_core::layer::Isolation) -> bool {
+        let skel = self.model.as_ref().map(|m| m.skeleton.clone());
+        let before = self.stacks[idx].clone();
+        match anim_core::motion_quality::isolate_layers_checked(
+            skel.as_ref(),
+            &before,
+            &self.attached_props,
+            &self.physics_ui.colliders,
+            self.kinematics.apply_limits,
+            Some(idx),
+            op,
+        ) {
+            Ok(Some((candidate, replayed))) => {
+                self.stacks[idx] = candidate;
+                let label = t("레이어 단독 보기·우회·복원", "Change layer visibility");
+                if replayed {
+                    self.record_quality_clip(label, before);
+                } else {
+                    self.record_visibility(label, before);
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                self.status_msg = format!(
+                    "{}: {}",
+                    t("보정 레이어 복원 차단", "Layer restore blocked"),
+                    localize_quality_text(&e)
+                );
+                false
+            }
+        }
+    }
+
     fn toggle_isolation(&mut self, action: Action) {
         use anim_core::layer::Isolation;
         // The timeline rebuilds its preview from the original stack each frame.
         // Recording the preview here would leave an orphaned undo step.
         if self.timeline_key_action.is_some() { return; }
-        let Some(st) = self.current_stack_mut() else { return };
+        let Some(idx) = self.active_stack.filter(|&i| i < self.stacks.len()) else { return };
         let constraints = action == Action::ToggleConstraintsBypass;
         let solo = if action == Action::ToggleLayerSolo {
-            let Some(i) = st.active_layer else {
+            let Some(i) = self.stacks[idx].active_layer else {
                 self.status_msg = t("먼저 바탕 위의 레이어를 고르세요.", "Select a layer above the base first.").into();
                 return;
             };
             Some(i)
         } else { None };
         let restore = if constraints {
-            st.constraints.iter().all(|c| c.enabled_before_isolation.is_some() && !c.enabled)
+            self.stacks[idx].constraints.iter().all(|c| c.enabled_before_isolation.is_some() && !c.enabled)
         } else {
-            st.layers.iter().enumerate().all(|(i, l)| l.enabled_before_isolation.is_some() && l.enabled == (solo == Some(i)))
+            self.stacks[idx].layers.iter().enumerate().all(|(i, l)| l.enabled_before_isolation.is_some() && l.enabled == (solo == Some(i)))
         };
         let op = if restore { Isolation::Restore } else { solo.map_or(Isolation::Bypass, Isolation::Solo) };
-        let before = st.clone();
-        if st.isolate(constraints, op) {
-            let label = if constraints { t("제약 우회·복원", "Change constraint visibility") }
-                else { t("레이어 단독 보기·우회·복원", "Change layer visibility") };
-            self.record_visibility(label, before);
+        if constraints {
+            let before = self.stacks[idx].clone();
+            if self.stacks[idx].isolate(true, op) {
+                self.record_visibility(t("제약 우회·복원", "Change constraint visibility"), before);
+                self.sync_working_pose();
+            }
+        } else if self.apply_layer_isolation(idx, op) {
             self.sync_working_pose();
         }
     }
@@ -3720,8 +3816,14 @@ impl AnimApp {
             self.working_pose.clear();
             return;
         };
-        let mut pose = match self.active_stack.and_then(|i| self.stacks.get(i)) {
-            Some(stack) => stack.evaluate(&model.skeleton, self.play_time),
+        // Editable working_pose ALWAYS reflects the real clip stack, never a transient preview,
+        // so manual key insertion or pose tools can never leak preview poses into original keys.
+        let mut pose = match self.active_stack {
+            Some(i) => self
+                .stacks
+                .get(i)
+                .map(|stack| stack.evaluate(&model.skeleton, self.play_time))
+                .unwrap_or_else(|| model.skeleton.rest_pose()),
             None => model.skeleton.rest_pose(),
         };
         if self.preview_floor() {
@@ -3747,6 +3849,28 @@ impl AnimApp {
             self.last_live_physics_time = self.play_time;
             self.apply_live_physics_preview(dt);
         }
+    }
+
+    /// Display-only preview pose for the viewport (never written to `self.working_pose`).
+    fn quality_preview_display_pose(&self, model: &Model) -> Option<Vec<Transform>> {
+        let idx = self.active_stack?;
+        if self.motion_quality_ui.preview_clip_index != Some(idx) {
+            return None;
+        }
+        let pstack = self.motion_quality_ui.preview_stack.as_ref()?;
+        let mut pose = pstack.evaluate(&model.skeleton, self.play_time);
+        if self.preview_floor() {
+            let hulls = (!self.bone_hulls.is_empty()).then_some(self.bone_hulls.as_slice());
+            pose = enforce_floor_collision(
+                &model.skeleton,
+                &pose,
+                hulls,
+                self.floor_y,
+                self.floor_limb_slide,
+                false,
+            );
+        }
+        Some(pose)
     }
 
     fn init_model_helpers(&mut self) {
@@ -4735,6 +4859,10 @@ impl AnimApp {
         let Some(n_bones) = self.model.as_ref().map(|m| m.skeleton.bones.len()) else {
             return;
         };
+        if self.motion_quality_ui.has_preview() {
+            self.motion_quality_ui.clear_preview();
+            self.sync_working_pose();
+        }
         if self.working_pose.len() < n_bones {
             return;
         }
@@ -4950,6 +5078,10 @@ impl AnimApp {
     }
 
     fn key_selected_bones_at_current_time(&mut self) {
+        if self.motion_quality_ui.has_preview() {
+            self.motion_quality_ui.clear_preview();
+            self.sync_working_pose();
+        }
         if self.all_bones_selected {
             self.key_all_bones_at_current_time();
             return;
@@ -5099,6 +5231,7 @@ impl AnimApp {
         Self::sync_layer_durations_on_stack(&mut next_stack);
         let new_dur = next_stack.duration();
 
+        next_stack.detach_modified_managed_quality(&base);
         self.record_clip("키 간격 바꾸기", base);
         self.stacks[idx] = next_stack;
         self.selected_keys = updated;
@@ -5180,6 +5313,7 @@ impl AnimApp {
         }
         self.pose_run_base = None;
         self.picker_studio_ui.active_blend = None;
+        self.motion_quality_ui.clear_preview();
         self.edit_run = None;
         self.ik_drag_start_pose = None;
         self.gizmo_drag_start_world = None;
@@ -5259,6 +5393,8 @@ impl AnimApp {
         // Both name bones by index, so they mean other bones on a different model.
         self.physics_ui.self_col_cfg.ignore_pairs.clear();
         self.physics_preview = None;
+        self.motion_quality_ui.clear_preview();
+        self.motion_quality_ui.eval_summary = None;
         self.measured_clip = (None, 0);
         self.loop_report.0.clear();
         self.review.compare = None;
@@ -5439,7 +5575,7 @@ impl AnimApp {
     fn record_visibility(&mut self, label: &str, before: LayerStack) {
         // Inspecting the stack must not start a new correction or discard a paused one.
         let pending = self.simple.edit;
-        self.record_clip(label, before);
+        self.record_quality_clip(label, before);
         self.simple.edit = pending;
     }
 
@@ -5473,11 +5609,26 @@ impl AnimApp {
         self.sync_prop_tracks_to_side();
     }
 
-    /// `before` is the active clip as it was before an edit.
+    /// `before` is the active clip as it was before a user edit. Any managed quality layer whose
+    /// clip was modified by the user detaches its managed ownership automatically (P0-01).
     fn record_clip(&mut self, label: impl Into<String>, before: LayerStack) {
+        if let Some(at) = self.active_stack {
+            if let Some(st) = self.stacks.get_mut(at) {
+                st.detach_modified_managed_quality(&before);
+            }
+            self.simple.edit = Some(at);
+            self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: Some(at), layout: None });
+        }
+    }
+
+    /// Records a managed quality polish change without detaching managed quality ownership.
+    fn record_quality_clip(&mut self, label: impl Into<String>, before: LayerStack) {
         if let Some(at) = self.active_stack {
             self.simple.edit = Some(at);
             self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: Some(at), layout: None });
+            let rev = self.history.revision();
+            self.quality_revs.insert(rev);
+            self.history_checked = rev;
         }
     }
 
@@ -5524,6 +5675,8 @@ impl AnimApp {
         self.clear_prop_target();
         self.simple.reset_project();
         self.history.clear();
+        self.quality_revs.clear();
+        self.history_checked = 0;
         self.side_seen = None;
     }
 
@@ -5606,16 +5759,41 @@ impl AnimApp {
     }
 
     /// An edit that changed nothing (no key there to delete, nothing to fix) leaves no step behind.
+    /// Also detaches managed quality ownership when a pre-recorded `record_history`/`record_run`
+    /// user edit mutated a managed quality layer's clip keys/ease/tangents.
     fn drop_empty_step(&mut self) {
-        if std::mem::replace(&mut self.history_checked, self.history.revision()) == self.history.revision() {
+        let rev = self.history.revision();
+        if std::mem::replace(&mut self.history_checked, rev) == rev {
             return;
         }
-        if let Some(EditorStep::Project(UndoStep::Clips { at, remove, insert, layout, .. })) = self.history.last() {
-            if self.stacks.get(*at..at + remove).is_some_and(|now| now == insert.as_slice())
-                && layout.as_ref().is_none_or(|old| self.prop_tracks_match(old))
-            {
-                self.drop_last_record();
-                self.edit_run = None;
+        let detach_info = match self.history.last() {
+            Some(EditorStep::Project(UndoStep::Clips { at, remove: 1, insert, layout, .. })) => {
+                if self.stacks.get(*at..*at + 1).is_some_and(|now| now == insert.as_slice())
+                    && layout.as_ref().is_none_or(|old| self.prop_tracks_match(old))
+                {
+                    self.drop_last_record();
+                    self.edit_run = None;
+                    None
+                } else if !self.quality_revs.contains(&rev) {
+                    insert.first().cloned().map(|prev| (*at, prev))
+                } else {
+                    None
+                }
+            }
+            Some(EditorStep::Project(UndoStep::Clips { at, remove, insert, layout, .. })) => {
+                if self.stacks.get(*at..at + remove).is_some_and(|now| now == insert.as_slice())
+                    && layout.as_ref().is_none_or(|old| self.prop_tracks_match(old))
+                {
+                    self.drop_last_record();
+                    self.edit_run = None;
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some((at, prev)) = detach_info {
+            if let Some(st) = self.stacks.get_mut(at) {
+                st.detach_modified_managed_quality(&prev);
             }
         }
     }
@@ -5719,8 +5897,15 @@ impl AnimApp {
                         p.tracks = keys;
                     }
                 }
-                // Going back shows the clips it brings back, whichever clip is open by then.
-                let active = if out.is_empty() { was_active } else { Some(at) };
+                // Going back shows the clips it brings back, except an in-place background edit on a
+                // non-active clip preserves the user's currently open clip selection on both Undo & Redo.
+                let active = if out.is_empty()
+                    || (remove == 1 && put == 1 && was_active.is_some() && was_active != Some(at))
+                {
+                    was_active
+                } else {
+                    Some(at)
+                };
                 UndoStep::Clips { at, remove: put, insert: out, active, layout: reverse_layout }
             }
             UndoStep::RoomMerge(mut change) => {
@@ -5810,6 +5995,8 @@ impl AnimApp {
             }
         }
         self.history.put_back(undo, label.clone(), EditorStep::Project(reverse));
+        // Undo/Redo restores already-verified history snapshots; never re-diff them as a fresh user edit.
+        self.history_checked = self.history.revision();
         self.side_seen = Some(self.side());
         self.edit_run = None;
         let new_dur = self.current_stack().map(|s| s.duration());
@@ -5836,7 +6023,9 @@ impl AnimApp {
         let Some(model) = &self.model else {
             return (Vec::new(), Vec::new());
         };
-        if self.working_pose.len() != model.skeleton.bones.len() {
+        let preview_pose = self.quality_preview_display_pose(model);
+        let source_pose = preview_pose.as_deref().unwrap_or(&self.working_pose);
+        if source_pose.len() != model.skeleton.bones.len() {
             let rest = model.skeleton.rest_pose();
             return (
                 model.skeleton.compute_world_matrices(&rest),
@@ -5844,7 +6033,7 @@ impl AnimApp {
             );
         }
         if self.auto_twist || (self.terrain_adapt_live && !self.terrain_blocks.is_empty()) {
-            let mut pose = self.working_pose.clone();
+            let mut pose = source_pose.to_vec();
             if self.terrain_adapt_live && !self.terrain_blocks.is_empty() {
                 adapt_pose_to_terrain(&model.skeleton, &mut pose, &self.terrain_blocks, self.floor_y);
             }
@@ -5857,8 +6046,8 @@ impl AnimApp {
             )
         } else {
             (
-                model.skeleton.compute_world_matrices(&self.working_pose),
-                model.skeleton.compute_skin_matrices(&self.working_pose),
+                model.skeleton.compute_world_matrices(source_pose),
+                model.skeleton.compute_skin_matrices(source_pose),
             )
         }
     }
@@ -6321,6 +6510,7 @@ impl AnimApp {
             main_joint_overrides: std::mem::take(&mut self.main_joint_overrides),
             joint_limits: anim_core::joint_limit_overrides(),
             anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
+            room_name: self.room_name.clone(),
         };
         let res = sess.execute_rpc(method, params);
         self.model = sess.model;
@@ -6455,7 +6645,21 @@ impl AnimApp {
                     | "list_keys"
                     | "list_constraints"
                     | "list_morphs"
-            ) || (req.method=="rename_clip" && self.chat_records.is_none()) || (req.method == "export_notifies" && (req.params["path"].is_null() || req.params["auto_draft"] == true) && req.params["apply_to_clip"] != true);
+                    | "evaluate_motion_quality"
+            ) || (req.method == "motion_quality"
+                && req
+                    .params
+                    .get("mode")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("preview")
+                    .eq_ignore_ascii_case("preview"))
+                || (anim_core::motion_quality::QualityOp::from_tool_name(&req.method).is_some()
+                    && req
+                        .params
+                        .get("mode")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|m| m.eq_ignore_ascii_case("preview")))
+                || (req.method=="rename_clip" && self.chat_records.is_none()) || (req.method == "export_notifies" && (req.params["path"].is_null() || req.params["auto_draft"] == true) && req.params["apply_to_clip"] != true);
             if req.method == "set_joint_limit" {
                 self.track_side_edits();
             }
@@ -6486,6 +6690,7 @@ impl AnimApp {
                 main_joint_overrides: std::mem::take(&mut self.main_joint_overrides),
                 joint_limits: anim_core::joint_limit_overrides(),
                 anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
+                room_name: self.room_name.clone(),
             };
 
             #[cfg(test)]
@@ -6559,16 +6764,42 @@ impl AnimApp {
                             self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![clip], active: prev_active, layout: None });
                         }
                     } else if let Some(clip) = snap.stack {
+                        let target_idx = snap.clip_index.or(self.active_stack);
                         if matches!(method, "trim_clip" | "retime_segments") {
-                            let at = self.active_stack.expect("a time edit has an active clip");
+                            let at = target_idx.expect("a time edit has an active clip");
                             let layout = self.stage_layout();
                             for (p, saved) in self.attached_props.iter_mut().zip(&new_props) {
                                 p.tracks.clone_from(&saved.tracks);
                             }
                             self.record_time_edit(label, at, clip, layout);
-                        } else {
+                        } else if let Some(at) = target_idx {
                             let pending = self.simple.edit;
-                            self.record_clip(label, clip);
+                            let is_quality_rpc = method == "motion_quality"
+                                || matches!(method, "isolate_items" | "set_layer_weight")
+                                || anim_core::motion_quality::QualityOp::from_tool_name(method).is_some();
+                            if Some(at) == self.active_stack {
+                                if is_quality_rpc {
+                                    self.record_quality_clip(label, clip);
+                                } else {
+                                    self.record_clip(label, clip);
+                                }
+                            } else {
+                                self.record_project(
+                                    label,
+                                    UndoStep::Clips {
+                                        at,
+                                        remove: 1,
+                                        insert: vec![clip],
+                                        active: prev_active,
+                                        layout: None,
+                                    },
+                                );
+                                if is_quality_rpc {
+                                    let rev = self.history.revision();
+                                    self.quality_revs.insert(rev);
+                                    self.history_checked = rev;
+                                }
+                            }
                             if method == "export_notifies" {
                                 // Timing annotations never request a pose correction.
                                 self.simple.edit = pending;
@@ -7247,6 +7478,7 @@ impl eframe::App for AnimApp {
                     let polish = [
                         Feature::ClipCleanup,
                         Feature::Humanize,
+                        Feature::MotionQuality,
                         Feature::MotionAssist,
                         Feature::StyleAi,
                         Feature::FootLock,
@@ -7437,6 +7669,31 @@ impl eframe::App for AnimApp {
                                         }
                                         if self.shown(Feature::Humanize) {
                                             self.draw_humanize_section(ui);
+                                            ui.separator();
+                                        }
+                                        if self.shown(Feature::MotionQuality) {
+                                            let fps = self.current_stack().map_or(60.0, |s| s.fps() as f64);
+                                            let dur = self.current_stack().map_or(1.0, |s| s.duration());
+                                            let q_layers = self
+                                                .current_stack()
+                                                .map(anim_core::motion_quality::quality_layers_summary)
+                                                .unwrap_or_default();
+                                            let skel = self.model.as_ref().map(|m| &m.skeleton);
+                                            let mq_act = draw_expert_quality_panel(
+                                                ui,
+                                                &mut self.motion_quality_ui,
+                                                skel,
+                                                &self.attached_props,
+                                                has_stack_now,
+                                                fps,
+                                                self.play_time,
+                                                dur,
+                                                &self.render_opts.selected_bones,
+                                                &q_layers,
+                                            );
+                                            if let Some(act) = mq_act {
+                                                self.handle_motion_quality_ui_action(act);
+                                            }
                                             ui.separator();
                                         }
                                         if self.shown(Feature::MotionAssist) {
@@ -8680,10 +8937,12 @@ impl AnimApp {
                                     .on_hover_text("이 레이어 효과를 켜거나 끕니다.")
                                     .changed()
                                 {
-                                    let before_st = self.stacks[idx].clone();
-                                    self.record_clip("레이어 켜기·끄기", before_st);
-                                    self.stacks[idx].layers[li].enabled = enabled;
-                                    layer_changed = true;
+                                    if self.try_edit_layers_checked(idx, "레이어 켜기·끄기", |st| {
+                                        st.layers[li].enabled = enabled;
+                                        true
+                                    }) {
+                                        layer_changed = true;
+                                    }
                                 }
                                 if ui
                                     .small_button(t("S", "S")).on_hover_text(t("단독 보기(솔로)로 바탕 위에 이 레이어만 켭니다.", "Solo this layer above the base.")).clicked() {
@@ -8699,9 +8958,7 @@ impl AnimApp {
                             });
                         }
                         if let Some(op) = isolation {
-                            let before = self.stacks[idx].clone();
-                            if self.stacks[idx].isolate(false, op) {
-                                self.record_visibility(t("레이어 단독 보기·우회·복원", "Change layer visibility"), before);
+                            if self.apply_layer_isolation(idx, op) {
                                 layer_changed = true;
                             }
                         }
@@ -8752,9 +9009,40 @@ impl AnimApp {
                         .inner
                         .on_hover_text("0이면 이 레이어가 보이지 않고, 1이면 100% 그대로 반영됩니다.");
                     if r.changed() {
-                        self.record_run(("layer weight", li), "레이어 세기");
-                        self.stacks[idx].layers[li].weight = weight;
-                        layer_changed = true;
+                        let before_st = self.stacks[idx].clone();
+                        let mut candidate = before_st.clone();
+                        if weight.to_bits() != candidate.layers[li].weight.to_bits() {
+                            candidate.layers[li].weight = weight;
+                            candidate.layers[li].detach_managed_quality();
+                        }
+                        let skel = self.model.as_ref().map(|m| m.skeleton.clone());
+                        match anim_core::motion_quality::sync_affected_quality_layers(
+                            skel.as_ref(),
+                            &before_st,
+                            &mut candidate,
+                            &self.attached_props,
+                            &self.physics_ui.colliders,
+                            self.kinematics.apply_limits,
+                            Some(idx),
+                        ) {
+                            Ok(replayed) => {
+                                self.record_run(("layer weight", li), "레이어 세기");
+                                self.stacks[idx] = candidate;
+                                if replayed {
+                                    let rev = self.history.revision();
+                                    self.quality_revs.insert(rev);
+                                    self.history_checked = rev;
+                                }
+                                layer_changed = true;
+                            }
+                            Err(e) => {
+                                self.status_msg = format!(
+                                    "{}: {}",
+                                    t("보정 레이어 변경 차단", "Layer weight blocked"),
+                                    localize_quality_text(&e)
+                                );
+                            }
+                        }
                     }
                 }
             } else {
@@ -8864,6 +9152,7 @@ impl AnimApp {
                             {
                                 self.record_run(("layer name", li), "레이어 이름");
                                 self.stacks[idx].layers[li].name = name;
+                                self.stacks[idx].layers[li].detach_managed_quality();
                             }
                         });
 
@@ -8903,10 +9192,13 @@ impl AnimApp {
                             {
                                 if let Some(skel) = self.model.as_ref().map(|m| m.skeleton.clone()) {
                                     let mask = self.collect_selected_subtrees(&skel);
-                                    if !mask.is_empty() {
-                                        let before_st = self.stacks[idx].clone();
-                                        self.record_clip("레이어 적용 본", before_st);
-                                        self.stacks[idx].layers[li].bone_mask = mask;
+                                    if !mask.is_empty()
+                                        && self.try_edit_layers_checked(idx, "레이어 적용 본", |st| {
+                                            st.layers[li].bone_mask = mask;
+                                            st.layers[li].detach_managed_quality();
+                                            true
+                                        })
+                                    {
                                         layer_changed = true;
                                     }
                                 }
@@ -8917,10 +9209,13 @@ impl AnimApp {
                                     .on_hover_text("부위 제한을 풀어 몸 전체에 적용합니다.")
                                     .clicked()
                             {
-                                let before_st = self.stacks[idx].clone();
-                                self.record_clip("레이어 적용 본 전체로", before_st);
-                                self.stacks[idx].layers[li].bone_mask.clear();
-                                layer_changed = true;
+                                if self.try_edit_layers_checked(idx, "레이어 적용 본 전체로", |st| {
+                                    st.layers[li].bone_mask.clear();
+                                    st.layers[li].detach_managed_quality();
+                                    true
+                                }) {
+                                    layer_changed = true;
+                                }
                             }
                         });
 
@@ -8940,11 +9235,14 @@ impl AnimApp {
                                 .on_hover_text("타임라인의 작업 구간 안에서만 이 레이어가 켜지게 합니다.")
                                 .clicked()
                             {
-                                let before_st = self.stacks[idx].clone();
-                                self.record_clip("레이어 구간", before_st);
                                 let (a, b) = (self.work_start.min(self.work_end), self.work_start.max(self.work_end));
-                                self.stacks[idx].layers[li].active_range = Some((a, b));
-                                layer_changed = true;
+                                if self.try_edit_layers_checked(idx, "레이어 구간", |st| {
+                                    st.layers[li].active_range = Some((a, b));
+                                    st.layers[li].detach_managed_quality();
+                                    true
+                                }) {
+                                    layer_changed = true;
+                                }
                             }
                             if range.is_some()
                                 && ui
@@ -8952,10 +9250,13 @@ impl AnimApp {
                                     .on_hover_text("구간 제한을 풀어 클립 처음부터 끝까지 적용합니다.")
                                     .clicked()
                             {
-                                let before_st = self.stacks[idx].clone();
-                                self.record_clip("레이어 구간 전체로", before_st);
-                                self.stacks[idx].layers[li].active_range = None;
-                                layer_changed = true;
+                                if self.try_edit_layers_checked(idx, "레이어 구간 전체로", |st| {
+                                    st.layers[li].active_range = None;
+                                    st.layers[li].detach_managed_quality();
+                                    true
+                                }) {
+                                    layer_changed = true;
+                                }
                             }
                         });
 
@@ -8968,11 +9269,13 @@ impl AnimApp {
                                 ("1", 1.0_f32, "지금 프레임에 세기 1 점을 찍습니다. 레이어가 완전히 켜진 상태가 됩니다."),
                             ] {
                                 if ui.small_button(format!("{}{label}", t("세기 ", "W"))).on_hover_text(tip).clicked() {
-                                    let before_st = self.stacks[idx].clone();
-                                    self.record_clip("세기 키", before_st);
                                     let t = self.play_time;
-                                    self.stacks[idx].layers[li].set_weight_key(t, factor);
-                                    layer_changed = true;
+                                    if self.try_edit_layers_checked(idx, "세기 키", |st| {
+                                        st.layers[li].set_weight_key(t, factor);
+                                        true
+                                    }) {
+                                        layer_changed = true;
+                                    }
                                 }
                             }
                             if key_count > 0
@@ -8981,10 +9284,13 @@ impl AnimApp {
                                     .on_hover_text("찍어 둔 세기 점을 모두 지우고 고정 세기로 되돌립니다.")
                                     .clicked()
                             {
-                                let before_st = self.stacks[idx].clone();
-                                self.record_clip("세기 키 지우기", before_st);
-                                self.stacks[idx].layers[li].weight_keys.clear();
-                                layer_changed = true;
+                                if self.try_edit_layers_checked(idx, "세기 키 지우기", |st| {
+                                    st.layers[li].weight_keys.clear();
+                                    st.layers[li].detach_managed_quality();
+                                    true
+                                }) {
+                                    layer_changed = true;
+                                }
                             }
                         });
 
@@ -9007,29 +9313,42 @@ impl AnimApp {
             .on_hover_text("덮어쓰기 레이어 추가, 이름, 순서, 적용 본, 구간, 세기 키, 바탕에 합치기, 삭제");
 
             if let Some((a, b)) = move_pair {
-                self.abandon_clip_edits(self.active_stack);
-                self.record_history("레이어 순서");
-                if let Some(st) = self.current_stack_mut() {
-                    if a < st.layers.len() && b < st.layers.len() {
-                        if st.is_layer_auto_fix(a) || st.is_layer_auto_fix(b) { return; }
-                        st.layers.swap(a, b);
-                        if st.active_layer == Some(a) {
-                            st.active_layer = Some(b);
-                        } else if st.active_layer == Some(b) {
-                            st.active_layer = Some(a);
+                if let Some(idx) = self.active_stack.filter(|&i| i < self.stacks.len()) {
+                    if a < self.stacks[idx].layers.len() && b < self.stacks[idx].layers.len() {
+                        if self.stacks[idx].is_layer_auto_fix(a) || self.stacks[idx].is_layer_auto_fix(b) {
+                            return;
+                        }
+                        self.abandon_clip_edits(self.active_stack);
+                        if self.try_edit_layers_checked(idx, "레이어 순서", |st| {
+                            st.layers.swap(a, b);
+                            if st.active_layer == Some(a) {
+                                st.active_layer = Some(b);
+                            } else if st.active_layer == Some(b) {
+                                st.active_layer = Some(a);
+                            }
+                            true
+                        }) {
+                            layer_changed = true;
                         }
                     }
                 }
-                layer_changed = true;
             }
             if let Some(li) = remove_idx {
-                self.abandon_clip_edits(self.active_stack);
-                self.record_history("레이어 지우기");
-                if let Some(st) = self.current_stack_mut() {
-                    st.remove_layer(li);
-                    if st.active_layer.is_some_and(|i|st.is_layer_auto_fix(i)){st.active_layer=None;}
+                if let Some(idx) = self.active_stack.filter(|&i| i < self.stacks.len()) {
+                    self.abandon_clip_edits(self.active_stack);
+                    if self.try_edit_layers_checked(idx, "레이어 지우기", |st| {
+                        if li >= st.layers.len() {
+                            return false;
+                        }
+                        st.remove_layer(li);
+                        if st.active_layer.is_some_and(|i| st.is_layer_auto_fix(i)) {
+                            st.active_layer = None;
+                        }
+                        true
+                    }) {
+                        layer_changed = true;
+                    }
                 }
-                layer_changed = true;
             }
             if layer_changed {
                 self.sync_working_pose();
@@ -13249,12 +13568,17 @@ impl AnimApp {
                     // the source pose before the gizmo computes its first delta.
                     let gizmo_world = if self.gizmo.starts_drag(ctx, selected) {
                         let was_playing = self.playing;
+                        let had_preview = self.motion_quality_ui.has_preview();
+                        if had_preview {
+                            self.motion_quality_ui.clear_preview();
+                            self.sync_working_pose();
+                        }
                         self.stop_playing();
                         self.ensure_active_stack();
                         self.gizmo_drag_snapshot = self.current_stack().cloned();
                         self.ik_drag_start_pose = Some(self.working_pose.clone());
                         self.mute_drag();
-                        let base = if was_playing || self.simple.muted.is_some() {
+                        let base = if was_playing || had_preview || self.simple.muted.is_some() {
                             skel_clone.compute_world_matrices(&self.working_pose)
                         } else {
                             world_mats.clone()
@@ -15645,6 +15969,376 @@ mod tests {
     }
 
     #[test]
+    fn gui_motion_quality_preview_isolation_readonly_rpc_non_active_undo_and_labels() {
+        let mut app = regression_app();
+        // Add a second clip so we can test non-active clip Undo via editor_rpc (P0-02).
+        let mut second = app.stacks[0].clone();
+        second.base.name = "SecondClip".into();
+        app.stacks.push(second);
+        app.active_stack = Some(0);
+        app.play_time = 0.5;
+        app.sync_working_pose();
+
+        // P0-03: Previewing MotionWarp Z=1.0 must NOT mutate editable `working_pose`,
+        // so inserting full-body keys during preview leaves original base untouched after Cancel!
+        let orig_base = app.stacks[0].base.clone();
+        let orig_z = app.working_pose[0].translation.z;
+        app.motion_quality_ui.motion_warp.target_pos = [0.0, 0.0, 1.0];
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Preview(
+            anim_core::motion_quality::QualityOp::MotionWarp,
+        ));
+        assert!(app.motion_quality_ui.has_preview());
+        assert!(
+            (app.working_pose[0].translation.z - orig_z).abs() < 1e-5,
+            "preview must NOT leak into editable working_pose"
+        );
+        // Display pose for viewport DOES show the previewed displacement!
+        let disp = app.quality_preview_display_pose(app.model.as_ref().unwrap()).unwrap();
+        assert!(disp[0].translation.z > orig_z + 0.1);
+
+        // Read-only `evaluate_motion_quality` RPC must NOT stop playback or discard preview!
+        app.playing = true;
+        let eval_resp = app.editor_rpc(
+            &RpcRequest {
+                scene: None,
+                id: 1,
+                method: "evaluate_motion_quality".into(),
+                params: serde_json::json!({}),
+            },
+            None,
+        );
+        assert!(eval_resp.ok);
+        assert!(app.playing, "evaluate_motion_quality must not stop playback");
+        assert!(app.motion_quality_ui.has_preview(), "evaluate_motion_quality must not clear preview");
+
+        // Keying all bones during preview must clear preview and key real original pose, not Z=1.0!
+        app.key_all_bones_at_current_time();
+        assert!(!app.motion_quality_ui.has_preview());
+        let after_key_z = app.stacks[0].evaluate(&app.model.as_ref().unwrap().skeleton, 0.5)[0].translation.z;
+        assert!((after_key_z - orig_z).abs() < 1e-5, "keying during preview must never bake Z=1.0");
+        app.step_history(true).unwrap();
+        assert_eq!(app.stacks[0].base, orig_base);
+
+        // P1-01 & P2-01: Cached preview Apply uses `[적용됨]` (not `[미리보기]`), and stale preview is rejected!
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Preview(
+            anim_core::motion_quality::QualityOp::MotionWarp,
+        ));
+        assert!(app.motion_quality_ui.preview_summary.as_deref().unwrap().starts_with("[미리보기]"));
+        // Mutating settings after preview makes Apply refuse stale preview and demand re-preview.
+        app.motion_quality_ui.motion_warp.target_pos = [0.0, 0.0, 2.0];
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+            anim_core::motion_quality::QualityOp::MotionWarp,
+        ));
+        assert_eq!(app.stacks[0].layers.len(), 0, "stale preview must not silently apply");
+        assert!(!app.motion_quality_ui.has_preview());
+        // Fresh preview -> matching Apply succeeds with `[적용됨]` summary!
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Preview(
+            anim_core::motion_quality::QualityOp::MotionWarp,
+        ));
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+            anim_core::motion_quality::QualityOp::MotionWarp,
+        ));
+        assert_eq!(app.stacks[0].layers.len(), 1);
+        assert!(
+            app.motion_quality_ui.preview_summary.as_deref().unwrap().starts_with("[적용됨]"),
+            "cached Apply must show [적용됨], got {:?}",
+            app.motion_quality_ui.preview_summary
+        );
+
+        // P0-02: editor_rpc apply on non-active clip 1 while clip 0 is active must be undoable in 1 step!
+        let clip1_before = app.stacks[1].clone();
+        let rpc = app.editor_rpc(
+            &RpcRequest {
+                scene: None,
+                id: 2,
+                method: "motion_quality".into(),
+                params: serde_json::json!({
+                    "operation": "motion_warp",
+                    "mode": "apply",
+                    "clip_index": 1,
+                    "target_pos": [0.0, 0.0, 1.0]
+                }),
+            },
+            None,
+        );
+        assert!(rpc.ok, "rpc error: {:?}", rpc.error);
+        assert_eq!(app.active_stack, Some(0), "non-active clip edit must keep active clip 0");
+        assert_eq!(app.stacks[1].layers.len(), 1);
+        app.step_history(true).unwrap();
+        assert_eq!(app.active_stack, Some(0), "non-active clip Undo must keep active clip 0");
+        assert_eq!(app.stacks[1], clip1_before, "GUI Undo must restore non-active clip 1");
+        app.step_history(false).unwrap();
+        assert_eq!(app.active_stack, Some(0), "non-active clip Redo must keep active clip 0");
+        assert_eq!(app.stacks[1].layers.len(), 1, "GUI Redo must re-apply non-active clip 1");
+
+        // P2-01: English mode summaries and warnings must contain zero Hangul!
+        // Use explicit `en = true` formatters directly so parallel tests creating `AnimApp::new`
+        // never race on the process-global `ENGLISH` atomic.
+        app.motion_quality_ui.stride.in_place = true;
+        app.motion_quality_ui.stride.contact.virtual_ground_vel_mps = [0.0; 3];
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Preview(
+            anim_core::motion_quality::QualityOp::Stride,
+        ));
+        let stride_rep = app.motion_quality_ui.preview_report.clone().unwrap();
+        let sum_en = format_quality_report_summary_for(
+            anim_core::motion_quality::QualityOp::Stride,
+            &stride_rep,
+            true,
+            true,
+        );
+        assert!(!has_hangul(&sum_en), "English Stride skipped summary had Hangul: {sum_en}");
+        for w in collect_localized_warnings_for(&stride_rep, true) {
+            assert!(!has_hangul(&w), "English warning had Hangul: {w}");
+        }
+        let w00_val = anim_core::motion_quality::evaluate_clip_quality_with_project(
+            app.model.as_ref().unwrap(),
+            &app.stacks[0],
+            &app.attached_props,
+            None,
+            Some(0),
+            &serde_json::json!({ "check_project_roundtrip": false }),
+        )
+        .unwrap();
+        let w00_en = format_w00_eval_summary_for(&w00_val, true);
+        assert!(!has_hangul(&w00_en), "English W00 summary had Hangul: {w00_en}");
+
+        // Re-Audit #2 P0-A: manual weight_keys on a managed quality layer MUST detach ownership
+        // and survive ClearAll, re-apply of same op, and Transition replay!
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::CancelPreview);
+        app.stacks[0].layers.clear();
+        app.motion_quality_ui.motion_warp.target_pos = [0.0, 0.0, 1.0];
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+            anim_core::motion_quality::QualityOp::MotionWarp,
+        ));
+        assert_eq!(app.stacks[0].layers.len(), 1);
+        assert_eq!(app.stacks[0].layers[0].managed_quality.as_deref(), Some("motion_warp"));
+        // Simulate GUI Layer Settings "세기 0" button at play_time = 0.25s.
+        {
+            let before_st = app.stacks[0].clone();
+            app.record_clip("세기 키", before_st);
+            app.stacks[0].layers[0].set_weight_key(0.25, 0.0);
+        }
+        assert!(app.stacks[0].layers[0].managed_quality.is_none());
+        // 1) ClearAll must keep the manually weighted layer untouched.
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::ClearAll);
+        assert_eq!(app.stacks[0].layers.len(), 1);
+        assert_eq!(app.stacks[0].layers[0].weight_keys, vec![(0.25, 0.0)]);
+        // 2) Re-applying MotionWarp must create a separate managed layer and keep the user's layer.
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+            anim_core::motion_quality::QualityOp::MotionWarp,
+        ));
+        assert_eq!(app.stacks[0].layers.len(), 2);
+        assert_eq!(app.stacks[0].layers[0].weight_keys, vec![(0.25, 0.0)]);
+        // 3) Applying Transition must also keep the user's weight_keys layer untouched.
+        app.motion_quality_ui.transition.boundary_s = 0.5;
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+            anim_core::motion_quality::QualityOp::Transition,
+        ));
+        assert!(app.stacks[0].layers.iter().any(|l| l.weight_keys == vec![(0.25, 0.0)]));
+        // 4) Pending `record_run` weight slider change on managed layer detaches before ClearAll.
+        let mw_idx = app.stacks[0]
+            .layers
+            .iter()
+            .position(|l| l.managed_quality.as_deref() == Some("motion_warp"))
+            .unwrap();
+        app.record_run(("layer weight", mw_idx), "레이어 세기");
+        app.stacks[0].layers[mw_idx].weight = 0.4;
+        app.stacks[0].layers[mw_idx].detach_managed_quality();
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::ClearAll);
+        assert!(app.stacks[0].layers.iter().any(|l| (l.weight - 0.4).abs() < 1e-6));
+
+        // Re-Audit #2 P1 #2: inverted GUI stride manual contact range must error, NOT silently clamp.
+        app.motion_quality_ui.stride.in_place = false;
+        app.motion_quality_ui.stride_use_manual_contact = true;
+        app.motion_quality_ui.stride_manual_foot = Some(0);
+        app.motion_quality_ui.stride_manual_start_s = 0.7;
+        app.motion_quality_ui.stride_manual_end_s = 0.2;
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::Preview(
+            anim_core::motion_quality::QualityOp::Stride,
+        ));
+        assert!(!app.motion_quality_ui.has_preview(), "inverted stride manual range must fail, not silently clamp");
+
+        // Re-Audit #3 P1-E: GUI work_range ([0.7, 0.2], [0.2, 3.0], [2.0, 3.0]) and Transition
+        // protected range ([0.7, 0.2], [2.0, 3.0]) MUST fail cleanly and create 0 layers!
+        app.handle_motion_quality_ui_action(MotionQualityUiAction::CancelPreview);
+        app.stacks[0].layers.clear();
+        app.motion_quality_ui.motion_warp.target_pos = [0.0, 0.0, 1.0];
+        app.use_work_range = true;
+        for (ws, we) in [(0.7, 0.2), (0.2, 3.0), (2.0, 3.0)] {
+            app.work_start = ws;
+            app.work_end = we;
+            app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+                anim_core::motion_quality::QualityOp::MotionWarp,
+            ));
+            assert_eq!(
+                app.stacks[0].layers.len(),
+                0,
+                "invalid GUI work_range [{ws}, {we}] must not silently clamp or create a layer"
+            );
+        }
+        app.use_work_range = false;
+        app.motion_quality_ui.transition_use_protected = true;
+        for (ps, pe) in [(0.7, 0.2), (2.0, 3.0)] {
+            app.motion_quality_ui.transition_prot_start_s = ps;
+            app.motion_quality_ui.transition_prot_end_s = pe;
+            app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+                anim_core::motion_quality::QualityOp::Transition,
+            ));
+            assert_eq!(
+                app.stacks[0].layers.len(),
+                0,
+                "invalid GUI transition protected range [{ps}, {pe}] must fail, not omit or create a layer"
+            );
+        }
+        app.motion_quality_ui.transition_use_protected = false;
+
+        // Re-Audit #4 P1-1: Soloing a muted managed quality layer and pressing Restore MUST preserve
+        // `enabled_before_isolation`, original layer order, active_layer, and Undo/Redo!
+        {
+            app.stacks[0].layers.clear();
+            app.motion_quality_ui.motion_warp.target_pos = [0.0, 0.0, 1.0];
+            app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+                anim_core::motion_quality::QualityOp::MotionWarp,
+            ));
+            assert_eq!(app.stacks[0].layers.len(), 1);
+            app.stacks[0].layers[0].enabled = false;
+            let user_idx = app.stacks[0].add_layer("UserExtra", LayerMode::Additive);
+            app.stacks[0].layers[user_idx].enabled = true;
+            app.stacks[0].active_layer = Some(0);
+
+            // Simulate GUI Solo(0) -> reactivate -> Restore on [MotionWarp(off), UserExtra(on)].
+            let skel = app.model.as_ref().unwrap().skeleton.clone();
+            let before_solo = app.stacks[0].clone();
+            let mut cand = before_solo.clone();
+            assert!(cand.isolate(false, anim_core::layer::Isolation::Solo(0)));
+            assert_eq!(cand.layers[0].enabled_before_isolation, Some(false));
+            cand.layers[0].enabled = false;
+            anim_core::motion_quality::reactivate_managed_quality_layers(
+                &skel,
+                &mut cand,
+                &app.attached_props,
+                &app.physics_ui.colliders,
+                app.kinematics.apply_limits,
+                Some(0),
+                Some(&[0]),
+            )
+            .unwrap();
+            assert_eq!(cand.layers[0].managed_quality.as_deref(), Some("motion_warp"));
+            assert_eq!(cand.layers[0].enabled, true);
+            assert_eq!(cand.layers[0].enabled_before_isolation, Some(false));
+            assert_eq!(cand.layers[1].name, "UserExtra");
+            assert_eq!(cand.layers[1].enabled, false);
+            assert_eq!(cand.layers[1].enabled_before_isolation, Some(true));
+            assert_eq!(cand.active_layer, Some(0));
+
+            // Now Restore: MotionWarp MUST return to disabled at index 0, UserExtra enabled at index 1!
+            assert!(cand.isolate(false, anim_core::layer::Isolation::Restore));
+            assert_eq!(cand.layers[0].managed_quality.as_deref(), Some("motion_warp"));
+            assert_eq!(cand.layers[0].enabled, false);
+            assert_eq!(cand.layers[0].enabled_before_isolation, None);
+            assert_eq!(cand.layers[1].name, "UserExtra");
+            assert_eq!(cand.layers[1].enabled, true);
+            assert_eq!(cand.layers[1].enabled_before_isolation, None);
+            assert_eq!(cand.active_layer, Some(0));
+
+            // Re-Audit #5 P1 #3: Saved (JSON roundtripped) managed layer Solo -> Restore -> Undo -> Undo
+            // -> Redo -> Redo with `track_side_edits()` at EVERY step MUST keep `managed_quality` intact!
+            let saved_stack: anim_core::layer::LayerStack =
+                serde_json::from_str(&serde_json::to_string(&before_solo).unwrap()).unwrap();
+            app.stacks[0] = saved_stack;
+            app.forget_history();
+            assert!(app.apply_layer_isolation(0, anim_core::layer::Isolation::Solo(0)));
+            let after_solo = app.stacks[0].clone();
+            assert_eq!(after_solo.layers[0].managed_quality.as_deref(), Some("motion_warp"));
+            assert!(app.apply_layer_isolation(0, anim_core::layer::Isolation::Restore));
+            let after_restore = app.stacks[0].clone();
+            assert_eq!(after_restore.layers[0].managed_quality.as_deref(), Some("motion_warp"));
+
+            // Undo -> track_side_edits -> Undo -> track_side_edits -> Redo -> track_side_edits -> Redo
+            app.step_history(true).unwrap();
+            app.track_side_edits();
+            assert_eq!(app.stacks[0], after_solo, "Undo #1 lost managed_quality or state");
+            app.step_history(true).unwrap();
+            app.track_side_edits();
+            assert_eq!(app.stacks[0].layers[0].managed_quality.as_deref(), Some("motion_warp"));
+            app.step_history(false).unwrap();
+            app.track_side_edits();
+            assert_eq!(app.stacks[0], after_solo, "Redo #1 diverged from Solo snapshot");
+            app.step_history(false).unwrap();
+            app.track_side_edits();
+            assert_eq!(app.stacks[0], after_restore, "Redo #2 diverged from Restore snapshot");
+
+            // Duplicate layer names + active_layer = Some(2): Solo/Restore must keep active_layer = Some(2)!
+            let dup_idx = app.stacks[0].add_layer("UserExtra", LayerMode::Additive);
+            assert_eq!(dup_idx, 2);
+            app.stacks[0].active_layer = Some(2);
+            assert!(app.apply_layer_isolation(0, anim_core::layer::Isolation::Solo(0)));
+            assert_eq!(app.stacks[0].active_layer, Some(2));
+            assert!(app.apply_layer_isolation(0, anim_core::layer::Isolation::Restore));
+            assert_eq!(app.stacks[0].active_layer, Some(2));
+
+            // Audit #6 GUI regression (P1-1 & P1-2):
+            // 1) [UserUpstream(0, on), MotionWarp(1, on)] -> bypass -> solo(1) -> restore must
+            //    recompute already-enabled MotionWarp when UserUpstream flips false->true.
+            // 2) Toggling UserUpstream off via GUI checkbox helper (`try_edit_layers_checked`)
+            //    must recompute already-enabled MotionWarp and preserve ownership across Undo/Redo.
+            app.stacks[0].layers.clear();
+            app.stacks[0].active_layer = None;
+            let dur = app.stacks[0].duration();
+            let u_idx = app.stacks[0].add_layer("UserUpstream", LayerMode::Additive);
+            assert_eq!(u_idx, 0);
+            app.stacks[0].layers[0].clip.set_bone_key_channels(
+                0,
+                dur,
+                Some(Vec3::new(0.0, 0.0, 0.25)),
+                None,
+                None,
+                1e-6,
+            );
+            app.motion_quality_ui.motion_warp.target_pos = [0.0, 0.0, 1.0];
+            app.handle_motion_quality_ui_action(MotionQualityUiAction::Apply(
+                anim_core::motion_quality::QualityOp::MotionWarp,
+            ));
+            assert_eq!(app.stacks[0].layers.len(), 2);
+            assert_eq!(app.stacks[0].layers[1].managed_quality.as_deref(), Some("motion_warp"));
+            let skel_ref = app.model.as_ref().unwrap().skeleton.clone();
+            let pos_init = app.stacks[0].evaluate(&skel_ref, dur)[0].translation;
+            assert!((pos_init.z - 1.0).abs() < 1e-3, "init MotionWarp missed target: {pos_init:?}");
+
+            assert!(app.apply_layer_isolation(0, anim_core::layer::Isolation::Bypass));
+            assert!(app.apply_layer_isolation(0, anim_core::layer::Isolation::Solo(1)));
+            let pos_solo = app.stacks[0].evaluate(&skel_ref, dur)[0].translation;
+            assert!((pos_solo.z - 1.0).abs() < 1e-3, "solo MotionWarp missed target: {pos_solo:?}");
+            assert!(app.apply_layer_isolation(0, anim_core::layer::Isolation::Restore));
+            let pos_restored = app.stacks[0].evaluate(&skel_ref, dur)[0].translation;
+            assert!(
+                (pos_restored.z - 1.0).abs() < 1e-3,
+                "bypass->solo->restore drifted MotionWarp target: solo={pos_solo:?} restored={pos_restored:?}"
+            );
+            assert!(app.try_edit_layers_checked(0, "레이어 켜기·끄기", |st| {
+                st.layers[0].enabled = false;
+                true
+            }));
+            let pos_user_off = app.stacks[0].evaluate(&skel_ref, dur)[0].translation;
+            assert!(
+                (pos_user_off.z - 1.0).abs() < 1e-3,
+                "GUI upstream toggle off drifted MotionWarp target: off={pos_user_off:?} on={pos_restored:?}"
+            );
+            assert_eq!(app.stacks[0].layers[1].managed_quality.as_deref(), Some("motion_warp"));
+            app.step_history(true).unwrap();
+            app.track_side_edits();
+            assert!(app.stacks[0].layers[0].enabled);
+            assert_eq!(app.stacks[0].layers[1].managed_quality.as_deref(), Some("motion_warp"));
+            assert!((app.stacks[0].evaluate(&skel_ref, dur)[0].translation.z - 1.0).abs() < 1e-3);
+            app.step_history(false).unwrap();
+            app.track_side_edits();
+            assert!(!app.stacks[0].layers[0].enabled);
+            assert_eq!(app.stacks[0].layers[1].managed_quality.as_deref(), Some("motion_warp"));
+            assert!((app.stacks[0].evaluate(&skel_ref, dur)[0].translation.z - 1.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn gizmo_world_scale_keys_both_hands_and_undo_restores_the_clip() {
         let (mut app, mut draw) = hand_viewport();
         app.gizmo.mode = GizmoMode::Scale;
@@ -16309,6 +17003,23 @@ impl AnimApp {
                 t("불필요한 키 줄이기", "Reduce keys"),
                 t("움직임이 거의 그대로인 키를 줄입니다.", "Remove nearly redundant keys."),
             );
+            if self.shown(Feature::MotionQuality) {
+                let fps = self.stacks[idx].fps() as f64;
+                let dur = self.stacks[idx].duration();
+                let q_layers = anim_core::motion_quality::quality_layers_summary(&self.stacks[idx]);
+                if let Some(act) = draw_simple_quality_section(
+                    ui,
+                    &mut self.motion_quality_ui,
+                    true,
+                    fps,
+                    self.play_time,
+                    dur,
+                    &q_layers,
+                ) {
+                    self.handle_motion_quality_ui_action(act);
+                    return;
+                }
+            }
         }
         if level.is_none() && weight.is_none() && !speed && !looping && !reduce {
             return;
@@ -16701,6 +17412,942 @@ impl AnimApp {
             ctx.request_repaint();
         }
     }
+
+    fn selected_quality_bones(&self, skel: &anim_core::Skeleton) -> Vec<usize> {
+        if !self.motion_quality_ui.use_selected_bones || self.render_opts.selected_bones.is_empty() {
+            return Vec::new();
+        }
+        let mut out = self.render_opts.selected_bones.clone();
+        if self.symmetry {
+            for &b in &self.render_opts.selected_bones {
+                if let Some(m) = find_mirror_bone(skel, b) {
+                    if !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn quality_params_for_op(&self, skel: &anim_core::Skeleton, op: anim_core::motion_quality::QualityOp) -> serde_json::Value {
+        use anim_core::motion_quality::QualityOp;
+        let q = &self.motion_quality_ui;
+        let limits = self.kinematics.apply_limits;
+        let sel_bones = self.selected_quality_bones(skel);
+        let has_work = self.use_work_range;
+        let (work_s, work_e) = (self.work_start, self.work_end);
+        match op {
+            QualityOp::Transition => {
+                let mut v = serde_json::json!({
+                    "boundary_s": q.transition.boundary_s,
+                    "decay_s": q.transition.decay_s,
+                    "bones": sel_bones,
+                    "include_root": q.transition.include_root,
+                    "velocity_match": q.transition.velocity_match,
+                    "no_overshoot": q.transition.no_overshoot,
+                    "preserve_contacts": q.transition.preserve_contacts,
+                    "floor_y": q.transition.floor_y,
+                    "apply_limits": limits,
+                });
+                if q.transition_use_protected {
+                    v["protected_ranges_s"] = serde_json::json!([[q.transition_prot_start_s, q.transition_prot_end_s]]);
+                }
+                v
+            }
+            QualityOp::Stride => {
+                let mut v = serde_json::json!({
+                    "stride_ratio": q.stride.stride_ratio,
+                    "blend_s": q.stride.blend_s,
+                    "in_place": q.stride.in_place,
+                    "floor_y": q.stride.contact.floor_y,
+                    "virtual_ground_vel_mps": q.stride.contact.virtual_ground_vel_mps,
+                    "enter_height_m": q.stride.contact.enter_height_m,
+                    "exit_height_m": q.stride.contact.exit_height_m,
+                    "enter_speed_mps": q.stride.contact.enter_speed_mps,
+                    "exit_speed_mps": q.stride.contact.exit_speed_mps,
+                    "min_stance_s": q.stride.contact.min_stance_s,
+                    "apply_limits": limits,
+                });
+                if q.stride_use_manual_contact {
+                    if let Some(foot_b) = q.stride_manual_foot {
+                        let s = q.stride_manual_start_s;
+                        let e = q.stride_manual_end_s;
+                        let mut c = serde_json::json!({
+                            "bone_index": foot_b,
+                            "start_time": s,
+                            "end_time": e,
+                        });
+                        if let Some(pb) = q.stride_manual_pivot {
+                            c["pivot_bone"] = serde_json::json!(pb);
+                        }
+                        v["manual_contacts"] = serde_json::json!([c]);
+                    }
+                }
+                v
+            }
+            QualityOp::Grip => {
+                let default_prop = anim_core::motion_ops::pick_weapon(
+                    skel,
+                    self.attached_props.iter().map(|p| (p.socket_bone, p.visible)),
+                )
+                .unwrap_or(0);
+                let mut v = serde_json::json!({
+                    "prop_index": q.grip.prop_index.unwrap_or(default_prop),
+                    "enable_inertia": q.grip.enable_inertia,
+                    "mass_kg": q.grip.inertia.mass_kg,
+                    "weapon_length_m": q.grip.inertia.weapon_length_m,
+                    "stiffness": q.grip.inertia.stiffness,
+                    "damping_ratio": q.grip.inertia.damping_ratio,
+                    "max_lag_deg": q.grip.inertia.max_lag_deg,
+                    "check_torso_collision": q.grip.check_torso_collision,
+                    "apply_limits": limits,
+                });
+                if q.grip_override_primary_pt {
+                    v["prop_primary_local"] = serde_json::json!(q.grip_prop_primary_xyz);
+                }
+                if q.grip_two_hand {
+                    let wins: Vec<serde_json::Value> = q
+                        .grip_windows_ui
+                        .iter()
+                        .map(|w| {
+                            let mut win = serde_json::json!({
+                                "start_s": w.start_s,
+                                "end_s": w.end_s,
+                                "blend_s": w.blend_s,
+                            });
+                            if w.use_local_pts {
+                                win["prop_local_start"] = serde_json::json!(w.start_xyz);
+                                win["prop_local_end"] = serde_json::json!(w.end_xyz);
+                            }
+                            win
+                        })
+                        .collect();
+                    if !wins.is_empty() {
+                        v["grip_windows"] = serde_json::json!(wins);
+                    }
+                }
+                v
+            }
+            QualityOp::MotionWarp => {
+                let mut v = serde_json::json!({
+                    "target_pos": q.motion_warp.target_pos,
+                    "warp_translation": q.motion_warp.warp_translation,
+                    "warp_y": q.motion_warp.warp_y,
+                    "preserve_post_offset": q.motion_warp.preserve_post_offset,
+                });
+                if has_work {
+                    v["start_s"] = serde_json::json!(work_s);
+                    v["end_s"] = serde_json::json!(work_e);
+                }
+                if q.motion_warp_use_yaw {
+                    v["target_yaw_deg"] = serde_json::json!(q.motion_warp_yaw_deg);
+                }
+                v
+            }
+            QualityOp::OrientationWarp => serde_json::json!({
+                "yaw_deg": q.orientation.yaw_deg,
+                "pelvis_weight": q.orientation.pelvis_weight,
+                "spine_counter_weight": q.orientation.spine_counter_weight,
+                "head_counter_weight": q.orientation.head_counter_weight,
+                "lock_feet": q.orientation.lock_feet,
+                "floor_y": q.orientation.floor_y,
+                "apply_limits": limits,
+            }),
+            QualityOp::SlopeWarp => serde_json::json!({
+                "slope_deg": q.slope.slope_deg,
+                "slope_dir_deg": q.slope.slope_dir_deg,
+                "pelvis_adapt": q.slope.pelvis_adapt,
+                "ankle_align": q.slope.ankle_align,
+                "floor_y": q.slope.floor_y,
+                "apply_limits": limits,
+            }),
+            QualityOp::Leaning => serde_json::json!({
+                "accel_lean_deg": q.leaning.accel_lean_deg,
+                "turn_lean_deg": q.leaning.turn_lean_deg,
+                "max_lean_deg": q.leaning.max_lean_deg,
+                "smooth_s": q.leaning.smooth_s,
+                "avoid_double_lean": q.leaning.avoid_double_lean,
+                "apply_limits": limits,
+            }),
+            QualityOp::HitReaction => serde_json::json!({
+                "hit_region": q.hit_reaction.hit_region,
+                "direction_world": q.hit_reaction.direction_world,
+                "hit_time_s": q.hit_reaction.hit_time_s,
+                "strength": q.hit_reaction.strength,
+                "rise_s": q.hit_reaction.rise_s,
+                "recovery_s": q.hit_reaction.recovery_s,
+                "cascade_delay_s": q.hit_reaction.cascade_delay_s,
+                "shift_pelvis": q.hit_reaction.shift_pelvis,
+                "apply_limits": limits,
+            }),
+            QualityOp::ActiveRagdoll => {
+                let mut v = serde_json::json!({
+                    "bones": sel_bones,
+                    "stiffness": q.active_ragdoll.stiffness,
+                    "damping_ratio": q.active_ragdoll.damping_ratio,
+                    "muscle_strength": q.active_ragdoll.muscle_strength,
+                    "gravity_scale": q.active_ragdoll.gravity_scale,
+                    "impulse_world": q.active_ragdoll.impulse_world,
+                    "blend_s": q.active_ragdoll.blend_s,
+                    "apply_limits": limits,
+                });
+                if has_work {
+                    v["start_s"] = serde_json::json!(work_s);
+                    v["end_s"] = serde_json::json!(work_e);
+                }
+                v
+            }
+            QualityOp::LookAt => {
+                let mut v = serde_json::json!({
+                    "aim_yaw_deg": q.look_at.aim_yaw_deg,
+                    "aim_pitch_deg": q.look_at.aim_pitch_deg,
+                    "blend_s": q.look_at.blend_s,
+                    "spine_weight": q.look_at.spine_weight,
+                    "neck_weight": q.look_at.neck_weight,
+                    "head_weight": q.look_at.head_weight,
+                    "eye_weight": q.look_at.eye_weight,
+                    "max_yaw_deg": q.look_at.max_yaw_deg,
+                    "max_pitch_deg": q.look_at.max_pitch_deg,
+                    "apply_limits": limits,
+                });
+                if q.look_at_use_world {
+                    v["target_world"] = serde_json::json!(q.look_at_world_xyz);
+                }
+                if has_work {
+                    v["start_s"] = serde_json::json!(work_s);
+                    v["end_s"] = serde_json::json!(work_e);
+                }
+                v
+            }
+            QualityOp::MotionFilter => {
+                let mut v = serde_json::json!({
+                    "min_cutoff_hz": q.motion_filter.min_cutoff_hz,
+                    "beta": q.motion_filter.beta,
+                    "d_cutoff_hz": q.motion_filter.d_cutoff_hz,
+                    "bones": sel_bones,
+                    "filter_root": q.motion_filter.filter_root,
+                    "filter_root_translation": q.motion_filter.filter_root_translation,
+                    "zero_phase": q.motion_filter.zero_phase,
+                    "apply_limits": limits,
+                });
+                if has_work {
+                    v["start_s"] = serde_json::json!(work_s);
+                    v["end_s"] = serde_json::json!(work_e);
+                }
+                v
+            }
+            QualityOp::Balance => serde_json::json!({
+                "strength": q.balance.strength,
+                "floor_y": q.balance.floor_y,
+                "weapon_mass_kg": q.balance.weapon_mass_kg,
+                "lock_feet": q.balance.lock_feet,
+                "max_shift_m": q.balance.max_shift_m,
+                "apply_limits": limits,
+            }),
+            QualityOp::Breathing => serde_json::json!({
+                "breaths_per_min": q.breathing.breaths_per_min,
+                "chest_deg": q.breathing.chest_deg,
+                "shoulder_deg": q.breathing.shoulder_deg,
+                "sway_m": q.breathing.sway_m,
+                "phase_offset": q.breathing.phase_offset,
+                "seamless_loop": q.breathing.seamless_loop,
+                "lock_feet": q.breathing.lock_feet,
+                "lock_hands": q.breathing.lock_hands,
+                "apply_limits": limits,
+            }),
+        }
+    }
+
+    fn handle_motion_quality_ui_action(&mut self, action: MotionQualityUiAction) {
+        self.drop_empty_step();
+        use anim_core::motion_quality::{
+            clear_quality_layers, compute_input_version, evaluate_clip_quality_with_project,
+            execute_quality_from_json_in_clip, mute_quality_layers, QualityVersionInput,
+        };
+        let Some(idx) = self.active_stack.filter(|&i| i < self.stacks.len()) else {
+            return;
+        };
+        let Some(model) = self.model.clone() else {
+            return;
+        };
+        let jl = anim_core::joint_limit_overrides();
+        let al = anim_core::anatomical_limit_overrides();
+
+        match action {
+            MotionQualityUiAction::CancelPreview => {
+                self.motion_quality_ui.clear_preview();
+                self.sync_working_pose();
+                self.status_msg = t("미리보기를 취소했습니다.", "Preview cancelled.").into();
+            }
+            MotionQualityUiAction::ToggleAll(enabled) => {
+                self.abandon_clip_edits(Some(idx));
+                let before = self.stacks[idx].clone();
+                if enabled {
+                    let mut candidate = before.clone();
+                    match anim_core::motion_quality::reactivate_managed_quality_layers(
+                        &model.skeleton,
+                        &mut candidate,
+                        &self.attached_props,
+                        &self.physics_ui.colliders,
+                        self.kinematics.apply_limits,
+                        Some(idx),
+                        None,
+                    ) {
+                        Ok((total, toggled)) => {
+                            if toggled > 0 {
+                                self.stacks[idx] = candidate;
+                                self.record_quality_clip(
+                                    t("보정 레이어 전체 켜기", "Enable quality layers"),
+                                    before,
+                                );
+                            }
+                            self.sync_working_pose();
+                            self.status_msg = if crate::lang::is_english() {
+                                format!("Re-enabled {toggled} of {total} polish layers.")
+                            } else {
+                                format!("동작 품질 보정 레이어 {total}개 중 {toggled}개를 다시 켰습니다.")
+                            };
+                        }
+                        Err(e) => {
+                            self.status_msg = format!(
+                                "{}: {}",
+                                t("보정 레이어 켜기 차단", "Enable polish layers blocked"),
+                                localize_quality_text(&e)
+                            );
+                        }
+                    }
+                } else {
+                    let (total, toggled) = mute_quality_layers(&mut self.stacks[idx]);
+                    if toggled > 0 {
+                        self.record_quality_clip(
+                            t("보정 레이어 전체 끄기", "Mute quality layers"),
+                            before,
+                        );
+                    }
+                    self.sync_working_pose();
+                    self.status_msg = if crate::lang::is_english() {
+                        format!("Muted {toggled} of {total} polish layers.")
+                    } else {
+                        format!("동작 품질 보정 레이어 {total}개 중 {toggled}개를 잠시 껐습니다.")
+                    };
+                }
+            }
+            MotionQualityUiAction::ClearAll => {
+                self.abandon_clip_edits(Some(idx));
+                let before = self.stacks[idx].clone();
+                let removed = clear_quality_layers(&mut self.stacks[idx]);
+                if removed > 0 {
+                    self.record_quality_clip(t("보정 레이어 지우기", "Clear quality layers"), before);
+                }
+                self.sync_working_pose();
+                self.status_msg = if crate::lang::is_english() {
+                    format!("Removed {removed} polish layer(s).")
+                } else {
+                    format!("동작 품질 보정 레이어 {removed}개를 삭제했습니다.")
+                };
+            }
+            MotionQualityUiAction::Preview(op) => {
+                let params = self.quality_params_for_op(&model.skeleton, op);
+                let version = compute_input_version(&QualityVersionInput {
+                    room_name: &self.room_name,
+                    clip_index: idx,
+                    skeleton: &model.skeleton,
+                    stack: &self.stacks[idx],
+                    props: &self.attached_props,
+                    colliders: &self.physics_ui.colliders,
+                    ik_limits: self.kinematics.apply_limits,
+                    joint_limits: &jl,
+                    anatomical_joint_limits: &al,
+                    operation: op.as_str(),
+                    params: &params,
+                });
+                match execute_quality_from_json_in_clip(
+                    &model.skeleton,
+                    &self.stacks[idx],
+                    &self.attached_props,
+                    &self.physics_ui.colliders,
+                    op,
+                    &params,
+                    self.kinematics.apply_limits,
+                    Some(idx),
+                ) {
+                    Ok((preview_stack, report)) => {
+                        let passed = report
+                            .get("passed")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true);
+                        let summary = format_quality_report_summary(op, &report, true);
+                        let warnings = collect_localized_warnings(&report);
+                        self.motion_quality_ui.preview_stack = Some(preview_stack);
+                        self.motion_quality_ui.preview_op = Some(op);
+                        self.motion_quality_ui.preview_clip_index = Some(idx);
+                        self.motion_quality_ui.preview_version = Some(version);
+                        self.motion_quality_ui.preview_report = Some(report);
+                        self.motion_quality_ui.preview_passed = passed;
+                        self.motion_quality_ui.preview_summary = Some(summary.clone());
+                        self.motion_quality_ui.preview_warnings = warnings;
+                        self.sync_working_pose();
+                        self.status_msg = summary;
+                    }
+                    Err(e) => {
+                        self.motion_quality_ui.clear_preview();
+                        self.status_msg = format!(
+                            "{}: {}",
+                            t("미리보기 실패", "Preview failed"),
+                            localize_quality_text(&e)
+                        );
+                    }
+                }
+            }
+            MotionQualityUiAction::Apply(op) => {
+                let params = self.quality_params_for_op(&model.skeleton, op);
+                let version = compute_input_version(&QualityVersionInput {
+                    room_name: &self.room_name,
+                    clip_index: idx,
+                    skeleton: &model.skeleton,
+                    stack: &self.stacks[idx],
+                    props: &self.attached_props,
+                    colliders: &self.physics_ui.colliders,
+                    ik_limits: self.kinematics.apply_limits,
+                    joint_limits: &jl,
+                    anatomical_joint_limits: &al,
+                    operation: op.as_str(),
+                    params: &params,
+                });
+
+                let result = if self.motion_quality_ui.preview_stack.is_some() {
+                    let matches = self.motion_quality_ui.preview_op == Some(op)
+                        && self.motion_quality_ui.preview_clip_index == Some(idx)
+                        && self.motion_quality_ui.preview_version.as_deref() == Some(version.as_str());
+                    if !matches {
+                        self.motion_quality_ui.clear_preview();
+                        self.sync_working_pose();
+                        let msg = t(
+                            "미리보기 이후 클립·소품 또는 설정이 바뀌었습니다. 다시 미리보기한 뒤 적용하세요.",
+                            "Clip, props, or settings changed after preview. Please preview again before applying.",
+                        );
+                        self.status_msg = msg.to_string();
+                        return;
+                    }
+                    if !self.motion_quality_ui.preview_passed {
+                        let msg = t(
+                            "미리보기 품질 기준에 미달해 레이어 적용을 차단했습니다.",
+                            "Apply blocked because preview failed quality checks.",
+                        );
+                        self.status_msg = msg.to_string();
+                        return;
+                    }
+                    let st = self.motion_quality_ui.preview_stack.take().unwrap();
+                    let rep = self
+                        .motion_quality_ui
+                        .preview_report
+                        .take()
+                        .unwrap_or(serde_json::Value::Null);
+                    let summary = format_quality_report_summary(op, &rep, false);
+                    let warns = collect_localized_warnings(&rep);
+                    Ok((st, summary, warns))
+                } else {
+                    execute_quality_from_json_in_clip(
+                        &model.skeleton,
+                        &self.stacks[idx],
+                        &self.attached_props,
+                        &self.physics_ui.colliders,
+                        op,
+                        &params,
+                        self.kinematics.apply_limits,
+                        Some(idx),
+                    )
+                    .and_then(|(st, rep)| {
+                        if rep.get("passed").and_then(serde_json::Value::as_bool) == Some(false) {
+                            let reasons: Vec<String> = rep["failure_reasons"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(localize_quality_text)
+                                .collect();
+                            return Err(if reasons.is_empty() {
+                                t("품질 기준 미달로 적용을 차단했습니다.", "Apply blocked by quality checks.").to_string()
+                            } else {
+                                reasons.join(" / ")
+                            });
+                        }
+                        let sum = format_quality_report_summary(op, &rep, false);
+                        let warns = collect_localized_warnings(&rep);
+                        Ok((st, sum, warns))
+                    })
+                };
+
+                match result {
+                    Ok((new_stack, summary, warnings)) => {
+                        self.abandon_clip_edits(Some(idx));
+                        if new_stack != self.stacks[idx] {
+                            let before = self.stacks[idx].clone();
+                            self.stacks[idx] = new_stack;
+                            self.record_quality_clip(
+                                if crate::lang::is_english() { op.label_en() } else { op.label_ko() },
+                                before,
+                            );
+                        }
+                        self.motion_quality_ui.clear_preview();
+                        self.motion_quality_ui.preview_summary = Some(summary.clone());
+                        self.motion_quality_ui.preview_warnings = warnings;
+                        self.sync_working_pose();
+                        self.status_msg = summary;
+                    }
+                    Err(e) => {
+                        self.status_msg = format!(
+                            "{}: {}",
+                            t("보정 적용 실패", "Apply failed"),
+                            localize_quality_text(&e)
+                        );
+                    }
+                }
+            }
+            MotionQualityUiAction::EvaluateW00 => {
+                let mut params = serde_json::json!({
+                    "floor_y": self.floor_y,
+                    "check_project_roundtrip": true,
+                    "fbx_anim_only": self.motion_quality_ui.eval_fbx_anim_only,
+                });
+                if self.motion_quality_ui.eval_check_boundary {
+                    params["boundary_s"] = serde_json::json!(self.motion_quality_ui.eval_boundary_s);
+                }
+                if self.motion_quality_ui.eval_fbx_mode != "none" {
+                    params["fbx_roundtrip"] = serde_json::json!(self.motion_quality_ui.eval_fbx_mode);
+                }
+                let live_proj = anim_core::project::AnimProject {
+                    version: anim_core::project::PROJECT_VERSION,
+                    model_path: self
+                        .model_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    active_stack: self.active_stack,
+                    stacks: self.stacks.clone(),
+                    pose_library: self.pose_library.clone(),
+                    colliders: Some(self.physics_ui.colliders.clone()),
+                    props: self.saved_props(),
+                    source_project: None,
+                    bone_edits: self.bone_edits.clone(),
+                    joint_limits: jl,
+                    anatomical_joint_limits: al,
+                    main_joint_overrides: self.main_joint_overrides.clone(),
+                };
+                match evaluate_clip_quality_with_project(
+                    &model,
+                    &self.stacks[idx],
+                    &self.attached_props,
+                    Some(&live_proj),
+                    Some(idx),
+                    &params,
+                ) {
+                    Ok(v) => {
+                        let text = format_w00_eval_summary(&v);
+                        self.motion_quality_ui.eval_summary = Some(text);
+                        self.status_msg = t("W00 품질 측정을 완료했습니다.", "W00 quality measurement finished.").into();
+                    }
+                    Err(e) => {
+                        let msg = localize_quality_text(&e);
+                        self.motion_quality_ui.eval_summary = Some(format!("{}: {msg}", t("측정 오류", "Measurement error")));
+                        self.status_msg = format!("{}: {msg}", t("W00 측정 실패", "W00 measurement failed"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn has_hangul(s: &str) -> bool {
+    s.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c) || ('\u{3131}'..='\u{318E}').contains(&c))
+}
+
+fn localize_quality_text(raw: &str) -> String {
+    localize_quality_text_for(raw, crate::lang::is_english())
+}
+
+fn localize_quality_text_for(raw: &str, en: bool) -> String {
+    if !en || !has_hangul(raw) {
+        return raw.to_string();
+    }
+    if raw.contains("가상 지면 속도") {
+        return "Virtual ground velocity required for in-place clip".to_string();
+    }
+    if raw.contains("발 본") {
+        return "No foot bones detected on skeleton".to_string();
+    }
+    if raw.contains("접지 구간이 검출되지") {
+        return "No stance contact windows detected (airborne or above thresholds)".to_string();
+    }
+    if raw.contains("주손 파지 접점을 확정할 수 없어") || raw.contains("주손 접점") {
+        return "Primary grip point is unresolved (specify primary_hand_local / prop_primary_local)".to_string();
+    }
+    if raw.contains("한손 무기") {
+        return "One-handed weapon (secondary hand unspecified)".to_string();
+    }
+    if raw.contains("보조 손이 무기 손잡이에 닿지 않는") {
+        return "Secondary hand cannot reach the weapon handle on one or more frames".to_string();
+    }
+    if raw.contains("주손 파지 오차") {
+        return "Primary hand grip error exceeded threshold (p95 5mm / max 10mm)".to_string();
+    }
+    if raw.contains("보조 손 파지 오차") || raw.contains("보조 손 파지 이탈") {
+        return "Secondary hand grip error exceeded threshold (p95 5mm / max 10mm)".to_string();
+    }
+    if raw.contains("무기 최고 속도") {
+        return "Peak weapon tip velocity dropped below 95% of original".to_string();
+    }
+    if raw.contains("무기 날 방향") {
+        return "Weapon blade edge orientation flipped".to_string();
+    }
+    if raw.contains("몸통 충돌") {
+        return "New torso collision(s) detected after polish".to_string();
+    }
+    if raw.contains("타격 첫 접촉") || raw.contains("타격 최고속도") {
+        return "Hit first-contact timing shifted beyond 0.25 frames".to_string();
+    }
+    if raw.contains("발 밀림") {
+        return "Foot slide p95 exceeded threshold (10mm)".to_string();
+    }
+    if raw.contains("바닥 관통") {
+        return "Foot floor penetration exceeded threshold (5mm)".to_string();
+    }
+    if raw.contains("밀림이 늘어난") {
+        return "One or more foot contact segments worsened in slide".to_string();
+    }
+    if raw.contains("잠금 본") {
+        return "Locked bone moved during polish or downstream replay".to_string();
+    }
+    if raw.contains("보호 구간") {
+        return "Protected range pose changed or clipped decay window".to_string();
+    }
+    if raw.contains("감쇠 종료 잔차") {
+        return "End-of-decay residual exceeded 0.1 deg".to_string();
+    }
+    if raw.contains("다리 도달 한계") {
+        return "Requested stride ratio exceeded leg reach and was clamped".to_string();
+    }
+    if raw.contains("루트/골반 본") {
+        return "Root/pelvis bones excluded per settings".to_string();
+    }
+    if raw.contains("부착된 무기/소품이 없습니다") {
+        return "No attached weapon or prop found".to_string();
+    }
+    "Quality check diagnostic reported (switch to Korean or inspect JSON for full details)".to_string()
+}
+
+fn localize_stride_skip_for(code: Option<&str>, raw: &str, en: bool) -> String {
+    if !en {
+        return raw.to_string();
+    }
+    match code {
+        Some("missing_virtual_ground_vel") => "virtual ground velocity not set for in-place clip".to_string(),
+        Some("no_feet") => "no foot bones detected".to_string(),
+        Some("no_contacts") => "no ground contacts detected".to_string(),
+        _ => localize_quality_text_for(raw, en),
+    }
+}
+
+fn collect_localized_warnings(report: &serde_json::Value) -> Vec<String> {
+    collect_localized_warnings_for(report, crate::lang::is_english())
+}
+
+fn collect_localized_warnings_for(report: &serde_json::Value, en: bool) -> Vec<String> {
+    report["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|s| localize_quality_text_for(s, en))
+        .collect()
+}
+
+fn fmt_opt_f64(v: Option<f64>, prec: usize, unit: &str) -> String {
+    match v {
+        Some(n) => format!("{n:.prec$}{unit}"),
+        None => "N/A".to_string(),
+    }
+}
+
+fn format_quality_report_summary(
+    op: anim_core::motion_quality::QualityOp,
+    r: &serde_json::Value,
+    preview: bool,
+) -> String {
+    format_quality_report_summary_for(op, r, preview, crate::lang::is_english())
+}
+
+fn format_quality_report_summary_for(
+    op: anim_core::motion_quality::QualityOp,
+    r: &serde_json::Value,
+    preview: bool,
+    en: bool,
+) -> String {
+    use anim_core::motion_quality::QualityOp;
+    let tag = if preview {
+        if en { "[Preview]" } else { "[미리보기]" }
+    } else if en {
+        "[Applied]"
+    } else {
+        "[적용됨]"
+    };
+    let blocked = if r.get("passed").and_then(serde_json::Value::as_bool) == Some(false) {
+        if en { " [BLOCKED]" } else { " [적용 차단]" }
+    } else {
+        ""
+    };
+    let bones_n = r["changed_bones"].as_array().map_or(0, Vec::len);
+    match op {
+        QualityOp::Transition => {
+            let b = r["before"][0]["p95"].as_f64();
+            let a = r["after"][0]["p95"].as_f64();
+            let res = r["end_residual_max_deg"].as_f64();
+            match (b, a) {
+                (Some(bv), Some(av)) if en => format!("{tag}{blocked} Inertialization · vel diff {bv:.1} -> {av:.1}°/s · end err {} · {bones_n} bones", fmt_opt_f64(res, 3, "°")),
+                (Some(bv), Some(av)) => format!("{tag}{blocked} 전환 관성 · 각속도 차이 {bv:.1} → {av:.1}°/s · 끝 오차 {} · 변경 본 {bones_n}개", fmt_opt_f64(res, 3, "°")),
+                _ if en => format!("{tag}{blocked} Inertialization · {bones_n} bones"),
+                _ => format!("{tag}{blocked} 전환 관성 · 변경 본 {bones_n}개"),
+            }
+        }
+        QualityOp::Stride => {
+            if let Some(skip) = r["skipped_reason"].as_str() {
+                let localized = localize_stride_skip_for(r["skipped_code"].as_str(), skip, en);
+                return if en {
+                    format!("{tag} Stride skipped: {localized}")
+                } else {
+                    format!("{tag} 보폭 보정 건너뜀: {localized}")
+                };
+            }
+            let req = fmt_opt_f64(r["requested_ratio"].as_f64(), 2, "x");
+            let eff = fmt_opt_f64(r["effective_ratio"].as_f64(), 2, "x");
+            let bs = fmt_opt_f64(r["before"]["slide_mm"]["p95"].as_f64(), 1, "mm");
+            let as_ = fmt_opt_f64(r["after"]["slide_mm"]["p95"].as_f64(), 1, "mm");
+            let pen = fmt_opt_f64(r["after"]["floor_penetration_mm"]["max"].as_f64(), 1, "mm");
+            if en {
+                format!("{tag}{blocked} Stride {req} (eff {eff}) · slide {bs} -> {as_} · floor pen {pen}")
+            } else {
+                format!("{tag}{blocked} 보폭 {req}(적용 {eff}) · 발 밀림 {bs} → {as_} · 바닥 관통 {pen}")
+            }
+        }
+        QualityOp::Grip => {
+            let sec = r["secondary_grip_after"]["p95"].as_f64();
+            let spd = fmt_opt_f64(r["peak_speed_ratio"].as_f64().map(|x| x * 100.0), 1, "%");
+            match sec {
+                Some(e) if en => format!("{tag}{blocked} Weapon Grip · off-hand p95 {e:.2}mm · peak speed {spd}"),
+                Some(e) => format!("{tag}{blocked} 무기 관성·파지 · 보조 손 오차 p95 {e:.2}mm · 최고 속도 유지 {spd}"),
+                None if en => format!("{tag}{blocked} 1H Weapon Inertia · peak speed {spd} · {bones_n} bones"),
+                None => format!("{tag}{blocked} 한손 무기 관성 · 최고 속도 유지 {spd} · 변경 본 {bones_n}개"),
+            }
+        }
+        QualityOp::MotionWarp => {
+            let err = fmt_opt_f64(r["arrival_error_mm"].as_f64(), 2, "mm");
+            if en {
+                format!("{tag}{blocked} Motion Warp · arrival err {err} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 모션 워핑 · 도착 오차 {err} · 변경 본 {bones_n}개")
+            }
+        }
+        QualityOp::OrientationWarp => {
+            let yaw = fmt_opt_f64(r["yaw_deg"].as_f64(), 1, "°");
+            if en {
+                format!("{tag}{blocked} Orientation Warp {yaw} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 이동 방향 하체 회전 {yaw} · 변경 본 {bones_n}개")
+            }
+        }
+        QualityOp::SlopeWarp => {
+            let deg = fmt_opt_f64(r["slope_deg"].as_f64(), 1, "°");
+            let shift = fmt_opt_f64(r["max_pelvis_shift_mm"].as_f64(), 1, "mm");
+            if en {
+                format!("{tag}{blocked} Slope Warp {deg} · pelvis shift max {shift} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 경사 {deg} 맞춤 · 골반 이동 최대 {shift} · 변경 본 {bones_n}개")
+            }
+        }
+        QualityOp::Leaning => {
+            let p = fmt_opt_f64(r["peak_pitch_deg"].as_f64(), 1, "°");
+            let b = fmt_opt_f64(r["peak_bank_deg"].as_f64(), 1, "°");
+            if en {
+                format!("{tag}{blocked} Leaning · peak pitch {p} / bank {b} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 몸 기울기 · 최대 앞뒤 {p} / 좌우 {b} · 변경 본 {bones_n}개")
+            }
+        }
+        QualityOp::HitReaction => {
+            let peak = fmt_opt_f64(r["peak_recoil_deg"].as_f64(), 1, "°");
+            let bone = r["hit_bone"].as_str().unwrap_or("?");
+            if en {
+                format!("{tag}{blocked} Hit Reaction ({bone}) · peak recoil {peak} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 피격 반동({bone}) · 최대 반동 {peak} · 변경 본 {bones_n}개")
+            }
+        }
+        QualityOp::ActiveRagdoll => {
+            let dev = fmt_opt_f64(r["max_deviation_deg"].as_f64(), 1, "°");
+            if en {
+                format!("{tag}{blocked} Active Ragdoll · max deviation {dev} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 액티브 래그돌 · 최대 편차 {dev} · 변경 본 {bones_n}개")
+            }
+        }
+        QualityOp::LookAt => {
+            let y = fmt_opt_f64(r["max_yaw_applied_deg"].as_f64(), 1, "°");
+            let p = fmt_opt_f64(r["max_pitch_applied_deg"].as_f64(), 1, "°");
+            if en {
+                format!("{tag}{blocked} Look At · yaw {y} / pitch {p} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 시선/조준 · 적용 좌우 {y} / 상하 {p} · 변경 본 {bones_n}개")
+            }
+        }
+        QualityOp::MotionFilter => {
+            let jb = fmt_opt_f64(r["jitter_before_deg_s2"].as_f64(), 0, "");
+            let ja = fmt_opt_f64(r["jitter_after_deg_s2"].as_f64(), 0, "°/s²");
+            let pk = fmt_opt_f64(r["peak_speed_retention_pct"].as_f64(), 1, "%");
+            if en {
+                format!("{tag}{blocked} Motion Filter · jitter {jb} -> {ja} · peak speed {pk}")
+            } else {
+                format!("{tag}{blocked} 떨림 제거 · 떨림 {jb} → {ja} · 최고 속도 유지 {pk}")
+            }
+        }
+        QualityOp::Balance => {
+            let b = fmt_opt_f64(r["before"]["max"].as_f64(), 1, "mm");
+            let a = fmt_opt_f64(r["after"]["max"].as_f64(), 1, "mm");
+            if en {
+                format!("{tag}{blocked} Balance · CoM excursion max {b} -> {a} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 균형 보정 · CoM 이탈 최대 {b} → {a} · 변경 본 {bones_n}개")
+            }
+        }
+        QualityOp::Breathing => {
+            let cyc = fmt_opt_f64(r["effective_cycles"].as_f64(), 0, "");
+            let seam = fmt_opt_f64(r["loop_seam_deg"].as_f64(), 3, "°");
+            if en {
+                format!("{tag}{blocked} Breathing · {cyc} cycles · seam err {seam} · {bones_n} bones")
+            } else {
+                format!("{tag}{blocked} 독립 호흡 · {cyc}주기 · 루프 이음 오차 {seam} · 변경 본 {bones_n}개")
+            }
+        }
+    }
+}
+
+fn format_w00_eval_summary(v: &serde_json::Value) -> String {
+    format_w00_eval_summary_for(v, crate::lang::is_english())
+}
+
+fn format_w00_eval_summary_for(v: &serde_json::Value, en: bool) -> String {
+    let mut lines = Vec::new();
+    let clip = v["clip"].as_str().unwrap_or("?");
+    let fps = v["fps"].as_f64().unwrap_or(60.0);
+    let dur = v["duration_s"].as_f64().unwrap_or(0.0);
+    lines.push(if en {
+        format!("Clip: {clip} ({fps:.0}fps, {dur:.2}s)")
+    } else {
+        format!("클립: {clip} ({fps:.0}fps, {dur:.2}s)")
+    });
+    if let Some(p95) = v["transition"]["p95"].as_f64() {
+        let mx = fmt_opt_f64(v["transition"]["max"].as_f64(), 1, "°/s");
+        lines.push(if en {
+            format!("Transition ang-vel diff: p95 {p95:.1}°/s, max {mx}")
+        } else {
+            format!("전환 각속도 차이: p95 {p95:.1}°/s, max {mx}")
+        });
+    } else if let Some(why) = v["transition"]["skipped_reason"].as_str() {
+        let loc = localize_quality_text_for(why, en);
+        lines.push(if en {
+            format!("Transition: N/A ({loc})")
+        } else {
+            format!("전환 각속도 차이: N/A ({loc})")
+        });
+    }
+    if let Some(slide) = v["foot"]["slide_mm"]["p95"].as_f64() {
+        let pen = fmt_opt_f64(v["foot"]["floor_penetration_mm"]["max"].as_f64(), 1, "mm");
+        lines.push(if en {
+            format!("Foot slide: p95 {slide:.1}mm · floor pen max {pen}")
+        } else {
+            format!("발 밀림: p95 {slide:.1}mm · 바닥 관통 max {pen}")
+        });
+    } else if let Some(why) = v["foot"]["slide_mm"]["skipped_reason"].as_str() {
+        let loc = localize_quality_text_for(why, en);
+        lines.push(if en {
+            format!("Foot slide: N/A ({loc})")
+        } else {
+            format!("발 밀림: N/A ({loc})")
+        });
+    }
+    if let Some(com) = v["balance"]["max"].as_f64() {
+        lines.push(if en {
+            format!("CoM support excursion: max {com:.1}mm")
+        } else {
+            format!("무게중심 지지 이탈: max {com:.1}mm")
+        });
+    } else if let Some(why) = v["balance"]["skipped_reason"].as_str() {
+        let loc = localize_quality_text_for(why, en);
+        lines.push(if en {
+            format!("CoM balance: N/A ({loc})")
+        } else {
+            format!("무게중심 지지 이탈: N/A ({loc})")
+        });
+    }
+    if let Some(g) = v["grip"]["p95"].as_f64() {
+        lines.push(if en {
+            format!("Primary grip err: p95 {g:.2}mm")
+        } else {
+            format!("주손 파지 오차: p95 {g:.2}mm")
+        });
+    } else if let Some(why) = v["grip"]["skipped_reason"].as_str() {
+        let loc = localize_quality_text_for(why, en);
+        lines.push(if en {
+            format!("Primary grip: N/A ({loc})")
+        } else {
+            format!("주손 파지 오차: N/A ({loc})")
+        });
+    }
+    if let Some(g2) = v["grip_secondary"]["p95"].as_f64() {
+        lines.push(if en {
+            format!("Secondary grip err: p95 {g2:.2}mm")
+        } else {
+            format!("보조 손 파지 오차: p95 {g2:.2}mm")
+        });
+    }
+    if let Some(pr) = v["project_roundtrip"]["frame_pos_mm"]["max"].as_f64() {
+        let rr = fmt_opt_f64(v["project_roundtrip"]["frame_rot_deg"]["max"].as_f64(), 4, "°");
+        lines.push(if en {
+            format!("Project JSON round-trip: pos {pr:.4}mm, rot {rr}")
+        } else {
+            format!("프로젝트 JSON 왕복 오차: 위치 {pr:.4}mm, 회전 {rr}")
+        });
+    }
+    let fmt_fbx = |label: &str, obj: &serde_json::Value| -> Option<String> {
+        let pos = obj["frame_pos_mm"]["max"].as_f64()?;
+        let rot = fmt_opt_f64(obj["frame_rot_deg"]["max"].as_f64(), 3, "°");
+        let sub = fmt_opt_f64(obj["subframe_pos_mm"]["max"].as_f64(), 3, "mm");
+        let ok = obj["hierarchy_preserved"].as_bool().unwrap_or(false);
+        let sec = obj["grip_after_reimport"]["secondary"]["max"].as_f64();
+        let grip_tail = match sec {
+            Some(m) if en => format!(", off-hand max {m:.2}mm"),
+            Some(m) => format!(", 재수입 보조손 최대 {m:.2}mm"),
+            None => String::new(),
+        };
+        Some(if en {
+            format!("FBX({label}): hierarchy={ok}, pos {pos:.3}mm, rot {rot}, sub {sub}{grip_tail}")
+        } else {
+            format!("FBX({label}): 뼈대보존={ok}, 위치 {pos:.3}mm, 회전 {rot}, 1/4F {sub}{grip_tail}")
+        })
+    };
+    if let Some(s) = fmt_fbx("FBX", &v["fbx_roundtrip"]) {
+        lines.push(s);
+    } else {
+        if let Some(s) = fmt_fbx("unreal", &v["fbx_roundtrip"]["unreal"]) {
+            lines.push(s);
+        }
+        if let Some(s) = fmt_fbx("unity", &v["fbx_roundtrip"]["unity"]) {
+            lines.push(s);
+        }
+    }
+    lines.join("\n")
 }
 
 fn prepare_export(model: &Model, mut stacks: Vec<LayerStack>, twist: bool, volume: bool) -> (Vec<LayerStack>, bool, String) {

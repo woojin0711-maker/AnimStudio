@@ -372,15 +372,19 @@ pub struct AnimSession {
     /// The joint limits the user set for this character. Every scene of a server has its own.
     pub joint_limits: BTreeMap<String, crate::ik::JointLimit>,
     pub anatomical_joint_limits: BTreeMap<String, crate::ik::AnatomicalJointLimit>,
+    /// Canonical room/scene identifier for this session (used in preview/apply version fingerprints).
+    pub room_name: String,
 }
 
-/// What one undo step puts back: the active clip and the main-joint marks.
+/// What one undo step puts back: the target clip (or active clip) and the main-joint marks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistorySnapshot {
     limits: Option<(BTreeMap<String, crate::ik::JointLimit>, BTreeMap<String, crate::ik::AnatomicalJointLimit>)>,
     // A reversible change in clip slots (room import or motion generation).
     pub merge: Option<ClipMerge>,
     props: Option<Vec<SavedProp>>,
+    /// Explicit target clip index when an operation edits a non-active clip.
+    pub clip_index: Option<usize>,
     pub stack: Option<LayerStack>,
     pub main_joint_overrides: BTreeMap<String, bool>,
 }
@@ -415,6 +419,7 @@ impl Default for AnimSession {
             main_joint_overrides: BTreeMap::new(),
             joint_limits: BTreeMap::new(),
             anatomical_joint_limits: BTreeMap::new(),
+            room_name: MAIN_ROOM.to_string(),
         }
     }
 }
@@ -487,9 +492,14 @@ impl AnimSession {
         self.history.record(label, snap);
     }
 
+    pub fn record_clip_history(&mut self, idx: usize, label: impl Into<String>) {
+        let snap = self.snapshot_clip(idx);
+        self.history.record(label, snap);
+    }
+
     fn edit_clip_time(&mut self, label: &str, edit: ClipTimeEdit<'_>) -> Result<(), String> {
         let i = self.active_stack.filter(|&i| i < self.stacks.len()).ok_or("활성 클립이 없습니다.")?;
-        let mut before = self.snapshot();
+        let mut before = self.snapshot_clip(i);
         before.props = Some(self.props.clone());
         edit.apply(&mut self.stacks[i], i, self.props.iter_mut().flat_map(|p| &mut p.tracks));
         if before.stack.as_ref() != self.stacks.get(i) || before.props.as_ref() != Some(&self.props) {
@@ -503,13 +513,29 @@ impl AnimSession {
             limits: None,
             props: None,
             merge: None,
+            clip_index: self.active_stack,
             stack: self.current_stack().cloned(),
             main_joint_overrides: self.main_joint_overrides.clone(),
         }
     }
 
+    fn snapshot_clip(&self, idx: usize) -> HistorySnapshot {
+        HistorySnapshot {
+            limits: None,
+            props: None,
+            merge: None,
+            clip_index: Some(idx),
+            stack: self.stacks.get(idx).cloned(),
+            main_joint_overrides: self.main_joint_overrides.clone(),
+        }
+    }
+
     fn restore(&mut self, snap: HistorySnapshot) {
-        if let (Some(idx), Some(stack)) = (self.active_stack.filter(|&i| i < self.stacks.len()), snap.stack) {
+        let target = snap
+            .clip_index
+            .or(self.active_stack)
+            .filter(|&i| i < self.stacks.len());
+        if let (Some(idx), Some(stack)) = (target, snap.stack) {
             self.stacks[idx] = stack;
         }
         self.main_joint_overrides = snap.main_joint_overrides;
@@ -676,6 +702,7 @@ impl AnimSession {
             HistorySnapshot {
                 props: None,
                 merge: Some(change),
+                clip_index: None,
                 stack: None,
                 limits: None,
                 main_joint_overrides: BTreeMap::new(),
@@ -693,8 +720,12 @@ impl AnimSession {
             snap
         } else if let Some(props) = &mut snap.props {
             std::mem::swap(props, &mut self.props);
-            if let (Some(stack), Some(current)) = (&mut snap.stack, self.current_stack_mut()) {
-                std::mem::swap(stack, current);
+            let target = snap
+                .clip_index
+                .or(self.active_stack)
+                .filter(|&i| i < self.stacks.len());
+            if let (Some(stack), Some(idx)) = (&mut snap.stack, target) {
+                std::mem::swap(stack, &mut self.stacks[idx]);
                 self.sync_working_pose();
             }
             snap
@@ -708,10 +739,18 @@ impl AnimSession {
             self.sync_working_pose();
             snap
         } else {
-            let reverse = self.snapshot();
+            let target = snap
+                .clip_index
+                .or(self.active_stack)
+                .filter(|&i| i < self.stacks.len());
+            let reverse = target
+                .map(|i| self.snapshot_clip(i))
+                .unwrap_or_else(|| self.snapshot());
             self.restore(snap);
-            if let (Some(current), Some(previous)) = (self.current_stack_mut(), reverse.stack.as_ref()) {
-                current.retain_lock_history(previous, &label, undo, true);
+            if let (Some(idx), Some(previous)) = (target, reverse.stack.as_ref()) {
+                if let Some(current) = self.stacks.get_mut(idx) {
+                    current.retain_lock_history(previous, &label, undo, true);
+                }
             }
             reverse
         };
@@ -817,6 +856,7 @@ impl AnimSession {
                         limits: Some((self.joint_limits.clone(), self.anatomical_joint_limits.clone())),
                         props: None,
                         merge: None,
+                        clip_index: None,
                         stack: None,
                         main_joint_overrides: BTreeMap::new(),
                     },
@@ -973,6 +1013,7 @@ impl AnimSession {
             HistorySnapshot {
                 merge: Some(change),
                 props: None,
+                clip_index: None,
                 stack: None,
                 limits: None,
                 main_joint_overrides: BTreeMap::new(),
@@ -1139,6 +1180,7 @@ impl AnimSession {
                     format!("MCP {method}"),
                     HistorySnapshot {
                         props: Some(previous),
+                        clip_index: None,
                         stack: None,
                         merge: None,
                         limits: None,
@@ -1149,13 +1191,17 @@ impl AnimSession {
             return Ok(result);
         }
         let before = self.history.revision();
+        // Quality polish tools manage their own layers independently and must never delete or rewrite `자동 보정`.
+        let is_quality_tool = method == "evaluate_motion_quality"
+            || method == "motion_quality"
+            || crate::motion_quality::QualityOp::from_tool_name(method).is_some();
         // With auto fix on, the old fix layer would cover an edit: hide it while editing, then recompute it.
         let fixing = self
             .active_stack
             .filter(|&i| self.stacks.get(i).is_some_and(|s| s.auto_fix.enabled))
             // These tools read the base pose and write a different clip. Never
             // refresh, remove or mute the base's own corrections in the process.
-            .filter(|_| !matches!(method, "lock_slash" | "lock_motion_style" | "submit_production_intent" | "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
+            .filter(|_| !is_quality_tool && !matches!(method, "lock_slash" | "lock_motion_style" | "submit_production_intent" | "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
                 | "compose_motion" | "refine_motion" | "make_gait" | "new_clip" | "export_notifies"));
         // Only restore a layer this call actually hid. Bypass and solo can
         // already have disabled the correction before the RPC started.
@@ -1166,11 +1212,58 @@ impl AnimSession {
             self.stacks[i].set_auto_fix_muted(true);
             self.sync_working_pose();
         }
+        // Snapshot stacks containing managed quality layers before any clip-editing non-quality tool runs,
+        // so ANY user edit (`set_key_ease`, `delete_keys`, `reduce_keys`, `smooth_range`, etc.)
+        // that modifies a managed layer's clip detaches its managed ownership cleanly (P0-01).
+        // Document-replacing / structural / visibility tools (`open_project`, `load_model`, `isolate_items`,
+        // `set_layer_weight`, etc.) must NOT compare an old document's stack against a newly loaded one.
+        let managed_before: Vec<(usize, LayerStack)> = if !is_quality_tool
+            && !matches!(
+                method,
+                "undo"
+                    | "redo"
+                    | "set_layer_weight"
+                    | "isolate_items"
+                    | "open_project"
+                    | "load_model"
+                    | "load_anim"
+                    | "new_clip"
+                    | "select_clip"
+                    | "delete_clip"
+                    | "duplicate_clip"
+                    | "rename_clip"
+                    | "select_layer"
+                    | "add_layer"
+                    | "delete_layer"
+                    | "create_room"
+                    | "close_room"
+                    | "merge_room_clips"
+                    | "save_project"
+                    | "save_anim_preset"
+                    | "save_mesh_preset"
+            )
+        {
+            self.stacks
+                .iter()
+                .enumerate()
+                .filter(|(_, st)| st.layers.iter().any(|l| l.managed_quality.is_some()))
+                .map(|(i, st)| (i, st.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut out = if contracted && matches!(method, "compose_motion" | "refine_motion" | "make_gait") {
             self.run_method_inner(method, params, true)
         } else {
             self.run_tool(method, params)
         };
+        if out.is_ok() && !managed_before.is_empty() {
+            for (i, prev_stack) in managed_before {
+                if let Some(st) = self.stacks.get_mut(i) {
+                    st.detach_modified_managed_quality(&prev_stack);
+                }
+            }
+        }
         match fixing {
             Some(i) if out.is_ok() && self.history.revision() != before => {
                 // The step was recorded with the fix hidden; undo has to bring it back shown.
@@ -1225,8 +1318,20 @@ impl AnimSession {
         }
         // A call that failed or changed nothing leaves no step for undo.
         let recorded = self.history.revision() != before && !matches!(method, "undo" | "redo");
-        if recorded && self.history.last().is_some_and(|s| s.merge.is_none() && *s == self.snapshot()) {
-            self.history.take(true);
+        if recorded {
+            let unchanged = self.history.last().is_some_and(|s| {
+                if s.merge.is_some() || s.limits.is_some() || s.props.is_some() {
+                    return false;
+                }
+                let current = s
+                    .clip_index
+                    .map(|i| self.snapshot_clip(i))
+                    .unwrap_or_else(|| self.snapshot());
+                *s == current
+            });
+            if unchanged {
+                self.history.take(true);
+            }
         }
         out
     }
@@ -1879,20 +1984,43 @@ impl AnimSession {
                 let li = params["layer_index"]
                     .as_u64()
                     .ok_or_else(|| "layer_index가 필요합니다.".to_string())? as usize;
-                self.record_history("MCP Set Layer Weight");
-                let st = self
-                    .current_stack_mut()
+                let idx = self
+                    .active_stack
+                    .filter(|&i| i < self.stacks.len())
                     .ok_or_else(|| "활성 클립이 없습니다.".to_string())?;
-                let layer = st
-                    .layers
-                    .get_mut(li)
-                    .ok_or_else(|| format!("레이어 인덱스 범위 초과: {li}"))?;
-                if let Some(w) = params["weight"].as_f64() {
-                    layer.weight = (w as f32).clamp(0.0, 1.0);
+                if li >= self.stacks[idx].layers.len() {
+                    return Err(format!("레이어 인덱스 범위 초과: {li}"));
                 }
-                if let Some(en) = params["enabled"].as_bool() {
-                    layer.enabled = en;
+                let new_weight = params["weight"].as_f64().map(|w| (w as f32).clamp(0.0, 1.0));
+                let new_enabled = params["enabled"].as_bool();
+                let before = self.stacks[idx].clone();
+                let mut candidate = before.clone();
+                {
+                    let layer = &mut candidate.layers[li];
+                    if let Some(w) = new_weight {
+                        if w.to_bits() != layer.weight.to_bits() {
+                            layer.weight = w;
+                            layer.detach_managed_quality();
+                        }
+                    }
+                    if let Some(en) = new_enabled {
+                        layer.enabled = en;
+                    }
                 }
+                let skel = self.model.as_ref().map(|m| m.skeleton.clone());
+                let rebuilt_props = self.rebuilt_props();
+                let colliders = self.colliders.clone().unwrap_or_default();
+                crate::motion_quality::sync_affected_quality_layers(
+                    skel.as_ref(),
+                    &before,
+                    &mut candidate,
+                    &rebuilt_props,
+                    &colliders,
+                    self.ik_limits,
+                    Some(idx),
+                )?;
+                self.record_history("MCP Set Layer Weight");
+                self.stacks[idx] = candidate;
                 self.sync_working_pose();
                 Ok(json!({ "layer_index": li }))
             }
@@ -1929,12 +2057,31 @@ impl AnimSession {
             }
             "delete_layer" => {
                 let li = params["layer_index"].as_u64().ok_or("layer_index가 필요합니다.")? as usize;
-                if li >= self.current_stack().ok_or("활성 클립이 없습니다.")?.layers.len() {
+                let idx = self
+                    .active_stack
+                    .filter(|&i| i < self.stacks.len())
+                    .ok_or("활성 클립이 없습니다.")?;
+                if li >= self.stacks[idx].layers.len() {
                     return Err(format!("레이어 인덱스 범위 초과: {li}"));
                 }
+                let before = self.stacks[idx].clone();
+                let mut candidate = before.clone();
+                candidate.remove_layer(li);
+                let skel = self.model.as_ref().map(|m| m.skeleton.clone());
+                let rebuilt_props = self.rebuilt_props();
+                let colliders = self.colliders.clone().unwrap_or_default();
+                crate::motion_quality::sync_affected_quality_layers(
+                    skel.as_ref(),
+                    &before,
+                    &mut candidate,
+                    &rebuilt_props,
+                    &colliders,
+                    self.ik_limits,
+                    Some(idx),
+                )?;
                 self.record_history("MCP Delete Layer");
-                let st = self.current_stack_mut().ok_or("활성 클립이 없습니다.")?;
-                st.remove_layer(li);
+                self.stacks[idx] = candidate;
+                let st = &self.stacks[idx];
                 let out = json!({ "layers": st.layers.iter().map(|l| &l.name).collect::<Vec<_>>(), "active_layer": st.active_layer });
                 self.sync_working_pose();
                 Ok(out)
@@ -2114,12 +2261,36 @@ impl AnimSession {
                     Some("restore") => Isolation::Restore,
                     _ => return Err("action은 solo, bypass, restore 중 하나입니다.".into()),
                 };
-                let mut next = self.current_stack().ok_or("활성 클립이 없습니다.")?.clone();
-                if !next.isolate(constraints, action) {
-                    return Err("변경할 항목이 없습니다. 번호와 현재 상태를 확인하세요.".into());
-                }
+                let idx = self
+                    .active_stack
+                    .filter(|&i| i < self.stacks.len())
+                    .ok_or("활성 클립이 없습니다.")?;
+                let next = if constraints {
+                    let mut cand = self.stacks[idx].clone();
+                    if !cand.isolate(true, action) {
+                        return Err("변경할 항목이 없습니다. 번호와 현재 상태를 확인하세요.".into());
+                    }
+                    cand
+                } else {
+                    let skel = self.model.as_ref().map(|m| m.skeleton.clone());
+                    let rebuilt_props = self.rebuilt_props();
+                    let colliders = self.colliders.clone().unwrap_or_default();
+                    let Some((cand, _)) = crate::motion_quality::isolate_layers_checked(
+                        skel.as_ref(),
+                        &self.stacks[idx],
+                        &rebuilt_props,
+                        &colliders,
+                        self.ik_limits,
+                        Some(idx),
+                        action,
+                    )?
+                    else {
+                        return Err("변경할 항목이 없습니다. 번호와 현재 상태를 확인하세요.".into());
+                    };
+                    cand
+                };
                 self.record_history("MCP Isolate Items");
-                *self.current_stack_mut().unwrap() = next;
+                self.stacks[idx] = next;
                 self.sync_working_pose();
                 Ok(json!({"updated": true}))
             }
@@ -4310,8 +4481,297 @@ impl AnimSession {
                 self.sync_working_pose();
                 Ok(json!({ "written_keys": written }))
             }
+            "evaluate_motion_quality" => self.handle_evaluate_motion_quality(params),
+            "motion_quality" => self.handle_motion_quality(None, params),
+            "inertialize_transition" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::Transition), params)
+            }
+            "warp_stride" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::Stride), params)
+            }
+            "bake_weapon_grip_inertia" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::Grip), params)
+            }
+            "warp_motion_target" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::MotionWarp), params)
+            }
+            "warp_orientation" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::OrientationWarp), params)
+            }
+            "warp_slope" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::SlopeWarp), params)
+            }
+            "apply_procedural_lean" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::Leaning), params)
+            }
+            "generate_hit_reaction" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::HitReaction), params)
+            }
+            "bake_active_ragdoll" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::ActiveRagdoll), params)
+            }
+            "apply_look_at" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::LookAt), params)
+            }
+            "filter_motion_noise" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::MotionFilter), params)
+            }
+            "balance_center_of_mass" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::Balance), params)
+            }
+            "apply_breathing_layer" => {
+                self.handle_motion_quality(Some(crate::motion_quality::QualityOp::Breathing), params)
+            }
             _ => Err(format!("알 수 없는 RPC 메서드입니다: {method}")),
         }
+    }
+
+    fn resolve_quality_clip_index(&self, params: &Value) -> Result<usize, String> {
+        if let Some(v) = params.get("clip_index") {
+            if !v.is_null() {
+                let idx = v
+                    .as_u64()
+                    .ok_or_else(|| "clip_index는 0 이상의 정수여야 합니다.".to_string())?
+                    as usize;
+                if idx >= self.stacks.len() {
+                    return Err(format!(
+                        "clip_index {idx}가 범위를 벗어났습니다(클립 {}개).",
+                        self.stacks.len()
+                    ));
+                }
+                return Ok(idx);
+            }
+        }
+        self.active_stack
+            .filter(|&i| i < self.stacks.len())
+            .ok_or_else(|| "활성 클립이 없습니다.".to_string())
+    }
+
+    fn rebuilt_props(&self) -> Vec<crate::motion_ops::AttachedProp> {
+        let store = PresetStore::new(PresetStore::default_root_dir());
+        self.props
+            .iter()
+            .map(|p| p.rebuild(&store).unwrap_or_else(|_| p.stand_in()))
+            .collect()
+    }
+
+    fn handle_evaluate_motion_quality(&self, params: &Value) -> Result<Value, String> {
+        crate::tools::validate("evaluate_motion_quality", params)?;
+        let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
+        let idx = self.resolve_quality_clip_index(params)?;
+        let props = self.rebuilt_props();
+        let proj = crate::project::AnimProject {
+            version: crate::project::PROJECT_VERSION,
+            model_path: self
+                .model_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            active_stack: self.active_stack,
+            stacks: self.stacks.clone(),
+            pose_library: self.pose_library.clone(),
+            colliders: self.colliders.clone(),
+            props: self.props.clone(),
+            source_project: None,
+            bone_edits: self.bone_edits.clone(),
+            joint_limits: self.joint_limits.clone(),
+            anatomical_joint_limits: self.anatomical_joint_limits.clone(),
+            main_joint_overrides: self.main_joint_overrides.clone(),
+        };
+        crate::motion_quality::evaluate_clip_quality_with_project(
+            model,
+            &self.stacks[idx],
+            &props,
+            Some(&proj),
+            Some(idx),
+            params,
+        )
+    }
+
+    fn handle_motion_quality(
+        &mut self,
+        op_override: Option<crate::motion_quality::QualityOp>,
+        params: &Value,
+    ) -> Result<Value, String> {
+        use crate::motion_quality::{
+            clear_quality_layers, compute_input_version, execute_quality_from_json_in_clip,
+            is_managed_quality_layer, mute_quality_layers, quality_layers_summary,
+            QualityVersionInput,
+        };
+        let (mode, op_opt, merged_params) = match op_override {
+            None => crate::tools::normalize_and_validate_motion_quality(params)?,
+            Some(op) => {
+                crate::tools::validate(op.tool_name(), params)?;
+                let m = params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("apply")
+                    .to_ascii_lowercase();
+                (m, Some(op), params.clone())
+            }
+        };
+
+        let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
+        let idx = self.resolve_quality_clip_index(&merged_params)?;
+
+        if mode == "toggle_all" {
+            let enabled = merged_params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    !quality_layers_summary(&self.stacks[idx])
+                        .iter()
+                        .any(|(_, on, _)| *on)
+                });
+            let would_toggle = self.stacks[idx]
+                .layers
+                .iter()
+                .filter(|l| is_managed_quality_layer(l) && l.enabled != enabled)
+                .count();
+            let total = self.stacks[idx]
+                .layers
+                .iter()
+                .filter(|l| is_managed_quality_layer(l))
+                .count();
+            let toggled = if would_toggle > 0 {
+                if enabled {
+                    let skel = model.skeleton.clone();
+                    let rebuilt_props = self.rebuilt_props();
+                    let colliders = self.colliders.clone().unwrap_or_default();
+                    let mut candidate = self.stacks[idx].clone();
+                    let (_, t) = crate::motion_quality::reactivate_managed_quality_layers(
+                        &skel,
+                        &mut candidate,
+                        &rebuilt_props,
+                        &colliders,
+                        self.ik_limits,
+                        Some(idx),
+                        None,
+                    )?;
+                    self.record_clip_history(idx, "MCP Quality Toggle All");
+                    self.stacks[idx] = candidate;
+                    self.sync_working_pose();
+                    t
+                } else {
+                    self.record_clip_history(idx, "MCP Quality Toggle All");
+                    let (_, t) = mute_quality_layers(&mut self.stacks[idx]);
+                    self.sync_working_pose();
+                    t
+                }
+            } else {
+                0
+            };
+            return Ok(json!({
+                "mode": "toggle_all",
+                "clip_index": idx,
+                "enabled": enabled,
+                "total_quality_layers": total,
+                "toggled_count": toggled,
+                "quality_layers": quality_layers_summary(&self.stacks[idx]),
+            }));
+        }
+        if mode == "clear_all" {
+            let has_managed = self.stacks[idx]
+                .layers
+                .iter()
+                .any(is_managed_quality_layer);
+            let removed = if has_managed {
+                self.record_clip_history(idx, "MCP Clear Quality Layers");
+                let r = clear_quality_layers(&mut self.stacks[idx]);
+                self.sync_working_pose();
+                r
+            } else {
+                0
+            };
+            return Ok(json!({
+                "mode": "clear_all",
+                "clip_index": idx,
+                "removed_count": removed,
+            }));
+        }
+
+        let op = op_opt.ok_or_else(|| "operation 파라미터가 필요합니다.".to_string())?;
+        let props = self.rebuilt_props();
+        let colliders = self.colliders.clone().unwrap_or_default();
+        let room = params
+            .get("scene")
+            .and_then(Value::as_str)
+            .unwrap_or(self.room_name.as_str());
+        let version = compute_input_version(&QualityVersionInput {
+            room_name: room,
+            clip_index: idx,
+            skeleton: &model.skeleton,
+            stack: &self.stacks[idx],
+            props: &props,
+            colliders: &colliders,
+            ik_limits: self.ik_limits,
+            joint_limits: &self.joint_limits,
+            anatomical_joint_limits: &self.anatomical_joint_limits,
+            operation: op.as_str(),
+            params: &merged_params,
+        });
+
+        if mode == "apply" {
+            if let Some(expected) = merged_params.get("expected_version").and_then(Value::as_str) {
+                if expected != version {
+                    return Err(
+                        "미리보기 이후 클립·모델·레이어·소품 또는 설정이 바뀌었습니다. 다시 미리보기한 뒤 적용하세요."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        let skel = model.skeleton.clone();
+        let (new_stack, report) = execute_quality_from_json_in_clip(
+            &skel,
+            &self.stacks[idx],
+            &props,
+            &colliders,
+            op,
+            &merged_params,
+            self.ik_limits,
+            Some(idx),
+        )?;
+
+        let passed = report
+            .get("passed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let skipped = report.get("skipped_reason").is_some_and(|v| !v.is_null());
+        if mode == "apply" && !passed {
+            let reasons: Vec<&str> = report["failure_reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let detail = if reasons.is_empty() {
+                "품질 기준 미달로 적용을 차단했습니다.".to_string()
+            } else {
+                reasons.join(" / ")
+            };
+            return Err(format!("품질 기준을 충족하지 못해 레이어 적용을 차단했습니다: {detail}"));
+        }
+
+        let changed = new_stack != self.stacks[idx];
+        if mode == "apply" && changed {
+            self.record_clip_history(idx, format!("MCP Quality: {}", op.as_str()));
+            self.stacks[idx] = new_stack;
+            self.sync_working_pose();
+        }
+
+        Ok(json!({
+            "mode": mode,
+            "operation": op.as_str(),
+            "clip_index": idx,
+            "input_version": version,
+            "passed": passed,
+            "skipped": skipped,
+            "changed": changed,
+            "apply_blocked": !passed,
+            "result": report,
+        }))
     }
 }
 

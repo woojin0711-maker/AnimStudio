@@ -290,6 +290,9 @@ pub fn refresh_auto_fix(
             active_range: None,
             weight_keys: Vec::new(),
             is_auto_fix: true,
+            managed_quality: None,
+            managed_quality_params: None,
+            managed_replay_cache: None,
         });
         report.layer_present = true;
     }

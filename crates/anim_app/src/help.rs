@@ -8,7 +8,7 @@ use crate::shortcuts::{Shortcuts, GROUPS};
 const TUTORIAL: &str = include_str!("../../../docs/튜토리얼.md");
 const EXAMPLES: &str = include_str!("help_examples.md");
 /// One file per category, in the order of the tree.
-const MANUAL: [&str; 29] = [
+const MANUAL: [&str; 30] = [
     include_str!("../../../docs/설명서/화면.md"),
     include_str!("../../../docs/설명서/본과_포즈.md"),
     include_str!("../../../docs/설명서/표정과_음성.md"),
@@ -18,6 +18,7 @@ const MANUAL: [&str; 29] = [
     include_str!("../../../docs/설명서/스테이지.md"),
     include_str!("../../../docs/설명서/레이어.md"),
     include_str!("../../../docs/설명서/다듬기.md"),
+    include_str!("../../../docs/설명서/동작품질보정.md"),
     include_str!("../../../docs/설명서/걸음.md"),
     include_str!("../../../docs/설명서/물리.md"),
     include_str!("../../../docs/설명서/소품.md"),
@@ -630,7 +631,19 @@ mod tests {
 
     #[test]
     fn comparison_manual_is_available() {
-        assert_eq!(MANUAL.len(), 29);
+        assert_eq!(MANUAL.len(), 30);
+        let mq_pages: Vec<_> = pages()
+            .iter()
+            .filter(|p| p.category == "동작 품질 자동 보정" && !p.overview)
+            .collect();
+        assert_eq!(mq_pages.len(), 14, "expected 14 dedicated per-feature F1 pages for motion quality");
+        let titles: std::collections::BTreeSet<&str> = mq_pages.iter().map(|p| p.title).collect();
+        assert_eq!(titles.len(), 14, "every motion quality F1 page must have a unique title");
+        for p in &mq_pages {
+            assert!(p.body.contains("따라 하기"), "missing walkthrough in {}", p.title);
+            assert!(p.body.contains("잘 안 될 때"), "missing troubleshooting in {}", p.title);
+        }
+        assert!(pages().iter().any(|p| p.category == "동작 품질 자동 보정" && p.body.contains("30프레임")));
         assert!(pages().iter().any(|p| p.category=="에이전트 채팅" && p.body.contains("30프레임")));
         assert!(pages().iter().any(|p| p.category == "전투 알림 초안" && p.body.contains("56프레임")));
         assert!(MANUAL.iter().all(|md| !md.trim().is_empty()));
@@ -642,7 +655,7 @@ mod tests {
         let categories: Vec<&[Page]> = pages().chunk_by(|a, b| a.category == b.category).collect();
         // The manual, the tutorial, the examples and the shortcut list, each under its own name.
         assert_eq!(categories.len(), MANUAL.len() + 3);
-        assert_eq!(categories.len(), 32);
+        assert_eq!(categories.len(), 33);
         for name in ["동작 스타일", "동작 완성도", "제작 의도와 내보내기 검사"] {
             assert!(categories.iter().any(|group| group[0].category == name));
         }

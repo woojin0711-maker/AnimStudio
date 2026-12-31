@@ -27,6 +27,7 @@ pub mod layer;
 pub mod limbs;
 pub mod mesh;
 pub mod motion_assist;
+pub mod motion_quality;
 pub mod motion_style;
 pub mod motion_ops;
 mod motion_review;

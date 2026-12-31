@@ -845,10 +845,10 @@ mod tests {
                 offset += matches.len();
                 assert_eq!(page["cursor"], offset);
             }
-            assert_eq!(found.len(), 130);
+            assert_eq!(found.len(), 145);
             let mut fresh = Vec::new();
             // Simulate multiple discovery calls in one assistant response.
-            for start in (0..130).step_by(8) {
+            for start in (0..145).step_by(8) {
                 let args = json!({"offset":start});
                 let mut page = anim_core::tools::search(&args);
                 let before = page["matches"].as_array().unwrap().len();

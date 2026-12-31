@@ -269,6 +269,7 @@ impl RoomStore for Server {
 
     fn create(&mut self, name: &str, source: Option<&str>, clips: bool) {
         let mut room = AnimSession::default();
+        room.room_name = name.to_owned();
         if let Some(src) = source.and_then(|n| self.room(n)) {
             room.model = src.model.clone();
             room.model_path = src.model_path.clone();
@@ -300,6 +301,7 @@ impl RoomStore for Server {
     fn close(&mut self, name: &str) {
         if self.active_name() == name {
             self.session = self.parked.remove(MAIN_ROOM).expect("main is always present");
+            self.session.room_name = MAIN_ROOM.to_owned();
             self.scene = Some(MAIN_ROOM.into());
         } else {
             self.parked.remove(name);
@@ -336,9 +338,11 @@ impl Server {
         let to = room_name(to)?.to_owned();
         if self.active_name() != to {
             let from = self.active_name().to_owned();
-            let mine = self.parked.remove(&to).unwrap_or_default();
+            let mut mine = self.parked.remove(&to).unwrap_or_default();
+            mine.room_name = to.clone();
             self.parked.insert(from, std::mem::replace(&mut self.session, mine));
         }
+        self.session.room_name = to.clone();
         self.scene = Some(to);
         Ok(())
     }
@@ -401,7 +405,7 @@ impl Server {
             "batch" => return self.batch(args, scene),
             _ => {}
         }
-        let args = anim_core::tools::normalize(args);
+        let args = anim_core::tools::normalize_for_tool(name, args);
         if let Some(contract) = &self.contract {
             if scene.is_some() { return Err("계약 모드에는 장면이 하나뿐입니다. scene을 빼세요.".into()); }
             if name == "capture_viewport" { return capture_headless(&self.session, &args); }
@@ -1864,7 +1868,7 @@ mod tests {
         let mut session = AnimSession::default();
         let tools = tool_definitions();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 130, "unexpected MCP tool count: {}", arr.len());
+        assert_eq!(arr.len(), 145, "unexpected MCP tool count: {}", arr.len());
         let names: std::collections::BTreeSet<_> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names.len(), arr.len(), "duplicate MCP tool name");
         assert!(names.contains("preview_attack"));

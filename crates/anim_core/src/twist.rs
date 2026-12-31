@@ -339,13 +339,16 @@ mod tests {
         for b in &mut skeleton.bones {
             b.inverse_bind = Mat4::from_translation(-b.rest_local.translation);
         }
-        let vertices = [[0.05,0.15,0.0], [0.0,0.15,0.05], [-0.05,0.15,0.0]].map(|position| SkinnedVertex {
+        let mut vertices = [[0.05,0.15,0.0], [0.0,0.15,0.05], [-0.05,0.15,0.0]].map(|position| SkinnedVertex {
             position, normal: [0.,1.,0.], uv: [0.;2], joints: [0,2,0,0], weights: [0.5,0.5,0.,0.],
         }).to_vec();
+        vertices.extend([[0.05,0.0,0.0], [0.0,0.0,0.05], [-0.05,0.0,0.0]].map(|position| SkinnedVertex {
+            position, normal: [0.,1.,0.], uv: [0.;2], joints: [0,0,0,0], weights: [1.,0.,0.,0.],
+        }));
         let model = Model {
             name: "arm".into(), skeleton, materials: vec![], clips: vec![],
-            bounds_min: Vec3::splat(-1.), bounds_max: Vec3::ONE,
-            primitives: vec![MeshPrimitive { name: "ring".into(), vertices, indices: vec![0,1,2],
+            bounds_min: Vec3::new(-0.05, 0.0, -0.05), bounds_max: Vec3::new(0.05, 0.15, 0.05),
+            primitives: vec![MeshPrimitive { name: "ring".into(), vertices, indices: vec![0,1,2,3,4,5],
                 morph_targets: vec![], material_index: None }],
         };
         let sk = &model.skeleton;
@@ -361,8 +364,18 @@ mod tests {
         keyed.base.set_bone_key(2, 1., hand, 1e-6);
         assert_eq!(with_volume_bake(&model, &keyed).0.layers.len(), 0);
         let mut session = crate::AnimSession::default();
-        session.stacks.push(stack);
         session.model = Some(model.clone());
+        session.stacks.push(LayerStack::from_base(Clip::new_empty("turn", 1., 30.)));
+        session.active_stack = Some(0);
+        session.execute_rpc("submit_production_intent", &json!({
+            "purpose": "손목을 비틀며 보조 본 두께 보정을 확인하는 제스처 동작",
+            "attack_type": "none",
+            "loop": false,
+            "style": { "preset": "beast", "action": "gesture", "rig": "nonhuman", "weapon": "none" }
+        })).unwrap();
+        session.stacks[0].base = stack.base;
+        let check = session.execute_rpc("run_production_checks", &json!({})).unwrap();
+        assert_eq!(check["status"], "passed", "{check}");
         let dir = std::env::temp_dir().join(format!("volume_roundtrip_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("arm.fbx");

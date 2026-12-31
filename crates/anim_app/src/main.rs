@@ -12,6 +12,7 @@ mod gizmo;
 mod graph_editor;
 mod help;
 mod lang;
+mod motion_quality_ui;
 mod physics_ui;
 mod picker_studio_ui;
 mod playblast;

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,29 @@ use serde::{Deserialize, Serialize};
 use crate::clip::{sample_pose, slerp_shortest, Clip, Interpolation};
 use crate::auto_fix::{AutoFixConfig, AUTO_FIX_LAYER_NAME};
 use crate::constraints::{apply_constraints, bake_constraints_to_layer, RigConstraint};
+use crate::motion_ops::AttachedProp;
+use crate::physics::BodyCollider;
 use crate::skeleton::{Skeleton, Transform};
+
+/// Runtime-only replay context attached to managed quality layers (e.g. `Quality: Weapon Grip`)
+/// so even direct Rust calls (`run_transition` after `run_weapon_grip`) can deterministically
+/// replay downstream managed layers in canonical pipeline order. Excluded from serialization and
+/// transparent to structural `PartialEq`.
+#[derive(Debug, Clone)]
+pub struct QualityReplayState {
+    pub props: Vec<AttachedProp>,
+    pub colliders: Vec<BodyCollider>,
+    pub locked_bones: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QualityReplayCache(pub Arc<QualityReplayState>);
+
+impl PartialEq for QualityReplayCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerMode {
@@ -36,6 +59,17 @@ pub struct AnimLayer {
     /// The `자동 보정` layer that `refresh_auto_fix` rewrites; not for editing by hand.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_auto_fix: bool,
+    /// Non-`None` only for layers created and owned by `motion_quality` (stores the canonical op id).
+    /// User-created layers and old project files always default to `None` so name collisions can never
+    /// cause user layers to be muted, overwritten, or deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_quality: Option<String>,
+    /// Normalized parameters used to generate this managed quality layer (enables canonical pipeline replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_quality_params: Option<serde_json::Value>,
+    /// Runtime-only replay context for direct Rust downstream replay (never serialized).
+    #[serde(skip)]
+    pub managed_replay_cache: Option<QualityReplayCache>,
 }
 
 impl AnimLayer {
@@ -53,8 +87,19 @@ impl AnimLayer {
         base * weight_curve_at(&self.weight_keys, time_sec)
     }
 
+    /// Detaches managed quality ownership so future quality operations never overwrite or delete
+    /// a layer the user customized (keys, weight, weight keys, active range, bone mask, mode, or name).
+    pub fn detach_managed_quality(&mut self) {
+        if self.managed_quality.is_some() {
+            self.managed_quality = None;
+            self.managed_quality_params = None;
+            self.managed_replay_cache = None;
+        }
+    }
+
     /// Adds or replaces the weight key at `time_sec` (keys stay sorted by time).
     pub fn set_weight_key(&mut self, time_sec: f64, factor: f32) {
+        self.detach_managed_quality();
         let factor = factor.clamp(0.0, 1.0);
         if let Some(k) = self.weight_keys.iter_mut().find(|k| (k.0 - time_sec).abs() < 1e-4) {
             k.1 = factor;
@@ -193,6 +238,9 @@ impl LayerStack {
             }
         } else if !self.active_layer.is_some_and(|i| self.is_layer_auto_fix(i)) {
             apply(self.active_clip_mut());
+            if changed {
+                self.detach_active_managed_quality();
+            }
         }
         changed
     }
@@ -333,6 +381,9 @@ impl LayerStack {
             active_range: None,
             weight_keys: Vec::new(),
             is_auto_fix: false,
+            managed_quality: None,
+            managed_quality_params: None,
+            managed_replay_cache: None,
         };
         self.layers.push(layer);
         let idx = self.layers.len() - 1;
@@ -409,8 +460,49 @@ impl LayerStack {
     /// Keys `bone` in the active clip. A layer limited to other bones takes this one in as well, or
     /// the new pose would be written down and never shown.
     pub fn key_active(&mut self, bone: usize, t: f64, tf: Transform, eps: f64) {
+        self.detach_active_managed_quality();
         self.let_active_layer_move(bone);
         self.active_clip_mut().set_bone_key(bone, t, tf, eps);
+    }
+
+    /// Manual edits on a managed quality layer turn it into a user-owned layer so future
+    /// quality operations never overwrite, mute, or delete the user's hand-edited keys.
+    pub fn detach_active_managed_quality(&mut self) {
+        if let Some(layer) = self.active_layer.and_then(|i| self.layers.get_mut(i)) {
+            if layer.managed_quality.is_some() {
+                layer.managed_quality = None;
+                layer.managed_quality_params = None;
+                layer.managed_replay_cache = None;
+            }
+        }
+    }
+
+    /// Compares managed quality layers against a pre-edit snapshot and detaches ownership on any
+    /// managed layer whose user-editable data (clip keys/eases/tangents, weight, weight_keys,
+    /// active_range, bone_mask, mode, or name) was changed by a non-quality tool or GUI action.
+    /// Simple enable/disable mute and isolation toggles do NOT detach ownership.
+    pub fn detach_modified_managed_quality(&mut self, before: &LayerStack) {
+        for layer in &mut self.layers {
+            let Some(op) = layer.managed_quality.as_deref() else {
+                continue;
+            };
+            if let Some(prev) = before
+                .layers
+                .iter()
+                .find(|pl| pl.managed_quality.as_deref() == Some(op))
+            {
+                let user_modified = layer.clip != prev.clip
+                    || layer.weight.to_bits() != prev.weight.to_bits()
+                    || layer.weight_keys != prev.weight_keys
+                    || layer.active_range != prev.active_range
+                    || layer.bone_mask != prev.bone_mask
+                    || layer.mode != prev.mode
+                    || layer.name != prev.name;
+                if user_modified {
+                    layer.detach_managed_quality();
+                }
+            }
+        }
     }
 
     fn let_active_layer_move(&mut self, bone: usize) {
@@ -568,6 +660,7 @@ impl LayerStack {
             key.scale = from.scale + (key.scale - from.scale) * reach;
         }
 
+        self.detach_active_managed_quality();
         let clip = self.active_clip_mut();
         // A channel fully covered by a layer above cannot show the edit: keep what the clip has.
         let (t, r, s) = clip

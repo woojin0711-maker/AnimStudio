@@ -773,3 +773,35 @@ validate_motion과 finalize_motion은 lock_history에 잠금·해제·다시 실
 `m4`는 비교 자료와 차이가 가장 큰 구간입니다. 위 예시에서는 시작 1초(0부터 세어 60프레임)부터 마지막 표본 1.467초(88프레임)까지 앞뒤를 함께 재생해 팔꿈치 굽힘과 골반 높이 변화를 살펴보세요. `rms_z`는 차이의 크기만 나타냅니다. `m2`는 전체 클립의 관측값(`raw`)과 동작군 중심(`center`)을 보여 줍니다. `missing`은 측정하지 못한 항목입니다. 반복 동작에 `duration_sensitive`가 표시되면 반복 횟수와 이동 속도를 맞춘 뒤 비교하세요. `speed_source`가 `ground_speed_mps`이면 명시한 속도를 분석에만 더했습니다.
 
 `above_reference`는 자료의 기준을 넘었는지만 알려 줍니다. 점수를 합산하거나 합격 여부로 사용하지 마세요. `partial`은 동작군이 불명확해 전체 비교가 빠진 경우입니다. `unsupported`는 비이족(`non_biped`), 30Hz 환산 15표본 미만(`too_short`), 정지 추정(`static_candidate`), 완전한 구간 없음(`no_complete_window`) 등을 뜻합니다. `unavailable`이면 경로와 파일 두 개(`pack_missing`, `pack_invalid`) 또는 분석 한도(`budget_exceeded`)를 확인하세요.
+
+## 동작 품질 자동 보정과 W00 측정 (`motion_quality`, `evaluate_motion_quality`)
+
+원본 키와 잠근 본을 바꾸지 않고 전용 `Quality: ...` 덮어쓰기 레이어에 보정을 적용합니다. 통합 계약 `motion_quality`는 `mode`로 `preview`, `apply`, `toggle_all`, `clear_all`을 고르며, `preview`가 돌려준 `input_version`을 `apply`의 `expected_version`에 넘기면 중간에 모델·클립·소품·설정이 바뀐 경우 적용을 거부합니다(재생 시각만 바뀐 경우는 허용).
+
+| 명령 | 하는 일 | 주요 인자 |
+|---|---|---|
+| `evaluate_motion_quality` | 전환 속도 차이, 발 밀림·바닥 관통, 균형 이탈, 파지 오차, 프로젝트·FBX 왕복 오차 측정(읽기 전용) | `clip_index`, `boundary_s`, `floor_y`, `virtual_ground_vel_mps`, `fbx_roundtrip`(`unreal`/`unity`/`both`), `fbx_anim_only` |
+| `motion_quality` | 13종 보정의 미리보기·적용·전체 끄기·지우기 통합 호출 | `operation`, `mode`, `clip_index`, `expected_version`, `enabled`, `params` |
+| `inertialize_transition` | W01 전환 관성과 속도 연결(오버슈트 방지, 보호 구간·접지 발 유지) | `boundary_s`, `boundaries_s`, `decay_s`, `bones`, `locked_bones`, `protected_ranges_s` |
+| `warp_stride` | W02 접촉 유지 보폭 보정과 히스테리시스 발 고정(사람형·사족) | `stride_ratio`, `in_place`, `floor_y`, `virtual_ground_vel_mps`, `enter_height_m`, `exit_height_m` |
+| `bake_weapon_grip_inertia` | W03 무기 관성 + 구간별 양손 파지 복원 및 파지 전환 | `prop_index`, `primary_hand`, `secondary_hand`, `grip_windows`, `mass_kg`, `weapon_length_m` |
+| `warp_motion_target` | 지정 구간 루트 이동·방향을 목표 좌표에 맞춤(Motion Warping) | `start_s`, `end_s`, `target_pos`, `target_yaw_deg`, `preserve_post_offset` |
+| `warp_orientation` | 하체 진행 방향 회전과 상체·시선 전방 유지(Orientation Warping) | `yaw_deg`, `pelvis_weight`, `spine_counter_weight`, `head_counter_weight`, `lock_feet` |
+| `warp_slope` | 오르막·내리막 경사면 골반·다리 IK·발목 맞춤(Slope Warping) | `slope_deg`, `slope_dir_deg`, `pelvis_adapt`, `ankle_align` |
+| `apply_procedural_lean` | 가감속·회전 구심 가속도 기반 몸 기울기(이중 기울기 방지) | `accel_lean_deg`, `turn_lean_deg`, `max_lean_deg`, `avoid_double_lean` |
+| `generate_hit_reaction` | 부위·방향·세기 기반 연쇄 피격 반동과 감쇠 회복 | `hit_region`, `direction_world`, `hit_time_s`, `strength`, `rise_s`, `recovery_s` |
+| `bake_active_ragdoll` | PD 스프링으로 원본 자세를 버티며 중력·충격에 반응 | `bones`, `stiffness`, `damping_ratio`, `muscle_strength`, `impulse_world` |
+| `apply_look_at` | 3D 표적 또는 각도 조준을 척추·목·머리·눈에 분배(후방 급회전 방지) | `target_world`, `aim_yaw_deg`, `aim_pitch_deg`, `max_yaw_deg`, `spine_weight`, `head_weight` |
+| `filter_motion_noise` | One-Euro 속도 적응형 떨림 제거(고속 타격 피크 보존) | `min_cutoff_hz`, `beta`, `bones`, `zero_phase`, `filter_root_translation` |
+| `balance_center_of_mass` | 지지 다각형 기반 무게중심 안정화와 발 고정(공중 프레임 제외) | `strength`, `weapon_mass_kg`, `lock_feet`, `max_shift_m` |
+| `apply_breathing_layer` | 루프 정수 주기 맞춤 독립 호흡·어깨·미세 체중 이동 | `breaths_per_min`, `chest_deg`, `shoulder_deg`, `sway_m`, `seamless_loop`, `lock_feet`, `lock_hands` |
+
+### 따라 하기: 미리보기 버전 검증 후 전환 관성 적용
+
+```json
+{"name":"motion_quality","arguments":{"operation":"transition","mode":"preview","clip_index":0,"boundary_s":0.5,"decay_s":0.15,"bones":["spine_01","upperarm_l"],"protected_ranges_s":[[0.75,0.85]]}}
+{"name":"motion_quality","arguments":{"operation":"transition","mode":"apply","clip_index":0,"expected_version":"<미리보기 input_version>","boundary_s":0.5,"decay_s":0.15,"bones":["spine_01","upperarm_l"],"protected_ranges_s":[[0.75,0.85]]}}
+{"name":"evaluate_motion_quality","arguments":{"boundary_s":0.5,"fbx_roundtrip":"unreal"}}
+```
+
+적용 뒤 결과가 과하면 `{"name":"motion_quality","arguments":{"mode":"toggle_all","enabled":false}}`로 모든 `Quality: ` 레이어만 끄고 원본과 비교하거나 `undo`로 한 번에 되돌립니다.

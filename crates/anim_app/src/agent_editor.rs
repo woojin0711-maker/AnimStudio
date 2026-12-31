@@ -855,7 +855,7 @@ impl AnimApp {
             return Err("joint limits enabled".into());
         }
         let symmetric = self.symmetry && matches!(n, "set_bone_pose" | "solve_ik");
-        let mut params = tools::normalize(args);
+        let mut params = tools::normalize_for_tool(n, args);
         // scene is routing metadata, not a core argument (production forms are strict).
         if let Some(o) = params.as_object_mut() {
             o.remove("scene");
@@ -1639,6 +1639,7 @@ mod tests {
             let mut args = required_example(&tool["inputSchema"]);
             match name {
                 "batch" => args = json!({"calls":[{"name":"get_scene_info"}]}),
+                "motion_quality" => args = json!({"operation":"breathing","mode":"preview"}),
                 "batch_export" => args["out_dir"] = json!(folder),
                 "auto_lipsync" => args["wav_path"] = json!(folder.join("voice.wav")),
                 "merge_room_clips" => args["from_room"] = json!("other"),
@@ -1688,7 +1689,7 @@ mod tests {
                 app.chat.run.as_mut().unwrap().stamp = app.stamp();
             }
         }
-        assert_eq!(reached.len(), 130);
+        assert_eq!(reached.len(), 145);
     }
 
     #[test]
