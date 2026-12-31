@@ -101,6 +101,15 @@ pub fn granted(p: &Path, grants: &[PathBuf]) -> bool {
 /// Only a complete local path in the current user message grants that exact target.
 /// Directory-wide grants require the folder picker.
 pub fn explicit(path: &Path, question: &str) -> bool {
+    explicit_match(path, question, false)
+}
+pub fn quoted_directory(path: &Path, question: &str, grants: &[PathBuf]) -> bool {
+    grants
+        .iter()
+        .any(|g| g.is_dir() && safe(g) && path.starts_with(g))
+        || explicit_match(path, question, true)
+}
+fn explicit_match(path: &Path, question: &str, quoted: bool) -> bool {
     let boundary =
         |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | '“' | '”');
     let text = question.replace('\\', "/");
@@ -113,19 +122,19 @@ pub fn explicit(path: &Path, question: &str) -> bool {
             match before {
                 Some('“') => after == Some('”'),
                 Some('"' | '\'' | '`') => before == after,
-                _ => before.is_none_or(boundary) && after.is_none_or(boundary),
+                _ => !quoted && before.is_none_or(boundary) && after.is_none_or(boundary),
             }
         })
 }
 
+pub fn production_diagnostic(value: Value, cli: bool) -> String {
+    format!(
+        "production: {}",
+        super::result::bounded(sanitize(value), super::result::limit(cli) - 12)
+    )
+}
 pub fn diagnostic(kind: &str, value: Value) -> String {
     let value = sanitize(value);
-    if kind == "production" {
-        return format!(
-            "production: {}",
-            super::result::bounded(value, super::result::limit(false) - 12)
-        );
-    }
     let mut text = format!("{kind}: {value}");
     if text.len() > 4096 {
         let mut end = 4093;
@@ -337,4 +346,16 @@ fn check_asset(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn batch_rejected_check_uses_transport_budget() {
+    for cli in [false, true] {
+        let v = serde_json::json!({"passed":false,"checks":[{"message":"a".repeat(600*1024)}],"path":"private-canary"});
+        let text = production_diagnostic(v, cli);
+        let bound = if cli { 512 * 1024 } else { 64 * 1024 };
+        assert!(text.len() <= bound && text.len() > bound - 256);
+        assert!(!text.contains("private-canary"));
+        assert!(text.contains("truncated"));
+    }
 }

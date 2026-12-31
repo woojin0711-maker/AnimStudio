@@ -156,6 +156,10 @@ struct UiPrefs {
     chat_left: bool,
     #[serde(default)]
     chat_open: bool,
+    #[serde(default)]
+    chat_effort: crate::agent_chat::ReasoningEffort,
+    #[serde(default)]
+    pub agent_chat_custom_instructions: String,
     chat_no_log:bool,
     chat_review_secs:u16,
     #[serde(default)]
@@ -232,7 +236,8 @@ impl Default for UiPrefs {
             room_gizmo_sizes: BTreeMap::new(),
             show_display_toggles: true,
             show_camera_tools: true,
-            chat_left: false, chat_open: false,chat_no_log:false,chat_review_secs:180,
+            agent_chat_custom_instructions: String::new(),
+            chat_left: false, chat_open: false,chat_effort:Default::default(),chat_no_log:false,chat_review_secs:180,
             hidden_features: Vec::new(),
             shortcuts: Shortcuts::default(),
             floor_bake_auto_reduce: true,
@@ -450,6 +455,9 @@ fn load_ui_prefs() -> (UiPrefs, UiMode) {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    if let Some((end, _)) = prefs.agent_chat_custom_instructions.char_indices().nth(crate::agent_chat::INSTRUCTION_LIMIT) {
+        prefs.agent_chat_custom_instructions.truncate(end);
+    }
     let mode = resolve_initial_mode(prefs.mode, existed);
     prefs.mode = Some(mode);
     (prefs, mode)
@@ -876,7 +884,14 @@ impl AnimApp {
             model_path: None,
             project_path: None,
             window: None,
-            chat:{let mut c=crate::agent_chat::Chat::new();c.autosave=!prefs.chat_no_log;c.approval_secs=prefs.chat_review_secs.clamp(30,300) as f32;c},
+            chat: {
+                let mut chat = crate::agent_chat::Chat::new();
+                chat.effort = prefs.chat_effort;
+                chat.custom_instructions.clone_from(&prefs.agent_chat_custom_instructions);
+                chat.autosave = !prefs.chat_no_log;
+                chat.approval_secs = prefs.chat_review_secs.clamp(30, 300) as f32;
+                chat
+            },
             chat_room:agent_editor::room_id(),
             chat_generation:0,chat_records:None,
             room_name: name,

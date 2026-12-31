@@ -19,7 +19,7 @@ fn now() -> String {
     "0001-01-01T00:00:00.000Z".into()
 }
 
-fn contains_key_prefix(lower: &str) -> bool {
+pub(super) fn contains_key_prefix(lower: &str) -> bool {
     lower.match_indices("sk-").any(|(i, _)| {
         // Check the boundary in bytes: only ASCII letters or digits can
         // continue a word. A Korean character may directly precede a key.
@@ -200,7 +200,7 @@ impl Chat {
         } else {
             describe::label(tool)
         };
-        let mut item = json!({"time":now(),"event":kind,"provider":self.provider.title(),"model":self.profiles[self.provider as usize].model,"permission":format!("{:?}",self.permission),"tool":tool,"description":desc,"args":safe_args,"summary":detail,"elapsed_ms":ms});
+        let mut item = json!({"time":now(),"event":kind,"provider":self.provider.title(),"model":self.profiles[self.provider as usize].model,"permission":"AllowAll","effort":self.used_effort.map(ReasoningEffort::key),"tool":tool,"description":desc,"args":safe_args,"summary":detail,"elapsed_ms":ms});
         for k in ["tool", "summary", "model"] {
             item[k] = self.masked(item[k].take())
         }
@@ -242,6 +242,8 @@ impl Chat {
 #[test]
 fn masked_log_round_trip_and_retention() {
     let mut c = Chat::new();
+    c.used_effort = Some(ReasoningEffort::XHigh);
+    c.custom_instructions = "instruction-canary".into();
     c.profiles[0].key = "key-canary".into();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
@@ -257,6 +259,10 @@ fn masked_log_round_trip_and_retention() {
     for entry in fs::read_dir(&dir).unwrap() {
         let line = fs::read_to_string(entry.unwrap().path()).unwrap();
         assert!(!line.contains("canary"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["effort"],
+            "xhigh"
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&line).unwrap()["event"],
             "tool_result"

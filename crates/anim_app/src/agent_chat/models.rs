@@ -1,10 +1,43 @@
 use super::*;
 use std::path::PathBuf;
+type Levels = std::collections::HashMap<String, Vec<ReasoningEffort>>;
+type Inventory = (Vec<String>, Levels);
+
+fn codex_levels(text: &str) -> Levels {
+    let mut map = Levels::new();
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        for m in v["models"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(list)) = (
+                m["slug"].as_str(),
+                m["supported_reasoning_levels"].as_array(),
+            ) {
+                let levels = ReasoningEffort::ALL
+                    .into_iter()
+                    .filter(|e| list.iter().any(|item| item["effort"] == e.key()))
+                    .collect();
+                map.insert(id.into(), levels);
+            }
+        }
+    }
+    map
+}
+#[test]
+fn codex_cache_filters_unknown_and_sorts_levels() {
+    let cache = codex_levels(
+        r#"{"models":[{"slug":"example","supported_reasoning_levels":[{"effort":"max"},{"effort":"persistent"},{"effort":"low"}]}]}"#,
+    );
+    assert_eq!(
+        cache["example"],
+        [ReasoningEffort::Low, ReasoningEffort::Max]
+    );
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     pub list: Vec<String>,
     pub custom: bool,
-    pub rx: Option<Receiver<Vec<String>>>,
+    pub codex_levels: Levels,
+    pub rx: Option<Receiver<Inventory>>,
     pub attempted: bool,
     pub fallback: bool,
 }
@@ -66,13 +99,19 @@ fn parse(p: Provider, text: &str) -> Vec<String> {
     }
     out
 }
-fn detect(req: Request) -> Vec<String> {
+fn detect(req: Request) -> Inventory {
     let p = req.provider;
     if p == Provider::Agy {
-        return parse(p, &cli::agy_models().unwrap_or_default());
+        return (
+            parse(p, &cli::agy_models().unwrap_or_default()),
+            Levels::new(),
+        );
     }
     if !p.cli() {
-        return http::list_models(&req).map_or_else(Vec::new, |v| parse(p, &v.to_string()));
+        return (
+            http::list_models(&req).map_or_else(Vec::new, |v| parse(p, &v.to_string())),
+            Levels::new(),
+        );
     }
     let codex = p == Provider::Codex;
     let root = std::env::var_os(if codex {
@@ -89,7 +128,7 @@ fn detect(req: Request) -> Vec<String> {
         })
     });
     if !root.is_absolute() {
-        return vec![];
+        return Inventory::default();
     }
     let read = |file: &str| -> Option<String> {
         let path = root.join(file);
@@ -109,18 +148,23 @@ fn detect(req: Request) -> Vec<String> {
             }
         }
     }
-    for id in parse(
-        p,
-        &read(if codex {
-            "models_cache.json"
-        } else {
-            "settings.json"
-        })
-        .unwrap_or_default(),
-    ) {
+    let text = read(if codex {
+        "models_cache.json"
+    } else {
+        "settings.json"
+    })
+    .unwrap_or_default();
+    for id in parse(p, &text) {
         add(&mut out, &id)
     }
-    out
+    (
+        out,
+        if codex {
+            codex_levels(&text)
+        } else {
+            Levels::new()
+        },
+    )
 }
 pub(super) fn presets(p: Provider) -> &'static [&'static str] {
     match p {
@@ -161,13 +205,13 @@ impl Chat {
         let p = self.provider;
         let profile = &mut self.profiles[p as usize];
         if let Some(rx) = &profile.models.rx {
-            let mut list = match rx.try_recv() {
+            let (mut list, levels) = match rx.try_recv() {
                 Ok(list) => list,
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(150));
                     return;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+                Err(mpsc::TryRecvError::Disconnected) => Inventory::default(),
             };
             profile.models.fallback = list.is_empty();
             for id in presets(p) {
@@ -179,9 +223,14 @@ impl Chat {
                     self.consent = false
                 }
             }
+            profile.models.codex_levels = levels;
             profile.models.list = list;
-            profile.models.rx = None
+            profile.models.rx = None;
+            if self.run.is_none() {
+                self.resolve_effort();
+            }
         }
+        let profile = &mut self.profiles[p as usize];
         if self.run.is_some() || (!explicit && profile.models.attempted) {
             return;
         }
@@ -209,6 +258,7 @@ impl Chat {
             return;
         }
         let req = Request {
+            effort: Some(ReasoningEffort::Low),
             provider: p,
             key,
             base: profile.base.trim_end_matches('/').into(),
@@ -227,7 +277,7 @@ impl Chat {
             let _ = tx.send(detect(req));
         });
         #[cfg(test)]
-        let _ = (tx.send(Vec::new()), req);
+        let _ = (tx.send(Inventory::default()), req);
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
@@ -263,8 +313,9 @@ fn provider_lists() {
 #[ignore = "reads installed CLI configuration and runs agy models"]
 fn installed_model_inventory() {
     for provider in [Provider::Codex, Provider::Claude, Provider::Agy] {
-        let mut list = detect(Request {
+        let inventory = detect(Request {
             provider,
+            effort: None,
             key: String::new(),
             base: String::new(),
             model: String::new(),
@@ -272,16 +323,31 @@ fn installed_model_inventory() {
             prompt: String::new(),
             cli_config: None,
         });
-        let raw = list.len();
-        for id in presets(provider) {
-            add(&mut list, id)
+        let raw = inventory.0.len();
+        let mut chat = Chat::new();
+        chat.provider = provider;
+        let (tx, rx) = mpsc::channel();
+        tx.send(inventory).unwrap();
+        let cache = &mut chat.profiles[provider as usize].models;
+        cache.rx = Some(rx);
+        cache.attempted = true;
+        chat.refresh_models(false, &egui::Context::default());
+        let profile = &chat.profiles[provider as usize];
+        let list = &profile.models.list;
+        if provider == Provider::Agy {
+            if let Some((family, _)) = effort::agy_variant(&list[0]) {
+                let low = format!("{family}-low");
+                if list.contains(&low) {
+                    assert_eq!(profile.model, low);
+                }
+            }
         }
         println!(
             "{} detected {} with presets {} default {}",
             provider.title(),
             raw,
             list.len(),
-            list[0]
+            profile.model
         );
         assert!(!list.is_empty());
     }

@@ -61,11 +61,106 @@ impl AnimApp {
      "fps":clip.map(|s|s.base.fps),"props":self.attached_props.iter().map(|p|p.socket_bone).collect::<Vec<_>>(),"symmetry":self.symmetry,"limits":self.kinematics.apply_limits,"simple":self.basic()}),
         )
     }
+    fn chat_handle(&mut self, ctx: &egui::Context, bounds: egui::Rect) {
+        let left = self.prefs.chat_left;
+        let open = self.prefs.chat_open;
+        let edge = if left == open {
+            bounds.right()
+        } else {
+            bounds.left()
+        };
+        let size = egui::vec2(20., 54.);
+        let pos = egui::pos2(
+            if left { edge } else { edge - size.x },
+            bounds.center().y - size.y * 0.5,
+        );
+        let label = if open {
+            t("에이전트 채팅 접기", "Collapse agent chat")
+        } else {
+            t("에이전트 채팅 펼치기", "Expand agent chat")
+        };
+        let key = self.prefs.shortcuts.text(Action::ToggleAgentChat);
+        let tip = if key.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{label} ({key})")
+        };
+        let clicked = egui::Area::new(egui::Id::unique("chat_edge_handle"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .default_size(size)
+            .movable(false)
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                let visual = ui.style().interact(&response);
+                let radius = if left {
+                    egui::CornerRadius {
+                        ne: 10,
+                        se: 10,
+                        ..Default::default()
+                    }
+                } else {
+                    egui::CornerRadius {
+                        nw: 10,
+                        sw: 10,
+                        ..Default::default()
+                    }
+                };
+                let painter = ui.painter();
+                painter.rect(
+                    rect,
+                    radius,
+                    if response.hovered() {
+                        ui.visuals().selection.bg_fill
+                    } else {
+                        visual.bg_fill
+                    },
+                    visual.bg_stroke,
+                    egui::StrokeKind::Inside,
+                );
+                let c = rect.center();
+                let d = if left == open { -1. } else { 1. };
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        c + egui::vec2(4. * d, 0.),
+                        c + egui::vec2(-3. * d, -6.),
+                        c + egui::vec2(-3. * d, 6.),
+                    ],
+                    visual.fg_stroke.color,
+                    egui::Stroke::NONE,
+                ));
+                if !open {
+                    if let Some(run) = &self.chat.run {
+                        painter.circle_filled(
+                            c - egui::vec2(0., 15.),
+                            3.,
+                            if run.pending.is_some() {
+                                ui.visuals().warn_fg_color
+                            } else {
+                                egui::Color32::LIGHT_GREEN
+                            },
+                        );
+                    }
+                }
+                response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(&tip)
+                    .clicked()
+            })
+            .inner;
+        if clicked {
+            self.prefs.chat_open = !open;
+            self.persist_ui_prefs();
+            ctx.request_repaint();
+        }
+    }
     pub(super) fn chat_panel(&mut self, ui: &mut egui::Ui) -> Option<bool> {
         if !self.shown(Feature::AgentChat) {
             return None;
         }
         if !self.prefs.chat_open {
+            self.chat_handle(ui.ctx(), ui.ctx().content_rect());
             if self.chat.run.is_some() {
                 egui::Panel::top("agent_status").show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -104,7 +199,7 @@ impl AnimApp {
         let summary = self.summary().to_string();
         let stamp = self.stamp();
         self.chat.sync(&stamp);
-        let action = panel
+        let panel = panel
             .resizable(true)
             .default_size(420.)
             .min_size(300.)
@@ -112,22 +207,38 @@ impl AnimApp {
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
                 self.chat.draw(ui, &summary)
-            })
-            .inner;
-        if self.prefs.chat_no_log == self.chat.autosave
+            });
+        let action = panel.inner;
+        self.chat_handle(ui.ctx(), panel.response.rect);
+        // Keep the last safe version when a paste includes a key. Also clear
+        // an older value if a key was only recognized after loading a profile.
+        let saved = &mut self.prefs.agent_chat_custom_instructions;
+        let custom = &self.chat.custom_instructions;
+        let mut dirty = false;
+        if self.chat.settings || saved != custom {
+            if self.chat.instructions_safe(custom) {
+                if saved != custom {
+                    saved.clone_from(custom);
+                    dirty = true;
+                }
+            } else if !self.chat.instructions_safe(saved) {
+                saved.clear();
+                dirty = true;
+            }
+        }
+        if dirty
+            || self.prefs.chat_effort != self.chat.effort
+            || self.prefs.chat_no_log == self.chat.autosave
             || self.prefs.chat_review_secs != self.chat.approval_secs as u16
         {
+            self.prefs.chat_effort = self.chat.effort;
             self.prefs.chat_no_log = !self.chat.autosave;
             self.prefs.chat_review_secs = self.chat.approval_secs as u16;
             self.persist_ui_prefs();
         }
         match action {
-            Intent::Flip | Intent::Collapse => {
-                if matches!(action, Intent::Flip) {
-                    self.prefs.chat_left = !left
-                } else {
-                    self.prefs.chat_open = false
-                }
+            Intent::Flip => {
+                self.prefs.chat_left = !left;
                 self.persist_ui_prefs();
             }
             Intent::Submit => {
@@ -252,14 +363,8 @@ impl AnimApp {
     }
     fn preflight(&self, n: &str, a: &Value) -> Result<bool, String> {
         tools::validate(n, a)?;
-        let mut ask = self
-            .chat
-            .permission
-            .needs_approval(tools::invocation_risk(n, a));
-        let target = self.chat_target(a)?;
-        if target.chat_room != self.chat_room && classify(n) != Some(ToolRisk::ReadOnly) {
-            ask |= self.chat.permission != tools::Permission::AllowAll;
-        }
+        self.chat_target(a)?;
+        let mut ask = false;
         let existing = |key: &str| -> Result<&str, String> {
             let name = anim_core::session::room_name(a[key].as_str().unwrap_or(MAIN_ROOM))?;
             self.room(name).ok_or("unknown room")?;
@@ -279,7 +384,15 @@ impl AnimApp {
                     existing("clone_from")?;
                 }
             }
-            "close_room" if existing("name")? == self.room_name => return Err("active room".into()),
+            "close_room" => {
+                let name = existing("name")?;
+                if name == MAIN_ROOM {
+                    return Err("main room".into());
+                }
+                if name == self.room_name {
+                    return Err("active room".into());
+                }
+            }
             "merge_room_clips" => {
                 existing("from_room")?;
                 existing("to_room")?;
@@ -313,8 +426,11 @@ impl AnimApp {
             if !paths::safe(&p) {
                 return Err("blocked path".into());
             }
-            let covered = self.covered(&p);
-            ask |= !covered || self.chat.permission != tools::Permission::AllowAll;
+            ask |= if n == "batch_export" {
+                !paths::quoted_directory(&p, &self.chat.current_question, &self.chat.grants)
+            } else {
+                !self.covered(&p)
+            };
             let ext = p
                 .extension()
                 .and_then(|x| x.to_str())
@@ -355,10 +471,13 @@ impl AnimApp {
             // FileStamp has already checked each expanded path, including existing links.
             let batch_outputs = n == "batch_export"
                 && files.first().is_some_and(|dir| {
-                    self.covered(&dir.path)
-                        && files[1..]
-                            .iter()
-                            .all(|f| f.path.parent() == Some(&dir.path))
+                    paths::quoted_directory(
+                        &dir.path,
+                        &self.chat.current_question,
+                        &self.chat.grants,
+                    ) && files[1..]
+                        .iter()
+                        .all(|f| f.path.parent() == Some(&dir.path))
                 });
             if !batch_outputs {
                 ask |= self.files_need_review(&files);
@@ -367,12 +486,7 @@ impl AnimApp {
         Ok(ask)
     }
     fn files_need_review(&self, files: &[paths::FileStamp]) -> bool {
-        let mut ask = false;
-        for file in files {
-            let covered = self.covered(&file.path);
-            ask |= !covered || self.chat.permission != tools::Permission::AllowAll;
-        }
-        ask
+        files.iter().any(|f| !self.covered(&f.path))
     }
     fn review_project_refs(&self, p: &mut crate::agent_chat::Proposal) -> Result<bool, String> {
         let mut files = self.chat_files(&p.name, &p.args)?;
@@ -416,6 +530,10 @@ impl AnimApp {
                 continue;
             }
             match e {
+                Event::EffortUnsupported => {
+                    self.chat.used_effort = None;
+                    self.chat.message("status",t("서버가 추론 설정을 거부해 모델 기본값으로 다시 요청합니다.","Retrying with the model default after the server rejected reasoning settings."));
+                }
                 Event::Status(s) => {
                     run.status = s;
                     self.chat.message("status", s)
@@ -492,9 +610,14 @@ impl AnimApp {
                         ctx.request_repaint();
                         return;
                     }
-                    Ok(false) => {
-                        self.run_chat_tool(&p.name, &p.args, rs, &mut run.grouped, &p.files)
-                    }
+                    Ok(false) => self.run_chat_tool(
+                        &p.name,
+                        &p.args,
+                        rs,
+                        &mut run.grouped,
+                        &p.files,
+                        run.cli,
+                    ),
                 };
                 use crate::agent_chat::{
                     describe::summarize_tool_result,
@@ -507,10 +630,7 @@ impl AnimApp {
                     }
                     Ok(v) if tools::completion_rejected(&p.name, &v) => {
                         let detail = format!("실패 · {}", summarize_tool_result(&p.name, &v));
-                        (
-                            detail,
-                            Err(format!("production: {}", bounded(v, budget - 12))),
-                        )
+                        (detail, Err(paths::production_diagnostic(v, run.cli)))
                     }
                     Ok(v) => (
                         format!("완료 · {}", summarize_tool_result(&p.name, &v)),
@@ -558,6 +678,7 @@ impl AnimApp {
         rs: Option<&egui_wgpu::RenderState>,
         grouped: &mut Option<u64>,
         approved: &[paths::FileStamp],
+        cli: bool,
     ) -> Result<Value, String> {
         self.preflight(n, args)?;
         if n == "discover_tools" {
@@ -584,9 +705,9 @@ impl AnimApp {
                         .place(a[k].as_str().unwrap())
                         .map_err(|_| "output path")?);
                 }
-                let mut v = self.run_chat_tool(name, &a, rs, grouped, approved)?;
+                let mut v = self.run_chat_tool(name, &a, rs, grouped, approved, cli)?;
                 if tools::completion_rejected(name, &v) {
-                    return Err(paths::diagnostic("production", v));
+                    return Err(paths::production_diagnostic(v, cli));
                 }
                 stage.restore(&mut v);
                 out.push(v);
@@ -771,7 +892,7 @@ mod tests {
         bus
     }
     #[test]
-    fn three_pathless_captures_reach_review() {
+    fn three_pathless_captures_execute_without_review() {
         let _lock = super::super::tests::TEST_DEVICE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -781,15 +902,14 @@ mod tests {
             let rx = bus
                 .propose(
                     "capture_viewport".into(),
-                    json!({"view":view,"scene":null,"path":null}),
+                    json!({"width":64,"height":64,"view":view,"scene":null,"path":null}),
                     Arc::new(AtomicBool::new(true)),
                 )
                 .unwrap();
-            app.chat_logic(&bus.ctx, None);
-            let p = app.chat.run.as_mut().unwrap().pending.take().unwrap();
-            assert!(p.expires.duration_since(Instant::now()).as_secs() > 175);
-            p.reject();
-            assert!(rx.recv().unwrap().is_err());
+            let rs = super::super::tests::shared_test_render_state();
+            app.chat_logic(&bus.ctx, Some(&rs));
+            assert!(app.chat.run.as_ref().unwrap().pending.is_none());
+            assert!(rx.try_recv().unwrap().unwrap()["png_base64"].is_string());
         }
         let rx = bus
             .propose(
@@ -827,12 +947,11 @@ mod tests {
         assert!(app.stacks[0].markers.is_empty());
         app.step_history(false).unwrap();
         assert_eq!(app.stacks[0].markers.len(), 2);
-        app.chat.permission = tools::Permission::Manual;
         let bus = setup(&mut app);
         let query = || {
             bus.propose(
-                "get_scene_info".into(),
-                json!({}),
+                "capture_viewport".into(),
+                json!({"path":fixture_file("unselected.png")}),
                 Arc::new(AtomicBool::new(true)),
             )
             .unwrap()
@@ -840,11 +959,6 @@ mod tests {
         let rx = query();
         app.chat_logic(&bus.ctx, None);
         assert!(rx.try_recv().is_err());
-        app.chat.run.as_mut().unwrap().approved = true;
-        app.chat_logic(&bus.ctx, None);
-        assert!(rx.try_recv().unwrap().is_ok());
-        let rx = query();
-        app.chat_logic(&bus.ctx, None);
         app.chat
             .run
             .as_mut()
@@ -867,7 +981,8 @@ mod tests {
                 &json!({"bone":"root","translation":[1,0,0]}),
                 None,
                 &mut None,
-                &[]
+                &[],
+                false
             )
             .is_ok());
         assert_eq!(app.working_pose[0].translation.x, 1.);
@@ -888,44 +1003,34 @@ mod tests {
         std::fs::write(&asset, br#"{"buffers":[{"uri":"outside.bin"}]}"#).unwrap();
         let arg = |p: &Path| json!({"plan":{"duration":1.0},"keep_clear":[{"bone":0,"path":p}]});
         for name in ["preview_attack", "compose_motion", "refine_motion"] {
-            for mode in [
-                tools::Permission::Auto,
-                tools::Permission::Manual,
-                tools::Permission::AllowAll,
+            app.chat.grants.clear();
+            for bad in [
+                r"\\server\share\a.glb",
+                r"C:\model\..\outside.glb",
+                r"C:\model\a.exe",
             ] {
-                app.chat.permission = mode;
-                app.chat.grants.clear();
-                for bad in [
-                    r"\\server\share\a.glb",
-                    r"C:\model\..\outside.glb",
-                    r"C:\model\a.exe",
-                ] {
-                    assert!(app.preflight(name, &arg(Path::new(bad))).is_err())
-                }
-                for bad in [json!(true), json!([{}]), json!([{"path":12}])] {
-                    let invalid = json!({"plan":{"duration":1.0},"keep_clear":bad});
-                    assert!(paths::targets(&invalid).is_err());
-                    assert!(app.preflight(name, &invalid).is_err())
-                }
-                let v = arg(&asset);
-                assert!(app.preflight(name, &v).unwrap());
-                let files = app.chat_files(name, &v).unwrap();
-                assert_eq!(files.len(), 1);
-                assert_eq!(files[0].path, asset);
-                app.chat.grants.push(asset.clone());
-                assert_eq!(
-                    app.preflight(name, &v).unwrap(),
-                    mode != tools::Permission::AllowAll
-                );
-                assert_eq!(
-                    app.run_chat_tool(name, &v, None, &mut None, &files)
-                        .unwrap_err(),
-                    "use embedded assets"
-                );
-                let grouped = json!({"calls":[{"name":name,"arguments":v}]});
-                assert_eq!(app.chat_files("batch", &grouped).unwrap()[0].path, asset);
-                assert!(app.preflight("batch",&json!({"calls":[{"name":name,"arguments":arg(Path::new(r"\\server\share\a.glb"))}]})).is_err());
+                assert!(app.preflight(name, &arg(Path::new(bad))).is_err())
             }
+            for bad in [json!(true), json!([{}]), json!([{"path":12}])] {
+                let invalid = json!({"plan":{"duration":1.0},"keep_clear":bad});
+                assert!(paths::targets(&invalid).is_err());
+                assert!(app.preflight(name, &invalid).is_err())
+            }
+            let v = arg(&asset);
+            assert!(app.preflight(name, &v).unwrap());
+            let files = app.chat_files(name, &v).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, asset);
+            app.chat.grants.push(asset.clone());
+            assert!(!app.preflight(name, &v).unwrap());
+            assert_eq!(
+                app.run_chat_tool(name, &v, None, &mut None, &files, false)
+                    .unwrap_err(),
+                "use embedded assets"
+            );
+            let grouped = json!({"calls":[{"name":name,"arguments":v}]});
+            assert_eq!(app.chat_files("batch", &grouped).unwrap()[0].path, asset);
+            assert!(app.preflight("batch",&json!({"calls":[{"name":name,"arguments":arg(Path::new(r"\\server\share\a.glb"))}]})).is_err());
         }
         std::fs::remove_file(asset).unwrap();
     }
@@ -944,6 +1049,7 @@ mod tests {
                 None,
                 &mut None,
                 &[],
+                false,
             )
             .unwrap_err();
         assert!(
@@ -974,16 +1080,11 @@ mod tests {
         let mut app = AnimApp::empty_editor("main".into(), UiPrefs::default());
         app.kinematics.apply_limits = true;
         for mode in ["free", "edit", "reset"] {
-            assert!(app
+            assert!(!app
                 .preflight("set_joint_limit", &json!({"mode":mode,"bone":0}))
                 .unwrap())
         }
-        for mode in [
-            tools::Permission::Auto,
-            tools::Permission::AllowAll,
-            tools::Permission::Manual,
-        ] {
-            app.chat.permission = mode;
+        {
             assert!(app
                 .preflight("close_room", &json!({"name":"other"}))
                 .is_err());
@@ -1012,7 +1113,6 @@ mod tests {
         app.model_path = Some(model.clone());
         app.rig_ui.unsaved = true;
         let a = json!({"path":path});
-        app.chat.permission = tools::Permission::AllowAll;
         app.chat.grants.push(path.clone());
         assert!(app.preflight("save_project", &a).unwrap());
         assert_eq!(app.chat_files("save_project", &a).unwrap()[1].path, rig);
@@ -1045,7 +1145,7 @@ mod tests {
         run.approved = true;
         app.chat_logic(&bus.ctx, None);
         assert_eq!(rx.try_recv().unwrap().unwrap_err(), "use embedded assets");
-        app.chat.permission = tools::Permission::Auto;
+        app.chat.grants.clear();
         let _rx = bus
             .propose("open_project".into(), a, Arc::new(AtomicBool::new(true)))
             .unwrap();
@@ -1085,6 +1185,7 @@ mod tests {
                 None,
                 &mut None,
                 &[],
+                false,
             )
             .unwrap_err()
         };
@@ -1109,17 +1210,18 @@ mod tests {
     }
 
     #[test]
-    fn playing_auto_approval_click_survives_time_and_pauses_for_edit() {
+    fn external_capture_approval_click_survives_time_and_pauses_for_edit() {
         let _lock = super::super::tests::TEST_DEVICE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut app = super::super::tests::regression_app();
         app.playing = true;
         let bus = setup(&mut app);
+        let path = fixture_file("unselected.png");
         let rx = bus
             .propose(
-                "batch".into(),
-                json!({"calls":[{"name":"add_marker","arguments":{"name":"mark","time":0.5}}]}),
+                "capture_viewport".into(),
+                json!({"path":path,"width":64,"height":64}),
                 Arc::new(AtomicBool::new(true)),
             )
             .unwrap();
@@ -1150,10 +1252,11 @@ mod tests {
             expiry
         );
         crate::agent_chat::click_approval(&mut app.chat, &bus.ctx);
-        app.chat_logic(&bus.ctx, None);
+        let rs = super::super::tests::shared_test_render_state();
+        app.chat_logic(&bus.ctx, Some(&rs));
         rx.try_recv().unwrap().unwrap();
         assert!(!app.playing);
-        assert_eq!(app.stacks[0].markers.len(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1163,7 +1266,6 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let mut app = super::super::tests::regression_app();
         let rs = super::super::tests::shared_test_render_state();
-        app.chat.permission = tools::Permission::AllowAll;
         let bus = setup(&mut app);
         for (name, args) in [
             ("get_scene_info", json!({})),
@@ -1204,18 +1306,33 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut app = super::super::tests::regression_app();
-        app.chat.permission = tools::Permission::AllowAll;
         app.run_chat_tool(
             "set_bone_pose",
             &json!({"bone":"root","translation":[1,0,0]}),
             None,
             &mut None,
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(app.working_pose[0].translation.x, 1.);
         let dir = fixture_file("batch_output");
-        app.chat.current_question = dir.display().to_string();
+        for question in [
+            dir.display().to_string(),
+            format!("{} suffix", dir.display()),
+            format!("\"{} suffix\"", dir.display()),
+        ] {
+            app.chat.current_question = question;
+            assert!(app
+                .preflight("batch_export", &json!({"out_dir":dir}))
+                .unwrap());
+        }
+        app.chat.grants.push(dir.parent().unwrap().to_owned());
+        assert!(!app
+            .preflight("batch_export", &json!({"out_dir":dir}))
+            .unwrap());
+        app.chat.grants.clear();
+        app.chat.current_question = format!("\"{}\"", dir.display());
         assert!(!app
             .preflight("batch_export", &json!({"out_dir":dir}))
             .unwrap());
@@ -1227,7 +1344,7 @@ mod tests {
                 (format!("export_{ext}"), json!({"path":path}))
             };
             let e = app
-                .run_chat_tool(&name, &args, None, &mut None, &[])
+                .run_chat_tool(&name, &args, None, &mut None, &[], false)
                 .unwrap_err();
             assert!(
                 e.contains("submit_production_intent") && !path.exists(),
@@ -1270,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn all_130_tools_reach_editor_approval_and_symmetric_tools_dispatch() {
+    fn all_130_tools_only_request_file_review_and_symmetric_tools_dispatch() {
         let _lock = super::super::tests::TEST_DEVICE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1282,11 +1399,11 @@ mod tests {
             None,
             &mut None,
             &[],
+            false,
         )
         .unwrap();
         let folder = fixture_file("tools");
         app.model_path = Some(folder.join("test.glb"));
-        app.chat.permission = tools::Permission::Manual;
         let bus = setup(&mut app);
         let mut reached = std::collections::BTreeSet::new();
         for tool in tools::tools() {
@@ -1308,19 +1425,22 @@ mod tests {
                 }
                 _ => {}
             }
-            let rx = bus
+            let _rx = bus
                 .propose(name.into(), args.clone(), Arc::new(AtomicBool::new(true)))
                 .unwrap_or_else(|e| panic!("{name} {args}: {e}"));
-            app.chat_logic(&bus.ctx, None);
-            let pending = app
-                .chat
-                .run
-                .as_mut()
-                .unwrap()
-                .pending
-                .take()
-                .unwrap_or_else(|| panic!("{name} {args}: {:?}", rx.try_recv()));
+            let Event::Call(pending) = app.chat.run.as_ref().unwrap().events.try_recv().unwrap()
+            else {
+                panic!("{name}")
+            };
             assert_eq!(pending.name, name);
+            let files = app
+                .chat_files(name, &pending.args)
+                .unwrap_or_else(|e| panic!("{name} {args}: {e}"));
+            assert_eq!(
+                app.preflight(name, &pending.args),
+                Ok(!files.is_empty()),
+                "{name} {args}"
+            );
             pending.reject();
             assert!(reached.insert(name));
             if matches!(
@@ -1334,7 +1454,7 @@ mod tests {
                     | "curl_fingers"
             ) {
                 // The one-bone fixture has no fingers or arms. Missing anatomy must be reported by core.
-                if let Err(e) = app.run_chat_tool(name, &args, None, &mut None, &[]) {
+                if let Err(e) = app.run_chat_tool(name, &args, None, &mut None, &[], false) {
                     assert!(e.starts_with("editor:"), "{name}: {e}");
                 }
                 app.chat.run.as_mut().unwrap().stamp = app.stamp();
@@ -1349,7 +1469,6 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut app = super::super::tests::regression_app();
-        app.chat.permission = tools::Permission::AllowAll;
         let bus = setup(&mut app);
         let call = |app: &mut AnimApp, name: &str, args: Value| {
             let rx = bus
@@ -1372,36 +1491,7 @@ mod tests {
             json!({"name":"B","clone_from":"A"}),
         );
         let edit = json!({"scene":"B","name":"mark","time":0.5});
-        for mode in [tools::Permission::Auto, tools::Permission::Manual] {
-            app.chat.permission = mode;
-            for (n, args) in [
-                ("create_room", json!({"name":"C"})),
-                ("close_room", json!({"name":"B"})),
-                ("merge_room_clips", json!({"from_room":"B"})),
-                ("add_marker", edit.clone()),
-            ] {
-                assert!(app.preflight(n, &args).unwrap());
-            }
-        }
-        let rx = bus
-            .propose("add_marker".into(), edit, Arc::new(AtomicBool::new(true)))
-            .unwrap();
-        app.chat_logic(&bus.ctx, None);
-        assert_eq!(
-            app.chat
-                .run
-                .as_ref()
-                .unwrap()
-                .pending
-                .as_ref()
-                .unwrap()
-                .args["scene"],
-            "B"
-        );
-        crate::agent_chat::click_approval(&mut app.chat, &bus.ctx);
-        app.chat_logic(&bus.ctx, None);
-        rx.try_recv().unwrap().unwrap();
-        app.chat.permission = tools::Permission::AllowAll;
+        call(&mut app, "add_marker", edit);
         assert!(app.stacks[0].markers.is_empty());
         assert_eq!(app.room("B").unwrap().stacks[0].markers.len(), 1);
         call(
@@ -1419,11 +1509,10 @@ mod tests {
             json!({"from_room":"B","to_room":"main"}),
         );
         assert_eq!(app.stacks[1].markers.len(), 2);
-        app.chat.permission = tools::Permission::Auto;
         let rx = bus
             .propose(
-                "close_room".into(),
-                json!({"name":"B"}),
+                "capture_viewport".into(),
+                json!({"scene":"B","path":fixture_file("check.png")}),
                 Arc::new(AtomicBool::new(true)),
             )
             .unwrap();
@@ -1437,7 +1526,6 @@ mod tests {
             .chat_generation += 1;
         app.chat_logic(&bus.ctx, None);
         assert!(rx.try_recv().unwrap().is_err() && app.room("B").is_some());
-        app.chat.permission = tools::Permission::AllowAll;
         call(&mut app, "close_room", json!({"name":"B"}));
         assert!(app
             .preflight("get_scene_info", &json!({"scene":"B"}))
@@ -1447,6 +1535,15 @@ mod tests {
             .preflight("close_room", &json!({"name":"main"}))
             .is_err());
         assert_eq!(app.room_name, "main");
+        app.switch_room("A");
+        assert_eq!(app.room_name, "A");
+        assert_eq!(
+            app.preflight("close_room", &json!({"name":"main"})),
+            Err("main room".into())
+        );
+        assert!(
+            crate::agent_chat::describe::blocked("close_room", "main room").contains("기본 작업실")
+        );
     }
 
     #[test]
@@ -1455,17 +1552,7 @@ mod tests {
         let file = fixture_file("한 글.png");
         let args = json!({"path":file});
         app.chat.current_question = format!("저장 \"{}\"", file.display());
-        for mode in [
-            tools::Permission::Auto,
-            tools::Permission::Manual,
-            tools::Permission::AllowAll,
-        ] {
-            app.chat.permission = mode;
-            assert_eq!(
-                app.preflight("capture_viewport", &args).unwrap(),
-                mode != tools::Permission::AllowAll
-            );
-        }
+        assert!(!app.preflight("capture_viewport", &args).unwrap());
         app.chat.current_question = format!("저장 \"{} extra.png\"", file.display());
         assert!(app.preflight("capture_viewport", &args).unwrap());
         app.chat.current_question = format!("{}.bak", file.display());
@@ -1494,6 +1581,7 @@ mod tests {
             None,
             &mut None,
             &[],
+            false,
         )
         .unwrap();
         for undo in [true, false] {
@@ -1516,8 +1604,132 @@ mod tests {
         }
     }
     #[test]
+    fn edge_handle_flips_each_dock_without_click_through_and_respects_hidden_feature() {
+        let path = fixture_file("prefs.json");
+        TEST_PREFS_PATH.set(Some(path.clone()));
+        for left in [false, true] {
+            for open in [false, true] {
+                for hidden in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut app = AnimApp::empty_editor("main".into(), UiPrefs::default());
+                    app.prefs.chat_open = open;
+                    app.prefs.chat_left = left;
+                    if hidden {
+                        app.prefs.hidden_features.push(Feature::AgentChat);
+                    }
+                    let screen =
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 800.));
+                    let mut point = egui::pos2(0., 400.);
+                    let mut behind = false;
+                    for frame in 0..4 {
+                        let events = if frame < 2 {
+                            vec![]
+                        } else {
+                            vec![
+                                egui::Event::PointerMoved(point),
+                                egui::Event::PointerButton {
+                                    pos: point,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: frame == 2,
+                                    modifiers: Default::default(),
+                                },
+                            ]
+                        };
+                        let mut output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                events,
+                                ..Default::default()
+                            },
+                            |ui| {
+                                let full = ui.available_rect_before_wrap();
+                                app.chat_panel(ui);
+                                let rest = ui.available_rect_before_wrap();
+                                if !open || hidden {
+                                    assert_eq!(full, rest)
+                                }
+                                if frame < 2 {
+                                    point.x = if left {
+                                        rest.left() + 10.
+                                    } else {
+                                        rest.right() - 10.
+                                    };
+                                }
+                                behind |= ui
+                                    .interact(
+                                        rest,
+                                        egui::Id::unique("behind"),
+                                        egui::Sense::click(),
+                                    )
+                                    .clicked();
+                            },
+                        );
+                        output.textures_delta.clear();
+                    }
+                    assert_eq!(
+                        app.prefs.chat_open,
+                        open == hidden,
+                        "left={left} open={open} hidden={hidden} pos={point:?}"
+                    );
+                    assert_eq!(behind, hidden);
+                }
+            }
+        }
+        TEST_PREFS_PATH.set(None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn custom_instructions_autosave_preserves_last_safe_value_and_limits_reload() {
+        let path = fixture_file("instructions.json");
+        let old = TEST_PREFS_PATH.replace(Some(path.clone()));
+        let mut app = AnimApp::empty_editor("main".into(), UiPrefs::default());
+        app.prefs.chat_open = true;
+        app.chat.settings = true;
+        let ctx = egui::Context::default();
+        for (edit, saved) in [
+            ("걷기\n30프레임", "걷기\n30프레임"),
+            ("sk-fixture123456", "걷기\n30프레임"),
+            ("", ""),
+        ] {
+            app.chat.custom_instructions = edit.into();
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.chat_panel(ui);
+            });
+            frame.textures_delta.clear();
+            assert_eq!(load_ui_prefs().0.agent_chat_custom_instructions, saved);
+            assert!(!std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("sk-fixture"));
+        }
+        app.prefs.agent_chat_custom_instructions = "한".repeat(4001);
+        app.persist_ui_prefs();
+        assert_eq!(
+            load_ui_prefs().0.agent_chat_custom_instructions,
+            "한".repeat(4000)
+        );
+        TEST_PREFS_PATH.set(old);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn preferences_feature_and_shortcut() {
-        let prefs: UiPrefs = serde_json::from_str("{}").unwrap();
+        use crate::agent_chat::ReasoningEffort;
+        let mut prefs: UiPrefs =
+            serde_json::from_str(r#"{"permission":"Manual","chat_open":false}"#).unwrap();
+        assert_eq!(prefs.chat_effort, ReasoningEffort::Low);
+        assert!(prefs.agent_chat_custom_instructions.is_empty());
+        prefs.agent_chat_custom_instructions = "걷기 60프레임\n팔은 자연스럽게".into();
+        prefs.chat_effort = ReasoningEffort::Ultra;
+        let v = serde_json::to_value(&prefs).unwrap();
+        assert!(v.get("permission").is_none());
+        let saved = serde_json::from_value::<UiPrefs>(v).unwrap();
+        assert_eq!(saved.chat_effort, ReasoningEffort::Ultra);
+        let editor = AnimApp::empty_editor(MAIN_ROOM.into(), saved);
+        assert_eq!(
+            editor.chat.custom_instructions,
+            prefs.agent_chat_custom_instructions
+        );
         assert!(!prefs.chat_open && !prefs.chat_left);
         for m in [UiMode::Simple, UiMode::Expert] {
             assert!(is_feature_shown(m, &[], Feature::AgentChat));

@@ -9,7 +9,6 @@ pub enum Intent {
     None,
     Submit,
     Flip,
-    Collapse,
 }
 
 fn button(ui: &mut Ui, label: &str, tip: &str) -> bool {
@@ -27,28 +26,8 @@ fn field(r: Response, tip: &str) -> Response {
         "Connection settings unlock after this request.",
     ))
 }
-fn title(p: Permission) -> &'static str {
-    match p {
-        Permission::Auto => t("자동", "Auto"),
-        Permission::AllowAll => t("모두 허가", "Allow all"),
-        Permission::Manual => t("수동", "Manual"),
-    }
-}
-fn scope(p: Permission) -> &'static str {
-    match p {
-        Permission::Auto => t(
-            "현재 작업실의 일반 편집은 바로 합니다. 다른 작업실 편집, 삭제와 파일 작업은 매번 묻습니다.",
-            "Ask before editing other rooms, deleting or accessing files.",
-        ),
-        Permission::Manual => t(
-            "조회까지 한 번씩 확인합니다.",
-            "Ask before every tool, including reads.",
-        ),
-        Permission::AllowAll => t(
-            "삭제와 질문에 적거나 선택한 파일의 변경도 다시 묻지 않습니다.",
-            "Allow deletion and changes to files selected or named in the question without prompting.",
-        ),
-    }
+fn effort_button(text: &'static str) -> egui::ComboBox<'static> {
+    sticky_combo("chat_effort", text, 82.).wrap_mode(egui::TextWrapMode::Truncate)
 }
 impl Chat {
     fn consent_tip(&self, summary: &str) -> String {
@@ -59,8 +38,8 @@ impl Chat {
             p.base.trim()
         };
         let tip = t(
-            "전송처를 확인하세요. 동의하면 모델 목록 조회와 도구 결과 전송이 허용됩니다. 비용이 발생할 수 있습니다.",
-            "Check the destination. Consent allows model lookup and sending tool results. Charges may apply.",
+            "전송처를 확인하세요. 동의하면 모델 목록 조회와 추가 지침·질문·도구 결과 전송이 허용됩니다. 내부 편집·삭제와 직접 지정한 파일 작업은 바로 실행됩니다. 비용이 발생할 수 있습니다.",
+            "Check the destination. Consent allows model lookup and sending custom instructions, messages and tool results. Edits, deletion and file operations on selected targets run immediately. Charges may apply.",
         );
         format!("{source}\n{tip}\n{summary}")
             .trim_start()
@@ -78,6 +57,7 @@ impl Chat {
             },
             98.,
         )
+        .wrap_mode(egui::TextWrapMode::Truncate)
         .show_ui(ui, |ui| {
             for p in Provider::ALL {
                 field(
@@ -107,43 +87,75 @@ impl Chat {
             self.error.clear()
         }
     }
+    fn effort_combo(&mut self, ui: &mut Ui) {
+        let tip=t("AI가 답하기 전에 얼마나 깊이 생각할지 고릅니다. 낮을수록 빠르고 높을수록 복잡한 동작을 꼼꼼히 살핍니다.","Choose how deeply the AI thinks. Lower levels favor speed. Higher levels help with complex motion.");
+        let levels = self.profiles[self.provider as usize].levels(self.provider);
+        let selected = self.effort.nearest(&levels);
+        let text = selected.map_or(t("모델 기본값", "Default"), ReasoningEffort::title);
+        ui.add_enabled_ui(levels.len() > 1, |ui| {
+            effort_button(text)
+                .show_ui(ui, |ui| {
+                    for e in levels {
+                        if field(ui.selectable_label(Some(e) == selected, e.title()), tip).clicked()
+                        {
+                            self.effort = e;
+                            self.resolve_effort();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(tip)
+                .on_disabled_hover_text(t(
+                    "이 모델에서는 생각하는 깊이를 바꿀 수 없습니다. 다른 모델을 골라 보세요.",
+                    "This model has no adjustable reasoning levels. Choose another model.",
+                ));
+        });
+    }
     fn model_combo(&mut self, ui: &mut Ui) {
+        self.resolve_effort();
         let profile = &mut self.profiles[self.provider as usize];
         let text = if profile.model.is_empty() {
             t("모델", "Model").into()
         } else {
             crate::lang::name_tail(&profile.model, 12).replace("…", "...")
         };
-        let pick = sticky_combo("chat_model", text, 104.).show_ui(ui, |ui| {
-            ui.set_max_width(260.);
-            for id in &profile.models.list {
+        let pick = sticky_combo("chat_model", text, 104.)
+            .wrap_mode(egui::TextWrapMode::Truncate)
+            .show_ui(ui, |ui| {
+                ui.set_max_width(260.);
+                for id in &profile.models.list {
+                    if field(
+                        ui.selectable_label(profile.model == *id, id),
+                        t(
+                            "이 모델로 다음 질문을 보냅니다.",
+                            "Send the next question to this model.",
+                        ),
+                    )
+                    .clicked()
+                    {
+                        if self.provider == Provider::Agy {
+                            if let Some((_, e)) = effort::agy_variant(id) {
+                                self.effort = e;
+                            }
+                        }
+                        profile.model = id.clone();
+                        profile.models.custom = false;
+                        self.consent = false
+                    }
+                }
                 if field(
-                    ui.selectable_label(profile.model == *id, id),
+                    ui.selectable_label(profile.models.custom, t("직접 입력...", "Custom ID...")),
                     t(
-                        "이 모델로 다음 질문을 보냅니다.",
-                        "Send the next question to this model.",
+                        "목록에 없는 모델 이름을 직접 씁니다.",
+                        "Enter an unlisted model ID.",
                     ),
                 )
                 .clicked()
                 {
-                    profile.model = id.clone();
-                    profile.models.custom = false;
-                    self.consent = false
+                    profile.models.custom = true;
+                    self.consent = false;
                 }
-            }
-            if field(
-                ui.selectable_label(profile.models.custom, t("직접 입력...", "Custom ID...")),
-                t(
-                    "목록에 없는 모델 이름을 직접 씁니다.",
-                    "Enter an unlisted model ID.",
-                ),
-            )
-            .clicked()
-            {
-                profile.models.custom = true;
-                self.consent = false;
-            }
-        });
+            });
         field(
             pick.response,
             t(
@@ -171,6 +183,69 @@ impl Chat {
             self.consent = false
         }
     }
+    fn instruction_settings(&mut self, ui: &mut Ui) {
+        let tip = t(
+            "기본 AnimStudio 지침 뒤에 덧붙일 나만의 작업 규칙을 적습니다. 예를 들어 귀족 계열은 좁고 절도 있게 걷고, 공격 전에는 묵직하게 준비하도록 적어 보세요. 이 PC에 평문으로 저장되고 선택한 AI로 전송되니 비밀번호와 키는 넣지 마세요.",
+            "Add rules after the built-in instructions, such as a narrow, measured walk for nobles. They are saved locally as plain text and sent to the selected AI. Keep passwords and keys out.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("추가 지침", "Custom instructions"))
+                .on_hover_text(tip);
+            ui.small(format!(
+                "{} / {INSTRUCTION_LIMIT}",
+                self.custom_instructions.chars().count()
+            ));
+            if ui
+                .add_enabled(
+                    !self.custom_instructions.is_empty(),
+                    egui::Button::new(t("비우기", "Clear")),
+                )
+                .on_hover_text(t(
+                    "내가 쓴 지침을 지우고 다음 질문부터 기본 지침만 사용합니다.",
+                    "Remove your instructions and use only the built-in rules on the next request.",
+                ))
+                .on_disabled_hover_text(t(
+                    "아직 쓴 지침이 없습니다.",
+                    "There are no custom instructions to clear.",
+                ))
+                .clicked()
+            {
+                self.custom_instructions.clear();
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("chat_custom_instructions")
+            .max_height(ui.text_style_height(&egui::TextStyle::Body) * 4. + 10.)
+            .min_scrolled_height(0.)
+            .show(ui, |ui| {
+                field(
+                    ui.add(
+                        TextEdit::multiline(&mut self.custom_instructions)
+                            .id(egui::Id::unique("custom_instructions"))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(4)
+                            .char_limit(INSTRUCTION_LIMIT),
+                    ),
+                    tip,
+                );
+            });
+        if !self.instructions_safe(&self.custom_instructions) {
+            ui.colored_label(ui.visuals().warn_fg_color, t(
+                "키나 잘못된 문자를 지워야 추가 지침을 저장하고 보낼 수 있습니다.",
+                "Remove keys or invalid characters before saving or sending these instructions.",
+            ));
+        }
+        let view = egui::CollapsingHeader::new(t("기본 지침 보기", "View built-in instructions"))
+            .id_salt("built_in_chat_policy")
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(EDITOR_POLICY).wrap().selectable(true));
+            });
+        field(view.header_response, t(
+            "AI가 항상 받는 작업 순서와 안전 규칙을 펼쳐 읽거나 접습니다. 이 내용은 바꿀 수 없습니다.",
+            "Show or hide the read-only steps and safety rules sent with every request.",
+        ));
+    }
+
     fn configuration(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             self.provider_combo(ui);
@@ -358,6 +433,9 @@ impl Chat {
         if !editing {
             self.refresh_models(false, ui.ctx())
         }
+        ui.separator();
+        self.instruction_settings(ui);
+        ui.separator();
         egui::Grid::new("agent_timeouts")
             .num_columns(4)
             .spacing([6., 4.])
@@ -750,27 +828,13 @@ impl Chat {
         ui.horizontal_wrapped(|ui|{
             ui.spacing_mut().item_spacing.x=3.;
             self.provider_combo(ui);
+            // Keep the model and its effort selector together, including their arrows.
+            if ui.available_rect_before_wrap().width()<210. {ui.end_row();}
             self.model_combo(ui);
-                let r = sticky_combo("chat_permission", title(self.permission), 66.).show_ui(
-                    ui,
-                    |ui| {
-                        for p in [Permission::Auto, Permission::Manual, Permission::AllowAll] {
-                            if ui
-                                .selectable_label(p == self.permission, title(p))
-                                .on_hover_text(scope(p)).on_disabled_hover_text(t("작업이 끝날 때까지 기다리세요.","Wait for this request."))
-                                .clicked()
-                            {
-                                self.warning = p == Permission::AllowAll && p != self.permission;
-                                if !self.warning {
-                                    self.permission = p
-                                }
-                            }
-                        }
-                    },
-                );
-                field(r.response,scope(self.permission));
+            self.effort_combo(ui);
+            if ui.available_rect_before_wrap().width()<164. {ui.end_row();}
             for folder in [false,true]{
-                if button(ui,if folder{t("폴더","Folder")}else{t("+ 파일","File")},t("선택한 경로를 질문에 넣습니다. 모두 허가에서는 이 범위의 파일도 바꿀 수 있습니다.","Insert a path. Allow all permits writes in this selection.")){
+                if button(ui,if folder{t("폴더","Folder")}else{t("+ 파일","File")},t("선택한 경로를 질문에 넣습니다. 이 범위의 파일은 다시 묻지 않고 변경할 수 있습니다.","Insert a path. Files in this selection may be changed without further prompts.")){
                     let dialog=rfd::FileDialog::new();
                     if let Some(p)=if folder{dialog.pick_folder()}else{dialog.pick_file()}{
                         if paths::safe(&p){self.input.push_str(&format!(" \"{}\" ",p.display()));self.grants.push(p);self.consent=false}
@@ -779,35 +843,10 @@ impl Chat {
                 }
             }
 
-            let can=self.consent && !self.input.trim().is_empty() && !composing && !self.warning;
-            if ui.add_enabled(can,egui::Button::new(t("전송","Send"))).on_hover_text(t("장면 요약과 질문을 보냅니다.","Send the scene summary and question.")).on_disabled_hover_text(t("질문과 전송 동의, 권한 선택을 마치세요.","Complete input, consent and permissions.")).clicked()||can&&send{*intent=Intent::Submit}
+            let can=self.consent && !self.input.trim().is_empty() && !composing;
+            if ui.add_enabled(can,egui::Button::new(t("전송","Send"))).on_hover_text(t("장면 요약과 질문을 보냅니다.","Send the scene summary and question.")).on_disabled_hover_text(t("질문 입력과 전송 동의를 마치세요.","Finish typing and allow sharing.")).clicked()||can&&send{*intent=Intent::Submit}
         });
         self.custom_model(ui);
-        if self.warning {
-            ui.colored_label(ui.visuals().warn_fg_color, scope(Permission::AllowAll));
-            ui.horizontal_wrapped(|ui| {
-                if button(
-                    ui,
-                    t("위험을 이해하고 허가", "Accept risk"),
-                    t(
-                        "이 창에서 삭제도 허가합니다. 제작 검사는 계속 적용됩니다.",
-                        "Allow deletion for this window. Production checks remain mandatory.",
-                    ),
-                ) {
-                    self.consent = false;
-                    self.permission = Permission::AllowAll;
-                    self.warning = false
-                }
-                if button(
-                    ui,
-                    t("취소", "Cancel"),
-                    t("지금 권한을 유지합니다.", "Keep the current permission."),
-                ) {
-                    self.warning = false
-                }
-            });
-        }
-
         if !self.consent {
             let tip = self.consent_tip(summary);
             if button(
@@ -833,8 +872,7 @@ impl Chat {
         if !self.settings {
             self.refresh_models(false, ui.ctx())
         }
-        let extra = if self.warning { 96. } else { 0. }
-            + if self.consent { 0. } else { 30. }
+        let extra = if self.consent { 0. } else { 30. }
             + if self.profiles[self.provider as usize].models.custom {
                 30.
             } else {
@@ -893,16 +931,6 @@ impl Chat {
                 t("채팅을 반대쪽으로 옮깁니다.", "Switch sides."),
             ) {
                 intent = Intent::Flip
-            }
-            if button(
-                ui,
-                t("접기", "Hide"),
-                t(
-                    "채팅을 접습니다. 요청은 계속됩니다.",
-                    "Hide chat while the request continues.",
-                ),
-            ) {
-                intent = Intent::Collapse
             }
         });
         if pending {
@@ -1007,7 +1035,7 @@ fn layout(rect: egui::Rect, active: bool, pending: bool, extra: f32) -> [egui::R
             44.
         }
     } else {
-        122. + extra
+        122. + extra + if rect.width() < 350. { 26. } else { 0. }
     };
     let bottom = (h - review - head).min(compose).max(0.);
     let (header, rest) = rect.split_top_bottom_at_y(rect.top() + head);
@@ -1069,6 +1097,158 @@ mod tests {
                 assert_eq!(chat.input, "질문");
             }
         }
+    }
+
+    #[test]
+    fn composer_shows_low_in_place_of_permission_modes() {
+        let mut chat = Chat::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280., 480.));
+        let mut frame = egui::Context::default().run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                chat.draw(ui, "{}");
+            },
+        );
+        frame.textures_delta.clear();
+        for shape in &frame.shapes {
+            if let egui::Shape::Text(t) = &shape.shape {
+                if t.galley.text() == ReasoningEffort::Low.title() {
+                    assert!(
+                        t.pos.x + 78. <= shape.clip_rect.right(),
+                        "effort arrow clipped at {:?}",
+                        shape.clip_rect
+                    );
+                }
+            }
+        }
+        let labels = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(labels.contains(&ReasoningEffort::Low.title()), "{labels:?}");
+        for old in [
+            "자동",
+            "수동",
+            "모두 허가",
+            "Auto",
+            "Manual",
+            "Allow all",
+            "접기",
+            "Hide",
+        ] {
+            assert!(!labels.contains(&old))
+        }
+
+        // Exercise the actual combo at its minimum width. Supply both translations
+        // directly so the test never changes the process-wide language.
+        let mut height = None;
+        for label in ["낮음", "매우 높음", "모델 기본값", "Extra high"] {
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(82., 80.));
+            let mut button = egui::Rect::NOTHING;
+            let mut frame = egui::Context::default().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().override_font_id = Some(egui::FontId::proportional(18.));
+                    ui.horizontal_wrapped(|ui| {
+                        if label == "모델 기본값" {
+                            ui.disable();
+                        }
+                        button = effort_button(label).show_ui(ui, |_| {}).response.rect;
+                    });
+                },
+            );
+            frame.textures_delta.clear();
+            assert_eq!(
+                button.height(),
+                *height.get_or_insert(button.height()),
+                "{label}"
+            );
+            assert!(
+                frame.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == label && t.galley.rows.len() == 1
+                )),
+                "{label} must stay on one line"
+            );
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Path(p) if p.points.len() == 3 && p.points.iter().all(|&point|
+                    bounds.contains(point) && s.clip_rect.contains(point) && button.contains(point))
+            )), "{label} arrow clipped");
+        }
+    }
+
+    #[test]
+    fn custom_instruction_editor_limits_paste_clears_and_previews_policy() {
+        let ctx = egui::Context::default();
+        let mut chat = Chat::new();
+        let draw = |chat: &mut Chat, events| {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300., 500.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().animation_time = 0.;
+                    chat.instruction_settings(ui);
+                },
+            );
+            frame.textures_delta.clear();
+            frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        t.visual_bounding_rect().center(),
+                    )),
+                    _ => None,
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let click = |chat: &mut Chat, pos| {
+            for pressed in [true, false] {
+                draw(
+                    chat,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        let labels = draw(&mut chat, vec![]);
+        for label in ["추가 지침", "0 / 4000", "비우기", "기본 지침 보기"] {
+            assert!(labels.contains_key(label), "{label}");
+        }
+        assert!(!labels.contains_key(EDITOR_POLICY));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("custom_instructions")));
+        draw(&mut chat, vec![egui::Event::Paste("한".repeat(4001))]);
+        assert_eq!(chat.custom_instructions.chars().count(), 4000);
+        let labels = draw(&mut chat, vec![]);
+        assert!(labels.contains_key("4000 / 4000"));
+        click(&mut chat, labels["비우기"]);
+        assert!(chat.custom_instructions.is_empty());
+        let labels = draw(&mut chat, vec![]);
+        click(&mut chat, labels["기본 지침 보기"]);
+        assert!(draw(&mut chat, vec![]).contains_key(EDITOR_POLICY));
     }
 
     #[test]

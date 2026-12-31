@@ -8,20 +8,6 @@ pub enum ToolRisk {
     Mutate,
     DestructiveOrExternal,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Permission {
-    AllowAll,
-    #[default]
-    Auto,
-    Manual,
-}
-impl Permission {
-    pub fn needs_approval(self, risk: Option<ToolRisk>) -> bool {
-        risk.is_none()
-            || self == Self::Manual
-            || (self == Self::Auto && risk == Some(ToolRisk::DestructiveOrExternal))
-    }
-}
 use ToolRisk::*;
 pub const RISKS: &[(&str, ToolRisk)] = &[
     ("list_rooms", ReadOnly),
@@ -443,7 +429,7 @@ fn strict(s: &Value, v: &Value, d: usize) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
-    fn all_tools_all_permissions() {
+    fn all_registered_tools_have_a_risk_class() {
         let mut names = std::collections::BTreeSet::new();
         let mut counts = [0usize; 3];
         assert_eq!(tools().len(), 130);
@@ -453,17 +439,10 @@ mod tests {
             assert!(names.insert(n));
             let r = risk(n).unwrap();
             counts[r as usize] += 1;
-            assert!(!Permission::AllowAll.needs_approval(Some(r)));
-            assert_eq!(
-                Permission::default().needs_approval(Some(r)),
-                r == DestructiveOrExternal
-            );
-            assert!(Permission::Manual.needs_approval(Some(r)));
+            assert!(invocation_risk(n, &json!({})).is_some());
         }
         assert_eq!(counts, [34, 57, 39]);
-        for p in [Permission::Auto, Permission::Manual, Permission::AllowAll] {
-            assert!(p.needs_approval(None))
-        }
+        assert!(validate("unknown", &json!({})).is_err());
     }
     #[test]
     fn gait_and_complete_array_schemas() {

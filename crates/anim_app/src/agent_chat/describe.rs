@@ -181,6 +181,7 @@ pub fn blocked(name: &str, reason: &str) -> String {
         "file type" => "이 도구에서 지원하지 않는 확장자",
         "send separately" => "묶음에서 사용할 수 없습니다. 따로 요청하세요.",
         "unknown room" => "작업실 목록에서 기존 작업실을 고르거나 먼저 만들어 주세요.",
+        "main room" => "기본 작업실(main)은 닫을 수 없습니다. 다른 작업실 이름을 고르세요.",
         "active room" => "현재 작업실은 닫을 수 없습니다. 다른 작업실로 전환한 뒤 요청하세요.",
         "invalid arguments" => "인자 형식 또는 크기 확인",
         "unknown tool" => "등록되지 않은 도구",

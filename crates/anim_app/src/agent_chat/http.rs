@@ -265,18 +265,46 @@ pub(super) fn list_models(req: &Request) -> Option<Value> {
             Some(result)
         })
 }
+fn add_effort(req: &Request, body: &mut Value) {
+    let Some(e) = req.effort else { return };
+    let budget = [1024, 4096, 8192, 16384][e.min(ReasoningEffort::XHigh) as usize];
+    match req.provider {
+        Provider::OpenAI | Provider::Local => {
+            body["reasoning_effort"] = json!(e.min(ReasoningEffort::High).key())
+        }
+        Provider::Gemini => {
+            body["generationConfig"]["thinkingConfig"] = if req.model.starts_with("gemini-2.5-") {
+                json!({"thinkingBudget":budget})
+            } else {
+                json!({"thinkingLevel": e.min(ReasoningEffort::XHigh).key().to_ascii_uppercase()})
+            };
+        }
+        Provider::Anthropic => {
+            body["max_tokens"] = json!(budget + 4096);
+            if effort::adaptive(&req.model) {
+                body["thinking"] = json!({"type":"adaptive"});
+                body["output_config"] = json!({"effort":e.min(ReasoningEffort::Max).key()});
+            } else {
+                body["thinking"] = json!({"type":"enabled","budget_tokens":budget});
+            }
+        }
+        _ => {}
+    }
+}
 async fn post(
     req: &Request,
     bus: &Bus,
     client: &Client,
     url: &Url,
-    body: &Value,
+    body: &mut Value,
+    fallback: &mut bool,
 ) -> Result<Value, String> {
     let fail = t(
         "서버 연결이나 응답 형식을 확인하세요.",
         "Check the connection and response format.",
     );
-    for attempt in 0..3 {
+    let mut attempt = 0;
+    loop {
         if bus.stopped() {
             return Err("cancelled".into());
         }
@@ -306,10 +334,34 @@ async fn post(
                 })
                 .unwrap_or(1 << attempt)
                 .min(30);
+            attempt += 1;
             sleep(Duration::from_secs(delay)).await;
             continue;
         }
         let mut r = res.map_err(|_| fail)?;
+        if r.status() == StatusCode::BAD_REQUEST
+            && body.get("reasoning_effort").is_some()
+            && !*fallback
+        {
+            // Only retry a rejected parameter. Never echo the server's error body.
+            let mut error = Vec::new();
+            while let Ok(Some(chunk)) = r.chunk().await {
+                if error.len() + chunk.len() > 16384 {
+                    break;
+                }
+                error.extend_from_slice(&chunk);
+            }
+            if req.provider == Provider::Local
+                || String::from_utf8_lossy(&error)
+                    .to_ascii_lowercase()
+                    .contains("reasoning_effort")
+            {
+                *fallback = true;
+                body.as_object_mut().unwrap().remove("reasoning_effort");
+                bus.send(Event::EffortUnsupported);
+                continue;
+            }
+        }
         if !r.status().is_success() {
             return Err(format!(
                 "HTTP {} · {}",
@@ -337,9 +389,9 @@ async fn post(
         }
         return Ok(value);
     }
-    Err(fail.into())
 }
-async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String> {
+async fn converse(chat: &ChatRequest, bus: &Bus, mock: bool) -> Result<String, String> {
+    let req = &chat.request;
     let invalid = t(
         "지원하지 않는 응답입니다. 모델의 도구 호출 설정을 확인하세요.",
         "Unsupported response. Check model tool support.",
@@ -362,26 +414,30 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
         json!({"role":"user","content":req.prompt})
     }];
     if matches!(p, Provider::OpenAI | Provider::Local) {
-        messages.insert(0, json!({"role":"system","content":EDITOR_POLICY}));
+        messages.insert(0, json!({"role":"system","content":chat.policy}));
     }
     let mut names: Vec<String> = PINNED.into_iter().map(str::to_owned).collect();
     let mut ids = std::collections::HashSet::new();
     let mut denied = Vec::new();
     let mut count = 0;
     let mut image_bytes = 0;
+    let mut fallback = false;
     for _ in 0..8 {
         let defs = declarations(p, &names);
-        let body = match p {
+        let mut body = match p {
             Provider::Gemini => {
-                json!({"systemInstruction":{"parts":[{"text":EDITOR_POLICY}]},"contents":messages,"tools":defs})
+                json!({"systemInstruction":{"parts":[{"text":chat.policy}]},"contents":messages,"tools":defs})
             }
             Provider::Anthropic => {
-                json!({"system":EDITOR_POLICY,"model":req.model,"messages":messages,"max_tokens":4096,"tools":defs})
+                json!({"system":chat.policy,"model":req.model,"messages":messages,"max_tokens":4096,"tools":defs})
             }
             _ => {
                 json!({"model":req.model,"messages":messages,"stream":false,"tools":defs,"tool_choice":"auto"})
             }
         };
+        if !fallback {
+            add_effort(req, &mut body)
+        }
         if body.to_string().len() > 512 * 1024 + image_bytes {
             return Err(invalid.into());
         }
@@ -389,7 +445,7 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
             "답변을 기다리는 중",
             "Waiting for response",
         )));
-        let response = post(req, bus, &client, &url, &body).await?;
+        let response = post(req, bus, &client, &url, &mut body, &mut fallback).await?;
         let (turn, text, calls) = parse(p, &response).ok_or(invalid)?;
         if calls.is_empty() {
             return Ok(text);
@@ -515,7 +571,7 @@ async fn converse(req: &Request, bus: &Bus, mock: bool) -> Result<String, String
     }
     Err(t("한 질문의 실행 한도에 도달했습니다.", "Turn limit reached.").into())
 }
-pub fn run(req: &Request, bus: &Bus) -> Result<String, String> {
+pub fn run(req: &ChatRequest, bus: &Bus) -> Result<String, String> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"HTTP")?.block_on(async{
         tokio::select!{
             r=converse(req,bus,cfg!(test))=>r,
@@ -554,7 +610,8 @@ mod tests {
         r.read_exact(&mut data).unwrap();
         (head, serde_json::from_slice(&data).unwrap())
     }
-    fn setup(p: Provider) -> (TcpListener, Request, Bus, Receiver<Event>) {
+    const CUSTOM: &str = "30프레임에서 발 확인";
+    fn setup(p: Provider) -> (TcpListener, ChatRequest, Bus, Receiver<Event>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (tx, rx) = mpsc::sync_channel(32);
         let bus = Bus {
@@ -563,6 +620,7 @@ mod tests {
             tx,
         };
         let req = Request {
+            effort: Some(ReasoningEffort::Low),
             provider: p,
             base: format!("http://{}/v1", listener.local_addr().unwrap()),
             key: if p == Provider::Local {
@@ -575,7 +633,81 @@ mod tests {
             prompt: "hello".into(),
             cli_config: None,
         };
-        (listener, req, bus, rx)
+        (listener, req.with_policy(CUSTOM), bus, rx)
+    }
+    #[test]
+    fn http_effort_wire_contracts() {
+        for (i, e) in ReasoningEffort::ALL.into_iter().enumerate() {
+            for (p, id) in [
+                (Provider::Gemini, "gemini-2.5-pro"),
+                (Provider::Gemini, "gemini-3-flash-preview"),
+                (Provider::Anthropic, "claude-sonnet-4-6"),
+                (Provider::Anthropic, "claude-opus-5"),
+                (Provider::OpenAI, "custom"),
+                (Provider::Local, "local"),
+            ] {
+                let mut req = setup(p).1.request;
+                req.effort = Some(e);
+                req.model = id.into();
+                let mut body = json!({});
+                add_effort(&req, &mut body);
+                let budget = [1024, 4096, 8192, 16384][i.min(3)];
+                match p {
+                    Provider::Gemini if id.contains("2.5") => assert_eq!(
+                        body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                        budget
+                    ),
+                    Provider::Gemini => assert_eq!(
+                        body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                        ["LOW", "MEDIUM", "HIGH", "XHIGH"][i.min(3)]
+                    ),
+                    Provider::Anthropic if id.ends_with("-5") => {
+                        assert_eq!(body["thinking"]["type"], "adaptive");
+                        assert_eq!(
+                            body["output_config"]["effort"],
+                            e.min(ReasoningEffort::Max).key()
+                        );
+                    }
+                    Provider::Anthropic => {
+                        assert_eq!(
+                            body["thinking"],
+                            json!({"type":"enabled","budget_tokens":budget})
+                        );
+                        assert_eq!(body["max_tokens"], budget + 4096);
+                    }
+                    _ => assert_eq!(
+                        body["reasoning_effort"],
+                        ["low", "medium", "high"][i.min(2)]
+                    ),
+                }
+            }
+        }
+    }
+    #[test]
+    fn unsupported_effort_retries_once_without_parameter() {
+        for p in [Provider::Local, Provider::OpenAI] {
+            let (socket, req, bus, events) = setup(p);
+            let worker = std::thread::spawn(move || run(&req, &bus));
+            for step in 0..2 {
+                let (mut s, _) = socket.accept().unwrap();
+                let (_, body) = request(&s);
+                if step == 0 {
+                    assert_eq!(body["reasoning_effort"], "low")
+                } else {
+                    assert!(body.get("reasoning_effort").is_none())
+                }
+                let v = "unsupported parameter reasoning_effort";
+                write!(s,"HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{v}",v.len()).unwrap();
+            }
+            assert!(worker.join().unwrap().unwrap_err().contains("400"));
+            assert_eq!(
+                events
+                    .try_iter()
+                    .filter(|e| matches!(e, Event::EffortUnsupported))
+                    .count(),
+                1
+            );
+        }
     }
     #[test]
     fn mock_providers_call_and_result() {
@@ -590,7 +722,19 @@ mod tests {
                 for step in 0..2 {
                     let (mut s, _) = socket.accept().unwrap();
                     let (head, body) = request(&s);
-                    assert!(body.to_string().contains("130개 전체 도구"));
+                    assert_eq!(body.to_string().matches("130개 전체 도구").count(), 1);
+                    assert_eq!(body.to_string().matches(CUSTOM).count(), 1);
+                    let policy = effective_policy(CUSTOM);
+                    match p {
+                        Provider::Anthropic => assert_eq!(body["system"], policy),
+                        Provider::Gemini => {
+                            assert_eq!(body["systemInstruction"]["parts"][0]["text"], policy)
+                        }
+                        _ => assert_eq!(
+                            body["messages"][0],
+                            json!({"role":"system","content":policy})
+                        ),
+                    }
                     let header = head.to_ascii_lowercase();
                     assert!(!body.to_string().contains("key-canary"));
                     match p {
@@ -764,9 +908,9 @@ mod tests {
                     if reject {
                         c.reject()
                     } else if n == 1 {
-                        let error = paths::diagnostic(
-                            "production",
+                        let error = paths::production_diagnostic(
                             json!({"clips":[{"status":"failed","failed":["foot_contact"],"checks":[{"status":"failed","problems":[{"detail":"bad pose C:\\private\\file.glb"}]}]}]}),
+                            false,
                         );
                         c.reply.send(Err(error)).unwrap()
                     } else {
@@ -794,11 +938,11 @@ mod tests {
     #[test]
     fn safe_address_and_redacted_failure() {
         let (socket, mut req, bus, _rx) = setup(Provider::OpenAI);
-        assert!(endpoint(&req, false).is_none());
-        req.provider = Provider::Local;
-        req.base = "http://example.org/v1".into();
-        assert!(endpoint(&req, false).is_none());
-        req.base = format!("http://{}/v1", socket.local_addr().unwrap());
+        assert!(endpoint(&req.request, false).is_none());
+        req.request.provider = Provider::Local;
+        req.request.base = "http://example.org/v1".into();
+        assert!(endpoint(&req.request, false).is_none());
+        req.request.base = format!("http://{}/v1", socket.local_addr().unwrap());
         let worker = std::thread::spawn(move || run(&req, &bus));
         let (mut s, _) = socket.accept().unwrap();
         request(&s);
@@ -818,6 +962,7 @@ fn model_list_loopback_get_uses_only_base_and_auth() {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut req = Request {
+        effort: Some(ReasoningEffort::Low),
         provider: Provider::Local,
         key: "mock-key".into(),
         base: format!("http://{}/v1", listener.local_addr().unwrap()),
