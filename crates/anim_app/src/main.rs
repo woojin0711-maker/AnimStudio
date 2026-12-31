@@ -331,6 +331,20 @@ fn attach_parent_console() {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/animstudio_icon.png");
+
+fn app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() {
     let cli = parse_args();
     if let Some(out_path) = &cli.snapshot {
@@ -344,12 +358,16 @@ fn main() {
     }
 
     updater::cleanup_old();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("AnimStudio")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_resizable(true);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("AnimStudio")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_resizable(true),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -364,5 +382,36 @@ fn main() {
     ) {
         eprintln!("Failed to launch AnimStudio: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn app_icon_decodes_clean_256px_rgba() {
+        let icon = app_icon().expect("embedded PNG icon must decode");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert_eq!(icon.rgba[3], 0, "corner pixel should be transparent");
+        let center = (128 * 256 + 128) * 4 + 3;
+        assert_eq!(icon.rgba[center], 255, "center pixel should be opaque");
+    }
+
+    #[test]
+    fn ico_asset_contains_seven_valid_resolutions() {
+        let ico: &[u8] = include_bytes!("../assets/animstudio.ico");
+        assert!(ico.len() > 6);
+        assert_eq!(u16::from_le_bytes([ico[0], ico[1]]), 0);
+        assert_eq!(u16::from_le_bytes([ico[2], ico[3]]), 1);
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        assert_eq!(count, 7);
+        for i in 0..count {
+            let e = &ico[6 + i * 16..6 + (i + 1) * 16];
+            let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+            let off = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
+            assert!(size > 0 && off + size <= ico.len());
+        }
     }
 }
