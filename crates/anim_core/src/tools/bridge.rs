@@ -7,6 +7,7 @@ pub const LIMIT: usize = 262144;
 pub enum Frame {
     Hello { token: String, version: String },
     Call { seq: u64, name: String, args: Value },
+    CancelCall { seq: u64 },
     Cancel,
 }
 #[derive(Serialize, Deserialize)]

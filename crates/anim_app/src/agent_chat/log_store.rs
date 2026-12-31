@@ -194,6 +194,33 @@ impl Chat {
         paths::sanitize(v)
     }
     pub fn record(&mut self, kind: &str, tool: &str, args: &Value, detail: &str, ms: u128) {
+        let status = match kind {
+            "tool_blocked" => "blocked",
+            "tool_proposed" => "pending",
+            _ => "",
+        };
+        self.record_event(kind, status, tool, args, detail, ms);
+    }
+    pub fn record_result(
+        &mut self,
+        status: &str,
+        tool: &str,
+        args: &Value,
+        detail: &str,
+        ms: u128,
+    ) {
+        debug_assert!(matches!(status, "ok" | "failed" | "rejected"));
+        self.record_event("tool_result", status, tool, args, detail, ms);
+    }
+    fn record_event(
+        &mut self,
+        kind: &str,
+        status: &str,
+        tool: &str,
+        args: &Value,
+        detail: &str,
+        ms: u128,
+    ) {
         let safe_args = self.masked(args.clone());
         let desc = if tool.is_empty() {
             ""
@@ -201,6 +228,9 @@ impl Chat {
             describe::label(tool)
         };
         let mut item = json!({"time":now(),"event":kind,"provider":self.provider.title(),"model":self.profiles[self.provider as usize].model,"permission":"AllowAll","effort":self.used_effort.map(ReasoningEffort::key),"tool":tool,"description":desc,"args":safe_args,"summary":detail,"elapsed_ms":ms});
+        if !status.is_empty() {
+            item["status"] = json!(status);
+        }
         for k in ["tool", "summary", "model"] {
             item[k] = self.masked(item[k].take())
         }
@@ -250,7 +280,7 @@ fn masked_log_round_trip_and_retention() {
         .join(secrets::token().unwrap());
     fs::create_dir(&dir).unwrap();
     for _ in 0..52 {
-        c.record("tool_result","new_clip",&json!({"nested":{"Authorization":"auth-canary","path":"folder-canary","key":"key-canary","note":"ANIMSTUDIO_CHAT_TOKEN=token-canary","other":r"C:\private-canary\foo"}}),"Bearer header-canary",1);
+        c.record_result("failed","new_clip",&json!({"nested":{"Authorization":"auth-canary","path":"folder-canary","key":"key-canary","note":"ANIMSTUDIO_CHAT_TOKEN=token-canary","other":r"C:\private-canary\foo"}}),"Bearer header-canary",1);
         Store::default()
             .append(&dir, c.log.last().unwrap())
             .unwrap();
@@ -314,4 +344,20 @@ fn key_prefix_respects_bone_names_and_masks_credentials() {
     let mut short = json!("이름 SK-01");
     scrub(&mut short, &["SK-01".into()]);
     assert_eq!(short, "[masked]");
+}
+
+#[test]
+fn masked_summary_keeps_tool_status() {
+    let mut c = Chat::new();
+    for code in ["ok", "failed", "rejected", "blocked"] {
+        let text = "Bearer hidden-canary";
+        if code == "blocked" {
+            c.record("tool_blocked", "new_clip", &json!({}), text, 1);
+        } else {
+            c.record_result(code, "new_clip", &json!({}), text, 1);
+        }
+        let row = c.log.last().unwrap();
+        assert_eq!(row["summary"], "[masked]");
+        assert_eq!(row["status"], code);
+    }
 }

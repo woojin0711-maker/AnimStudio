@@ -48,6 +48,11 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
         }
     }
 
+    std::fs::write(path, glb_bytes(model, stacks)?)?;
+    Ok(())
+}
+
+pub fn glb_bytes(model: &Model, stacks: &[LayerStack]) -> Result<Vec<u8>, LoadError> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views: Vec<Value> = Vec::new();
     let mut accessors: Vec<Value> = Vec::new();
@@ -496,8 +501,7 @@ pub fn export_glb(path: &Path, model: &Model, stacks: &[LayerStack]) -> Result<(
     out.extend_from_slice(&0x004E4942_u32.to_le_bytes()); // BIN\0
     out.extend_from_slice(&bin);
 
-    std::fs::write(path, out)?;
-    Ok(())
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

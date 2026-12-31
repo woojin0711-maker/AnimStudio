@@ -63,7 +63,14 @@ fn gui_07_shared_pose_staging_failure_keeps_old_file() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("global_poses.json");
     std::fs::write(&file, b"original").unwrap();
-    std::fs::create_dir(dir.join("global_poses.json.tmp")).unwrap();
+    let legacy = dir.join("global_poses.json.tmp");
+    std::fs::create_dir(&legacy).unwrap();
+    anim_core::GlobalPoseStore::default().save_to(&file).unwrap();
+    assert!(legacy.is_dir());
+    // A valid destination whose sibling plus random suffix exceeds the 255-byte
+    // filename component limit on NTFS and common Unix file systems.
+    let file = dir.join("a".repeat(245));
+    std::fs::write(&file, b"original").unwrap();
     assert!(anim_core::GlobalPoseStore::default()
         .save_to(&file)
         .is_err());

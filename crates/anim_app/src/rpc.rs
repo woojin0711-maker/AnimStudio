@@ -129,7 +129,9 @@ impl RpcBridge {
                             return;
                         }
                         if let Some(hello) = line.strip_prefix(bridge::PREFIX) {
-                            let _ = serve_chat(hello, reader, writer, &gate);
+                            if let Err(e) = serve_chat(hello, reader, writer, &gate) {
+                                eprintln!("Chat RPC connection closed: {:?}", e.kind());
+                            }
                             return;
                         }
                         let trimmed = line.trim();
@@ -218,8 +220,10 @@ fn serve_chat(
         session.token.take();
         session.bus.clone()
     };
-    writer.set_write_timeout(Some(Duration::from_secs(5)))?;
-    writer.set_read_timeout(Some(Duration::from_secs(900)))?;
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(200)))?;
+    writer.set_write_timeout(Some(Duration::from_secs(30)))?;
     writeln!(
         writer,
         "{}",
@@ -229,38 +233,125 @@ fn serve_chat(
             value: serde_json::Value::Null
         })?
     )?;
+    writer.flush()?;
     let alive = Arc::new(AtomicBool::new(true));
     let connected = alive.clone();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let ctx = bus.ctx.clone();
-    std::thread::spawn(move || {
-        while let Ok(s) = bridge::line(&mut reader, bridge::LIMIT) {
-            let Ok(Frame::Call { seq, name, args }) =
-                bridge::unique_json(s.as_bytes()).and_then(serde_json::from_value)
-            else {
-                break;
-            };
-            if tx.try_send((seq, name, args)).is_err() {
-                break;
+    let (tx, rx) = mpsc::sync_channel(64);
+    let input_bus = bus.clone();
+    let input = std::thread::spawn(move || {
+        use std::io::{ErrorKind, Read};
+        let mut live = std::collections::HashMap::new();
+        let mut bytes = Vec::new();
+        let mut last = 0u64;
+        while !input_bus.stopped() && connected.load(Ordering::Acquire) {
+            // Preserve even a split UTF-8 sequence across idle timeouts.
+            let remaining = bridge::LIMIT + 1 - bytes.len();
+            match (&mut reader)
+                .take(remaining as u64)
+                .read_until(b'\n', &mut bytes)
+            {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    continue
+                }
+                Err(_) | Ok(0) => break,
+                Ok(_) if bytes.len() > bridge::LIMIT || !bytes.ends_with(b"\n") => break,
+                Ok(_) => {}
+            }
+            let frame = bridge::unique_json(&bytes).and_then(serde_json::from_value);
+            bytes.clear();
+            match frame {
+                Ok(Frame::Call { seq, name, args }) => {
+                    if last.checked_add(1) != Some(seq) {
+                        break;
+                    }
+                    last = seq;
+                    let flag = Arc::new(AtomicBool::new(true));
+                    live.retain(|_, weak: &mut std::sync::Weak<AtomicBool>| {
+                        weak.strong_count() != 0
+                    });
+                    live.insert(seq, Arc::downgrade(&flag));
+                    if tx.try_send((seq, name, args, flag)).is_err() {
+                        break;
+                    }
+                }
+                Ok(Frame::CancelCall { seq }) => {
+                    if let Some(flag) = live.remove(&seq).and_then(|w| w.upgrade()) {
+                        flag.store(false, Ordering::Release);
+                        input_bus.ctx.request_repaint();
+                    }
+                }
+                Ok(Frame::Cancel) => break,
+                Ok(Frame::Hello { .. }) => {
+                    eprintln!("Chat RPC: unexpected second Hello");
+                    break;
+                }
+                Err(e) => {
+                    // Never print untrusted payloads (including unknown field names).
+                    eprintln!("Chat RPC: invalid JSON or frame ({:?})", e.classify());
+                    break;
+                }
             }
         }
+        for flag in live.values().filter_map(|w| w.upgrade()) {
+            flag.store(false, Ordering::Release);
+        }
         connected.store(false, Ordering::Release);
-        ctx.request_repaint();
+        input_bus.ctx.request_repaint();
     });
-    let mut last = 0;
-    while let Ok((seq, name, args)) = rx.recv() {
-        if seq != last + 1 || bus.stopped() || !alive.load(Ordering::Acquire) {
+    let result = reply_to_calls(&mut writer, &bus, &alive, rx);
+    // Wake an idle reader on turn stop, sequence violation or failed write.
+    alive.store(false, Ordering::Release);
+    let _ = writer.shutdown(std::net::Shutdown::Both);
+    input.join().map_err(|_| std::io::ErrorKind::Other)?;
+    result
+}
+
+fn reply_to_calls(
+    writer: &mut TcpStream,
+    bus: &Bus,
+    alive: &Arc<AtomicBool>,
+    rx: Receiver<(u64, String, serde_json::Value, Arc<AtomicBool>)>,
+) -> std::io::Result<()> {
+    let active = || !bus.stopped() && alive.load(Ordering::Acquire);
+    let poll = Duration::from_millis(200);
+    while active() {
+        let (seq, name, args, flag) = match rx.recv_timeout(poll) {
+            Ok(call) => call,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if !active() {
             break;
         }
-        last = seq;
-        let result = match bus.propose(name, args, alive.clone()) {
-            Ok(answer) => answer
-                .recv_timeout(Duration::from_secs(665))
-                .unwrap_or_else(|_| {
-                    alive.store(false, Ordering::Release);
-                    Err("expired".into())
-                }),
-            Err(e) => Err(e),
+        let result = if !flag.load(Ordering::Acquire) {
+            Err("cancelled".into())
+        } else {
+            match bus.propose(name, args, flag.clone()) {
+                Ok(answer) => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(665);
+                    loop {
+                        if !active() {
+                            return Ok(());
+                        }
+                        if !flag.load(Ordering::Acquire) {
+                            break Err("cancelled".into());
+                        }
+                        match answer.recv_timeout(poll) {
+                            Ok(result) => break result,
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                                if std::time::Instant::now() < deadline =>
+                            {
+                                continue
+                            }
+                            Err(_) => {
+                                alive.store(false, Ordering::Release);
+                                break Err("expired".into());
+                            }
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
         };
         let reply = Reply {
             seq,
@@ -268,6 +359,7 @@ fn serve_chat(
             value: result.unwrap_or_else(serde_json::Value::String),
         };
         writeln!(writer, "{}", serde_json::to_string(&reply)?)?;
+        writer.flush()?;
     }
     Ok(())
 }
@@ -276,6 +368,168 @@ fn serve_chat(
 mod chat_tests {
     use super::*;
     use crate::agent_chat::Event;
+
+    fn chat_pair() -> (
+        Bus,
+        Receiver<Event>,
+        TcpStream,
+        BufReader<TcpStream>,
+        TcpStream,
+        std::thread::JoinHandle<std::io::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut out = BufReader::new(client.try_clone().unwrap());
+        out.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let reader = BufReader::new(server.try_clone().unwrap());
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let (tx, events) = mpsc::sync_channel(8);
+        let bus = Bus {
+            stop: Arc::default(),
+            tx,
+            ctx: egui::Context::default(),
+        };
+        let token = "ab".repeat(32);
+        let lease = Arc::new(Mutex::new(Some(Lease {
+            token: Some(token.clone()),
+            bus: bus.clone(),
+        })));
+        let control = server.try_clone().unwrap();
+        let handle = std::thread::spawn(move || {
+            let hello = serde_json::to_string(&Frame::Hello {
+                token,
+                version: env!("CARGO_PKG_VERSION").into(),
+            })
+            .unwrap();
+            serve_chat(&hello, reader, server, &lease)
+        });
+        let hello: Reply = serde_json::from_str(&bridge::line(&mut out, 1024).unwrap()).unwrap();
+        assert!(hello.ok && hello.seq == 0);
+        (bus, events, client, out, control, handle)
+    }
+
+    #[test]
+    fn idle_reader_and_pipelined_calls_survive_until_bus_stop() {
+        let (bus, events, mut stream, mut out, _, _) = chat_pair();
+        std::thread::sleep(Duration::from_millis(250));
+        for seq in 1..=40 {
+            writeln!(
+                stream,
+                "{}",
+                serde_json::json!({"kind":"Call","seq":seq,"name":"get_scene_info","args":{}})
+            )
+            .unwrap();
+        }
+        for seq in 1..=40 {
+            let Event::Call(call) = events.recv_timeout(Duration::from_secs(2)).unwrap() else {
+                panic!()
+            };
+            assert!(call.alive.load(Ordering::Acquire));
+            call.reject();
+            let reply: Reply =
+                serde_json::from_str(&bridge::line(&mut out, 1024).unwrap()).unwrap();
+            assert_eq!(reply.seq, seq);
+        }
+        bus.cancel();
+        assert_eq!(out.read_line(&mut String::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn cancel_and_invalid_frames_end_pending_call() {
+        for frame in [r#"{"kind":"Cancel"}"#, r#"{"kind":"Unknown"}"#, "{"] {
+            let (_bus, events, mut stream, mut out, _, _) = chat_pair();
+            writeln!(
+                stream,
+                "{}",
+                serde_json::json!({"kind":"Call","seq":1,"name":"get_scene_info","args":{}})
+            )
+            .unwrap();
+            let Event::Call(call) = events.recv_timeout(Duration::from_secs(2)).unwrap() else {
+                panic!()
+            };
+            writeln!(stream, "{frame}").unwrap();
+            assert_eq!(out.read_line(&mut String::new()).unwrap(), 0);
+            assert!(!call.alive.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn reader_joins_with_client_held_open() {
+        for reason in 0..3 {
+            let (bus, events, mut stream, _out, control, handle) = chat_pair();
+            std::thread::sleep(Duration::from_millis(60));
+            let start = std::time::Instant::now();
+            match reason {
+                0 => bus.cancel(),
+                1 => writeln!(
+                    stream,
+                    "{}",
+                    serde_json::json!({"kind":"Call","seq":2,"name":"get_scene_info","args":{}})
+                )
+                .unwrap(),
+                _ => {
+                    writeln!(
+                        stream,
+                        "{}",
+                        serde_json::json!({"kind":"Call","seq":1,"name":"get_scene_info","args":{}})
+                    )
+                    .unwrap();
+                    let Event::Call(p) = events.recv_timeout(Duration::from_millis(500)).unwrap()
+                    else {
+                        panic!()
+                    };
+                    control.shutdown(std::net::Shutdown::Write).unwrap();
+                    p.reject();
+                }
+            }
+            while !handle.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(handle.join().unwrap().is_err(), reason == 2);
+        }
+    }
+    #[test]
+    fn split_utf8_cancel_call_releases_only_one_proposal() {
+        let (_bus, events, mut stream, mut out, _, _) = chat_pair();
+        let frame = serde_json::json!({"kind":"Call","seq":1,"name":"get_scene_info","args":{"scene":"한"}}).to_string();
+        let i = frame.find('한').unwrap() + 1;
+        stream.write_all(&frame.as_bytes()[..i]).unwrap();
+        std::thread::sleep(Duration::from_millis(450));
+        stream.write_all(&frame.as_bytes()[i..]).unwrap();
+        writeln!(stream).unwrap();
+        let Event::Call(first) = events.recv_timeout(Duration::from_secs(1)).unwrap() else {
+            panic!()
+        };
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"kind":"CancelCall","seq":1})
+        )
+        .unwrap();
+        let reply: Reply = serde_json::from_str(&bridge::line(&mut out, 1024).unwrap()).unwrap();
+        assert!(!first.alive.load(Ordering::Acquire) && !reply.ok && reply.seq == 1);
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"kind":"Call","seq":2,"name":"get_scene_info","args":{}})
+        )
+        .unwrap();
+        let Event::Call(next) = events.recv_timeout(Duration::from_secs(1)).unwrap() else {
+            panic!()
+        };
+        assert!(next.alive.load(Ordering::Acquire));
+        next.reply.try_send(Ok(serde_json::json!(2))).unwrap();
+        let reply: Reply = serde_json::from_str(&bridge::line(&mut out, 1024).unwrap()).unwrap();
+        assert!(reply.ok && reply.seq == 2);
+    }
+
     #[test]
     fn lease_is_single_use_and_busy_releases() {
         let ctx = egui::Context::default();
@@ -321,7 +575,7 @@ mod chat_tests {
         assert!(!rpc.authenticated());
         let (mut stream, mut out, ok) = handshake(token.clone());
         assert!(ok);
-        assert!(!handshake(token).2);
+        assert!(!handshake(token.clone()).2);
         assert!(rpc.authenticated());
         let (mut regular, mut reader) = connect();
         let msg = r#"{"id":5,"method":"get_scene_info","params":{}}"#;
@@ -368,7 +622,9 @@ mod chat_tests {
         }
         assert!(!pending.alive.load(Ordering::Acquire));
         pending.reject();
+        assert!(!handshake(token.clone()).2);
         rpc.end();
+        assert!(!handshake(token).2);
         writeln!(regular, "{msg}").unwrap();
         assert_eq!(
             rpc.rx.recv_timeout(Duration::from_secs(2)).unwrap().req.id,

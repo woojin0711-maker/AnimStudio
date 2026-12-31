@@ -13,7 +13,11 @@ permissions:
 
 jobs:
   windows:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      ANIMSTUDIO_RPC_PORT: '1'
     steps:
       - uses: actions/checkout@v4
 
@@ -21,8 +25,8 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            Write-Error "Tag ${{ github.ref_name }} does not match Cargo.toml version $version"
+          if ("v$version" -cne "$env:RELEASE_TAG") {
+            Write-Error "Tag $env:RELEASE_TAG does not match Cargo.toml version $version"
             exit 1
           }
 
@@ -42,4 +46,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           Copy-Item target/release/anim_app.exe AnimStudio.exe
-          gh release create "${{ github.ref_name }}" AnimStudio.exe target/release/anim_mcp.exe --title "${{ github.ref_name }}" --generate-notes
+          gh release create "$env:RELEASE_TAG" AnimStudio.exe target/release/anim_mcp.exe --title "$env:RELEASE_TAG" --verify-tag --generate-notes

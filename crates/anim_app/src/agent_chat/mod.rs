@@ -339,6 +339,8 @@ pub struct Chat {
     pub tool_start: Option<Instant>,
     history: Vec<(String, String)>,
     owner: Option<(u64, u64)>,
+    #[cfg(test)]
+    pub(crate) recovery_root: Option<std::path::PathBuf>,
     pub settings: bool,
     pub error: String,
     timeout: f32,
@@ -369,7 +371,7 @@ impl Chat {
         }
         if let Some(p) = pending {
             self.record("tool_approval", &p.name, &p.args, "중지", 0);
-            self.record("tool_result", &p.name, &p.args, "거절 · 중지", 0);
+            self.record_result("rejected", &p.name, &p.args, "거절 · 중지", 0);
             p.reject()
         }
     }
@@ -383,6 +385,9 @@ impl Chat {
         self.current_question.clear();
         self.grants.clear();
         self.consent = false;
+    }
+    pub fn adopt_opened_project(&mut self, s: &TargetStamp) {
+        self.owner = Some((s.room, s.project));
     }
     pub fn sync(&mut self, s: &TargetStamp) {
         if self.owner != Some((s.room, s.project)) {

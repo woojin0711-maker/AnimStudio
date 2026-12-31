@@ -135,7 +135,11 @@ pub fn production_diagnostic(value: Value, cli: bool) -> String {
 }
 pub fn diagnostic(kind: &str, value: Value) -> String {
     let value = sanitize(value);
-    let mut text = format!("{kind}: {value}");
+    // JSON-escaped newlines look like Windows paths when logs mask the summary again.
+    let mut text = match value {
+        Value::String(reason) => format!("{kind}: {reason}"),
+        other => format!("{kind}: {other}"),
+    };
     if text.len() > 4096 {
         let mut end = 4093;
         while !text.is_char_boundary(end) {
@@ -145,6 +149,59 @@ pub fn diagnostic(kind: &str, value: Value) -> String {
         text.push_str("...");
     }
     text
+}
+fn local_path_start(s: &str) -> Option<usize> {
+    let mut scanned = 0;
+    let mut start = 0;
+    for (i, c) in s.match_indices(['\\', '/']) {
+        let before = &s[..i];
+        let after = &s[i + 1..];
+        // Backslashes, drive paths and URLs can occur inside a token.
+        if c == "\\" || before.ends_with(':') || after.starts_with('/') {
+            return Some(
+                before
+                    .trim_end_matches(|ch: char| !ch.is_whitespace())
+                    .len(),
+            );
+        }
+        // Scan each segment once, even for long model output with thousands of fractions.
+        if let Some((at, ch)) = s[scanned..i]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace() || "([{\"'\x60=<>".contains(*ch))
+        {
+            start = scanned + at + ch.len_utf8();
+        }
+        scanned = i + 1;
+        let token = &before[start..];
+        if token == "."
+            || token == ".."
+            || token.eq_ignore_ascii_case("agent_chat")
+            || after
+                .get(..11)
+                .is_some_and(|v| v.eq_ignore_ascii_case("agent_chat/"))
+        {
+            return Some(i - token.len());
+        }
+        let known_root = [
+            "Users/", "home/", "tmp/", "var/", "etc/", "opt/", "root/", "mnt/", "Volumes/",
+            "private/", "usr/", "srv/", "media/",
+        ]
+        .iter()
+        .any(|root| after.starts_with(root));
+        let delimiter = before
+            .chars()
+            .next_back()
+            .is_none_or(|ch| ch.is_whitespace() || "([{\"'\x60=<>|,;“‘".contains(ch));
+        if (delimiter || known_root) && after.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+            return Some(if token.chars().all(|ch| ch == '-') {
+                i - token.len()
+            } else {
+                i
+            });
+        }
+    }
+    None
 }
 pub fn sanitize(mut v: Value) -> Value {
     fn redact(v: &mut Value) {
@@ -167,18 +224,7 @@ pub fn sanitize(mut v: Value) -> Value {
             Value::String(s) => {
                 // Keep the reason preceding a local path. Do not retain its
                 // tail: paths may contain whitespace, quotes and line breaks.
-                if let Some(i) = [
-                    s.find('\\'),
-                    s.find(":/"),
-                    s.find("//"),
-                    s.find(" /"),
-                    s.starts_with('/').then_some(0),
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-                {
-                    let start = s[..i].rfind(char::is_whitespace).unwrap_or(0);
+                if let Some(start) = local_path_start(s) {
                     s.truncate(start);
                     s.push_str("[local]");
                 }
@@ -192,6 +238,59 @@ pub fn sanitize(mut v: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn production_reasons_survive_diagnostic_and_log_masking() {
+        for reason in [
+            "피격 시각 또는 이동 속도 조건 충돌 / Invalid hit time or ground velocity.",
+            "공격 강도와 최소 속도 충돌 / Power and speed conflict",
+            "제작 의도를 받지 않았습니다.\n- hits 1번: 오른손의 접촉 속도 기준(min_speed_mps)은 2 m/s 이상으로 정하세요.\n- Walk_Left/Right는 style.action을 side_step으로 제출하세요.",
+            "공격(1타)/회복 (좌)/우 mode(smooth)/step [좌]/우",
+            "시각/속도: 1/60, 0/5, 피격/이동, m/s, deg/s, a/b, foo: bar",
+        ] {
+            let message = diagnostic("editor", Value::from(reason));
+            assert_eq!(message, format!("editor: {reason}"));
+            let summary = format!("실패 · {message}");
+            assert_eq!(sanitize(Value::from(summary.clone())), summary);
+        }
+    }
+    #[test]
+    fn absolute_paths_stay_private_in_prose_and_nested_fields() {
+        assert_eq!(
+            sanitize(Value::from("경로는/Users/jin/secret.glb")),
+            "경로는[local]"
+        );
+        for path in [
+            r"C:\secret\a.glb",
+            "D:/proj/a.fbx",
+            r"\\server\share\a",
+            "agent_chat/secrets.dpapi",
+            "AnimStudio/agent_chat/0.dpapi",
+            "./agent_chat/secrets.dpapi",
+            "../agent_chat/0.dpapi",
+            "../../Users/jin/secret.glb",
+            "-/Users/jin/secret.glb",
+            "--/etc/passwd",
+            "/home/user/a.glb",
+            "/Users/private",
+            "/tmp/file",
+            "/var/log/private",
+            "/custom/folder a/test",
+            "//server/share/a",
+            "https://example.com/a",
+        ] {
+            assert_eq!(sanitize(Value::from(path)), "[local]");
+            let text = format!("속도 2 m/s / Error: ('{path}')");
+            let masked =
+                sanitize(serde_json::json!({"items":[text],"wav_path":path,"out_dir":path}));
+            assert_eq!(masked.as_object().unwrap().len(), 1);
+            let value = masked["items"][0].as_str().unwrap();
+            assert!(
+                value.starts_with("속도 2 m/s / Error:") && value.ends_with("[local]"),
+                "{value}"
+            );
+            assert!(!value.contains(path));
+        }
+    }
     #[test]
     fn unsafe_targets() {
         for bad in [

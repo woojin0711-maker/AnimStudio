@@ -39,7 +39,11 @@ Invoke-Step 'Test' { cargo test --workspace --release }
 Invoke-Step 'Build' { cargo build --workspace --release }
 
 # The tests above ran on this machine; CI ran them on a clean one.
-$run = gh run list --workflow ci --commit $sha --limit 1 --json databaseId,status,conclusion | ConvertFrom-Json
+$run = gh run list --workflow ci --branch main --event push --commit $sha --limit 1 --json databaseId,status,conclusion,headSha,headBranch,event | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "CI lookup failed for $sha." }
+if ($run -and ($run.headSha -cne $sha -or $run.headBranch -cne 'main' -or $run.event -cne 'push')) {
+    throw "Expected a main push CI run for $sha."
+}
 if (-not $run) { throw "No CI run for $sha yet. Wait a moment and run this again." }
 if ($run.status -ne 'completed') {
     Invoke-Step 'Wait for CI' { gh run watch $run.databaseId --exit-status }

@@ -1168,6 +1168,28 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn chat_uses_embedded_fbx_textures_only() {
+        use crate::io::fbx_loader::with_embedded_textures_only;
+        let root = std::env::temp_dir().join(format!("chat_fbx_{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("body.fbx");
+        let model = talking_body(1.0);
+        export_fbx(&path, &model, &[turning_clip(&model)], FbxPreset::Unity).unwrap();
+        let textured = || load_model(&path).unwrap().materials[0].base_color_texture.is_some();
+        assert!(with_embedded_textures_only(textured));
+        let mut data = std::fs::read(&path).unwrap();
+        let pos = data.windows(7).position(|s| s == b"Content").unwrap();
+        data[pos] = b'X'; // Same-length unknown property, leaving the external reference intact.
+        std::fs::write(&path, data).unwrap();
+        assert!(!textured());
+        let png = model.materials[0].base_color_texture.as_ref().unwrap().to_png().unwrap();
+        std::fs::write(root.join("tex_0_Skin.png"), png).unwrap();
+        assert!(!with_embedded_textures_only(textured));
+        assert!(textured());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Where every corner of every triangle is at `t`, face included.
     pub(crate) fn corners(model: &Model, stack: &LayerStack, t: f64) -> Vec<glam::Vec3> {
         let skin = model.skeleton.compute_skin_matrices(&stack.evaluate(&model.skeleton, t));

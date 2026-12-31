@@ -271,6 +271,14 @@ fn children(args: &Value) -> impl Iterator<Item = (&str, Value)> {
         )
     })
 }
+fn chat_read_only(name: &str, args: &Value) -> bool {
+    match name {
+        "list_presets" => true,
+        "export_notifies" => args["path"].is_null() && args["apply_to_clip"] != true,
+        "batch" => children(args).all(|(name, args)| chat_read_only(name, &args)),
+        _ => classify(name) == Some(ToolRisk::ReadOnly),
+    }
+}
 fn classify(name: &str) -> Option<ToolRisk> {
     if name == "discover_tools" {
         Some(ToolRisk::ReadOnly)
@@ -545,7 +553,21 @@ impl AnimApp {
                     break;
                 }
                 Event::Call(mut p) => {
-                    if run.pending.is_some() || run.bus.stopped() {
+                    if run
+                        .pending
+                        .as_ref()
+                        .is_some_and(|old| !old.alive.load(Ordering::Acquire))
+                    {
+                        let old = run.pending.take().unwrap();
+                        self.chat
+                            .record_result("rejected", &old.name, &old.args, "거절 · 중지", 0);
+                        old.reject();
+                        run.approved = false;
+                    }
+                    if !p.alive.load(Ordering::Acquire)
+                        || run.pending.is_some()
+                        || run.bus.stopped()
+                    {
                         p.reject();
                         continue;
                     }
@@ -590,7 +612,7 @@ impl AnimApp {
                 self.chat
                     .record("tool_approval", &p.name, &p.args, "만료 또는 중지", 0);
                 self.chat
-                    .record("tool_result", &p.name, &p.args, "거절 · 만료 또는 중지", 0);
+                    .record_result("rejected", &p.name, &p.args, "거절 · 만료 또는 중지", 0);
                 p.reject()
             } else if !run.approved {
                 run.pending = Some(p)
@@ -610,6 +632,7 @@ impl AnimApp {
                         ctx.request_repaint();
                         return;
                     }
+                    Ok(false) if !p.alive.load(Ordering::Acquire) => Err("cancelled".into()),
                     Ok(false) => self.run_chat_tool(
                         &p.name,
                         &p.args,
@@ -636,10 +659,18 @@ impl AnimApp {
                         format!("완료 · {}", summarize_tool_result(&p.name, &v)),
                         Ok(bounded(v, budget)),
                     ),
+                    Err(e) if p.name == "batch" && e.starts_with("production: ") => {
+                        let summary = serde_json::from_str::<Value>(&e["production: ".len()..])
+                            .ok()
+                            .filter(|v| v["clips"].is_array())
+                            .map(|v| summarize_tool_result("run_production_checks", &v))
+                            .unwrap_or_else(|| "제작 검사 미통과".into());
+                        (format!("실패 · {summary}"), Err(e))
+                    }
                     Err(e) => (format!("실패 · {e}"), Err(e)),
                 };
-                self.chat.record(
-                    "tool_result",
+                self.chat.record_result(
+                    if result.is_ok() { "ok" } else { "failed" },
                     &p.name,
                     &p.args,
                     &detail,
@@ -648,6 +679,9 @@ impl AnimApp {
                         .map_or(0, |at| at.elapsed().as_millis()),
                 );
                 run.stamp = self.stamp();
+                if result.is_ok() && matches!(p.name.as_str(), "open_project" | "load_model") {
+                    self.chat.adopt_opened_project(&run.stamp);
+                }
                 let _ = p.reply.try_send(result);
             }
         }
@@ -687,7 +721,7 @@ impl AnimApp {
         if n == "animation_guide" {
             return Ok(tools::guide(args));
         }
-        let reads = classify(n) == Some(ToolRisk::ReadOnly);
+        let reads = chat_read_only(n, args);
         if !reads {
             self.prepare_chat_edit()?;
         }
@@ -752,6 +786,56 @@ impl AnimApp {
         Ok(())
     }
 
+    fn protect_chat_close(&mut self, name: &str) -> Result<(), String> {
+        #[cfg(test)]
+        let root = self.chat.recovery_root.clone();
+        #[cfg(not(test))]
+        let root = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("AnimStudio").join("recovery"));
+        let room = self
+            .window
+            .as_mut()
+            .and_then(|w| w.parked.get_mut(name))
+            .ok_or("unknown room")?;
+        room.in_background(|room| {
+            if !room.has_unsaved_work() {
+                return Ok(());
+            }
+            let fail = "복구본을 저장할 수 없어 작업실을 닫지 않았습니다.";
+            let root = root.ok_or(fail)?;
+            std::fs::create_dir_all(&root).map_err(|_| fail)?;
+            let mut project = room.build_project().ok_or(fail)?;
+            project.model_path = std::path::absolute(&project.model_path)
+                .map_err(|_| fail)?
+                .display()
+                .to_string();
+            project.source_project = room.project_path.as_ref().map(|p| p.display().to_string());
+            // Reserve both destinations exclusively before writing the pair.
+            let (slot, reservation) =
+                anim_core::project::create_sibling(&root.join("room"), "animproj.json")
+                    .map_err(|_| fail)?;
+            drop(reservation);
+            let rig = rig_glb_path(&slot);
+            let stage = room
+                .snapshot_rig(&slot, Path::new(&project.model_path), false)
+                .1;
+            if stage && std::fs::File::create_new(&rig).is_err() {
+                let _ = std::fs::remove_file(&slot);
+                return Err(fail.into());
+            }
+            if room.write_snapshot(&slot, project, None).is_err() {
+                let _ = std::fs::remove_file(&slot);
+                if stage {
+                    let _ = std::fs::remove_file(rig);
+                }
+                return Err(fail.into());
+            }
+            Ok(())
+        })
+    }
+
     fn run_local_chat_tool(
         &mut self,
         n: &str,
@@ -760,8 +844,13 @@ impl AnimApp {
         grouped: &mut Option<u64>,
         approved: &[paths::FileStamp],
     ) -> Result<Value, String> {
-        let reads = classify(n) == Some(ToolRisk::ReadOnly);
+        let reads = chat_read_only(n, args);
         paths::check_source(n, args, approved)?;
+        if n == "close_room" {
+            self.protect_chat_close(anim_core::session::room_name(
+                args["name"].as_str().ok_or("name")?,
+            )?)?;
+        }
         if self.kinematics.apply_limits && args["apply_limits"] == false {
             return Err("joint limits enabled".into());
         }
@@ -814,7 +903,7 @@ impl AnimApp {
         let response = if inline {
             self.capture_rpc(req.id, &req.params, rs, true)
         } else {
-            self.route_rpc(&req, rs)
+            anim_core::io::fbx_loader::with_embedded_textures_only(|| self.route_rpc(&req, rs))
         };
         if let Some((skel, pose)) = before.filter(|_| response.ok) {
             let next = self.working_pose.clone();
@@ -1074,6 +1163,26 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("통과 0/1"));
+        let rx = bus
+            .propose(
+                "batch".into(),
+                json!({"calls":[{"name":"run_production_checks","arguments":{}}]}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(rx
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .starts_with("production:"));
+        let row = app.chat.log.last().unwrap();
+        assert_eq!(row["status"], "failed");
+        let summary = row["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("통과 0/1") && !summary.contains("[local]"),
+            "{summary}"
+        );
     }
     #[test]
     fn room_and_joint_permissions() {
@@ -1170,6 +1279,125 @@ mod tests {
         for file in [path, model, prop] {
             std::fs::remove_file(file).unwrap()
         }
+    }
+
+    #[test]
+    fn cancelled_approval_does_not_block_next_query() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        let bus = setup(&mut app);
+        let flag = Arc::new(AtomicBool::new(true));
+        let target = fixture_file("cancel.png");
+        let old = bus
+            .propose(
+                "capture_viewport".into(),
+                json!({"path":target}),
+                flag.clone(),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(app.chat.run.as_ref().unwrap().pending.is_some());
+        flag.store(false, Ordering::Release);
+        let next = bus
+            .propose(
+                "get_scene_info".into(),
+                json!({}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(old.try_recv().unwrap().is_err() && !target.exists());
+        assert!(next.try_recv().unwrap().is_ok() && !bus.stopped());
+    }
+
+    #[test]
+    fn approved_open_survives_panel_sync_manual_change_cancels() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::rig_fixture();
+        let path = fixture_file("open.animproj.json");
+        app.commit_project(&path, false).unwrap();
+        let model = rig_glb_path(&path);
+        for state in 0..3 {
+            for (name, file) in [("load_model", &model), ("open_project", &path)] {
+                app.prefs.chat_open = state != 1;
+                app.chat.sync(&app.stamp());
+                app.chat.grants = vec![model.clone(), path.clone()];
+                let bus = setup(&mut app);
+                let generation = app.chat_generation;
+                let rx = bus
+                    .propose(
+                        name.into(),
+                        json!({"path":file}),
+                        Arc::new(AtomicBool::new(true)),
+                    )
+                    .unwrap();
+                app.chat_logic(&bus.ctx, None);
+                rx.try_recv().unwrap().unwrap();
+                assert_ne!(generation, app.chat_generation);
+                if state == 0 {
+                    app.chat.sync(&app.stamp());
+                }
+                let rx = bus
+                    .propose(
+                        "get_scene_info".into(),
+                        json!({}),
+                        Arc::new(AtomicBool::new(true)),
+                    )
+                    .unwrap();
+                app.chat_logic(&bus.ctx, None);
+                rx.try_recv().unwrap().unwrap();
+                app.chat.sync(&app.stamp());
+                assert!(!bus.stopped());
+                app.forget_history();
+                app.chat_logic(&bus.ctx, None);
+                assert!(bus.stopped());
+                app.chat.run = None;
+            }
+        }
+        for p in [path, model] {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn read_only_batch_presets_and_notifies_keep_playing() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        app.playing = true;
+        for (n, args) in [
+            ("list_presets", json!({})),
+            ("export_notifies", json!({})),
+            (
+                "export_notifies",
+                json!({"auto_draft":true,"apply_to_clip":false}),
+            ),
+            (
+                "batch",
+                json!({"calls":[{"name":"get_scene_info"},{"name":"list_presets"}]}),
+            ),
+        ] {
+            app.run_chat_tool(n, &args, None, &mut None, &[], false)
+                .unwrap();
+            assert!(app.playing, "{n}");
+        }
+        assert!(chat_read_only(
+            "export_notifies",
+            &json!({"auto_draft":true,"apply_to_clip":false})
+        ));
+        assert!(!chat_read_only(
+            "export_notifies",
+            &json!({"auto_draft":true,"apply_to_clip":true})
+        ));
+        assert!(!chat_read_only(
+            "export_notifies",
+            &json!({"path":"notes.json"})
+        ));
     }
 
     #[test]
@@ -1526,7 +1754,24 @@ mod tests {
             .chat_generation += 1;
         app.chat_logic(&bus.ctx, None);
         assert!(rx.try_recv().unwrap().is_err() && app.room("B").is_some());
-        call(&mut app, "close_room", json!({"name":"B"}));
+        let root = fixture_file("recovery");
+        app.chat.recovery_root = Some(root.clone());
+        std::fs::write(&root, b"cannot create directory").unwrap();
+        let close = json!({"name":"B"});
+        assert!(app
+            .run_chat_tool("close_room", &close, None, &mut None, &[], false)
+            .is_err());
+        assert_eq!(app.room("B").unwrap().stacks[0].markers.len(), 2);
+        std::fs::remove_file(&root).unwrap();
+        call(&mut app, "close_room", close);
+        let saved = std::fs::read_dir(&root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(load_project(&saved).unwrap().stacks[0].markers.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
         assert!(app
             .preflight("get_scene_info", &json!({"scene":"B"}))
             .is_err());
@@ -1744,5 +1989,55 @@ mod tests {
             "Ctrl+Shift+J"
         );
         assert!(!serde_json::to_string(&prefs).unwrap().contains("api_key"));
+    }
+    #[test]
+    fn chat_model_load_skips_unapproved_neighbor_png() {
+        use anim_core::mesh::{Material, TextureData};
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::rig_fixture();
+        let dir = fixture_file("textures");
+        let path = dir.join("body.fbx");
+        let model = app.model.as_mut().unwrap();
+        let mut mat = Material::pbr("Skin", [1.; 4], 0., 0.5);
+        let picture = TextureData {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255].into(),
+        };
+        let png = picture.to_png().unwrap();
+        mat.base_color_texture = Some(picture);
+        model.materials.push(mat);
+        model.primitives[0].material_index = Some(0);
+        export_fbx(&path, model, &[], anim_core::io::FbxPreset::Unity).unwrap();
+        app.mark_saved();
+        app.chat.grants.push(path.clone());
+        let bus = setup(&mut app);
+        let open = |app: &mut AnimApp| {
+            let rx = bus
+                .propose(
+                    "load_model".into(),
+                    json!({"path":path}),
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .unwrap();
+            app.chat_logic(&bus.ctx, None);
+            rx.try_recv().unwrap().unwrap();
+            app.model.as_ref().unwrap().materials[0]
+                .base_color_texture
+                .is_some()
+        };
+        assert!(open(&mut app));
+        let mut data = std::fs::read(&path).unwrap();
+        let pos = data.windows(7).position(|s| s == b"Content").unwrap();
+        data[pos] = b'X';
+        std::fs::write(&path, data).unwrap();
+        std::fs::write(dir.join("tex_0_Skin.png"), png).unwrap();
+        assert!(!open(&mut app));
+        assert!(load_model(&path).unwrap().materials[0]
+            .base_color_texture
+            .is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

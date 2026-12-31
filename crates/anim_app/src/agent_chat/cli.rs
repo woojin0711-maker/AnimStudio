@@ -211,10 +211,73 @@ fn wait_for_probe(
     let _ = child.wait();
     None
 }
+fn bridge_version(path: &std::path::Path) -> Option<String> {
+    let mut cmd = Command::new(path);
+    clean(&mut cmd);
+    let dir = WorkingDir::create()?;
+    cmd.current_dir(&dir.path)
+        .env("ANIMSTUDIO_RPC_PORT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (mut child, job) = win::spawn(&mut cmd)?;
+    let sent = writeln!(
+        child.stdin.take()?,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{}})
+    );
+    if !wait_for_probe(&mut child, job, Duration::from_secs(5))?.success() || sent.is_err() {
+        return None;
+    }
+    let reply: Value = serde_json::from_reader(child.stdout.take()?.take(4096)).ok()?;
+    let server = &reply["result"]["serverInfo"];
+    if server["name"] != "animstudio-mcp" {
+        return None;
+    }
+    Some(server["version"].as_str()?.to_owned())
+}
+
+fn bridge_notice(exists: bool, version: Option<&str>) -> String {
+    let expected = env!("CARGO_PKG_VERSION");
+    let reason = match (exists, version) {
+        (false, _) => t(
+            "파일이 없습니다. 앱과 같은 폴더에 넣으세요.",
+            "Missing. Place it beside the app.",
+        ),
+        (_, None) => t(
+            "버전을 확인하지 못했습니다. 실행 권한을 확인하세요.",
+            "Cannot check version. Check execution permissions.",
+        ),
+        (_, Some(v)) if v != expected => t(
+            "버전이 다릅니다. 앱과 같은 버전을 설치하세요.",
+            "Version mismatch. Install the same version as the app.",
+        ),
+        _ => return format!("anim_mcp.exe  {expected}"),
+    };
+    format!("anim_mcp.exe  {reason} ({expected})")
+}
+
+#[test]
+fn bridge_notice_distinguishes_missing_and_mismatch() {
+    let missing = bridge_notice(false, None);
+    let mismatch = bridge_notice(true, Some("0.1.0"));
+    assert_ne!(missing, mismatch);
+    assert_ne!(mismatch, bridge_notice(true, None));
+    assert_eq!(
+        bridge_notice(true, Some(env!("CARGO_PKG_VERSION"))),
+        format!("anim_mcp.exe  {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
 pub fn probe() -> Receiver<String> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut lines = vec![];
+        let mcp = std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name("anim_mcp.exe"))
+            .filter(|p| p.is_file());
+        let version = mcp.as_deref().and_then(bridge_version);
+        let mut lines = vec![bridge_notice(mcp.is_some(), version.as_deref())];
         for p in [Provider::Codex, Provider::Claude, Provider::Agy] {
             let version = (|| {
                 let path = executable(p)?;
@@ -808,6 +871,10 @@ fn installed_bridge_handshakes() {
         .unwrap()
         .join("anim_mcp.exe");
     assert!(mcp.is_file());
+    assert_eq!(
+        bridge_version(&mcp).as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     let mut total = 0;
     for provider in [Provider::Codex, Provider::Claude, Provider::Agy] {
         let dir = WorkingDir::create().unwrap();

@@ -283,11 +283,28 @@ pub fn save_project_compressed(path: &Path, project: &AnimProject, work: (u64, &
     write_then_rename(path, &gz.finish()?)
 }
 
+/// Reserve a sibling without opening any pre-existing file, including a link.
+pub fn create_sibling(path: &Path, suffix: &str) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::hash::{BuildHasher, RandomState};
+    for attempt in 0..32 {
+        let id = RandomState::new().hash_one(attempt);
+        let tmp = path.with_added_extension(format!("{id:016x}.{suffix}"));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 /// Write then rename, so a crash mid-write never leaves a half-written project behind.
 pub(crate) fn write_then_rename(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    if let Err(e) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+    use std::io::Write;
+    let (tmp, mut file) = create_sibling(path, "tmp")?;
+    let result = file.write_all(bytes);
+    drop(file);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }

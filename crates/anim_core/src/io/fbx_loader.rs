@@ -54,6 +54,21 @@ fn restore_local(mut tf: Transform, top: bool) -> Transform {
     tf
 }
 
+thread_local! {
+    static EMBEDDED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Chat routes synchronous session, project, prop and obstacle loaders through this scope.
+/// A manual load on another thread or after this call keeps the normal texture search.
+pub fn with_embedded_textures_only<T>(load: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { EMBEDDED_ONLY.set(self.0); }
+    }
+    let _restore = Restore(EMBEDDED_ONLY.replace(true));
+    load()
+}
+
 fn default_fbx_opts<'a>() -> ufbx::LoadOpts<'a> {
     let mut opts = ufbx::LoadOpts::default();
     opts.target_axes = ufbx::CoordinateAxes::right_handed_y_up();
@@ -751,6 +766,7 @@ fn decode_fbx_texture(
         }
     }
 
+    if EMBEDDED_ONLY.get() { return None; }
     let candidates = [
         tex.relative_filename.as_ref(),
         tex.filename.as_ref(),

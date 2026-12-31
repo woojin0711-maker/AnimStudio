@@ -496,8 +496,8 @@ impl Chat {
             ui,
             t("CLI 새로고침", "Refresh CLI"),
             t(
-                "Codex, Claude, Antigravity 설치 경로와 버전을 다시 확인합니다.",
-                "Check installed CLI paths and versions.",
+                "anim_mcp.exe가 앱과 같은 버전인지 확인하고 Codex, Claude, Antigravity의 설치 경로와 버전을 다시 찾습니다.",
+                "Check the bridge version and installed CLI paths and versions.",
             ),
         );
         if refresh || (self.probe_result.is_empty() && !cfg!(test)) {
@@ -615,7 +615,7 @@ impl Chat {
             ) {
                 if let Some(p) = self.run.as_mut().unwrap().pending.take() {
                     self.record("tool_approval", &p.name, &p.args, "거절", 0);
-                    self.record("tool_result", &p.name, &p.args, "거절", 0);
+                    self.record_result("rejected", &p.name, &p.args, "거절", 0);
                     p.reject()
                 }
             }
@@ -659,17 +659,20 @@ impl Chat {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if kind.starts_with("tool_") {
-                        let (status, color) = if kind == "tool_blocked" {
-                            (t("! 차단", "Blocked"), ui.visuals().error_fg_color)
-                        } else if kind == "tool_proposed" {
-                            (t("진행 중", "Running"), ui.visuals().hyperlink_color)
-                        } else if text.starts_with("실패") {
-                            (t("실패", "Failed"), ui.visuals().error_fg_color)
-                        } else if text.starts_with("거절") {
-                            (t("거절", "Denied"), ui.visuals().warn_fg_color)
-                        } else {
-                            (t("완료", "Done"), egui::Color32::from_rgb(60, 170, 122))
-                        };
+                        let (status, color) =
+                            if get("status") == "blocked" || kind == "tool_blocked" {
+                                (t("! 차단", "Blocked"), ui.visuals().error_fg_color)
+                            } else if kind == "tool_proposed" {
+                                (t("진행 중", "Running"), ui.visuals().hyperlink_color)
+                            } else if get("status") == "failed" {
+                                (t("실패", "Failed"), ui.visuals().error_fg_color)
+                            } else if get("status") == "rejected" {
+                                (t("거절", "Denied"), ui.visuals().warn_fg_color)
+                            } else if get("status") == "ok" {
+                                (t("완료", "Done"), egui::Color32::from_rgb(60, 170, 122))
+                            } else {
+                                (t("결과 미확인", "Unknown"), ui.visuals().warn_fg_color)
+                            };
                         let id = ui.scope_id().with((i, get("time"), kind));
                         let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
                         let name = if crate::lang::is_english() {

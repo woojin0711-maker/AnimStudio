@@ -321,33 +321,38 @@ fn rig_hash(path: Option<&Path>) -> Option<u64> {
 fn save_pair(
     path: &Path,
     rig: &Path,
-    stage: impl FnOnce(&Path) -> Result<(), String>,
+    stage: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
     commit_json: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let tmp = rig.with_extension(format!("{}.tmp.glb", std::process::id()));
-    let backup = path.with_extension(format!("{}.rollback", std::process::id()));
+    use anim_core::project::create_sibling;
+    if let Some(dir) = rig.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let (tmp, mut file) = create_sibling(rig, "tmp.glb").map_err(|e| e.to_string())?;
+    let staged = stage(&mut file);
+    drop(file);
+    let mut backup = None;
     let result = (|| {
-        if let Some(dir) = rig.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        staged?;
+        if path.try_exists().map_err(|e| e.to_string())? {
+            let mut source = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let (copy, mut out) = create_sibling(path, "rollback").map_err(|e| e.to_string())?;
+            backup = Some(copy);
+            std::io::copy(&mut source, &mut out).map_err(|e| e.to_string())?;
         }
-        stage(&tmp)?;
-        let existed = path.try_exists().map_err(|e| e.to_string())?;
-        if existed {
-            std::fs::copy(path, &backup).map_err(|e| e.to_string())?;
-        }
-        if let Err(e) = commit_json() {
-            let _ = std::fs::remove_file(&backup);
-            return Err(e);
-        }
+        commit_json()?;
         if let Err(e) = std::fs::rename(&tmp, rig) {
-            let rollback = if existed { std::fs::rename(&backup, path) } else { std::fs::remove_file(path) };
-            rollback.map_err(|r| format!("{e}, 복원 실패 {r} ({})", backup.display()))?;
+            if let Some(copy) = backup.take() {
+                std::fs::rename(&copy, path).map_err(|r| format!("{e}, 복원 실패 {r} ({})", copy.display()))?;
+            } else {
+                std::fs::remove_file(path).map_err(|r| format!("{e}, 복원 실패 {r}"))?;
+            }
             return Err(e.to_string());
         }
-        let _ = std::fs::remove_file(backup);
         Ok(())
     })();
-    let _ = std::fs::remove_file(tmp);
+    if let Some(copy) = backup { let _ = std::fs::remove_file(copy); }
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
     result
 }
 
@@ -1316,6 +1321,7 @@ impl AnimApp {
     }
 
     /// A rig made in the app exists only in memory until it is written out as a GLB.
+    #[cfg(test)]
     fn write_rig_glb(&self, path: &Path) -> Result<(), String> {
         let model = self.model.as_ref().ok_or("모델이 없습니다.")?;
         export_glb(path, model, &[]).map_err(|e| e.to_string())
@@ -1362,9 +1368,12 @@ impl AnimApp {
                 &rig,
                 |tmp| {
                     if bake {
-                        self.write_rig_glb(tmp)
+                        use std::io::Write;
+                        let model = self.model.as_ref().ok_or("모델이 없습니다.")?;
+                        let bytes = anim_core::io::glb_exporter::glb_bytes(model, &[]).map_err(|e| e.to_string())?;
+                        tmp.write_all(&bytes).map_err(|e| e.to_string())
                     } else {
-                        std::fs::copy(&source, tmp).map(drop).map_err(|e| e.to_string())
+                        std::fs::File::open(&source).and_then(|mut f| std::io::copy(&mut f, tmp)).map(drop).map_err(|e| e.to_string())
                     }
                 },
                 commit,
@@ -6443,7 +6452,7 @@ impl AnimApp {
                     | "list_keys"
                     | "list_constraints"
                     | "list_morphs"
-            ) || (req.method=="rename_clip" && self.chat_records.is_none()) || (req.method == "export_notifies" && req.params["auto_draft"] == true && req.params["apply_to_clip"] != true);
+            ) || (req.method=="rename_clip" && self.chat_records.is_none()) || (req.method == "export_notifies" && (req.params["path"].is_null() || req.params["auto_draft"] == true) && req.params["apply_to_clip"] != true);
             if req.method == "set_joint_limit" {
                 self.track_side_edits();
             }
@@ -14247,7 +14256,7 @@ mod tests {
         }
     }
 
-    fn rig_fixture() -> AnimApp {
+    pub(super) fn rig_fixture() -> AnimApp {
         let mut app = regression_app();
         let model = app.model.as_mut().unwrap();
         let mut child = model.skeleton.bones[0].clone();
@@ -15018,6 +15027,29 @@ mod tests {
         std::fs::create_dir(rig_glb_path(&path)).unwrap();
         assert!(app.write_snapshot(&path, app.build_project().unwrap(), Some((1, "test"))).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_never_touches_existing_tmp_or_pid_files() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = bundle_directory().unwrap();
+        let path = dir.join("slot.json");
+        let rig = rig_glb_path(&path);
+        let sentinels = [path.with_added_extension("tmp"), path.with_extension(format!("{}.rollback", std::process::id())),
+            rig.with_extension(format!("{}.tmp.glb", std::process::id()))];
+        for f in &sentinels { std::fs::write(f, b"private").unwrap(); }
+        let mut app = rig_fixture();
+        app.commit_project(&path, false).unwrap();
+        app.rig_ui.unsaved = true;
+        app.commit_project(&path, false).unwrap();
+        let before = [&path, &rig].map(|p| std::fs::read(p).unwrap());
+        app.rig_ui.unsaved = true;
+        app.stacks[0].base.duration = f64::NAN;
+        assert!(app.commit_project(&path, false).is_err());
+        assert_eq!(before, [&path, &rig].map(|p| std::fs::read(p).unwrap()));
+        for f in sentinels { assert_eq!(std::fs::read(f).unwrap(), b"private"); }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
