@@ -783,7 +783,7 @@ pub fn tool_definitions() -> Value {
             "name":"lock_motion_style","description":"편집 전 활성 클립에 스타일과 필수 조건을 고정합니다. 검격은 target 또는 기존 검격 잠금이 필요합니다. 덮어쓸 수 없습니다.","inputSchema":style_schema()
         },
         {
-            "name":"analyze_manifold","description":"활성 클립에서 로컬 참고 자료와 차이가 큰 약 0.5초 구간과 전체 움직임의 차이를 찾습니다. 읽기 전용이며 제작 판정과 내보내기를 바꾸지 않습니다.",
+            "name":"analyze_manifold","description":"활성 클립에서 로컬 참고 자료와 차이가 큰 약 0.5초 구간과 전체 움직임의 차이를 찾습니다. 네 조건별 부드러움·관절 움직임 범위와 부수 본 활동 비중도 안내합니다. 읽기 전용이며 제작 판정과 내보내기를 바꾸지 않습니다.",
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         },
         {

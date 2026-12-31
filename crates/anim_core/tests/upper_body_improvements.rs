@@ -237,6 +237,48 @@ fn clean_and_defective_clips_are_distinguished() {
     }
 }
 #[test]
+fn polish_scores_use_the_same_finite_blended_rest_skin_as_analysis() {
+    let mut s = scene();
+    let mut model = s.model.take().unwrap();
+    let sk = &mut model.skeleton;
+    for side in ["l", "r"] {
+        let i = sk.find_bone_by_name(&format!("clavicle_{side}")).unwrap();
+        sk.bones[i].rest_local.translation.y = 0.24;
+    }
+    let spine = sk.find_bone_by_name("spine_02").unwrap();
+    let pelvis = sk.find_bone_by_name("pelvis").unwrap();
+    let rest = sk.compute_world_matrices(&sk.rest_pose());
+    // Raw vertices are outside the torso. In rest space they blend to x=0.11.
+    for (j, x) in [(spine, 0.05), (pelvis, 0.17)] {
+        sk.bones[j].inverse_bind =
+            rest[j].inverse() * Mat4::from_translation(Vec3::new(x - 0.5, 1.2, 0.));
+    }
+    let vertex = |x| anim_core::SkinnedVertex {
+        position: [x, 0., 0.], normal: [0., 1., 0.], uv: [0.; 2],
+        joints: [spine as u32, pelvis as u32, 0, 0], weights: [0.5, 0.5, 0., 0.],
+    };
+    let mut vertices = vec![vertex(0.5); 8];
+    vertices.extend([vertex(f32::NAN), vertex(f32::INFINITY)]);
+    model.primitives.push(anim_core::MeshPrimitive {
+        name: "torso".into(), vertices, indices: vec![], material_index: None, morph_targets: vec![],
+    });
+    s.model = Some(model);
+    key(&mut s, "upperarm_r", 0., Quat::from_rotation_z(0.15));
+    let before = rpc(&mut s, "analyze_upper_body", json!({}));
+    let hand = world(&s, "hand_r", 0.).w_axis.x.abs();
+    let measured = number(&before["pose_summary"]["right_arm"]["hand_clearance_cm"]);
+    assert!((measured - (hand as f64 - 0.11) * 100.).abs() < 0.001, "{before}");
+    let bare = anim_core::upper_body::analyze_upper_body(
+        &s.model.as_ref().unwrap().skeleton, &s.stacks[0], None, &json!({}),
+    ).unwrap();
+    assert_ne!(before["upper_body_score"], bare["upper_body_score"]);
+    let result = rpc(&mut s, "polish_upper_body", json!({}));
+    let after = rpc(&mut s, "analyze_upper_body", json!({}));
+    assert_eq!(result["before_score"], before["upper_body_score"]);
+    assert_eq!(result["after_score"], after["upper_body_score"]);
+}
+
+#[test]
 fn polish_preserves_grip_and_replaces_layer() {
     let mut s = scene();
     staff(&mut s);

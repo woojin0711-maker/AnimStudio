@@ -1786,11 +1786,15 @@ pub struct BodyReport {
 
 /// (kind, joint, what) -> (frame, value, limit) of every frame over a limit.
 #[derive(Default)]
-struct Hits(BTreeMap<(&'static str, String, String), Vec<(usize, f32, f32)>>);
+struct Hits(BTreeMap<(&'static str, String, String), Vec<(usize, f32, f32, Option<f32>)>>);
 
 impl Hits {
     fn add(&mut self, kind: &'static str, joint: &str, what: &str, frame: usize, value: f32, limit: f32) {
-        self.0.entry((kind, joint.to_string(), what.to_string())).or_default().push((frame, value, limit));
+        self.record(kind, joint, what, frame, value, limit, None);
+    }
+
+    fn record(&mut self, kind: &'static str, joint: &str, what: &str, frame: usize, value: f32, limit: f32, backward: Option<f32>) {
+        self.0.entry((kind, joint.to_string(), what.to_string())).or_default().push((frame, value, limit, backward));
     }
 
     /// One finding per unbroken stretch of frames, worst first.
@@ -1806,15 +1810,19 @@ impl Hits {
                     e += 1;
                 }
                 let run = &frames[i..=e];
-                let &(f, value, limit) = run
+                let &(f, value, limit, backward) = run
                     .iter()
-                    .max_by(|a, b| weight(kind, a.1, a.2).total_cmp(&weight(kind, b.1, b.2)))
+                    .max_by(|a, b| weight(kind, a.3.unwrap_or(a.1), a.2).total_cmp(&weight(kind, b.3.unwrap_or(b.1), b.2)))
                     .unwrap_or(&run[0]);
                 let (time, from, until) = (times[f], times[run[0].0], times[run[run.len() - 1].0]);
                 let message = match kind {
                     "range" => {
                         let (v,l) = torque_readout(value,limit);
-                        format!("{time:.2}초: {joint} {what} {v}도. 한계는 {l}도입니다.")
+                        if let Some(angle) = backward {
+                            format!("{time:.2}초: {joint} {what} 3차원 후방각 {angle:.2}도. 평면 투영각 {v}도, 평면 한계 {l}도입니다.")
+                        } else {
+                            format!("{time:.2}초: {joint} {what} {v}도. 한계는 {l}도입니다.")
+                        }
                     },
                     "rig" => format!("{time:.2}초: {joint} {what} {value:.0}도(기준 {limit:.0}도). 뼈를 어떻게 굴리느냐에 달린 값이라 실제 사람 동작도 넘습니다. 그 부위 메시가 꼬여 보일 때만 보세요."),
                     "speed" => format!(
@@ -1828,7 +1836,7 @@ impl Hits {
                     "bone" => format!("{time:.2}초: {joint} 뼈 길이가 {value:.0}% 달라집니다. 뼈는 늘지 않습니다."),
                     _ => format!("{time:.2}초: 몸 전체가 {what} {value:.1}g. 한계는 {limit:.1}g입니다."),
                 };
-                out.push((weight(kind, value, limit), Finding { kind, joint: joint.clone(), what: what.clone(), value, limit, time, from, until, message }));
+                out.push((weight(kind, backward.unwrap_or(value), limit), Finding { kind, joint: joint.clone(), what: what.clone(), value, limit, time, from, until, message }));
                 i = e + 1;
             }
         }
@@ -1852,8 +1860,20 @@ fn torque_readout(value: f32, limit: f32) -> (String, String) {
 
 // Diagnostic limits describe a neutral person. Preserve the public hinge
 // convention (knee flexion is slot 2 internally), even on a rolled rig.
-fn elbow_reversed(direction: Vec3, front: Vec3) -> bool {
-    (-direction.dot(front)).clamp(0., 1.).asin().to_degrees() > 10.
+fn elbow_backward_deg(direction: Vec3, front: Vec3) -> f32 {
+    (-direction.dot(front)).clamp(0., 1.).asin().to_degrees()
+}
+
+#[test]
+fn elbow_findings_rank_the_true_backward_angle_within_and_across_runs() {
+    let mut hits = Hits::default();
+    for (f, projected, actual) in [(0, 80., 14.8), (1, 45., 45.), (3, 90., 20.)] {
+        hits.record("range", "arm", "뒤로 꺾임", f, projected, 0., Some(actual));
+    }
+    let rows = hits.findings(&[0., 1., 2., 3.]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].time, rows[1].time), (1., 3.));
+    assert!(rows[0].message.contains("45.00도"));
 }
 
 #[test]
@@ -1861,7 +1881,11 @@ fn lateral_slant_does_not_hide_elbow_reversal() {
     let bend = -51f32.to_radians();
     for (slant, hard) in [(54f32, true), (89., false)] {
         let (s,c) = slant.to_radians().sin_cos();
-        assert_eq!(elbow_reversed(Vec3::new(s, bend.cos()*c, bend.sin()*c), Vec3::Z), hard);
+        let angle = elbow_backward_deg(Vec3::new(s, bend.cos()*c, bend.sin()*c), Vec3::Z);
+        assert_eq!(angle > 10., hard);
+        let mut hits = Hits::default();
+        hits.record("range", "arm", "뒤로 꺾임", 0, 51., 0., Some(angle));
+        assert!(hits.findings(&[0.])[0].message.contains(&format!("후방각 {angle:.2}도")));
     }
 }
 
@@ -1930,12 +1954,12 @@ pub fn check_body(skel: &Skeleton, times: &[f64], poses: &[Vec<Transform>], lim:
                     if value > l.swing[k] + REPORT_EPS {
                         // Azimuth alone is unstable near a lateral pole. Measure
                         // the physical backward component on the unit sphere.
-                        let damage = if j.kind == Kind::Elbow && k == 2 {
-                            elbow_reversed(r[ji].d, j.front)
-                        } else { broken_range(j.kind, k, value) };
+                        let backward = (j.kind == Kind::Elbow && k == 2)
+                            .then(|| elbow_backward_deg(r[ji].d, j.front));
+                        let damage = backward.map_or_else(|| broken_range(j.kind, k, value), |a| a > 10.);
                         let critical = j.explicit_axis(k, custom) || damage;
-                        if critical { hard.add("range", &j.name, ways[k], f, value, l.swing[k]); }
-                        hits.add(if critical { "range" } else { j.finding(k, custom) }, &j.name, ways[k], f, value, l.swing[k]);
+                        if critical { hard.record("range", &j.name, ways[k], f, value, l.swing[k], backward); }
+                        hits.record(if critical { "range" } else { j.finding(k, custom) }, &j.name, ways[k], f, value, l.swing[k], backward);
                     }
                 }
             } else {

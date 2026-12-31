@@ -13,6 +13,10 @@ pub(super) struct Features {
     pub family: Option<&'static str>,
     pub speed_source: &'static str,
     pub looping: bool,
+    pub height_m: f64,
+    pub speed_p95_mps: f64,
+    pub activity_pct: Option<f64>,
+    pub extra_count: usize,
 }
 
 fn family(q: &Value, name: &str) -> Option<&'static str> {
@@ -97,7 +101,35 @@ struct Track {
     p: Vec<V>,
     r: Vec<Q>,
 }
-fn sample(s: &Skeleton, st: &LayerStack, n: usize, h: f64) -> Result<Vec<Track>, &'static str> {
+// Finger motion contributes to the total only, like the other anatomical groups.
+// Use local rotation and world displacement. Equal time steps cancel in the share.
+fn extra(name: &str) -> bool {
+    let name = name
+        .rsplit([':', '|'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !matches!(name.as_str(), "root" | "master")
+        && ![
+            "finger", "thumb", "index", "middle", "ring", "pinky", "little", "ball", "hip", "chest",
+            "pelvis", "spine", "neck", "head", "clavicle", "arm", "elbow", "wrist", "hand",
+            "shoulder", "thigh", "calf", "foot", "toe", "ankle", "knee", "shin", "leg",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+}
+
+fn activity_share(total: f64, other: f64, count: usize) -> Option<f64> {
+    (count > 0 && total.is_finite() && total > 1e-12 && other.is_finite())
+        .then(|| 100. * other / total)
+}
+
+fn sample(
+    s: &Skeleton,
+    st: &LayerStack,
+    n: usize,
+    h: f64,
+) -> Result<(Vec<Track>, Option<f64>, usize), &'static str> {
     let mut table = HashMap::new();
     for (i, b) in s.bones.iter().enumerate() {
         let name = b
@@ -170,13 +202,39 @@ fn sample(s: &Skeleton, st: &LayerStack, n: usize, h: f64) -> Result<Vec<Track>,
     if ids[5].is_some() && tracks[7].bp.y < foot + 0.2 * (tracks[3].bp.y - foot).abs() {
         return Err("non_biped");
     }
+    let extras: Vec<_> = s
+        .bones
+        .iter()
+        .enumerate()
+        .map(|(i, b)| Some(i) != ids[0] && extra(&b.name))
+        .collect();
+    let count = extras.iter().filter(|&&x| x).count();
+    let mut previous = vec![(V::ZERO, Q::IDENTITY); extras.len()];
+    let mut total = 0.;
+    let mut other = 0.;
+    let metres = crate::anatomy::physical_metres_per_unit(s) as f64;
     for i in 0..n {
         let t = if i == n - 1 {
             st.duration()
         } else {
             i as f64 * h
         };
-        let w = s.compute_world_matrices(&st.evaluate(s, t));
+        let pose = st.evaluate(s, t);
+        let w = s.compute_world_matrices(&pose);
+        for (j, matrix) in w.iter().enumerate() {
+            let p = matrix.w_axis.truncate().as_dvec3() * metres;
+            let r = pose[j].rotation.as_dquat().normalize();
+            let (last, q) = previous[j];
+            if i > 0 {
+                let angle = 2. * r.dot(q).abs().min(1.).acos();
+                let value = p.distance_squared(last) + angle * angle;
+                total += value;
+                if extras[j] {
+                    other += value;
+                }
+            }
+            previous[j] = (p, r);
+        }
         for (tr, &id) in tracks.iter_mut().zip(&ids) {
             let (p, r) = if let Some(j) = id {
                 world(w[j])?
@@ -187,7 +245,7 @@ fn sample(s: &Skeleton, st: &LayerStack, n: usize, h: f64) -> Result<Vec<Track>,
             tr.r.push(r);
         }
     }
-    Ok(tracks)
+    Ok((tracks, activity_share(total, other, count), count))
 }
 fn mean(a: impl IntoIterator<Item = f64>) -> f64 {
     let (mut s, mut n) = (0., 0.);
@@ -431,7 +489,15 @@ pub(super) fn extract(s: &Skeleton, st: &LayerStack) -> Result<Features, &'stati
         return Err("non_biped");
     }
     let family = family(q, &st.base.name);
-    let mut tracks = sample(s, st, n, h)?;
+    let (mut tracks, activity_pct, extra_count) = sample(s, st, n, h)?;
+    let metres = crate::anatomy::physical_metres_per_unit(s) as f64;
+    let height_m = width(
+        &tracks[1..]
+            .iter()
+            .map(|tr| tr.bp.y * metres)
+            .filter(|v| v.is_finite())
+            .collect::<Vec<_>>(),
+    );
     let range = |f: fn(&V) -> f64| width(&tracks[0].p.iter().map(f).collect::<Vec<_>>());
     let speed = q["ground_speed_mps"].as_f64().filter(|v| *v > 0.);
     let direction = match family {
@@ -656,6 +722,15 @@ pub(super) fn extract(s: &Skeleton, st: &LayerStack) -> Result<Features, &'stati
     }
     Ok(Features {
         raw,
+        height_m,
+        speed_p95_mps: p95(&speed[1..])
+            * if speed_source == "ground_speed_mps" {
+                1.
+            } else {
+                metres
+            },
+        activity_pct,
+        extra_count,
         windows,
         selected,
         n,
@@ -673,6 +748,17 @@ pub(super) fn extract(s: &Skeleton, st: &LayerStack) -> Result<Features, &'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn activity_is_a_share_not_a_score() {
+        assert!(extra("phys_cape_c") && extra("chain_a_l_01") && extra("weapon_r"));
+        for name in ["finger_l", "Thumb1", "index_01_r", "middle_l", "ring_03", "pinky",
+                     "little", "ball_l", "hip", "hips", "chest", "arm_l"] {
+            assert!(!extra(name), "{name}");
+        }
+        assert_eq!(activity_share(4., 1., 2), Some(25.));
+        assert_eq!(activity_share(0., 0., 2), None);
+        assert_eq!(activity_share(4., 0., 0), None);
+    }
     #[test]
     fn missing_upper_arms_leave_torso_ratio_undefined() {
         let missing = [Q::NAN; 15];

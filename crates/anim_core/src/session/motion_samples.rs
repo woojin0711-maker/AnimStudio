@@ -66,6 +66,7 @@ pub(super) struct Samples {
     pub offhand_observed: bool,
     pub surface: Option<Vec<Value>>,
     pub knees: [Vec<(f32, f32)>; 2],
+    pub auxiliary_bones: Vec<Value>,
     pub embedded_weapons: Vec<Value>,
     pub collision: Option<(usize, String, String)>,
     pub height: f32,
@@ -289,7 +290,7 @@ pub(super) fn review_rig(s: &crate::skeleton::Skeleton) -> ReviewRig {
 
 // A named socket alone is not a weapon. Track only actual skinned geometry,
 // including descendants, using every influence for blended vertices.
-struct EmbeddedWeapon<'a> {
+struct SkinnedGroup<'a> {
     bone: usize,
     vertices: Vec<&'a crate::mesh::SkinnedVertex>,
     minimum: f32,
@@ -297,12 +298,17 @@ struct EmbeddedWeapon<'a> {
     below: usize,
 }
 
-impl EmbeddedWeapon<'_> {
+// Separate from the foot and weapon tolerances. Used for both verdict and frame count.
+pub(super) const AUXILIARY_FLOOR_CM: f32 = 0.05;
+const AUXILIARY_WEIGHT: f32 = 0.25;
+
+impl SkinnedGroup<'_> {
     fn sample(
         &mut self,
         skin: &[Mat4],
         unit: f32,
         floor: f32,
+        tolerance_cm: f32,
         frame: usize,
     ) -> Result<f32, String> {
         let mut y = f32::INFINITY;
@@ -313,12 +319,12 @@ impl EmbeddedWeapon<'_> {
                 if v.weights[k] > 0. {
                     let matrix = skin
                         .get(v.joints[k] as usize)
-                        .ok_or("내장 무기의 본 연결을 확인하세요.")?;
+                        .ok_or("스킨의 본 연결을 확인하세요.")?;
                     height += matrix.transform_point3(point).y * v.weights[k];
                 }
             }
             if !height.is_finite() {
-                return Err("내장 무기의 정점 위치를 계산할 수 없습니다.".into());
+                return Err("스킨의 정점 위치를 계산할 수 없습니다.".into());
             }
             y = y.min(height);
         }
@@ -327,7 +333,7 @@ impl EmbeddedWeapon<'_> {
             self.minimum = clearance;
             self.frame = frame;
         }
-        self.below += usize::from(clearance < 0.);
+        self.below += usize::from(clearance < -tolerance_cm);
         Ok(clearance)
     }
 }
@@ -386,6 +392,28 @@ fn armored_body_chains_are_not_attachments() {
     for n in ["L_Armor_Plate", "pauldron_r"] { assert!(accessory(n)); }
 }
 
+// Separate from anatomical collision and weapon rules. Names identify
+// attachment roots, never a subset of the weights used for skinning.
+fn auxiliary(name: &str) -> bool {
+    let n = name.rsplit([':', '|']).next().unwrap_or_default().to_ascii_lowercase();
+    // A helper on a joint is not an attachment. Explicit cloth/chain names still win.
+    let joint_helper = ["foot", "toe", "ball", "knee", "ankle", "calf", "thigh", "hip",
+        "leg", "arm", "hand", "elbow", "wrist", "shoulder", "spine", "neck", "head"]
+        .iter().any(|part| n.contains(part));
+    (n.contains("helper") && !joint_helper) ||
+    ["[sim]", "phys_", "chain", "cape", "cloak", "mantle", "cloth", "skirt", "scarf", "coat",
+     "hair", "ribbon", "tassel", "aux_", "accessory", "pauldron", "armor_plate",
+     "망토", "치마", "머리카락", "보조"].iter().any(|token| n.contains(token))
+}
+
+#[test]
+fn auxiliary_names_keep_weapons_and_feet_separate() {
+    for name in ["rig:Phys_Cape_l_04", "phys_chain", "chain_a_l_01", "chain_b_r_02", "cloth", "망토", "Aux_L"] {
+        assert!(auxiliary(name));
+    }
+    for name in ["Weapon_R", "Foot_Target", "thigh_l", "foot_helper", "rig:knee_helper_r"] { assert!(!auxiliary(name)); }
+}
+
 fn body_skin(model: &Model) -> Vec<bool> {
     let mut weighted = vec![false; model.skeleton.bones.len()];
     for v in model.primitives.iter().flat_map(|p| &p.vertices) {
@@ -428,15 +456,15 @@ fn auxiliary_skin_is_not_an_anatomical_capsule() {
     assert!(!accessory("mixamorig:LeftForeArm"));
 }
 
-fn embedded_weapons(model: &Model) -> Vec<EmbeddedWeapon<'_>> {
-    skinned_below(model, |i| {
+fn embedded_weapons(model: &Model) -> Vec<SkinnedGroup<'_>> {
+    skinned_below(model, 0., |i| {
         let name = model.skeleton.bones[i].name.rsplit([':', '|']).next().unwrap_or_default().to_ascii_lowercase();
         name.starts_with("weapon") || name.starts_with("wpn_")
     })
 }
 
 /// The skin that hangs from each topmost bone for which `starts` holds.
-fn skinned_below(model: &Model, starts: impl Fn(usize) -> bool) -> Vec<EmbeddedWeapon<'_>> {
+fn skinned_below(model: &Model, min_weight: f32, starts: impl Fn(usize) -> bool) -> Vec<SkinnedGroup<'_>> {
     let bones = &model.skeleton.bones;
     let mut owner = vec![None; bones.len()];
     for (i, bone) in bones.iter().enumerate() {
@@ -448,20 +476,17 @@ fn skinned_below(model: &Model, starts: impl Fn(usize) -> bool) -> Vec<EmbeddedW
     }
     let mut groups = BTreeMap::new();
     for v in model.primitives.iter().flat_map(|p| &p.vertices) {
-        let bone = (0..4)
-            .filter(|&k| v.weights[k] > 0.)
-            .filter_map(|k| {
-                Some((
-                    owner.get(v.joints[k] as usize).copied().flatten()?,
-                    v.weights[k],
-                ))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(bone, _)| bone);
+        // Sum across all matching roots before choosing the strongest for reporting.
+        // The position still uses all four influences, including the body.
+        let influences = (0..4).filter(|&k| v.weights[k] > 0.).filter_map(|k| {
+            Some((owner.get(v.joints[k] as usize).copied().flatten()?, v.weights[k]))
+        });
+        if influences.clone().map(|(_, w)| w).sum::<f32>() < min_weight { continue; }
+        let bone = influences.max_by(|a, b| a.1.total_cmp(&b.1)).map(|(bone, _)| bone);
         if let Some(bone) = bone {
             groups
                 .entry(bone)
-                .or_insert_with(|| EmbeddedWeapon {
+                .or_insert_with(|| SkinnedGroup {
                     bone,
                     vertices: Vec::new(),
                     minimum: f32::INFINITY,
@@ -478,7 +503,7 @@ fn skinned_below(model: &Model, starts: impl Fn(usize) -> bool) -> Vec<EmbeddedW
 // Some skinned weapons expose two authored shaft endpoints below the
 // hand socket: `_a` is the butt or stock, `_b` the tip or muzzle.
 // Never treat an empty helper bone or a worn prop as a grip.
-fn shaft(model: &Model, weapons: &[EmbeddedWeapon<'_>]) -> Option<Weapon> {
+fn shaft(model: &Model, weapons: &[SkinnedGroup<'_>]) -> Option<Weapon> {
     let s = &model.skeleton;
     let (right, left) = crate::motion_ops::find_hand_pair(s)?;
     weapons.iter().find_map(|w| {
@@ -509,7 +534,7 @@ const GUN: &[&str] = &["barrel", "gun", "cannon", "gatling", "rifle", "turret", 
 pub(super) fn gun_bones(model: &Model) -> Vec<usize> {
     let s = &model.skeleton;
     let body = crate::limbs::read_body(s);
-    skinned_below(model, |i| {
+    skinned_below(model, 0., |i| {
         let tokens = crate::ik::tokenize_bone_name(&s.bones[i].name);
         let named = |w: &str| tokens.iter().any(|t| t == w);
         GUN.iter().any(|w| named(w)) && !(named("muzzle") && body.parts[i] == Part::Head)
@@ -792,6 +817,9 @@ impl AnimSession {
         let wings = if rig.kind == "winged" { wing_tips(s, &bind) } else { None };
         let mut beats = [Vec::new(), Vec::new()];
         let mut embedded = embedded_weapons(model);
+        let mut extras = skinned_below(model, AUXILIARY_WEIGHT, |j| auxiliary(&s.bones[j].name));
+        // A lowered requested plane must not hide penetration below the rest floor.
+        let extra_floor = floor.max(lo.y * unit);
         let weapon_unit = if embedded.is_empty() { 1. } else { unit };
         let mut skin = Vec::new();
         let soles: Vec<_> = feet
@@ -976,11 +1004,15 @@ impl AnimSession {
             }
             let p = |b: usize| pos(w[b]) * unit;
             let delta = |b: usize| rot(w[b]) * rot(bind[b]).inverse();
-            if !embedded.is_empty() || !out.animal {
+            if !embedded.is_empty() || !extras.is_empty() || !out.animal {
                 skin.clear();
                 skin.extend(w.iter().zip(&s.bones).map(|(world, bone)| *world * bone.inverse_bind));
+                for group in &mut extras {
+                    let clearance = group.sample(&skin, unit, extra_floor, AUXILIARY_FLOOR_CM, i)?;
+                    out.push("auxiliary_floor", i, (-clearance).max(0.));
+                }
                 for weapon in &mut embedded {
-                    let clearance = weapon.sample(&skin, weapon_unit, q.floor_y.unwrap_or(0.), i)?;
+                    let clearance = weapon.sample(&skin, weapon_unit, q.floor_y.unwrap_or(0.), 0., i)?;
                     out.push("embedded_weapon_floor", i, (-clearance).max(0.));
                 }
             }
@@ -1484,10 +1516,12 @@ impl AnimSession {
             last_point = Some(point);
         }
 
-        out.embedded_weapons = embedded.iter().map(|v| json!({
+        let describe = |v: &SkinnedGroup| json!({
             "bone":s.bones[v.bone].name, "vertex_count":v.vertices.len(),
             "min_clearance_cm":v.minimum, "frame":v.frame, "below_floor_frames":v.below
-        })).collect();
+        });
+        out.embedded_weapons = embedded.iter().map(describe).collect();
+        out.auxiliary_bones = extras.iter().map(describe).collect();
         for (k, item) in launches.into_iter().enumerate() {
             if let Some((i, v)) = item {
                 out.push("swing_knee", i, v);
