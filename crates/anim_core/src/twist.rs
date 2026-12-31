@@ -200,25 +200,49 @@ fn frame_times(stack: &LayerStack) -> Vec<f64> {
 /// `stack` as the window shows it: the twist bones it does not key itself get their share of the roll on a layer
 /// of its own. For files, which play only what is keyed.
 pub fn with_auto_twist(skeleton: &Skeleton, stack: &LayerStack) -> LayerStack {
+    bake_for_export(skeleton, stack, None).0
+}
+
+/// Export-only copy. Count the distinct helpers whose thickness actually changed in this clip.
+pub fn with_volume_bake(model: &crate::mesh::Model, stack: &LayerStack) -> (LayerStack, usize) {
+    bake_for_export(&model.skeleton, stack, Some(model))
+}
+
+fn bake_for_export(skeleton: &Skeleton, stack: &LayerStack, model: Option<&crate::mesh::Model>) -> (LayerStack, usize) {
     let mut out = stack.clone();
     let mut bindings = detect_twist_bindings(skeleton);
     bindings.retain(|b| !has_own_twist_keys(skeleton, stack, b.twist_bone));
     if bindings.is_empty() {
-        return out;
+        return (out, 0);
     }
+    let mut fit = model.map(|m| volume::Fit::new(m, stack, &bindings));
     let frames: Vec<_> = frame_times(stack)
         .into_iter()
         .map(|t| {
             let pose = stack.evaluate(skeleton, t);
             let mut twisted = pose.clone();
             apply_twist_bindings(skeleton, &mut twisted, &bindings);
+            if let Some(fit) = &mut fit {
+                fit.apply(skeleton, &mut twisted);
+            }
             (t, pose, twisted)
         })
         .collect();
     if out.add_changed_bones_layer("Auto Twist", &frames, 1e-6) > 0 && stack.holds_between_keys() {
         out.active_clip_mut().interpolation = Interpolation::Step;
     }
-    out
+    (out, fit.map_or(0, |f| f.count()))
+}
+
+mod volume;
+
+/// Replace only disposable export copies, before animation-only export strips the mesh.
+pub fn bake_fbx_volumes(model: &crate::mesh::Model, stacks: &mut [LayerStack]) -> Vec<usize> {
+    stacks.iter_mut().map(|s| {
+        let (baked, count) = with_volume_bake(model, s);
+        *s = baked;
+        count
+    }).collect()
 }
 
 /// Bakes automatic twist bone keys into the active clip of `stack`, wherever a clip that plays has a key; on every
@@ -305,6 +329,75 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn volume_bake_fbx_round_trip() {
+        use crate::mesh::{Model, MeshPrimitive, SkinnedVertex};
+        use serde_json::json;
+        let mut skeleton = arm_with_twist_skeleton();
+        for b in &mut skeleton.bones {
+            b.inverse_bind = Mat4::from_translation(-b.rest_local.translation);
+        }
+        let vertices = [[0.05,0.15,0.0], [0.0,0.15,0.05], [-0.05,0.15,0.0]].map(|position| SkinnedVertex {
+            position, normal: [0.,1.,0.], uv: [0.;2], joints: [0,2,0,0], weights: [0.5,0.5,0.,0.],
+        }).to_vec();
+        let model = Model {
+            name: "arm".into(), skeleton, materials: vec![], clips: vec![],
+            bounds_min: Vec3::splat(-1.), bounds_max: Vec3::ONE,
+            primitives: vec![MeshPrimitive { name: "ring".into(), vertices, indices: vec![0,1,2],
+                morph_targets: vec![], material_index: None }],
+        };
+        let sk = &model.skeleton;
+        let mut clip = Clip::new_empty("turn", 1., 30.);
+        let mut hand = sk.bones[1].rest_local;
+        clip.set_bone_key(1, 0., hand, 1e-6);
+        hand.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        clip.set_bone_key(1, 1., hand, 1e-6);
+        let stack = LayerStack::from_base(clip);
+        let mut keyed = stack.clone();
+        keyed.base.set_bone_key(2, 1., Transform { scale: Vec3::splat(1.1), ..sk.bones[2].rest_local }, 1e-6);
+        assert_eq!(with_volume_bake(&model, &keyed).1, 0);
+        keyed.base.set_bone_key(2, 1., hand, 1e-6);
+        assert_eq!(with_volume_bake(&model, &keyed).0.layers.len(), 0);
+        let mut session = crate::AnimSession::default();
+        session.stacks.push(stack);
+        session.model = Some(model.clone());
+        let dir = std::env::temp_dir().join(format!("volume_roundtrip_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("arm.fbx");
+        assert!(session.execute_rpc("export_fbx", &json!({"path":file,"dqs_bake":"yes"})).is_err());
+        for preset in ["unreal","unity"] {
+            let info = session.execute_rpc("export_fbx", &json!({"path":file,"preset":preset,"dqs_bake":true})).unwrap();
+            assert_eq!(info["volume_bones_per_clip"], json!([1]));
+            let back = crate::load_model(&file).unwrap();
+            assert_eq!(back.skeleton.bones.len(), 3);
+            let helper = back.skeleton.find_bone_by_name("lowerarm_twist_01_l").unwrap();
+            let parent = back.skeleton.find_bone_by_name("lowerarm_l").unwrap();
+            assert_eq!(back.skeleton.bones[helper].parent, Some(parent));
+            let saved = LayerStack::from_base(back.clips[0].clone());
+            let pose = saved.evaluate(&back.skeleton, 1.);
+            let skin = back.skeleton.compute_skin_matrices(&pose);
+            let v = Vec3::from_array(back.primitives[0].vertices[0].position);
+            let point = (skin[parent].transform_point3(v) + skin[helper].transform_point3(v)) * 0.5;
+            let center = back.skeleton.compute_world_matrices(&pose)[helper].w_axis.truncate();
+            let radius = point.distance(center);
+            let before = 0.05 * (std::f32::consts::PI / 8.).cos();
+            eprintln!("{preset} radius {before} -> {radius}");
+            assert!((radius - 0.05).abs() < (0.05 - before) * 0.3);
+            assert!(saved.evaluate(&back.skeleton, 0.)[helper].scale.distance(Vec3::ONE) < 1e-4);
+        }
+        let report = session.execute_rpc("batch_export", &json!({"out_dir":dir, "format":"fbx_unreal",
+            "anim_only":true,"dqs_bake":true})).unwrap();
+        assert_eq!(report["volume_bones_per_clip"], json!([1]));
+        let path = std::path::Path::new(report["files"][0].as_str().unwrap());
+        let back = crate::load_model(path).unwrap();
+        let helper = back.skeleton.find_bone_by_name("lowerarm_twist_01_l").unwrap();
+        assert!(LayerStack::from_base(back.clips[0].clone()).evaluate(&back.skeleton, 1.)[helper].scale.x > 1.1);
+        assert!(session.stacks[0].layers.is_empty());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

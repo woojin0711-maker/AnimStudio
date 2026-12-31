@@ -581,6 +581,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "dqs_bake": { "type": "boolean", "default": false, "description": "FBX 전용. 기존 보조 본에 비틀림과 두께 보정을 굽습니다. volume_bones_per_clip은 클립별 두께 보정 본 수입니다." },
                     "clips": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
                     "preset": { "type": "string", "enum": ["unreal", "unity"] }
                 },
@@ -1326,6 +1327,7 @@ pub fn tool_definitions() -> Value {
                     "format": { "type": "string", "enum": ["glb", "fbx_unreal", "fbx_unity", "bvh", "usda"] },
                     "template": { "type": "string", "description": "파일 이름 틀. {char}와 {clip}을 쓸 수 있고 확장자는 붙이지 않습니다. 폴더나 드라이브(/, \\, :, ..)는 쓸 수 없으니 out_dir에 적으세요." },
                     "anim_only": { "type": "boolean" },
+                    "dqs_bake": { "type": "boolean", "default": false, "description": "FBX 전용. 기존 보조 본에 비틀림과 두께 보정을 굽습니다. volume_bones_per_clip은 클립별 두께 보정 본 수입니다." },
                     "clips": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} }
                 },
                 "required": ["out_dir"]

@@ -385,6 +385,15 @@ pub struct HistorySnapshot {
     pub main_joint_overrides: BTreeMap<String, bool>,
 }
 
+fn prepare_fbx_volume(model: &Model, stacks: &mut [LayerStack], params: &Value, fbx: bool) -> Result<Vec<usize>, String> {
+    match params.get("dqs_bake") {
+        None | Some(Value::Bool(false)) => Ok(Vec::new()),
+        Some(Value::Bool(true)) if fbx => Ok(crate::twist::bake_fbx_volumes(model, stacks)),
+        Some(Value::Bool(true)) => Err("dqs_bake는 FBX에서만 사용할 수 있습니다.".into()),
+        _ => Err("dqs_bake: true 또는 false가 필요합니다.".into()),
+    }
+}
+
 impl Default for AnimSession {
     fn default() -> Self {
         Self {
@@ -2381,9 +2390,10 @@ impl AnimSession {
                     "unity" => FbxPreset::Unity,
                     _ => FbxPreset::Unreal,
                 };
-                let (stacks, clips) = self.clips_to_export(params)?;
+                let (mut stacks, clips) = self.clips_to_export(params)?;
+                let counts = prepare_fbx_volume(model, &mut stacks, params, true)?;
                 export_fbx(Path::new(p), model, &stacks, preset).map_err(|e| e.to_string())?;
-                Ok(json!({ "exported": p, "preset": format!("{preset:?}"), "clips": clips, "left_out": self.props_left_out() }))
+                Ok(json!({ "exported": p, "preset": format!("{preset:?}"), "volume_bones_per_clip": counts, "clips": clips, "left_out": self.props_left_out() }))
             }
             "list_presets" => {
                 let mut store = PresetStore::new(PresetStore::default_root_dir());
@@ -4004,11 +4014,12 @@ impl AnimSession {
                 let out_dir = params["out_dir"].as_str().ok_or("out_dir 파라미터가 필요합니다.")?;
                 let model = self.model.as_ref().ok_or("로드된 모델이 없습니다.")?;
                 let cfg = batch_config(params)?;
-                let (stacks, clips) = self.clips_to_export(params)?;
+                let (mut stacks, clips) = self.clips_to_export(params)?;
+                let counts = prepare_fbx_volume(model, &mut stacks, params, matches!(cfg.format, BatchExportFormat::FbxUnreal | BatchExportFormat::FbxUnity))?;
                 let paths = batch_export_clips(Path::new(out_dir), model, &stacks, &cfg)
                     .map_err(|e| e.to_string())?;
                 let files: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-                Ok(json!({ "exported_count": files.len(), "clips": clips, "files": files }))
+                Ok(json!({ "exported_count": files.len(), "volume_bones_per_clip": counts, "clips": clips, "files": files }))
             }
             "export_notifies" => {
                 if params.get("auto_draft").is_some_and(|v| !v.is_boolean()) {

@@ -2495,9 +2495,9 @@ impl AnimApp {
             ui.checkbox(&mut self.render_opts.show_wireframe, t("와이어 선 보기", "Wireframe"))
                 .on_hover_text("캐릭터 표면의 삼각형 격자 선을 겹쳐 보여 줍니다.");
             ui.checkbox(&mut self.render_opts.use_dqs, t("관절 찌그러짐 막기 (DQS)", "Preserve Volume (DQS)"))
-                .on_hover_text("손목이나 어깨를 크게 비틀 때 살이 홀쭉하게 찌그러지지 않게 보여 줍니다.");
+                .on_hover_text("관절을 비틀 때 두께를 유지해 보여 줍니다. 팔 비틀림 나누기도 켜면 FBX 저장 시 기존 보조 본의 굵기를 조절해 화면에 가깝게 만듭니다.");
             ui.checkbox(&mut self.auto_twist, t("팔 비틀림 나누기 (트위스트)", "Auto Twist"))
-                .on_hover_text("손목이나 어깨를 돌릴 때 팔뚝 보조 본에 비틀림을 자연스럽게 나누어 줍니다. 보조 본에 직접 찍은 키가 있으면 그 키대로 보여 줍니다. 켜 두면 내보낸 파일에도 보이는 그대로 들어갑니다.");
+                .on_hover_text("손목이나 어깨를 돌릴 때 팔뚝 보조 본에 비틀림을 자연스럽게 나누어 줍니다. 보조 본에 직접 찍은 키가 있으면 그 키대로 보여 줍니다. 회전을 파일에 저장하며 DQS도 켜면 FBX에 두께 보정을 함께 저장합니다.");
             if ui
                 .checkbox(&mut self.prefs.show_aux_bones, t("보조 본 점 모두 보기", "Show Auxiliary Bones"))
                 .on_hover_text("손가락, 옷자락, 비틀림을 나누는 본의 점도 모두 보여 줍니다.")
@@ -2962,6 +2962,7 @@ impl AnimApp {
             return;
         };
         let (stacks, twist) = (self.stacks.clone(), self.auto_twist);
+        let volume = twist && self.render_opts.use_dqs;
         match preset {
             None => {
                 let (shown, twisted) = as_shown(&model, &stacks, twist);
@@ -2972,9 +2973,9 @@ impl AnimApp {
             }
             Some(p) => {
                 self.spawn_async_export(format!("{label} 내보내는 중..."), move || {
-                    let (shown, twisted) = as_shown(&model, &stacks, twist);
-                    export_fbx(&path, &model, &shown, p)
-                        .map(|()| exported(is_english(), label, bad, twisted, &path.display().to_string()))
+                    let (ready, twisted, note) = prepare_export(&model, stacks, twist, volume);
+                    export_fbx(&path, &model, &ready, p)
+                        .map(|()| format!("{}{note}", exported(is_english(), label, bad, twisted, &path.display().to_string())))
                         .map_err(|e| format!("{label} 내보내기 실패: {e}"))
                 });
             }
@@ -3184,6 +3185,7 @@ impl AnimApp {
         let bad = self.export_note(false);
         let Some(model) = self.model.clone() else { return };
         let (stacks, twist) = (self.stacks.clone(), self.auto_twist);
+        let volume = twist && self.render_opts.use_dqs;
         let cfg = BatchExportConfig {
             format,
             template: "{char}_{clip}".to_string(),
@@ -3191,9 +3193,10 @@ impl AnimApp {
         };
         let lbl = format!("배치 내보내기 중 ({}개 클립, {})...", stacks.len(), format.label());
         self.spawn_async_export(lbl, move || {
-            let (shown, twisted) = as_shown(&model, &stacks, twist);
-            batch_export_clips(&dir, &model, &shown, &cfg)
-                .map(|files| exported(is_english(), t("배치", "Batch"), bad, twisted, &format!("{} {} → {}", files.len(), t("개 파일", "files"), dir.display())))
+            let fbx = matches!(format, BatchExportFormat::FbxUnreal | BatchExportFormat::FbxUnity);
+            let (ready, twisted, note) = prepare_export(&model, stacks, twist, volume && fbx);
+            batch_export_clips(&dir, &model, &ready, &cfg)
+                .map(|files| format!("{}{note}", exported(is_english(), t("배치", "Batch"), bad, twisted, &format!("{} {} → {}", files.len(), t("개 파일", "files"), dir.display()))))
                 .map_err(|e| format!("배치 내보내기 실패: {e}"))
         });
     }
@@ -16697,6 +16700,20 @@ impl AnimApp {
             self.sync_working_pose();
             ctx.request_repaint();
         }
+    }
+}
+
+fn prepare_export(model: &Model, mut stacks: Vec<LayerStack>, twist: bool, volume: bool) -> (Vec<LayerStack>, bool, String) {
+    if volume {
+        let orig = stacks.clone();
+        let counts = anim_core::twist::bake_fbx_volumes(model, &mut stacks);
+        let changed = counts.iter().filter(|&&n| n > 0).count();
+        let twisted = stacks != orig;
+        let label = t("두께 보정 클립", "Volume-corrected clips");
+        (stacks, twisted, format!(" · {label} {changed}/{}", counts.len()))
+    } else {
+        let (shown, twisted) = as_shown(model, &stacks, twist);
+        (shown, twisted, String::new())
     }
 }
 
