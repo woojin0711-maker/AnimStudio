@@ -343,20 +343,28 @@ fn check_digest(path: &Path, alg: &str, expected: &Value) {
     assert_eq!(*expected, digest);
     #[cfg(windows)]
     {
-        let out = Command::new("powershell")
-            .env("TEST_DIGEST_FILE", path)
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("(Get-FileHash -LiteralPath $env:TEST_DIGEST_FILE -Algorithm {alg}).Hash"),
-            ])
+        // Use certutil instead of powershell.exe so pwsh's PSModulePath on CI does not break Get-FileHash.
+        let out = Command::new("certutil")
+            .arg("-hashfile")
+            .arg(path)
+            .arg(alg)
             .output()
             .unwrap();
-        assert!(out.status.success());
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap().trim().to_lowercase(),
-            digest
+        assert!(
+            out.status.success(),
+            "certutil failed: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let native = text
+            .lines()
+            .nth(1)
+            .expect("certutil hash line")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        assert_eq!(native, digest);
     }
 }
 
