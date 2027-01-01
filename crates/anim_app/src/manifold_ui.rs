@@ -720,9 +720,7 @@ mod tests {
         LayerMode, Marker, Transform,
     };
     use serde_json::json;
-    #[path = "../../../anim_core/tests/common/production_fixture.rs"]
-    #[allow(dead_code)]
-    mod fixture;
+    use super::super::production_fixture as fixture;
 
     #[test]
     fn all_comparison_axes_have_two_names_and_units() {

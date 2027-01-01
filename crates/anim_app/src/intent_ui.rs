@@ -107,15 +107,15 @@ fn unsupported(field: &str, value: &str) -> bool {
         "surface" => matches!(value,"stairs_up"|"stairs_down"|"wall"|"cover"|"water"),
         "grip_mode" => value=="one_hand_reverse",
         "action" => value=="grab",
-        "part" => !matches!(value,"left_foot"|"right_foot"),
+        "part" => !policy::GROUND_CONTACT_PARTS.contains(&value),
         "on" => value!="ground",
         "local_required" => policy::UNMEASURED_LOCAL.contains(&value),
         _ => false,
     }
 }
 fn unavailable() -> &'static str {
-    t("아직 자동 측정을 지원하지 않아 검사와 내보내기를 통과할 수 없습니다.",
-      "Automatic measurement is unavailable. This requirement blocks checks and export.")
+    t("장면의 표면이나 손가락이 닿는 곳을 아직 확인할 수 없습니다. 바닥 접촉은 발·손·무릎·골반·몸통에서 고르세요.",
+      "Scene or finger contact cannot be measured yet. Choose ground contact for feet, hands, knees, pelvis or trunk.")
 }
 fn matches(v: &Value, q: &str) -> bool {
     q.is_empty()
@@ -203,8 +203,8 @@ pub(super) fn axis_picker(ui: &mut egui::Ui, obj: &mut Value, axis: &str, rig: &
             let width = ui.available_size_before_wrap().x.clamp(100., 154.);
             sticky_combo((axis, hand), name_tail(&selected, 17), width)
                 .show_ui(ui, |ui| {
-                    if optional || !hand.is_empty() {
-                        if ui
+                    if (optional || !hand.is_empty())
+                        && ui
                             .selectable_label(current.is_null(), t("지정 안 함", "Unset"))
                             .on_hover_text(t(
                                 "이 항목의 지정 값을 지우고 기본 기준을 사용합니다.",
@@ -214,7 +214,6 @@ pub(super) fn axis_picker(ui: &mut egui::Ui, obj: &mut Value, axis: &str, rig: &
                         {
                             next = Some(Value::Null)
                         }
-                    }
                     for (v, id) in values.iter().zip(policy::choices(axis)) {
                         if !allowed(axis, id, rig, mask) || !matches(v, filter) {
                             continue;
@@ -280,10 +279,8 @@ fn number(
     obj: &mut Value,
     k: &str,
     name: &str,
-    default: f64,
-    max: f64,
-    scale: f64,
-    unit: &str,
+    (default, max): (f64, f64),
+    (scale, unit): (f64, &str),
     tip: &str,
 ) {
     let mut v = obj[k].as_f64().unwrap_or(default) * scale;
@@ -333,10 +330,8 @@ fn optional_time(ui: &mut egui::Ui, obj: &mut Value, k: &str, name: &str, max: f
             obj,
             k,
             t("시간", "Time"),
-            0.,
-            max,
-            1000.,
-            "ms",
+            (0., max),
+            (1000., "ms"),
             t(
                 "원본 초를 밀리초로 표시합니다. 1000은 1초입니다.",
                 "Source time in milliseconds. 1000 means one second.",
@@ -351,10 +346,8 @@ fn intensity(ui: &mut egui::Ui, obj: &mut Value) {
             obj,
             "emotion_intensity",
             t("감정 세기", "Intensity"),
-            1.,
-            1.,
-            100.,
-            "%",
+            (1., 1.),
+            (100., "%"),
             t(
                 "감정이 자세에 얼마나 영향을 줄지 정합니다. 0이면 영향을 주지 않습니다.",
                 "Scale the emotion's effect on posture. Zero removes its influence.",
@@ -604,10 +597,8 @@ pub(super) fn intervals(ui: &mut egui::Ui, style: &mut Value, d: f64, now: f64) 
         style,
         "boundary_margin_s",
         t("설명 완충", "Margin"),
-        0.,
-        1. / 30.,
-        1000.,
-        "ms",
+        (0., 1. / 30.),
+        (1000., "ms"),
         t(
             "경계에서 설명만 부드럽게 잇습니다. 보호 조건은 항상 0초입니다.",
             "Blend only the explanation at boundaries. Protected margins stay zero.",
@@ -635,10 +626,8 @@ pub(super) fn intervals(ui: &mut egui::Ui, style: &mut Value, d: f64, now: f64) 
                             row,
                             key,
                             name,
-                            old,
-                            d,
-                            1000.,
-                            "ms",
+                            (old, d),
+                            (1000., "ms"),
                             t(
                                 "경계 시각을 옮깁니다. 같은 부위의 맞닿은 구간도 함께 바뀝니다.",
                                 "Move this boundary and the adjoining segment of this region.",
@@ -826,7 +815,96 @@ pub(super) fn warnings(ui: &mut egui::Ui, plan: &Value) {
         );
     }
 }
+fn metric_range(a: &Value, b: &Value, unit: &str) -> String {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(lo), Some(hi)) if lo == hi => format!("{lo:.2}{unit}"),
+        (Some(lo), Some(hi)) => format!("{lo:.2}–{hi:.2}{unit}"),
+        _ => "—".into(),
+    }
+}
+
+fn metric_line(id: &str, rule: &Value, data: &Value) -> String {
+    let unit = rule["unit"].as_str().unwrap_or("");
+    let name = rule[t("label", "english")].as_str().filter(|s| *s != id).unwrap_or(term(id));
+    let band = |k: &str| metric_range(&rule[k][0], &rule[k][1], unit);
+    let mut text = format!("{name} · {} {}", t("목표", "Goal"), band("ideal"));
+    if rule["limit"] != rule["ideal"] {
+        text.push_str(&format!(" · {} {}", t("한계", "Limit"), band("limit")));
+    }
+    if data["results"].is_object() {
+        let r = &data["results"][id];
+        let status = match r["status"].as_str() {
+            Some("ideal") => t("목표 안", "On target"),
+            Some("allowed") => t("허용 범위", "Allowed"),
+            Some("minor") => t("조금 벗어남", "Minor deviation"),
+            Some("major") => t("크게 벗어남", "Major deviation"),
+            Some("outside") => t("한계 초과", "Outside limit"),
+            Some("unverified") => t("측정 불가", "Unverified"),
+            _ => t("구간 판정 없음", "No local verdict"),
+        };
+        let actual = if r["min"].is_number() {
+            metric_range(&r["min"], &r["max"], unit)
+        } else {
+            let signal = &data["signals"][id];
+            metric_range(signal, signal, unit)
+        };
+        text.push_str(&format!(" · {} {actual} · {status}", t("실측", "Measured")));
+    }
+    text
+}
+
+fn target_rows(ui: &mut egui::Ui, targets: &Value, data: &Value) {
+    let tip = t("목표는 바라는 값입니다. 실측은 이 시간에 잰 최솟값과 최댓값입니다. 필수로 고른 검사는 한계를 넘거나 잴 수 없으면 완성을 막습니다.",
+                "Compare the goal with the measured range. A required check blocks completion if outside its limit or unverified.");
+    if let Some(reason) = data["composition_error"].as_str() {
+        ui.colored_label(ui.visuals().error_fg_color, reason).on_hover_text(tip);
+    }
+    if let Some(cycle) = data["signals"]["cycle_s"].as_f64() {
+        ui.small(format!("{} {cycle:.3} {}", t("실측 보행 주기", "Measured stride"), t("초", "s")))
+            .on_hover_text(t("같은 발이 다시 닿거나 떨어지기까지 걸린 시간입니다.", "Time between successive contacts or lifts of the same foot."));
+    }
+    if let Some(margin) = data["advisory_margin_s"].as_f64() {
+        let protected = data["protected_margin_s"].as_f64().unwrap_or_default();
+        ui.small(format!("{} {:.2} ms · {} {:.2} ms", t("설명 완충", "Advisory margin"), margin*1000.,
+            t("보호 완충", "Protected margin"), protected*1000.))
+            .on_hover_text(t("경계에서는 설명만 부드럽게 잇습니다. 필수 검사는 경계까지 그대로 적용합니다.",
+                             "Only advisory descriptions blend. Required checks extend to the boundary."));
+    }
+    let q = search(ui, "target rows");
+    for (id, rule) in targets.as_object().into_iter().flatten() {
+        let line = metric_line(id, rule, data);
+        if id.contains(&q) || line.to_lowercase().contains(&q) {
+            ui.add(egui::Label::new(line).wrap()).on_hover_text(format!("{tip}\n{id}"));
+        }
+    }
+}
+
+pub(super) fn sensor_summary(ui: &mut egui::Ui, data: &Value) {
+    let measured = data["targets"].is_object();
+    let (targets, segments, title) = if measured {
+        (&data["targets"], &data["segments"], t("목표와 실측 비교", "Goals and measurements"))
+    } else {
+        (&data["sensor_targets"], &data["segment_targets"], t("클립과 구간별 목표", "Clip and segment goals"))
+    };
+    if !targets.is_object() { return; }
+    let tip = t("구간마다 클립 설정과 그 구간의 자세를 합쳐 목표를 정합니다. 새 검사 21개는 기본적으로 점수에 들어가지 않습니다.",
+                "Each interval combines clip settings and its own posture. The 21 new checks do not affect the score by default.");
+    ui.collapsing(title, |ui| {
+        ui.add(egui::Label::new(tip).wrap()).on_hover_text(tip);
+        ui.collapsing(t("클립 전체", "Entire clip"), |ui| target_rows(ui, targets, data))
+            .header_response.on_hover_text(tip);
+        for (n, row) in segments.as_array().into_iter().flatten().enumerate() {
+            let region = label("body_mask", row["body_mask"].as_str().unwrap_or(""));
+            let times = metric_range(&row["start_s"], &row["end_s"], t("초", "s"));
+            let name = format!("{} · {region} · {times}", n+1);
+            ui.collapsing(name, |ui| target_rows(ui, &row["targets"], row))
+                .header_response.on_hover_text(tip);
+        }
+    }).header_response.on_hover_text(tip);
+}
+
 pub(super) fn diagnostics(ui: &mut egui::Ui, p: &Value) {
+    sensor_summary(ui, p);
     let plan = &p["timeline"];
     warnings(ui, plan);
     for warning in p["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -916,6 +994,16 @@ mod tests {
         super::super::timeline_math::split_segment(&mut draft, 0, 0.713456789);
         draft["boundary_margin_s"] = json!(0.02);
         let plan = motion_style::preview(&draft).unwrap();
+        let sensors = plan["sensor_targets"].as_object().unwrap();
+        assert_eq!(sensors.len(), 21);
+        for id in sensors.keys() {
+            assert!(!unsupported("local_required", id));
+            assert_ne!(policy::taxonomy()["rules"][id]["global_only"], true);
+            assert!(plan["segment_targets"][0]["targets"][id].is_object());
+        }
+        let sample = json!({"signals":{"x_factor_rom":24.5},"results":{"x_factor_rom":{"status":"ideal"}}});
+        let line = metric_line("x_factor_rom", &sensors["x_factor_rom"], &sample);
+        assert!(line.contains("24.50°") && line.contains(t("목표 안", "On target")));
         assert_eq!(plan["rule_owners"].as_object().unwrap().len(), 60);
         assert_eq!(plan["profile"]["targets"].as_object().unwrap().len(), 15);
         assert_eq!(plan["timeline"]["boundaries"][0]["required_s"], 0.);
@@ -927,15 +1015,21 @@ mod tests {
     }
     #[test]
     fn audit_unavailable_controls_units_summary_and_manual() {
-        assert_eq!(policy::UNMEASURED_LOCAL.len(),22);
+        assert_eq!(policy::UNMEASURED_LOCAL, ["hand_surface_rate"]);
         for id in policy::UNMEASURED_LOCAL {
             assert!(unsupported("local_required",id));
             assert!(include_str!("../../../docs/설명서/동작스타일.md").contains(id));
         }
-        for (field,id) in [("part","left_hand"),("on","wall"),("surface","water"),("grip_mode","one_hand_reverse"),("action","grab")] {
+        for (field,id) in [("part","forearms"),("on","wall"),("surface","water"),("grip_mode","one_hand_reverse"),("action","grab")] {
             assert!(unsupported(field,id));
         }
-        assert!(!unsupported("part","right_foot") && !unsupported("on","ground"));
+        assert!(!unsupported("on","ground"));
+        assert_eq!(policy::GROUND_CONTACT_PARTS.len(), 12);
+        for id in policy::GROUND_CONTACT_PARTS {
+            assert!(!unsupported("part", id));
+            assert!(contains(&policy::taxonomy()["parts"], id));
+        }
+        assert_eq!(policy::taxonomy()["axes"]["weapon_class"]["scope"], "F");
         let desc=summary(&json!({"weapon_class":{"right":"sword","left":"shield"}}));
         assert!(desc.contains(label("weapon_class","sword")) && desc.contains(label("weapon_class","shield")));
         let manual=include_str!("../../../docs/설명서/동작스타일.md");
@@ -943,6 +1037,32 @@ mod tests {
         assert!(include_str!("../../../docs/설명서/내보내기검사.md").contains("1프레임 넘게"));
         assert_eq!(t("초","s"),if crate::lang::is_english() {"s"} else {"초"});
     }
+    #[test]
+    fn policy13_measured_rows_show_stride_limits_and_margins() {
+        let ctx = egui::Context::default();
+        let row = json!({
+            "targets":{"leg_rom":{"ideal":[0,90],"limit":[0,180],"unit":"°"}},
+            "signals":{"cycle_s":1.25},
+            "results":{"leg_rom":{"min":1.5,"max":126.5,"status":"allowed"}},
+            "protected_margin_s":0,"advisory_margin_s":0.02
+        });
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.,600.))),
+            ..Default::default()
+        }, |ui| {
+            target_rows(ui, &row["targets"], &row);
+            assert!(ui.min_rect().width() <= 320.);
+        });
+        out.textures_delta.clear();
+        let text = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(x) => Some(x.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>().join(" ");
+        for value in ["1.250", "20.00 ms", "0.00 ms", "126.50°", "180.00°", t("허용 범위","Allowed")] {
+            assert!(text.contains(value), "{text}");
+        }
+    }
+
     #[test]
     fn policy13_display_is_read_only_in_both_modes() {
         let ctx = egui::Context::default();

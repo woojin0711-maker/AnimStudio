@@ -50,6 +50,10 @@ use crate::features::{UiMode, resolve_initial_mode, is_feature_shown, feature_ch
 use crate::renderer::prop_skins;
 #[path = "prop_gizmo.rs"]
 mod prop_gizmo;
+#[cfg(test)]
+#[path = "../../anim_core/tests/common/production_fixture.rs"]
+#[allow(dead_code)]
+mod production_fixture;
 #[path = "production_panel.rs"]
 mod production_panel;
 #[path = "slash_review.rs"]
@@ -434,7 +438,7 @@ fn existing_autosaves() -> Vec<(PathBuf, SystemTime)> {
             Some((p, t))
         })
         .collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|b| std::cmp::Reverse(b.1));
     v
 }
 
@@ -656,6 +660,8 @@ impl ReviewState {
     }
 }
 
+type PhysicsPreview = (u64, Option<(LayerStack, Vec<usize>)>);
+
 pub struct AnimApp {
     chat: crate::agent_chat::Chat,
     chat_room: u64,
@@ -832,7 +838,7 @@ pub struct AnimApp {
     last_live_physics_time: f64,
     /// Live preview of the baked physics modes: (settings key, baked copy of the clip and the
     /// bones its physics layer drives). `None` inside means that bake failed for that key.
-    physics_preview: Option<(u64, Option<(LayerStack, Vec<usize>)>)>,
+    physics_preview: Option<PhysicsPreview>,
 
     /// Hash of the content at the last save/load; `None` means unsaved (e.g. after recovery).
     saved_hash: Option<u64>,
@@ -1238,7 +1244,7 @@ impl AnimApp {
                         self.active_stack = proj
                             .active_stack
                             .filter(|&i| i < self.stacks.len())
-                            .or_else(|| if self.stacks.is_empty() { None } else { Some(0) });
+                            .or(if self.stacks.is_empty() { None } else { Some(0) });
                         self.playing = false;
                         self.play_time = 0.0;
                         self.select_single_bone(None);
@@ -7874,7 +7880,7 @@ impl AnimApp {
         }
         // Space the dabs by distance, not by frame, so the stroke does not depend on frame rate.
         if let (Some(h), true) = (hit, stroke) {
-            if st.last_dab.map_or(true, |l| l.distance(h) >= radius * 0.3) {
+            if st.last_dab.is_none_or(|l| l.distance(h) >= radius * 0.3) {
                 let (strength, subtract) = (st.brush_strength, st.brush_subtract);
                 if paint_weights(model, &posed, h, radius, strength, bone, subtract) > 0 {
                     self.mesh_identity = Default::default();
@@ -8156,15 +8162,14 @@ impl AnimApp {
     fn draw_bone_inspector(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading(t("본 정보", "Bone Inspector"));
-            if self.has_any_bone_selected() {
-                if ui
+            if self.has_any_bone_selected()
+                && ui
                     .small_button(t("선택 풀기", "Deselect"))
                     .on_hover_text(format!("본 선택을 해제합니다 (단축키: {} / 뷰포트 빈 공간 클릭)", self.prefs.shortcuts.text(Action::Deselect)))
                     .clicked()
                 {
                     self.select_single_bone(None);
                 }
-            }
             if let Some(bi) = self.render_opts.selected_bone {
                 if ui
                     .small_button(t("반대쪽", "L↔R"))
@@ -8613,14 +8618,12 @@ impl AnimApp {
                                     .checkbox(&mut enabled, "")
                                     .on_hover_text("이 레이어 효과를 켜거나 끕니다.")
                                     .changed()
-                                {
-                                    if self.try_edit_layers_checked(idx, "레이어 켜기·끄기", |st| {
+                                    && self.try_edit_layers_checked(idx, "레이어 켜기·끄기", |st| {
                                         st.layers[li].enabled = enabled;
                                         true
                                     }) {
                                         layer_changed = true;
                                     }
-                                }
                                 if ui
                                     .small_button(t("S", "S")).on_hover_text(t("단독 보기(솔로)로 바탕 위에 이 레이어만 켭니다.", "Solo this layer above the base.")).clicked() {
                                     isolation = Some(anim_core::layer::Isolation::Solo(li));
@@ -8885,15 +8888,13 @@ impl AnimApp {
                                     .small_button(t("전체 본", "All Bones"))
                                     .on_hover_text("부위 제한을 풀어 몸 전체에 적용합니다.")
                                     .clicked()
-                            {
-                                if self.try_edit_layers_checked(idx, "레이어 적용 본 전체로", |st| {
+                                && self.try_edit_layers_checked(idx, "레이어 적용 본 전체로", |st| {
                                     st.layers[li].bone_mask.clear();
                                     st.layers[li].detach_managed_quality();
                                     true
                                 }) {
                                     layer_changed = true;
                                 }
-                            }
                         });
 
                         let range = self.stacks[idx].layers[li].active_range;
@@ -8926,15 +8927,13 @@ impl AnimApp {
                                     .small_button(t("전체 구간", "Whole Clip"))
                                     .on_hover_text("구간 제한을 풀어 클립 처음부터 끝까지 적용합니다.")
                                     .clicked()
-                            {
-                                if self.try_edit_layers_checked(idx, "레이어 구간 전체로", |st| {
+                                && self.try_edit_layers_checked(idx, "레이어 구간 전체로", |st| {
                                     st.layers[li].active_range = None;
                                     st.layers[li].detach_managed_quality();
                                     true
                                 }) {
                                     layer_changed = true;
                                 }
-                            }
                         });
 
                         let key_count = self.stacks[idx].layers[li].weight_keys.len();
@@ -8960,15 +8959,13 @@ impl AnimApp {
                                     .small_button(t("세기 키 지우기", "Clear Keys"))
                                     .on_hover_text("찍어 둔 세기 점을 모두 지우고 고정 세기로 되돌립니다.")
                                     .clicked()
-                            {
-                                if self.try_edit_layers_checked(idx, "세기 키 지우기", |st| {
+                                && self.try_edit_layers_checked(idx, "세기 키 지우기", |st| {
                                     st.layers[li].weight_keys.clear();
                                     st.layers[li].detach_managed_quality();
                                     true
                                 }) {
                                     layer_changed = true;
                                 }
-                            }
                         });
 
                         ui.separator();
@@ -13496,20 +13493,20 @@ mod tests {
             )
             .unwrap();
             assert_eq!(cand.layers[0].managed_quality.as_deref(), Some("motion_warp"));
-            assert_eq!(cand.layers[0].enabled, true);
+            assert!(cand.layers[0].enabled);
             assert_eq!(cand.layers[0].enabled_before_isolation, Some(false));
             assert_eq!(cand.layers[1].name, "UserExtra");
-            assert_eq!(cand.layers[1].enabled, false);
+            assert!(!cand.layers[1].enabled);
             assert_eq!(cand.layers[1].enabled_before_isolation, Some(true));
             assert_eq!(cand.active_layer, Some(0));
 
             // Now Restore: MotionWarp MUST return to disabled at index 0, UserExtra enabled at index 1!
             assert!(cand.isolate(false, anim_core::layer::Isolation::Restore));
             assert_eq!(cand.layers[0].managed_quality.as_deref(), Some("motion_warp"));
-            assert_eq!(cand.layers[0].enabled, false);
+            assert!(!cand.layers[0].enabled);
             assert_eq!(cand.layers[0].enabled_before_isolation, None);
             assert_eq!(cand.layers[1].name, "UserExtra");
-            assert_eq!(cand.layers[1].enabled, true);
+            assert!(cand.layers[1].enabled);
             assert_eq!(cand.layers[1].enabled_before_isolation, None);
             assert_eq!(cand.active_layer, Some(0));
 
@@ -14332,8 +14329,7 @@ impl AnimApp {
                         .enumerate()
                         .filter_map(|(i, &yes)| yes.then_some(i))
                         .collect();
-                    let mut cfg = anim_core::SpringChainConfig::default();
-                    cfg.gravity_scale = scale;
+                    let mut cfg = anim_core::SpringChainConfig { gravity_scale: scale, ..Default::default() };
                     cfg.stiffness /= scale;
                     bake_spring_chains_to_layer(
                         sk,
@@ -14659,7 +14655,6 @@ impl AnimApp {
             c.task = Some(rx);
             let wake = ctx.clone();
             let inspect = c.check_only;
-            let weapon = weapon.clone();
             // The user's joint limits belong to the thread they were set on.
             let limits = (anim_core::joint_limit_overrides(), anim_core::anatomical_limit_overrides());
             std::thread::spawn(move || {

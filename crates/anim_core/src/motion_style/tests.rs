@@ -22,6 +22,7 @@ fn r1_scenarios_and_counterexamples() {
         d["segments"].as_array_mut().unwrap().remove(7);
     });
     bad(0, |d| d["segments"][0]["weapon_class"] = json!("sword"));
+    bad(0, |d| d["segments"][0]["weapon_class"] = json!({"right": "sword"}));
     bad(1, |d| d["segments"][0]["body_mask"] = json!("full"));
     bad(1, |d| d["segments"][1]["action"] = json!("run"));
     bad(3, |d| d["segments"][2]["footwork"] = json!("planted"));
@@ -225,60 +226,208 @@ fn caps_and_source_seconds() {
 
 #[test]
 fn local_obligations_and_loop_regrip() {
-    let mut x=split(1);
-    x["segments"][0]["local_required"]=json!(["lean","lean"]);
+    let mut x = split(1);
+    x["segments"][0]["local_required"] = json!(["lean", "lean"]);
     assert!(resolve(&x).is_err());
-    x["segments"][0]["action"]=json!("side_step");
-    x["segments"][0]["local_required"]=json!(["width"]);
+    x["segments"][0]["action"] = json!("side_step");
+    x["segments"][0]["local_required"] = json!(["width"]);
     assert!(resolve(&x).is_err());
-    let mut y=split(1);
-    y["windows"]=json!([
+    let mut y = split(1);
+    y["windows"] = json!([
         {"kind":"grip_mode","grip_mode":"support","start_s":0.,"end_s":0.4},
         {"kind":"grip_mode","grip_mode":"one_hand","start_s":0.4,"end_s":1.}
     ]);
-    y["loop_required"]=json!(true);
+    y["loop_required"] = json!(true);
     assert!(resolve(&y).is_err());
-    y["loop_required"]=json!(false);
+    y["loop_required"] = json!(false);
     assert!(resolve(&y).is_ok());
-    y["weapon"]=json!("none");
+    y["weapon"] = json!("none");
     assert!(resolve(&y).is_err());
 }
 
 #[test]
 fn audit_alias_priorities_fps_and_messages() {
     for (emotion, axis, explicit, expected) in [
-        ("confident","personality","neutral","confident"),
-        ("tired","state","normal","exhausted"),
-        ("indifferent","personality","neutral","stoic"),
-        ("proud","personality","precise","precise"),
-        ("alert","state","normal","combat"),
-        ("mad","personality","neutral","neutral"),
+        ("confident", "personality", "neutral", "confident"),
+        ("tired", "state", "normal", "exhausted"),
+        ("indifferent", "personality", "neutral", "stoic"),
+        ("proud", "personality", "precise", "precise"),
+        ("alert", "state", "normal", "combat"),
+        ("mad", "personality", "neutral", "neutral"),
     ] {
-        let v=preview(&json!({"preset":"knight","action":"idle","emotion":emotion,axis:explicit})).unwrap();
-        assert_eq!(v["request"][axis],expected);
-        assert_eq!(v["warnings"].as_array().unwrap().len(),usize::from(emotion=="proud"));
+        let v =
+            preview(&json!({"preset":"knight","action":"idle","emotion":emotion,axis:explicit}))
+                .unwrap();
+        assert_eq!(v["request"][axis], expected);
+        assert_eq!(
+            v["warnings"].as_array().unwrap().len(),
+            usize::from(emotion == "proud")
+        );
         match emotion {
-            "proud"=>assert!(v["warnings"][0].as_str().unwrap().contains("precise")),
-            "mad"=>assert_eq!(v["request"]["emotion"],"angry"),
-            "indifferent"=>assert_eq!(v["request"]["emotion"],"calm"),
-            "alert"=>assert_eq!(v["request"]["facing"],"target"),
-            _=>{}
+            "proud" => assert!(v["warnings"][0].as_str().unwrap().contains("precise")),
+            "mad" => assert_eq!(v["request"]["emotion"], "angry"),
+            "indifferent" => assert_eq!(v["request"]["emotion"], "calm"),
+            "alert" => assert_eq!(v["request"]["facing"], "target"),
+            _ => {}
         }
     }
-    for fps in [29.97,59.94] {
-        let mut v=json!({"source_fps":fps});
-        bind(&mut v,1.,fps as f32).unwrap();
-        assert!(bind(&mut v,1.,fps as f32+0.01).is_err());
+    for fps in [29.97, 59.94] {
+        let mut v = json!({"source_fps":fps});
+        bind(&mut v, 1., fps as f32).unwrap();
+        assert!(bind(&mut v, 1., fps as f32 + 0.01).is_err());
     }
-    let mut x=split(1);
-    x["windows"]=json!(vec![json!({});129]);
-    let err=validate(&x,&Value::Null,60.).unwrap_err();
+    let mut x = split(1);
+    x["windows"] = json!(vec![json!({}); 129]);
+    let err = validate(&x, &Value::Null, 60.).unwrap_err();
     assert!(err.contains("최대 128개") && err.contains("현재 129개"));
-    for (row,field) in [(json!({"start_s":-1}),"시작 시각"),(json!({"start_s":0,"end_s":1,"kind":"oops"}),"사건창 종류")] {
-        x["windows"]=json!([row]);
-        assert!(validate(&x,&Value::Null,60.).unwrap_err().contains(field));
+    for (row, field) in [
+        (json!({"start_s":-1}), "시작 시각"),
+        (json!({"start_s":0,"end_s":1,"kind":"oops"}), "사건창 종류"),
+    ] {
+        x["windows"] = json!([row]);
+        assert!(validate(&x, &Value::Null, 60.).unwrap_err().contains(field));
     }
-    x=split(2);
-    x["segments"][1]["start_s"]=json!(0.45);
-    assert!(validate(&x,&Value::Null,60.).unwrap_err().contains("겹칩니다"));
+    x = split(2);
+    x["segments"][1]["start_s"] = json!(0.45);
+    assert!(validate(&x, &Value::Null, 60.)
+        .unwrap_err()
+        .contains("겹칩니다"));
+}
+
+#[test]
+fn stage5a_plain_language_and_profile_matrix() {
+    let err = |x: Value| validate(&x, &Value::Null, 60.).unwrap_err();
+    let mut s = split(2);
+    s["segments"][0]["emotion"] = json!("proud");
+    let message = err(s);
+    assert!(
+        message.contains("감정") && message.contains("personality:proud"),
+        "{message}"
+    );
+    let (_, warnings) =
+        normalize_with_warnings(&json!({"emotion":"tired","state":"combat"})).unwrap();
+    assert!(warnings[0].contains("combat) 값"));
+    assert!(warnings.iter().all(|s| !s.contains("combat)을")));
+    for (action, required) in [("grab", "손이 닿는"), ("slash", "타격 시각")] {
+        let mut x = split(1);
+        x["segments"][0]["action"] = json!(action);
+        assert!(prepare_form(&json!({"style":x}))
+            .unwrap_err()
+            .contains(required));
+    }
+    let mut x = split(1);
+    x["segments"][0]["action"] = json!("walk");
+    x["segments"][0]["gait"] = json!("hop");
+    assert!(err(x).contains("side"));
+    let mut x = split(1);
+    x["segments"][0]["shape"] = json!(["rise", "sink"]);
+    let message = err(x);
+    assert!(message.contains("rise") && message.contains("sink"));
+    let mut x = split(1);
+    x["segments"][0]["local_required"] = json!(["zzz"]);
+    let message = err(x);
+    assert!(message.contains("zzz") && message.contains("초"));
+    let mut x = split(1);
+    x["segments"][0]["gaze"] = json!("free");
+    assert!(err(x).contains("바꿀 수 없습니다"));
+    let mut x = split(2);
+    x["segments"][1]["start_s"] = json!(0.1);
+    assert!(err(x).contains("온몸"));
+    let mut x = split(2);
+    x["duration_s"] = json!(2.);
+    x["segments"][1]["end_s"] = json!(2.);
+    x["segments"][0]["end_s"] = json!(0.9);
+    x["segments"][1]["start_s"] = json!(1.);
+    assert!(err(x).contains("0.9초부터"));
+    for (k, v) in [
+        ("required", json!(["zzz"])),
+        ("overrides", json!({"zzz":{}})),
+    ] {
+        let mut x = split(1);
+        x[k] = v;
+        assert!(resolve(&x).unwrap_err().contains("쓰지 않습니다"));
+    }
+    assert_eq!(UNMEASURED_LOCAL, ["hand_surface_rate"]);
+    assert_eq!(choices("preset").len(), 41);
+    assert_eq!(choices("arm_posture").len(), 16);
+    for preset in choices("preset") {
+        let row = taxonomy()["profile_targets"][preset].as_array().unwrap();
+        assert_eq!(row.len(), 15);
+        assert!(row.iter().all(Value::is_number));
+    }
+    for arm in choices("arm_posture") {
+        let b =
+            resolve(&json!({"preset":"knight","action":"idle","arm_posture":arm,"side":"right"}))
+                .unwrap();
+        let p = profile(&b);
+        assert_eq!(
+            p["targets"]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter(|v| v.is_number())
+                .count(),
+            15
+        );
+    }
+}
+#[test]
+fn stage5a_scoped_targets_and_explicit_only() {
+    let q = json!({"preset":"knight","action":"walk"});
+    let b = resolve(&q).unwrap();
+    for id in SENSORS {
+        assert!(!b.rules.contains_key(*id));
+        let mut requested = q.clone();
+        requested["required"] = json!([id]);
+        assert!(resolve(&requested).unwrap().rules[*id].required);
+    }
+    let bands = |x| segment_rules(&b, &segment_input(&b, &x)).unwrap();
+    let a = bands(
+        json!({"stance":"upright","initiation":"together","space":"direct","grip_mode":"two_hand_close","facing":"target"}),
+    );
+    let c = bands(
+        json!({"stance":"crouched","initiation":"proximal","space":"indirect","grip_mode":"two_hand_split","facing":"travel"}),
+    );
+    for id in [
+        "support_knee",
+        "pelvis_height",
+        "chain_lag_ms",
+        "path_straightness",
+        "two_hand_spacing",
+        "gaze_target_error",
+    ] {
+        assert_ne!(a[id].limit, c[id].limit, "{id}");
+    }
+    assert_eq!(
+        a["hand_ldlj"].ideal,
+        bands(json!({"flow":"free"}))["hand_ldlj"].ideal
+    );
+    assert_eq!(
+        bands(json!({"initiation":"distal"}))["chain_lag_ms"].limit[1],
+        -30.
+    );
+}
+
+#[test]
+fn stage5b_combat_target_is_scoped_to_the_effective_action() {
+    let target = json!({"distance":0.7,"angle":0,"height":[1.1,1.6],"radius":0.2});
+    for action in ["strike", "kick", "bite", "thrust", "slash"] {
+        let body = matches!(action, "strike" | "kick" | "bite");
+        let mut style = json!({"action":action,"preset":"knight","rig":"human",
+            "weapon":if body {"none"} else {"right"},"target":target});
+        if body {
+            style["strike_bone"] = json!("hand_r");
+        }
+        let brief = resolve(&style).unwrap();
+        for local in [action, "idle"] {
+            let axes = segment_input(&brief, &json!({"action":local,"stance":"upright"}));
+            assert!(!segment_rules(&brief, &axes).unwrap().is_empty(), "{action} {local}");
+        }
+        style.as_object_mut().unwrap().remove("target");
+        if action != "slash" {
+            assert!(resolve(&style).is_err());
+        }
+    }
+    let idle = resolve(&json!({"action":"idle","preset":"knight"})).unwrap();
+    assert!(segment_rules(&idle, &segment_input(&idle, &json!({"action":"strike"}))).is_err());
 }

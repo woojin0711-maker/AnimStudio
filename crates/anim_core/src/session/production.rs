@@ -401,6 +401,15 @@ impl AnimSession {
     }
 }
 
+// A between-key contact can freeze only at the following key. Exactly on
+// a key, either that key or its immediate successor may start the hold.
+fn stop_candidates(t:f64, dt:f64) -> impl Iterator<Item=f64> {
+    let tick = t/dt;
+    let on_grid = (tick-tick.round()).abs() <= 1e-4;
+    std::iter::once(if on_grid {t} else {tick.ceil()*dt})
+        .chain(on_grid.then_some(t+dt))
+}
+
 fn stop_evidence(points: &[Vec3]) -> bool {
     if points.len() < 5 || points.iter().any(|p| !p.is_finite()) {
         return false;
@@ -951,7 +960,8 @@ impl std::io::Write for Digest {
 }
 
 /// Verdicts of this process only, newest last. A restart asks for the checks again.
-static VERDICTS: Mutex<(Vec<u64>, Option<HashMap<u64, Value>>)> = Mutex::new((Vec::new(), None));
+type VerdictHistory = (Vec<u64>, Option<HashMap<u64, Value>>);
+static VERDICTS: Mutex<VerdictHistory> = Mutex::new((Vec::new(), None));
 
 fn remember(key: u64, report: Value) {
     let mut guard = VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -976,7 +986,8 @@ struct Receipt {
     props: Vec<SavedProp>,
 }
 /// Receipts of this process only, oldest first, under numbers that are never used again.
-static LEDGER: Mutex<(u64, Vec<(u64, Arc<Receipt>)>)> = Mutex::new((0, Vec::new()));
+type ReceiptLedger = (u64, Vec<(u64, Arc<Receipt>)>);
+static LEDGER: Mutex<ReceiptLedger> = Mutex::new((0, Vec::new()));
 
 fn issue(receipt: Arc<Receipt>) -> u64 {
     let mut guard = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1364,6 +1375,11 @@ impl AnimSession {
         let lock = &normalized;
         let same = |key: &str, a: &Value| {
             let b = &lock[key];
+            // A typed lock writes null for omitted optional bands. Compare exact typed values.
+            if key == "overrides" {
+                let typed = |v: &Value| serde_json::from_value::<std::collections::BTreeMap<String,style::Override>>(v.clone());
+                return matches!((typed(a),typed(b)), (Ok(x),Ok(y)) if x==y);
+            }
             if matches!(key,"segments"|"contacts"|"windows"){
                 return !style::policy::weaker(lock,asked) && !style::policy::weaker(asked,lock);
             }
@@ -1477,12 +1493,22 @@ impl AnimSession {
             "intent":st.and_then(|s| s.production_intent.as_ref()),"score":score,"failed":failed,"checks":rows,"next":next})
     }
 
+    pub(super) fn current_attack_evidence(&self)->Result<Vec<Value>,String>{
+        let mut attacks=Vec::new();
+        if let Ok((form,q))=self.current_form() {
+            if form.melee(){self.attack_rows(&form,&q,&mut attacks)?;}
+        }
+        Ok(attacks)
+    }
+
     fn fill_rows(&mut self, form: &Form, q: &Request, rows: &mut Vec<Value>, score: &mut Value) -> Result<(), String> {
         let human = !q.animal();
         let armless = motion_samples::review_rig(&self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton).armless;
         let scope = form.scope();
         // finalize_motion includes validate_slash. Finalize the slash separately below.
-        let verdict = self.motion_verdict_of(true, &json!({}), scope)?;
+        let mut attacks=Vec::new();
+        if form.melee() {self.attack_rows(form,q,&mut attacks)?;}
+        let verdict = self.motion_verdict_of(true, &json!({}), scope,&attacks)?;
         *score = verdict["score"].clone();
         self.window_evidence(q,rows);
         if verdict["policy13"].is_object(){
@@ -1641,7 +1667,7 @@ impl AnimSession {
         });
 
         if form.melee() {
-            self.attack_rows(form, q, rows)?;
+            rows.extend(attacks);
         } else {
             rows.push(row("review_attack", "공격 검사", "not_applicable", Value::Null, "직접 때리는 동작이 아닙니다.", vec![]));
             if let Some((speed, frame)) = self.weapon_speed()? {
@@ -1988,29 +2014,36 @@ impl AnimSession {
                     bad.push(problem("grip", "손으로 잡은 구간이 먼저 닿았습니다.", &json!({"value":along,"limit":format!("{from:.2}~{to:.2} 밖")})));
                 }
             }
-            // Stops do not suppress timing. Verify the striking point before, during and after each hold.
+            let mut hold_result=None;
+            // Only a measured hold moves follow-through. Windup and drive stay at contact.
+            let mut hold_end = None;
             if side!=Some("other_bone") {
                 if let Some(t)=contact["first_s"].as_f64(){
                     let dt=1./f64::from(st.fps());
                     let mut holds=Vec::new();
-                    stops.retain(|&(a,b)|{if (a-t).abs()<=dt&&b>t {holds.push((a,b));false}else{true}});
-                    if let Some(length) = h.hitstop_s {
-                        // A contact interpolated between keys can only freeze at the next sample.
-                        let start = ((t / dt - 1e-9).ceil() * dt).max(t);
-                        holds.push((start, start + length));
-                    }
-                    for (a,b) in holds {
+                    stops.retain(|&(a,b)|{if (a-t).abs()<=dt+1e-9 && b>t {holds.push((a,b));false}else{true}});
+                    let verifies=|a:f64,b:f64| {
                         let point=|at:f64|->Option<Vec3>{
                             let w=s.compute_world_matrices(&st.evaluate(s,at));
                             if let Some(held)=&weapon {return Some(held.at(&w,at)[usize::from(butt)])}
                             Some(w[s.find_bone_by_name(bone?)?].w_axis.truncate())
                         };
                         let count=((b-a)/dt - 1e-9).ceil() as usize;
-                        let measured=if (2..=240).contains(&count)&&a>=dt&&b+dt<=st.duration()&&b-a>=2.*dt-1e-9 {
-                            (0..=count+2).map(|i|point(if i==0{a-dt}else if i==count+2{b+dt}else{a+(b-a)*(i-1) as f64/count as f64})).collect::<Option<Vec<_>>>()
-                        }else{None};
-                        if !measured.as_deref().is_some_and(stop_evidence){
-                            bad.push(problem("hitstop_hold","접촉 전 움직임과 정지 유지, 해제 후 움직임을 확인할 수 없습니다.",&json!([a,b])));
+                        if !(2..=240).contains(&count)||a<dt||b+dt>st.duration()+1e-9||b-a<2.*dt-1e-9 {return false}
+                        (0..=count+2).map(|i|point(if i==0{a-dt}else if i==count+2{b+dt}else{a+(b-a)*(i-1) as f64/count as f64}))
+                            .collect::<Option<Vec<_>>>().as_deref().is_some_and(stop_evidence)
+                    };
+                    if !holds.is_empty() || h.hitstop_s.is_some() {
+                        let inferred = h.hitstop_s.and_then(|length| stop_candidates(t,dt)
+                            .find(|&a| verifies(a,a+length)).map(|a|a+length));
+                        let ok = holds.iter().all(|&(a,b)| verifies(a,b)) &&
+                            (h.hitstop_s.is_none() || inferred.is_some());
+                        if ok {
+                            hold_end = holds.iter().map(|&(_,b)| b).chain(inferred).reduce(f64::max);
+                        }
+                        hold_result=Some(ok);
+                        if !ok {
+                            bad.push(problem("hitstop_hold","접촉 전 움직임과 정지 유지, 해제 후 움직임을 확인할 수 없습니다.",&json!({"time_s":t,"windows":holds,"hitstop_s":h.hitstop_s})));
                         }
                     }
                 }
@@ -2026,7 +2059,7 @@ impl AnimSession {
                     &json!({"value":contact["first_s"],"range":assigned[n]})));
             }
             rows.push(tag(row("hit_contact", "타격 접촉", if bad.is_empty() { "passed" } else { "failed" },
-                json!({"first_s":contact["first_s"],"speed_m_s":contact["first_speed_m_s"],"part":contact["first_part"],"first_side":contact["first_side"],"edge_error_deg":contact["edge_error_deg"],"min_gap_m":contact["min_gap_m"]}),
+                json!({"hitstop_hold":hold_result,"hold_end_s":hold_end,"active_window":assigned[n],"initiation":h.initiation,"first_s":contact["first_s"],"speed_m_s":contact["first_speed_m_s"],"part":contact["first_part"],"first_side":contact["first_side"],"edge_error_deg":contact["edge_error_deg"],"min_gap_m":contact["min_gap_m"]}),
                 &format!("{}초 ±0.1초, {speed} m/s 이상", h.time_s), bad)));
             if side == Some("strike_bone") {
                 landed = Some((n, contact["first_s"].as_f64()));
@@ -2307,6 +2340,25 @@ mod tests {
     }
 
     #[test]
+    fn stage5a_p2c_grid_and_late_stop_evidence() {
+        let dt=1./60.;
+        for delay in [0.,1.,1.55,2.] {
+            let t=30.*dt;
+            let test=|start:f64|{
+                let points:Vec<_>=(-1..=7).map(|i|{
+                    let at=(start-t)/dt+f64::from(i)-delay;
+                    Vec3::X*(at-at.clamp(0.,6.)) as f32
+                }).collect();
+                stop_evidence(&points)
+            };
+            let marker=delay<=1. && test(t+dt*delay);
+            assert_eq!(stop_candidates(t,dt).any(test),marker);
+            assert_eq!(marker,delay<=1.);
+        }
+        assert_eq!(stop_candidates(30.45*dt,dt).count(),1);
+    }
+
+    #[test]
     fn t05_t19_stop_proof_and_discontinuity_grid() {
         assert!(!stop_evidence(&[Vec3::ZERO,Vec3::X,2.*Vec3::X,3.*Vec3::X,4.*Vec3::X]));
         assert!(!stop_evidence(&[Vec3::ZERO,Vec3::X,Vec3::X,Vec3::X,Vec3::X]));
@@ -2320,6 +2372,16 @@ mod tests {
         let w=s.held(0).unwrap();
         let probes=grip_probes(&s.stacks[0],&w,0.,1.).unwrap();
         for t in [key-1e-7,key,key+1e-7,0.5]{assert!(probes.contains(&t))}
+        let skeleton=&s.model.as_ref().unwrap().skeleton;
+        let world=skeleton.compute_world_matrices(&s.stacks[0].evaluate(skeleton,0.));
+        let hand=|name:&str|world[skeleton.find_bone_by_name(name).unwrap()].w_axis.truncate();
+        let (l,r)=(hand("hand_l"),hand("hand_r"));
+        let good=hold(&s,Vec3::Y,(r-l).normalize(),(l+r)*0.5);
+        s.props[0].local_offset=good;
+        assert_eq!(s.grip_proof(0.,1.,"support"),Some(true));
+        let bad=Transform{translation:good.translation+Vec3::Y,..good};
+        s.props[0].tracks=vec![at_time(0,&[(0.,good),(key-0.001,good),(key,bad),(key+0.001,good),(1.,good)])];
+        assert_eq!(s.grip_proof(0.,1.,"support"),Some(false));
     }
 
     #[test]
@@ -2431,7 +2493,7 @@ mod tests {
         s.props[0].tracks = vec![at_time(0, &[(0., front), (0.4, back)])];
         assert!(read(&s, 0.) > 170. && read(&s, 180.) < 1.);
         // The other end declared as the muzzle turns it round again.
-        s.props[0].tip_end = Some(-Vec3::from(axis.abs().normalize()) * axis.dot(axis.abs()).signum());
+        s.props[0].tip_end = Some(-axis.abs().normalize() * axis.dot(axis.abs()).signum());
         assert!(read(&s, 0.) < 1., "{}", read(&s, 0.));
         s.props.clear();
         assert!(s.aim_error(&shot(0.)).is_err());

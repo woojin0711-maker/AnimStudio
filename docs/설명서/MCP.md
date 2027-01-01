@@ -859,3 +859,17 @@ submit_production_intent에는 아래 객체 전체를 보냅니다. 첫 편집 
 ```
 
 시간 배열은 style 안과 폼 맨 위 중 한 곳에만 보냅니다. 접촉은 contacts의 part, on, start_s, end_s로, 사건창은 windows의 kind, start_s, end_s로 지정합니다. 예를 들어 48~54프레임의 판정창은 `{"kind":"active","start_s":0.8,"end_s":0.9}`입니다. 무기를 가지고 있는 경우 weapon_class는 `{"right":"sword"}`처럼 손별로 보냅니다. 타격은 hits의 time_s와 arc, initiation, side, power, hitstop_s를 확인하세요. 제작 후 run_production_checks와 get_production_status로 필수 결과와 보류 이유를 확인합니다.
+
+## 정책 13 목표와 검사 응답 읽기
+
+위 예시의 첫 구간에 `"stance":"upright"`, 둘째 구간에 `"stance":"crouched"`를 넣고 각각 `"local_required":["pelvis_height"]`를 더하세요. `preview_motion_style`의 `sensor_targets`는 클립의 새 측정 목표, `segment_targets`는 클립 설정과 각 구간 조건을 독립적으로 합친 목표입니다. `weapon_class`는 클립에만 두고 구간에는 `equip`과 `grip_mode`를 씁니다.
+
+`validate_motion`의 `policy13.segments[]`와 제작 검사에서 `check`가 `style_diagnostics`인 행의 `measured.segments[]`를 비교합니다. `targets`는 목표, `signals`는 실측값, `results`는 판정입니다. `cycle_s`는 같은 발의 접지나 이륙으로 잰 주기입니다. 경계 설명 시간 `advisory_margin_s`가 0.02초여도 보호 시간 `protected_margin_s`는 0초입니다.
+
+60개 규칙 중 59개에 측정을 연결했습니다. 새 21개는 기본적으로 비차단 제한 시험이며 `local_required`로 지정하면 한계를 넘거나 잴 수 없을 때 막습니다. 60fps에서 정확히 28프레임에 맞고 29~35프레임에 멈추면 `hitstop_s` 0.1초와 표식의 시작 조건에 맞습니다. 30프레임 시작은 늦습니다.
+
+접촉 예시는 `"contacts":[{"part":"left_hand","on":"ground","start_s":0.2,"end_s":0.4}]`입니다.
+
+바닥 접촉(`contacts`의 `on`이 `ground`)은 12부위에서 확인합니다. 양 발·손·무릎과 골반·몸통, 네발의 좌우 앞발·뒷발입니다. 구간 안에서 잰 모든 높이가 기준 바닥에서 3cm 이내여야 합니다. 해당 뼈가 없으면 미확인입니다.
+
+손과 표면의 접촉률(`hand_surface_rate`), 외부 표면(`stairs_up`, `stairs_down`, `wall`, `cover`, `water`), 바닥 외 접촉(`on != ground`), 거꾸로 쥐기(`one_hand_reverse`), 붙잡기(`grab`)는 장면이나 손가락 정보가 더 필요합니다. 화면에서 선택할 수 없으며 필수 조건으로 보내면 자동 내보내기가 보류됩니다.

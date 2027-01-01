@@ -524,6 +524,8 @@ pub fn batch_config(params: &Value) -> Result<BatchExportConfig, String> {
     })
 }
 
+type BodyLimitParams = (BodyLimits, Option<Weapon>, Option<(f64, f64)>);
+
 impl AnimSession {
     pub fn current_stack(&self) -> Option<&LayerStack> {
         self.active_stack.and_then(|i| self.stacks.get(i))
@@ -727,7 +729,7 @@ impl AnimSession {
         self.active_stack = proj
             .active_stack
             .filter(|&i| i < self.stacks.len())
-            .or_else(|| {
+            .or({
                 if self.stacks.is_empty() {
                     None
                 } else {
@@ -1259,7 +1261,7 @@ impl AnimSession {
     }
 
     /// `limits`, the attached weapon and `start_time`/`end_time` as the body-limit calls take them.
-    fn body_limit_params(&self, params: &Value) -> Result<(BodyLimits, Option<Weapon>, Option<(f64, f64)>), String> {
+    fn body_limit_params(&self, params: &Value) -> Result<BodyLimitParams, String> {
         let weapon = self.weapon()?;
         let dur = self.current_stack().map_or(0.0, |s| s.duration());
         let range = (params["start_time"].is_number() || params["end_time"].is_number())
@@ -2053,7 +2055,8 @@ fn prop_file(source: &PropSource) -> Result<Option<Vec<u8>>, String> {
 /// A prop as a weapon, its points in the socket bone's space.
 pub(crate) fn saved_prop_weapon(saved: &SavedProp, skel: Option<&crate::skeleton::Skeleton>) -> Result<Weapon, String> {
     // Reading the mesh takes far longer than posing with it, and refining a motion asks often.
-    static KNOWN: std::sync::Mutex<BTreeMap<String, (Vec3, Vec3, Option<(Vec3, bool)>)>> = std::sync::Mutex::new(BTreeMap::new());
+    type MeshBounds = (Vec3, Vec3, Option<(Vec3, bool)>);
+    static KNOWN: std::sync::Mutex<BTreeMap<String, MeshBounds>> = std::sync::Mutex::new(BTreeMap::new());
     // The bytes, not the date: a mesh replaced at the same path is another weapon.
     let mesh = {
         use std::hash::Hasher;
@@ -3614,7 +3617,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("animstudio_main_joints_{}.animproj.json", std::process::id()));
         s.save_project_path(&path).unwrap();
         s.execute_rpc("set_main_joint", &json!({ "bone": cloth_name, "mode": "auto" })).unwrap();
-        assert!(s.main_joint_overrides.get(&cloth_name).is_none());
+        assert!(!s.main_joint_overrides.contains_key(&cloth_name));
         s.anatomical_joint_limits.clear();
         s.open_project_path(&path).unwrap();
         let _ = std::fs::remove_file(&path);

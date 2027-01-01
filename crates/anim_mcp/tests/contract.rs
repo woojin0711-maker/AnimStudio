@@ -1007,8 +1007,38 @@ fn audit_segments_cannot_downgrade_direct_or_batch_or_export() {
                 assert!(!path.exists(),"{path:?}");
             }
         }
-        drop(call);
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn stage5a_t21_policy13_sibling_rig_and_copy_guards(){
+    let (dir,_)=fixture("stage5a-rig",false);
+    let rig=dir.0.join("test.rig.glb");
+    fs::copy(dir.0.join("body.glb"),&rig).unwrap();
+    let original=fs::read(&rig).unwrap();
+    let mut s=anim_core::AnimSession::default();
+    call(&mut s,"load_model",json!({"path":rig})).unwrap();
+    call(&mut s,"new_clip",json!({"name":"Idle","duration":2.,"fps":60,"rest":true})).unwrap();
+    let mut form=idle_form("human","none");
+    form["segments"]=json!([{"body_mask":"full","action":"idle","start_s":0.,"end_s":2.,"local_required":["spine_rom"]}]);
+    call(&mut s,"submit_production_intent",form.clone()).unwrap();
+    key(&mut s,IDLE);
+    let path=dir.0.join("test.animproj.json");
+    let copy=dir.0.join("copy.animproj.json");
+    for _ in 0..2{
+        s.save_project_path(&path).unwrap();
+        let bytes=fs::read(&path).unwrap();
+        assert!(s.save_project_legacy_copy(&path).is_err());
+        assert!(s.save_project_legacy_copy(&rig).is_err());
+        assert!(s.save_project_path(&rig).is_err());
+        s.save_project_legacy_copy(&copy).unwrap();
+        assert_eq!(fs::read(&path).unwrap(),bytes);
+        assert_eq!(fs::read(&rig).unwrap(),original);
+        call(&mut s,"open_project",json!({"path":path})).unwrap();
+        assert!(!s.stacks[0].has_chat_intent());
+        assert_eq!(s.stacks[0].motion_style.as_ref().unwrap()["request"]["segments"],form["segments"]);
+        assert_eq!(call(&mut s,"get_production_status",json!({})).unwrap()["policy"],13);
     }
 }

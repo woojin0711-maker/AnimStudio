@@ -24,7 +24,15 @@ fn check(k: &str, x: &Value) -> Result<(), String> {
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v["id"] == *x))
     {
-        return Err(format!("없는 선택 / Invalid {k}: {x}"));
+        let name = taxonomy()["axes"][k]["ko"].as_str().unwrap_or(k);
+        let hint = taxonomy()["aliases"][format!("{k}:{}", x.as_str().unwrap_or_default())]
+            .as_str()
+            .map(|alias| format!(" 옛 이름은 기본 설정에서 {alias} 항목으로 바꿔 주세요."))
+            .unwrap_or_default();
+        return Err(format!(
+            "{name}({k}) 칸에 {x} 값을 쓸 수 없습니다. 다음 중에서 고르세요. {}.{hint}",
+            choices(k).join(", ")
+        ));
     }
     Ok(())
 }
@@ -38,7 +46,11 @@ pub(super) fn normalize_with_warnings(input: &Value) -> Result<(Value, Vec<Strin
         return Err("style 객체 필요".into());
     }
     if obj["segments"].as_array().is_some_and(|v| v.len() > 152) {
-        return Err(limit_message("segments",152,obj["segments"].as_array().unwrap().len() as u64));
+        return Err(limit_message(
+            "segments",
+            152,
+            obj["segments"].as_array().unwrap().len() as u64,
+        ));
     }
     for key in ["emotion", "weapon", "direction"] {
         if let Some(s) = input[key].as_str() {
@@ -49,19 +61,30 @@ pub(super) fn normalize_with_warnings(input: &Value) -> Result<(Value, Vec<Strin
                 }
                 for token in tokens.split_whitespace() {
                     let (k, v) = token.split_once(':').unwrap();
-                    if k == "weapon_class" {
-                        if !obj[k].is_null() && !obj[k].is_object() {
-                            return Err(format!("{k} 항목의 값이 잘못되었습니다."));
-                        }
+                    if k == "weapon_class" && !obj[k].is_null() && !obj[k].is_object() {
+                        return Err(format!("{k} 항목의 값이 잘못되었습니다."));
                     }
-                    let target = if k == "weapon_class" { &mut obj[k]["right"] } else { &mut obj[k] };
-                    if target.is_null() || matches!(target.as_str(), Some("" | "neutral" | "normal" | "calm" | "auto" | "any")) {
+                    let target = if k == "weapon_class" {
+                        &mut obj[k]["right"]
+                    } else {
+                        &mut obj[k]
+                    };
+                    if target.is_null()
+                        || matches!(
+                            target.as_str(),
+                            Some("" | "neutral" | "normal" | "calm" | "auto" | "any")
+                        )
+                    {
                         *target = json!(v);
                     } else if *target != v {
-                        let old = match key { "emotion" => "감정", "weapon" => "무기", _ => "방향" };
+                        let old = match key {
+                            "emotion" => "감정",
+                            "weapon" => "무기",
+                            _ => "방향",
+                        };
                         let name = taxonomy()["axes"][k]["ko"].as_str().unwrap_or(k);
                         let chosen = target.as_str().unwrap_or_default();
-                        warnings.push(format!("옛 {old}({s})보다 직접 지정한 {name}({chosen})을 우선 적용했습니다."));
+                        warnings.push(format!("옛 {old}({s})보다 직접 지정한 {name}({chosen}) 값을 우선 적용했습니다."));
                     }
                 }
             }
@@ -70,7 +93,44 @@ pub(super) fn normalize_with_warnings(input: &Value) -> Result<(Value, Vec<Strin
     Ok((obj, warnings))
 }
 /// These advisory signals have no per-frame rule samples yet.
-pub const UNMEASURED_LOCAL: &[&str] = &["x_factor_signed", "x_factor_rom", "chain_lag_ms", "com_bias", "bilateral_asymmetry", "arm_rom_asymmetry", "path_straightness", "hand_ldlj", "quadruped_phase", "flight_fraction", "two_hand_spacing", "hand_surface_rate", "hitstop_hold", "tip_speed", "tip_accel_brake", "windup_active_tail", "spine_rom", "pelvis_rom", "arm_rom", "leg_rom", "gaze_target_error", "secondary_lag"];
+pub const UNMEASURED_LOCAL: &[&str] = &["hand_surface_rate"];
+pub const GROUND_CONTACT_PARTS: &[&str] = &[
+    "left_foot",
+    "right_foot",
+    "left_hand",
+    "right_hand",
+    "left_knee",
+    "right_knee",
+    "pelvis",
+    "trunk",
+    "left_front_foot",
+    "right_front_foot",
+    "left_hind_foot",
+    "right_hind_foot",
+];
+pub(crate) const SENSORS: &[&str] = &[
+    "x_factor_signed",
+    "x_factor_rom",
+    "chain_lag_ms",
+    "com_bias",
+    "bilateral_asymmetry",
+    "arm_rom_asymmetry",
+    "path_straightness",
+    "hand_ldlj",
+    "quadruped_phase",
+    "flight_fraction",
+    "two_hand_spacing",
+    "hitstop_hold",
+    "tip_speed",
+    "tip_accel_brake",
+    "windup_active_tail",
+    "spine_rom",
+    "pelvis_rom",
+    "arm_rom",
+    "leg_rom",
+    "gaze_target_error",
+    "secondary_lag",
+];
 pub const TIMELINE: &[&str] = &[
     "segments",
     "contacts",
@@ -88,7 +148,7 @@ pub fn prepare_form(input: &Value) -> Result<Value, String> {
     for k in TIMELINE {
         if let Some(x) = f.as_object_mut().unwrap().remove(*k) {
             if f["style"].get(*k).is_some() || x.is_null() {
-                return Err(format!("중복 또는 빈 {k}"));
+                return Err(format!("{k} 항목은 최상위와 style 중 한 곳에만 비어 있지 않게 적으세요."));
             }
             f["style"][*k] = x;
         }
@@ -116,7 +176,7 @@ pub fn prepare_form(input: &Value) -> Result<Value, String> {
                     h["min_speed_mps"] = json!(speed)
                 }
                 if h["min_speed_mps"].as_f64().is_none_or(|x| x < speed as f64) {
-                    return Err("power / min_speed_mps".into());
+                    return Err("타격 세기(power) 기준보다 최소 속도(min_speed_mps)가 낮습니다.".into());
                 }
             }
         }
@@ -129,7 +189,9 @@ pub fn prepare_form(input: &Value) -> Result<Value, String> {
                 "slash" | "strike" | "thrust" | "kick" | "bite" => "hits",
                 "shoot" | "throw" => "shots",
                 "grab" if !f["style"]["contacts"].is_array() => {
-                    return Err("grab contacts 필요".into())
+                    return Err(
+                        "붙잡는 동작에는 손이 닿는 시각과 부위(contacts)를 넣으세요.".into(),
+                    )
                 }
                 _ => continue,
             };
@@ -150,7 +212,17 @@ pub fn prepare_form(input: &Value) -> Result<Value, String> {
                             }))
                 })
             }) {
-                return Err(format!("{group}: {a} 구간 사건 누락"));
+                let name = taxonomy()["axes"]["action"]["values"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["id"] == a)
+                    .and_then(|v| v["ko"].as_str())
+                    .unwrap_or(a);
+                let event = if group == "hits" { "타격" } else { "발사" };
+                return Err(format!(
+                    "{name}({a}) 구간 안에 {event} 시각({group})을 넣으세요."
+                ));
             }
         }
     }
@@ -193,32 +265,47 @@ pub fn margin(request: f64, left: f64, right: f64, distance: f64) -> f64 {
 }
 pub(crate) fn limit_message(k: &str, max: u64, count: u64) -> String {
     let name = match k.rsplit('.').next().unwrap_or(k) {
-        "windows" => "사건창(windows)", "segments" => "구간(segments)",
-        "contacts" => "접촉(contacts)", _ => k,
+        "windows" => "사건창(windows)",
+        "segments" => "구간(segments)",
+        "contacts" => "접촉(contacts)",
+        _ => k,
     };
     format!("{name}은 최대 {max}개까지 넣을 수 있습니다(현재 {count}개).")
 }
 fn num(v: &Value, k: &str) -> Result<f64, String> {
     v[k].as_f64()
         .filter(|x| x.is_finite() && *x >= 0.)
-        .ok_or_else(|| format!("{}({k})에 0 이상의 숫자를 입력하세요.", match k {
-            "start_s" => "시작 시각", "end_s" => "끝 시각", "time_s" => "사건 시각",
-            "duration_s" => "클립 길이", "source_fps" => "원본 초당 프레임 수", _ => "입력값",
-        }))
+        .ok_or_else(|| {
+            format!(
+                "{}({k})에 0 이상의 숫자를 입력하세요.",
+                match k {
+                    "start_s" => "시작 시각",
+                    "end_s" => "끝 시각",
+                    "time_s" => "사건 시각",
+                    "duration_s" => "클립 길이",
+                    "source_fps" => "원본 초당 프레임 수",
+                    _ => "입력값",
+                }
+            )
+        })
 }
 fn array<'a>(obj: &'a Value, k: &str, max: usize) -> Result<&'a [Value], String> {
     match obj.get(k) {
         None => Ok(&[]),
         Some(Value::Array(a)) if !a.is_empty() && a.len() <= max => Ok(a),
-        Some(Value::Array(a)) if a.len() > max => Err(limit_message(k,max as u64,a.len() as u64)),
-        _ => Err(format!("{k} 목록에 항목을 하나 이상 넣거나 이 목록을 지우세요.")),
+        Some(Value::Array(a)) if a.len() > max => Err(limit_message(k, max as u64, a.len() as u64)),
+        _ => Err(format!(
+            "{k} 목록에 항목을 하나 이상 넣거나 이 목록을 지우세요."
+        )),
     }
 }
 fn span(x: &Value, d: f64, min: f64) -> Result<(f64, f64), String> {
     let a = num(x, "start_s")?;
     let b = num(x, "end_s")?;
     if b > d || b <= a || b - a + 1e-10 < min {
-        return Err(format!("시작 {a}초와 끝 {b}초를 클립 안에 두고 최소 {min}초 이상 간격을 두세요."));
+        return Err(format!(
+            "시작 {a}초와 끝 {b}초를 클립 안에 두고 최소 {min}초 이상 간격을 두세요."
+        ));
     }
     Ok((a, b))
 }
@@ -270,7 +357,7 @@ fn combinations(x: &Value, rig: &str, action: &str) -> Result<(), String> {
             && !matches!(x["side"].as_str(), Some("left" | "right")))
     {
         return Err(format!(
-            "동작·걸음·방향 충돌 / incompatible {rig} {action} {gait}"
+            "몸 구조({rig})와 동작({action})에 맞는 걸음(gait, 현재 {gait})과 자세를 고르세요. 이동 중에는 발놀림(footwork)을 빼고 한쪽만 쓰는 동작에는 방향(side)을 left 또는 right로 정하세요."
         ));
     }
     if let Some(v) = x.get("shape") {
@@ -290,7 +377,9 @@ fn combinations(x: &Value, rig: &str, action: &str) -> Result<(), String> {
             .iter()
             .any(|(a, b)| set.contains(a) && set.contains(b))
         {
-            return Err("shape 충돌".into());
+            return Err(format!(
+                "몸 모양(shape)에서 반대되는 값을 함께 고를 수 없습니다. {v} 중 하나만 고르세요."
+            ));
         }
     }
     if x.get("emotion_intensity").is_some() && num(x, "emotion_intensity")? > 1. {
@@ -339,7 +428,9 @@ fn local(
             "local_required" => {
                 let mut declared = std::collections::BTreeSet::new();
                 for id in array(x, k, 60)? {
-                    let id = id.as_str().ok_or("구간 필수 검사 이름을 문자열로 넣으세요.")?;
+                    let id = id
+                        .as_str()
+                        .ok_or("구간 필수 검사 이름을 문자열로 넣으세요.")?;
                     let rule = &taxonomy()["rules"][id];
                     if !declared.insert(id)
                         || (id == "width"
@@ -350,7 +441,10 @@ fn local(
                         || mask != "full" && rule["body_mask"] != mask
                         || length + 1e-10 < minimum(id)
                     {
-                        return Err(format!("local_required {id} 관측창 또는 소유자 오류"));
+                        let digits = format!("{length:.4}");
+                        let length = digits.trim_end_matches('0').trim_end_matches('.');
+                        let owner = rule["body_mask"].as_str().unwrap_or("해당 없음");
+                        return Err(format!("구간 필수 검사(local_required)의 {id} 항목을 확인하세요. 해당 부위({owner}) 또는 온몸에서 최소 {}초가 필요합니다(현재 {length}초). 없는 항목, 중복, 클립 전체 전용 검사와 교차 걸음의 발 간격은 제외하세요.",minimum(id)));
                     }
                 }
                 continue;
@@ -372,9 +466,12 @@ fn local(
             "emotion_intensity" if mask == "full" => continue,
             _ => {}
         }
+        if k == "weapon_class" {
+            return Err("무기 종류(weapon_class)는 클립 전체에서만 정하세요. 구간에서는 장비 상태(equip)나 잡는 방법(grip_mode)을 바꾸세요.".into());
+        }
         let axis = &taxonomy()["axes"][k];
         if axis["scope"] != "S" || !has(&axis["masks"], &json!(mask)) {
-            return Err(format!("잘못된 부위 또는 고정축 {mask}.{k}"));
+            return Err(format!("{mask} 부위에서는 {k} 값을 바꿀 수 없습니다. 구간에서 이 항목을 빼고 기본 설정을 확인하세요."));
         }
         if k != "shape" {
             check(k, val)?
@@ -387,14 +484,18 @@ fn local(
             _ => 0.,
         };
         if length + 1e-10 < min {
-            return Err(format!("{k} 항목은 측정하려면 관측창이 최소 {min}초 필요합니다."));
+            return Err(format!(
+                "{k} 항목은 측정하려면 관측창이 최소 {min}초 필요합니다."
+            ));
         }
     }
     if mask != "full"
         && x.get("action").is_some()
         && !has(&taxonomy()["action_masks"][mask], &x["action"])
     {
-        return Err(format!("{mask} 부위에는 이 동작(action)을 지정할 수 없습니다."));
+        return Err(format!(
+            "{mask} 부위에는 이 동작(action)을 지정할 수 없습니다."
+        ));
     }
     combinations(x, rig, action)
 }
@@ -410,8 +511,8 @@ pub fn minimum(id: &str) -> f64 {
 }
 /// Classify a segment for both the timeline and the policy's window counts.
 pub fn is_event_window(x: &Value) -> bool {
-    x.is_object() &&
-    (x.get("grip_mode").is_some() || x["phase"] == "active" || x["action"] == "parry")
+    x.is_object()
+        && (x.get("grip_mode").is_some() || x["phase"] == "active" || x["action"] == "parry")
         && x.as_object().unwrap().keys().all(|k| {
             matches!(
                 k.as_str(),
@@ -432,7 +533,9 @@ pub fn is_event_window(x: &Value) -> bool {
 pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> {
     let cat = taxonomy();
     let rig = style["rig"].as_str().unwrap_or("human");
-    let action = style["action"].as_str().ok_or("기본 동작(action)을 고르세요.")?;
+    let action = style["action"]
+        .as_str()
+        .ok_or("기본 동작(action)을 고르세요.")?;
     let fps = if style.get("source_fps").is_some() {
         num(style, "source_fps")?
     } else {
@@ -443,10 +546,16 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
     }
     let l1 = (fps / 10.).ceil().max(3.) / fps;
     let l2 = (fps / 30.).ceil().max(2.) / fps;
+    // Submission minimum only. The gate measures actual steps again, including across the loop seam.
     let cycle = if style.get("cycle_s").is_some() {
-        num(style, "cycle_s")?.max(0.5)
+        let seconds = num(style, "cycle_s")?;
+        if seconds <= 0. {
+            return Err("한 걸음 주기(cycle_s)는 0초보다 길어야 합니다.".into());
+        }
+        seconds
     } else {
-        0.5
+        // Inferred from observed foot transitions at review time.
+        0.
     };
     let seg = array(style, "segments", 152)?;
     let contacts = array(style, "contacts", 128)?;
@@ -494,7 +603,9 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
                         if !matches!(hand.as_str(), "left" | "right")
                             || style["weapon"] == "none" && val != "unarmed"
                         {
-                            return Err(format!("무기 종류(weapon_class)의 손({hand})이 무기 설정과 맞지 않습니다."));
+                            return Err(format!(
+                                "무기 종류(weapon_class)의 손({hand})이 무기 설정과 맞지 않습니다."
+                            ));
                         }
                         check(k, val)?
                     }
@@ -511,7 +622,9 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
     let mut grips = Vec::new();
     let mut spans = Vec::new();
     for x in seg {
-        let mask = x["body_mask"].as_str().ok_or("구간의 몸 부위(body_mask)를 고르세요.")?;
+        let mask = x["body_mask"]
+            .as_str()
+            .ok_or("구간의 몸 부위(body_mask)를 고르세요.")?;
         check("body_mask", &x["body_mask"])?;
         if let Some(id) = x.get("id") {
             if !ids.insert(id.as_str().ok_or("id")?) {
@@ -557,6 +670,7 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
                         ) && other.get(k).is_some()
                     }))
             {
+                let mask = if mask == "full" { "온몸" } else { mask };
                 return Err(format!("{a}초에서 {mask} 구간이 다른 구간과 겹칩니다. 같은 부위나 같은 항목을 동시에 지정하지 마세요."));
             }
         }
@@ -569,13 +683,13 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
             && matches!(x["body_mask"].as_str(), Some("full" | "lower_body"))
         {
             if cursor != a {
-                return Err(format!("전신 또는 하체 동작(action)에 공백이 있습니다. {cursor}"));
+                return Err(format!("온몸 또는 하체 동작(action)이 {cursor}초부터 비어 있습니다. 앞뒤 구간을 이어 주세요."));
             }
             cursor = b;
         }
     }
     if !seg.is_empty() && cursor != d {
-        return Err("전신 또는 하체 동작(action)에 공백이 있습니다.".into());
+        return Err(format!("온몸 또는 하체 동작(action)이 {cursor}초부터 비어 있습니다. 마지막 구간을 {d}초까지 늘리세요."));
     }
     let mut seen = Vec::new();
     for x in contacts.iter().chain(windows) {
@@ -603,13 +717,18 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
                 x["kind"].as_str(),
                 Some("active" | "hitstop" | "parry" | "grip_mode")
             ) {
-                return Err("사건창 종류(kind)는 active, hitstop, parry, grip_mode 중 하나를 고르세요.".into());
+                return Err(
+                    "사건창 종류(kind)는 active, hitstop, parry, grip_mode 중 하나를 고르세요."
+                        .into(),
+                );
             }
             if let Some(act) = x.get("action") {
                 check("action", act)?
             }
             if x.get("grip_mode").is_some() && x["kind"] != "grip_mode" {
-                return Err("쥐는 방법을 바꾸려면 사건창 종류(kind)를 grip_mode로 고르세요.".into());
+                return Err(
+                    "쥐는 방법을 바꾸려면 사건창 종류(kind)를 grip_mode로 고르세요.".into(),
+                );
             }
             if x["kind"] == "grip_mode" {
                 check("grip_mode", &x["grip_mode"])?;
@@ -646,11 +765,15 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
         && *grips[0].2 != "regrip"
         && hands(grips.last().unwrap().2) < hands(grips[0].2)
     {
-        return Err("반복 시작과 끝의 쥐는 방법(grip_mode)이 다릅니다. 다시 잡는 구간을 넣으세요.".into());
+        return Err(
+            "반복 시작과 끝의 쥐는 방법(grip_mode)이 다릅니다. 다시 잡는 구간을 넣으세요.".into(),
+        );
     }
     for w in grips.windows(2) {
         if w[0].1 > w[1].0 || w[1].2 != "regrip" && hands(w[0].2) < hands(w[1].2) {
-            return Err("쥐는 방법(grip_mode)을 바꿀 때는 다시 잡는 구간(regrip)을 하나만 넣으세요.".into());
+            return Err(
+                "쥐는 방법(grip_mode)을 바꿀 때는 다시 잡는 구간(regrip)을 하나만 넣으세요.".into(),
+            );
         }
     }
     for k in ["hits", "shots"] {
@@ -665,7 +788,9 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
                     .ok_or("attack_type")?
             };
             if t > d || !active(style, kind, t) {
-                return Err(format!("{k}의 시각(time_s)을 같은 동작의 활성 구간(active) 안에 두세요."));
+                return Err(format!(
+                    "{k}의 시각(time_s)을 같은 동작의 활성 구간(active) 안에 두세요."
+                ));
             }
             let stop = if h.get("hitstop_s").is_some() {
                 micro += 1;
@@ -681,7 +806,11 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
         }
     }
     if functional > 24 || micro > 128 {
-        return Err(if functional>24 {limit_message("segments",24,functional as u64)} else {limit_message("windows",128,micro as u64)});
+        return Err(if functional > 24 {
+            limit_message("segments", 24, functional as u64)
+        } else {
+            limit_message("windows", 128, micro as u64)
+        });
     }
     let mut warnings = Vec::new();
     if functional > 16 {
@@ -712,7 +841,9 @@ pub fn bind(input: &mut Value, duration: f64, fps: f32) -> Result<(), String> {
         .iter()
         .any(|k| input.get(k).is_some())
     {
-        if input.get("source_fps").is_some() && (num(input, "source_fps")? - f64::from(fps)).abs() > 1e-3 {
+        if input.get("source_fps").is_some()
+            && (num(input, "source_fps")? - f64::from(fps)).abs() > 1e-3
+        {
             return Err("원본 초당 프레임 수(source_fps)가 클립과 다릅니다.".into());
         }
         if input.get("duration_s").is_some() && (num(input, "duration_s")? - duration).abs() > 1e-6
@@ -835,6 +966,11 @@ pub(super) fn compose(input: &Value, kind: &str) -> Result<Brief, String> {
         if id == "support_knee" || id == "pelvis_height" {
             let target = match (input["stance"].as_str(), id.as_str()) {
                 (Some("upright"), "support_knee") => Some([0., 25.]),
+                (Some("upright"), "pelvis_height") => Some([95., 103.]),
+                (Some("crouched"), "support_knee") => Some([45., 95.]),
+                (Some("crouched"), "pelvis_height") => Some([55., 88.]),
+                (Some("lunge"), "support_knee") => Some([25., 100.]),
+                (Some("kneeling"), "support_knee") => Some([70., 155.]),
                 (Some("athletic"), "support_knee") => Some([20., 45.]),
                 (Some("athletic"), "pelvis_height") => Some([92., 98.]),
                 _ => None,
@@ -864,9 +1000,277 @@ pub(super) fn compose(input: &Value, kind: &str) -> Result<Brief, String> {
         }
     }
 
+    // A sensor with an override but no global requirement still supplies
+    // its explicit limit to local obligations.
+    for (id, rule) in &original.rules {
+        if SENSORS.contains(&id.as_str()) {
+            result.rules.insert(id.clone(), rule.clone());
+        }
+    }
     original.rules = result.rules;
     Ok(original)
 }
+// Pilot bands are outside the production score. Only an explicit obligation
+// promotes the limit, never a derived LMA label alone.
+pub(crate) fn sensor_rule(q: &Value, id: &str) -> Option<Rule> {
+    let axis = |k: &str| q[k].as_str().unwrap_or_default();
+    let run = matches!(axis("action"), "run" | "sprint");
+    let (unit, lo, hi) = match id {
+        "x_factor_signed" => ("°", -90., 90.),
+        "x_factor_rom" => ("°", 0., 150.),
+        "chain_lag_ms" => match axis("initiation") {
+            "proximal" => ("ms", 30., 500.),
+            "distal" => ("ms", -500., -30.),
+            "together" => ("ms", -30., 30.),
+            _ => ("ms", -500., 500.),
+        },
+        "com_bias" => ("%", 0., if axis("stance") == "lunge" { 65. } else { 45. }),
+        "bilateral_asymmetry" => (
+            "%",
+            0.,
+            if matches!(axis("gait"), "antalgic" | "drag" | "hop") {
+                100.
+            } else {
+                35.
+            },
+        ),
+        "arm_rom_asymmetry" => (
+            "%",
+            0.,
+            if axis("arm_posture") == "hand_to_head" {
+                100.
+            } else {
+                50.
+            },
+        ),
+        "path_straightness" => match axis("space") {
+            "direct" => ("", 0.9, 1.0001),
+            "indirect" => ("", 0., 0.75),
+            _ => ("", 0., 1.0001),
+        },
+        "hand_ldlj" => ("", -100., 100.),
+        "quadruped_phase" => match axis("gait") {
+            "lateral_sequence" => ("%", 15., 35.),
+            "diagonal_sequence" => ("%", 65., 85.),
+            "trot" => ("%", 45., 55.),
+            "pace" | "pronk" => ("%", -10., 10.),
+            "bound" | "half_bound" => ("%", 20., 80.),
+            _ => ("%", 0., 100.),
+        },
+        "flight_fraction" => (
+            "",
+            0.,
+            match axis("gait") {
+                "trot" => 0.15,
+                "pace" => 0.2,
+                _ if axis("action") == "walk" => 0.05,
+                _ => 1.0001,
+            },
+        ),
+        "two_hand_spacing" => match axis("grip_mode") {
+            "two_hand_close" => ("%", 2., 12.),
+            "two_hand_split" => ("%", 12., 55.),
+            _ => ("%", 2., 75.),
+        },
+        "hitstop_hold" => ("", 1., 1.),
+        "tip_speed" => (
+            "m/s",
+            q["min_speed_mps"].as_f64().unwrap_or(0.) as f32,
+            120.,
+        ),
+        "tip_accel_brake" => (
+            "m/s²",
+            0.,
+            if axis("tempo") == "sustained" {
+                120.
+            } else {
+                5000.
+            },
+        ),
+        "windup_active_tail" => ("%", 0.01, 99.99),
+        "spine_rom" => ("°", 0., if axis("flow") == "bound" { 45. } else { 150. }),
+        "pelvis_rom" => ("°", 0., if run { 100. } else { 720. }),
+        "arm_rom" => ("°", 0., if axis("flow") == "bound" { 90. } else { 180. }),
+        "leg_rom" => ("°", 0., 180.),
+        "gaze_target_error" => (
+            "°",
+            0.,
+            match axis("facing") {
+                "target" => 20.,
+                "upper_target" => 30.,
+                "travel" => 45.,
+                _ => 180.,
+            },
+        ),
+        "secondary_lag" => (
+            "ms",
+            if axis("secondary") == "follow" {
+                0.
+            } else {
+                -500.
+            },
+            500.,
+        ),
+        _ => return None,
+    };
+    let band = [lo, hi];
+    Some(Rule {
+        label: id.into(),
+        english: id.into(),
+        unit: unit.into(),
+        phase: "window".into(),
+        group: "contract".into(),
+        ideal: band,
+        allowed: band,
+        warning: band,
+        limit: band,
+        weight: 1.,
+        required: false,
+        hint: "구간의 움직임과 측정 범위를 확인하세요.".into(),
+    })
+}
+
+// A segment inherits the clip axes, never its scored rows or event-only fields.
+pub(crate) fn segment_input(b: &Brief, x: &Value) -> Value {
+    let mut q = serde_json::to_value(&b.request).unwrap();
+    q.as_object_mut().unwrap().retain(|k, v| {
+        !v.is_null()
+            && !TIMELINE.contains(&k.as_str())
+            && !matches!(
+                k.as_str(),
+                "overrides"
+                    | "required"
+                    | "event_s"
+                    | "hit_window"
+                    | "grip_window"
+                    | "cut_edge"
+                    | "direction"
+                    | "target"
+                    | "strike_bone"
+                    | "min_speed_mps"
+                    | "power"
+                    | "ground_speed_mps"
+                    | "ground_angle"
+                    | "travel_angle"
+            )
+    });
+    if let Some(obj) = x.as_object() {
+        for (k, v) in obj {
+            if k != "weapon_class" && (EXTRA.contains(&k.as_str())
+                || matches!(k.as_str(), "action" | "arm_posture" | "emotion" | "state"))
+            {
+                q[k] = v.clone();
+            }
+        }
+    }
+    q
+}
+
+pub(crate) fn segment_rules(b: &Brief, q: &Value) -> Result<BTreeMap<String, Rule>, String> {
+    let mut input = q.clone();
+    // prepare_form promotes the hit target when the clip has none. Only inherit
+    // it after resolving the action: a recovery or gait may not carry a target.
+    if let Some(target) = b.request.target.as_ref().filter(|_| {
+        matches!(input["action"].as_str(), Some("slash" | "thrust" | "strike" | "kick" | "bite"))
+    }) {
+        input["target"] = target.clone();
+    }
+    if matches!(input["action"].as_str(), Some("strike" | "kick" | "bite"))
+        || (input["action"] == "thrust" && b.request.stings())
+    {
+        input["strike_bone"] = json!(b.request.strike_bone.as_deref().unwrap_or("prop_tip"));
+    }
+    let mut rules = compose(&input, "none")?.rules;
+    if input["stance"].is_string() && !b.request.animal() && !rules.contains_key("support_knee") {
+        let mut stance = input.clone();
+        stance["action"] = json!("walk");
+        stance.as_object_mut().unwrap().remove("strike_bone");
+        stance.as_object_mut().unwrap().remove("target");
+        if let Some(knee) = compose(&stance, "none")?.rules.remove("support_knee") {
+            rules.insert("support_knee".into(), knee);
+        }
+    }
+    let shift = |rules: &mut BTreeMap<String, Rule>, id: &str, d: f32| {
+        if let Some(r) = rules.get_mut(id) {
+            move_band(r, d)
+        }
+    };
+    for shape in input["shape"]
+        .as_array()
+        .map_or(std::slice::from_ref(&input["shape"]), Vec::as_slice)
+    {
+        match shape.as_str() {
+            Some("rise") => shift(&mut rules, "pelvis_height", 4.),
+            Some("sink") => shift(&mut rules, "pelvis_height", -6.),
+            Some("advance") => shift(&mut rules, "lean", 6.),
+            Some("retreat") => shift(&mut rules, "lean", -6.),
+            Some("spread") => shift(&mut rules, "arm_open", 15.),
+            Some("enclose") => shift(&mut rules, "arm_open", -5.),
+            _ => {}
+        }
+    }
+    if input["foot_contact"] == "toe" {
+        shift(&mut rules, "lift", 2.)
+    }
+    if input["weight"] == "strong" {
+        shift(&mut rules, "support_knee", 5.)
+    }
+    if input["weight"] == "light" {
+        shift(&mut rules, "support_knee", -3.)
+    }
+    if input["tempo"] == "sudden" {
+        shift(&mut rules, "accel_pct", -10.)
+    }
+    if input["tempo"] == "sustained" {
+        shift(&mut rules, "accel_pct", 10.)
+    }
+    if let Some(open) = input["arm_posture"]
+        .as_str()
+        .filter(|p| *p != "preserve")
+        .and_then(|p| taxonomy()["posture_targets"][p][2].as_f64())
+    {
+        if let Some(r) = rules.get_mut("arm_open") {
+            move_band(r, open as f32 - mid(r))
+        }
+    }
+    if input["weapon_class"]
+        .as_object()
+        .is_some_and(|o| o.values().any(|v| v == "greatsword" || v == "polearm"))
+    {
+        shift(&mut rules, "support_knee", 4.);
+    }
+    for (id, rule) in sensor_targets(b, q) {
+        rules.insert(id, rule);
+    }
+    for (id, o) in &b.request.overrides {
+        if SENSORS.contains(&id.as_str()) {
+            continue;
+        }
+        if let Some(r) = rules.get_mut(id) {
+            r.ideal = o.ideal.unwrap_or(r.ideal);
+            r.allowed = o.allowed.unwrap_or(r.allowed);
+            r.warning = o.warning.unwrap_or(r.warning);
+            r.limit = o.limit.unwrap_or(r.limit);
+        }
+    }
+    Ok(rules)
+}
+pub(crate) fn sensor_targets(b: &Brief, q: &Value) -> BTreeMap<String, Rule> {
+    SENSORS
+        .iter()
+        .map(|&id| {
+            let mut r = sensor_rule(q, id).unwrap();
+            if let Some(o) = b.request.overrides.get(id) {
+                r.ideal = o.ideal.unwrap_or(r.ideal);
+                r.allowed = o.allowed.unwrap_or(r.allowed);
+                r.warning = o.warning.unwrap_or(r.warning);
+                r.limit = o.limit.unwrap_or(r.limit);
+            }
+            (id.into(), r)
+        })
+        .collect()
+}
+
 pub fn profile(b: &Brief) -> Value {
     let targets = &taxonomy()["profile_targets"][&b.request.preset];
     let mut out = json!({});
@@ -884,22 +1288,14 @@ pub fn profile(b: &Brief) -> Value {
     }
     // Numeric arm targets are in percent of stature, relative to the pelvis.
     let posture = serde_json::to_value(b.request.arm_posture).unwrap_or_default();
-    let arm = match posture.as_str().unwrap_or_default() {
-        "relaxed" => Some((0., 4.)),
-        "akimbo" => Some((7., 1.)),
-        "folded" => Some((16., 9.)),
-        "behind_back" => Some((3., -8.)),
-        "guard_high" => Some((23.5, 20.)),
-        "reach_forward" => Some((21., 33.)),
-        "aim_level" => Some((27., 24.)),
-        _ => None,
-    };
-    if let Some((hh, hf)) = arm {
-        out["arm_hh"] = json!(hh);
-        out["arm_hf"] = json!(hf)
-    }
-    if b.request.preset == "swagger" {
-        out["toe_out"] = json!(23.)
+    if posture != "preserve" {
+        let arm = &taxonomy()["posture_targets"][posture.as_str().unwrap_or_default()];
+        for (i, k) in ["arm_hh", "arm_hf", "arm_open", "arm_elev"]
+            .iter()
+            .enumerate()
+        {
+            out[*k] = arm[i].clone();
+        }
     }
     json!({"advisory":true,"targets":out,"arm_posture":posture,"weapon_class":b.request.detail.get("weapon_class"),"gait":b.request.detail.get("gait")})
 }

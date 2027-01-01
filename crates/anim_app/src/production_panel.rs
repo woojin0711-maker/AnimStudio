@@ -442,6 +442,7 @@ impl AnimApp {
 
 fn show_check(ui: &mut egui::Ui, n: usize, c: &Value) {
     let (mark, color) = match c["status"].as_str() {
+        Some("advisory") => (t("참고", "Advisory"), ui.visuals().weak_text_color()),
         Some("passed") => (t("통과", "Passed"), ui.visuals().text_color()),
         Some("not_applicable") => (t("해당 없음", "Not needed"), ui.visuals().weak_text_color()),
         Some("unverified") => (t("잴 수 없음", "Not measured"), ui.visuals().error_fg_color),
@@ -453,6 +454,9 @@ fn show_check(ui: &mut egui::Ui, n: usize, c: &Value) {
     let hit = hit + &c["bone"].as_str().filter(|_| !c["side"].is_null()).map(|b| format!(" ({b})")).unwrap_or_default();
     ui.push_id(n, |ui| {
         ui.colored_label(color, format!("{name}{hit} · {mark}")).on_hover_text(format!("{}: {}", t("기준", "Limit"), c["limit"].as_str().unwrap_or("—")));
+        if c["check"] == "style_diagnostics" {
+            intent_ui::sensor_summary(ui, &c["measured"]);
+        }
         for p in c["problems"].as_array().into_iter().flatten() {
             let frame = p["frame"].as_u64().map(|f| format!(" · {f}{}", t("프레임", "f"))).unwrap_or_default();
             ui.label(format!("• {}{frame}", p["message"].as_str().unwrap_or_default()));
@@ -464,9 +468,7 @@ fn show_check(ui: &mut egui::Ui, n: usize, c: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[path = "../../../anim_core/tests/common/production_fixture.rs"]
-    #[allow(dead_code)]
-    mod fixture;
+    use super::super::production_fixture as fixture;
 
     fn app(name: &str, frames: u32, keys: &[(&str, u32, [f32; 3])]) -> AnimApp {
         let mut app = super::super::tests::regression_app();
@@ -493,6 +495,10 @@ mod tests {
         out
     }
     fn click(ctx: &egui::Context, app: &mut AnimApp, label: &str) {
+        click_panel(ctx, app, label, frame);
+    }
+    fn click_panel(ctx: &egui::Context, app: &mut AnimApp, label: &str,
+                   frame: impl Fn(&egui::Context, &mut AnimApp, Vec<egui::Event>) -> egui::FullOutput) {
         let _ = frame(ctx, app, vec![]);
         let out = frame(ctx, app, vec![]);
         let pos = out.shapes.iter().find_map(|s| match &s.shape {
@@ -680,6 +686,48 @@ mod tests {
             click(&ctx, &mut app, if first == pose { parts } else { pose });
             assert!(!app.review.production.pose && !app.review.production.accessory);
         }
+    }
+
+    #[test]
+    fn ambiguous_prop_hand_must_be_selected_before_lock_and_submission() {
+        let _device = super::super::tests::TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = app("Idle", 120, &[]);
+        app.ui_mode = super::super::UiMode::Simple;
+        rpc(&mut app, "attach_prop", json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        let mut second = app.attached_props[0].clone();
+        second.local_offset.translation.x += 0.002;
+        app.attached_props.push(second);
+        assert_eq!(app.intent_defaults().unwrap().1, None);
+        app.review.motion.draft()["action"] = json!("idle");
+        let ctx = egui::Context::default();
+        let press = |app: &mut AnimApp, label: &str| {
+            click_panel(&ctx, app, label, |ctx, app, events| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.,1600.))),
+                    events, ..Default::default()
+                }, |ui| app.motion_content(ui));
+                out.textures_delta.clear();
+                out
+            });
+        };
+        press(&mut app, t("반복 연결 필수", "Require loop continuity"));
+        let lock = t("동작 스타일 잠금", "Lock motion style");
+        press(&mut app, lock);
+        assert_eq!(app.review.motion.style["weapon"], "auto");
+        assert!(app.stacks[0].motion_style.is_none());
+        let enabled = || ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("test style lock enabled")));
+        assert_eq!(enabled(), Some(false));
+        press(&mut app, intent_ui::label("weapon", "auto"));
+        press(&mut app, intent_ui::label("weapon", "right"));
+        assert_eq!(app.review.motion.style["weapon"], "right");
+        egui::Popup::close_all(&ctx);
+        press(&mut app, lock);
+        assert_eq!(enabled(), Some(true));
+        assert_eq!(app.stacks[0].motion_style.as_ref().unwrap()["request"]["weapon"], "right");
+        app.review.production.load(Some(0), &Value::Null);
+        app.review.production.purpose = "가만히 숨을 고르며 주변을 살핍니다".into();
+        click(&egui::Context::default(), &mut app, t("제작 의도 제출","Submit intent"));
+        assert!(app.stacks[0].production_intent.is_some(), "{:?}", app.review.production.error);
     }
 
     #[test]

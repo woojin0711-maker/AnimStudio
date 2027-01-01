@@ -319,8 +319,7 @@ impl RoomStore for Server {
     }
 
     fn create(&mut self, name: &str, source: Option<&str>, clips: bool) {
-        let mut room = AnimSession::default();
-        room.room_name = name.to_owned();
+        let mut room = AnimSession { room_name: name.to_owned(), ..Default::default() };
         if let Some(src) = source.and_then(|n| self.room(n)) {
             room.model = src.model.clone();
             room.model_path = src.model_path.clone();
@@ -1274,8 +1273,8 @@ mod tests {
         let quat = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
         let turned = |i: usize| quat(&before[i]).iter().zip(quat(&after[i])).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) > 1e-3;
         assert!(!turned(0), "the metacarpal must stay: {:?} -> {:?}", before[0], after[0]);
-        for i in 1..grip_bones.len() {
-            assert!(turned(i), "{} did not curl", grip_bones[i]);
+        for (i, bone) in grip_bones.iter().enumerate().skip(1) {
+            assert!(turned(i), "{bone} did not curl");
         }
 
         // Main joints shown by hand: a finger joins, comes back to auto, and is saved with the project.
@@ -1936,8 +1935,7 @@ mod tests {
     #[test]
     fn appearing_gui_preserves_parked_models_when_active_room_is_empty() {
         let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut server = Server::default();
-        server.in_window = Some(false);
+        let mut server = Server { in_window: Some(false), ..Default::default() };
         server.enter_scene(Some("empty")).unwrap();
         for name in ["main", "worker_b"] {
             let room = server.parked.entry(name.to_owned()).or_default();

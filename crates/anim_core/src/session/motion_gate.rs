@@ -172,8 +172,7 @@ struct Evaluation {
 impl Evaluation {
     fn mark(
         &mut self,
-        group: &str,
-        code: &str,
+        (group,code): (&str,&str),
         required: bool,
         score: Option<f32>,
         ok: bool,
@@ -195,8 +194,7 @@ impl Evaluation {
         let ok = v.is_some_and(|v| inside(v, range));
         let info = json!({"value":v,"range":range});
         self.mark(
-            g,
-            id,
+            (g,id),
             required,
             v.filter(|_| ok || level != "UNVERIFIED")
                 .map(|_| if ok { 100. } else { 0. }),
@@ -231,8 +229,7 @@ impl Evaluation {
         let failures = iter().filter(|x| x["blocking"] == true).count();
         let advisory = iter().filter(|x| x["severity"] == "P2").count();
         self.mark(
-            group,
-            name,
+            (group,name),
             true,
             (!missing).then_some(if failures > 0 {
                 0.
@@ -264,6 +261,7 @@ impl Evaluation {
     fn styles(&mut self, b: &Brief, m: &Samples, scope: Scope, airborne: bool) {
         self.style = json!({});
         for (id, r) in &b.rules {
+            if style::policy::SENSORS.contains(&id.as_str()) { continue; }
             if airborne && !r.required && FOOTFALL_RULES.contains(&id.as_str()) {
                 continue;
             }
@@ -295,8 +293,7 @@ impl Evaluation {
             };
             let score = result["score"].as_f64().map(|v| v as f32);
             self.mark(
-                &r.group,
-                &code,
+                (&r.group,&code),
                 r.required,
                 score,
                 !blocked(severity),
@@ -1396,15 +1393,16 @@ impl AnimSession {
     }
 
     pub(super) fn motion_verdict(&mut self, finalize: bool, args: &Value) -> Result<Value, String> {
-        self.motion_verdict_of(finalize, args, Scope::Motion)
+        let attacks=self.current_attack_evidence()?;
+        self.motion_verdict_of(finalize, args, Scope::Motion,&attacks)
     }
 
-    pub(super) fn motion_verdict_of(&mut self, finalize: bool, args: &Value, scope: Scope) -> Result<Value, String> {
-        let result = self.evaluate_motion(finalize, args, scope)?;
+    pub(super) fn motion_verdict_of(&mut self, finalize: bool, args: &Value, scope: Scope, attacks:&[Value]) -> Result<Value, String> {
+        let result = self.evaluate_motion(finalize, args, scope,attacks)?;
         Ok(self.current_stack().unwrap().report_locks(result))
     }
 
-    fn evaluate_motion(&mut self, finalize: bool, args: &Value, scope: Scope) -> Result<Value, String> {
+    fn evaluate_motion(&mut self, finalize: bool, args: &Value, scope: Scope, attacks:&[Value]) -> Result<Value, String> {
         if !args.as_object().is_some_and(|x| x.is_empty()) {
             return Err(
                 "검사 중에는 조건을 변경할 수 없습니다. / No overrides during review.".into(),
@@ -1575,7 +1573,11 @@ impl AnimSession {
                 if matches!(q.action.as_str(),"strike"|"slash"|"thrust"|"kick"|"bite") || self.current_stack().and_then(|s|s.production_intent.as_ref()).is_some_and(|v|v["form"]["hits"].is_array()) {
                     let path:Vec<_>=m.frames.iter().map(|x|(x.t,x.pose_deg)).collect();
                     for (n, intended, actual) in self.blow_times(q,impact)? {
-                        if let Some(mut data)=crate::dynamics::timing_defects(&path,actual) {
+                        let release = attacks.iter().find(|r| r["check"] == "hit_contact" && r["hit"] == n
+                            && r["measured"]["hitstop_hold"] == true)
+                            .and_then(|r| r["measured"]["hold_end_s"].as_f64())
+                            .map_or(actual, |t| (t as f32).max(actual));
+                        if let Some(mut data)=crate::dynamics::timing_defects(&path,actual,release) {
                             data["hit"]=json!(n);
                             data["intended_s"]=json!(intended);
                             e.issues.push(issue("hit_timing","P1","이 타격의 예비 동작·가속·여운 중 두 가지 이상이 부족합니다.",data));
@@ -2208,7 +2210,7 @@ impl AnimSession {
             "선택한 카메라에서 무기 또는 주 동작 부위의 가림을 확인하세요.",
         );
         if let Some(b) = &style {
-            base["policy13"]=segments::evaluate(b,&m,&mut e);
+            base["policy13"]=segments::evaluate(b,&m,&mut e,attacks);
             if lateral && b.rules.get("width").is_some_and(|r|!r.required) {
                 let mut side = b.clone();
                 side.rules.remove("width");
@@ -2556,7 +2558,7 @@ mod tests {
             }
             let mut e = Evaluation::default();
             for (key, _, _) in GROUPS {
-                e.mark(key, "positive", true, Some(100.), true, json!(1), 100.);
+                e.mark((key, "positive"), true, Some(100.), true, json!(1), 100.);
             }
             e.styles(&b, &m, Scope::Motion, false);
             let result = e.finish(json!({}), true, None);
@@ -2569,7 +2571,7 @@ mod tests {
     fn score_threshold_does_not_silently_round_up() {
         let mut e = Evaluation::default();
         for (key, _, _) in GROUPS {
-            e.mark(key, "test", false, Some(80.), true, json!(8), 1.);
+            e.mark((key, "test"), false, Some(80.), true, json!(8), 1.);
         }
         let r = e.finish(json!({}), true, Some(81.));
         assert_eq!(r["status"], "blocked");
@@ -2959,6 +2961,11 @@ mod policy_ten {
         gait_cycles(&m, false, true, true, &mut v);
         assert!(has(&v,"cross"));
         m.giant=true;
+        m.hip_width=0.3499;
+        v.clear();
+        gait_cycles(&m,false,true,true,&mut v);
+        assert!(has(&v,"cross"),"T15");
+        m.hip_width=0.35;
         v.clear();
         gait_cycles(&m, false, true, true, &mut v);
         assert!(!has(&v, "cross"));
@@ -2984,14 +2991,14 @@ mod policy_ten {
             }
             assert!(crate::upper_body::isolated_arm(&a).is_none());
             let mut path: Vec<_> = f.iter().map(|x| (x.t, 1.)).collect();
-            assert!(crate::dynamics::timing_defects(&path, 0.5).is_none());
+            assert!(crate::dynamics::timing_defects(&path, 0.5, 0.5).is_none());
             for x in &mut path {
                 if x.0 > 0.5 && x.0 <= 0.6 {
                     x.1 = 0.;
                 }
             }
-            assert!(crate::dynamics::timing_defects(&path, 0.5).is_some());
-            assert!(crate::dynamics::timing_defects(&path, 0.9).is_none());
+            assert!(crate::dynamics::timing_defects(&path, 0.5, 0.5).is_some());
+            assert!(crate::dynamics::timing_defects(&path, 0.9, 0.9).is_none());
         }
     }
 }

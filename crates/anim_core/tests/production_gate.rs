@@ -2093,3 +2093,278 @@ fn audit_fast_weapon_uses_strictest_segment_limit() {
         never_leaves(&mut s,"hidden_attack");
     }
 }
+
+#[test]
+fn stage5a_required_local_global_and_ground() {
+    let mut form=idle_form("human","none");
+    form["style"]["required"]=json!(["spine_rom","two_hand_spacing"]);
+    form["segments"]=json!([
+        {"body_mask":"full","start_s":0.,"end_s":1.,"action":"idle","stance":"upright","local_required":["pelvis_height","spine_rom"]},
+        {"body_mask":"full","start_s":1.,"end_s":2.,"action":"idle","stance":"crouched","local_required":["pelvis_height","quadruped_phase"]}]);
+    let mut s=made(human(),"Idle",120,IDLE,form.clone());
+    let result=call(&mut s,"finalize_motion",json!({})).unwrap();
+    let segments=&result["policy13"]["segments"];
+    assert_eq!(segments[0]["results"]["pelvis_height"]["status"],"ideal","{segments}");
+    assert_eq!(segments[1]["results"]["pelvis_height"]["status"],"outside");
+    assert_eq!(segments[0]["protected_margin_s"],0.);
+    let issues=result["issues"].as_array().unwrap();
+    assert!(issues.iter().any(|x|x["code"]=="local.pelvis_height"&&x["severity"]=="P1"));
+    assert!(issues.iter().any(|x|x["code"]=="local.quadruped_phase"&&x["severity"]=="UNVERIFIED"));
+    assert!(!issues.iter().any(|x|x["code"]=="style.spine_rom"||x["code"]=="style.two_hand_spacing"));
+    form["segments"][1]["stance"]=json!("upright");
+    form["segments"][1]["local_required"]=form["segments"][0]["local_required"].clone();
+    let mut split=made(human(),"Idle",120,IDLE,form.clone());
+    form["segments"].as_array_mut().unwrap().pop();
+    form["segments"][0]["end_s"]=json!(2.);
+    let mut whole=made(human(),"Idle",120,IDLE,form);
+    let a=call(&mut split,"finalize_motion",json!({})).unwrap();
+    let b=call(&mut whole,"finalize_motion",json!({})).unwrap();
+    for k in ["score","required","coverage","issues","policy13"]{assert_eq!(a[k],b[k],"{k}");}
+    for (rig,model,parts) in [
+        ("human",human(),vec!["left_hand","right_hand","left_knee","right_knee","pelvis","trunk"]),
+        ("quadruped",beast(),vec!["left_front_foot","right_front_foot","left_hind_foot","right_hind_foot"])]{
+        let mut form=idle_form(rig,"none");
+        form["contacts"]=parts.iter().map(|p|json!({"part":p,"on":"ground","start_s":0.,"end_s":0.5})).collect();
+        let mut s=made(model,"Idle",120,IDLE,form);
+        let v=call(&mut s,"finalize_motion",json!({})).unwrap();
+        let failures:Vec<_>=v["issues"].as_array().unwrap().iter().filter(|i|i["code"]=="contact").collect();
+        assert!(failures.iter().all(|i|i["severity"]=="P1"),"{failures:?}");
+        assert_eq!(failures.len(),if rig=="human"{6}else{0},"{failures:?}");
+    }
+}
+#[test]
+fn stage5a_t02_t09_t10_t15_t17_still_legs_cannot_borrow_upper_body_motion(){
+    for (action,gait) in [("side_step","alternate"),("walk","antalgic"),("run","alternate")] {
+        let mut form=idle_form("human","none");
+        form["style"]["action"]=json!(action);
+        form["style"]["ground_speed_mps"]=json!(if action=="run"{100.}else{0.});
+        if action=="side_step"{form["style"]["preset"]=json!("golem");}
+        if action=="walk"{form["style"]["state"]=json!("wounded");}
+        form["segments"]=json!([
+            {"body_mask":"lower_body","start_s":0.,"end_s":2.,"action":action,"side":"left","gait":gait,"local_required":["flight_fraction"]},
+            {"body_mask":"upper_body","start_s":0.,"end_s":2.,"arm_posture":"relaxed"}]);
+        let mut s=made(human(),"Move",120,IDLE,form);
+        let v=call(&mut s,"finalize_motion",json!({})).unwrap();
+        let issues=v["issues"].as_array().unwrap();
+        assert!(issues.iter().any(|i|i["code"]=="local.flight_fraction"&&i["severity"]=="UNVERIFIED"),"{issues:?}");
+        assert!(issues.iter().any(|i|i["blocking"]==true&&i["code"]=="steps"),"{issues:?}");
+        if action=="side_step"{assert!(issues.iter().any(|i|i["code"]=="cross"));}
+    }
+}
+#[test]
+fn stage5a_t06_t07_t11_t27_each_hit_has_its_own_contact_and_speed(){
+    let mut form=punch_form();
+    form["hits"]=json!([{"time_s":0.47,"min_speed_mps":2.},{"time_s":0.67,"min_speed_mps":2.}]);
+    let mut s=made(human(),"Atk_Punch",90,PUNCH,form.clone());
+    let report=call(&mut s,"run_production_checks",json!({})).unwrap();
+    let hits:Vec<_>=report["clips"][0]["checks"].as_array().unwrap().iter().filter(|r|r["check"]=="hit_contact").collect();
+    assert_eq!(hits.len(),2);
+    assert_eq!(hits[0]["status"],"passed");
+    assert_eq!(hits[1]["status"],"failed");
+    assert_ne!(hits[0]["measured"]["speed_m_s"],hits[1]["measured"]["speed_m_s"]);
+    for invalid in ["charge_hold","feint","counter","mixed","grab"]{
+        let mut bad=form.clone();
+        bad["segments"]=json!([{"body_mask":"full","start_s":0.,"end_s":1.5,"action":invalid}]);
+        assert!(call(&mut session(human(),"Atk_Punch",90,&[]),"submit_production_intent",bad).is_err(),"{invalid}");
+    }
+}
+#[test]
+fn stage5a_t16_t21_t24_new_receipt_and_equipment_cannot_reuse_pass(){
+    let mut s=armed_idle();
+    passed(&mut s);
+    s.props[0].visible=false;
+    never_leaves(&mut s,"hidden");
+    s.props[0].visible=true;
+    let left=s.model.as_ref().unwrap().skeleton.find_bone_by_name("hand_l").unwrap();
+    s.props[0].socket_bone=left;
+    never_leaves(&mut s,"swapped");
+    let mut s=session(human(),"Atk_Punch",90,PUNCH);
+    call(&mut s,"submit_production_intent",punch_form()).unwrap();
+    mark(&mut s,0.47);
+    key(&mut s,&[("head",14,[0.,4.0001,0.])]);
+    assert!(failed(&mut s).contains(&"submission".into()));
+    call(&mut s,"duplicate_clip",json!({"name":"Atk_Punch_Copy"})).unwrap();
+    s.active_stack=Some(1);
+    assert!(!s.stacks[1].has_chat_intent());
+    never_leaves(&mut s,"tiny_edit_copy");
+}
+
+#[test]
+fn stage5a_contact_boundary(){
+    let mut f=punch_form();
+    f["hits"][0]["time_s"]=json!(0.5);
+    f["hits"][0]["hitstop_s"]=json!(0.1);
+    f["style"]["required"]=json!(["hitstop_hold"]);
+    let mut keys=vec![];
+    for &(bone,frame,start) in PUNCH {
+        if matches!(frame,30|36) { continue; }
+        keys.push((bone,frame,start));
+        if frame!=20 {continue;}
+        let at=|n|PUNCH.iter().find(|k|k.0==bone&&k.1==n).map(|k|k.2);
+        let end=at(30).unwrap();
+        for i in 29..=35 {
+            let mut r=std::array::from_fn(|j|start[j]+(end[j]-start[j])*9./10.);
+            r[0]+=0.02*(i%2) as f32;
+            keys.push((bone,i,r));
+        }
+        keys.extend([(bone,37,end),(bone,42,at(36).unwrap_or(end))]);
+    }
+
+
+    f["style"]["target"]["radius"]=json!(0.21);
+    let mut s=made(human(),"Atk_Punch",90,&keys,f.clone());
+    let (report,contact)=check_row(&mut s,"hit_contact");
+    assert!((contact["measured"]["first_s"].as_f64().unwrap()*60.-28.).abs()<1e-8);
+    assert_eq!(contact["measured"]["hitstop_hold"],true);
+    assert_eq!(report["status"],"passed","{}",report["failed"]);
+    f["hits"][0].as_object_mut().unwrap().remove("hitstop_s");
+    for delay in [1.,1.55,2.] {
+        let mut s=made(human(),"Atk_Punch",90,&keys,f.clone());
+        call(&mut s,"add_marker",json!({"name":"HitStop","time":(28.+delay)/60.,"end_time":(34.+delay)/60.})).unwrap();
+        assert_eq!(failed(&mut s).is_empty(),delay==1.);
+    }
+}
+#[test]
+fn stage5a_t09_t17_slide_and_lower_floor_cannot_hide_drag(){
+    let mut form=idle_form("human","none");
+    form["style"]["floor_y"]=json!(-0.099);
+    let mut s=session(human(),"Idle",120,&[]);
+    assert!(call(&mut s,"submit_production_intent",form).unwrap_err().contains("floor_y"));
+    let mut form=idle_form("human","none");
+    form["style"]["action"]=json!("slide");
+    form["loop"]=json!(false);
+    let mut s=made(human(),"Slide",120,IDLE,form);
+    shift(&mut s,"pelvis",&[(0,[0.;3]),(120,[0.,0.,1.])]);
+    let v=call(&mut s,"finalize_motion",json!({})).unwrap();
+    assert!(v["issues"].as_array().unwrap().iter().any(|i|i["blocking"]==true && matches!(i["code"].as_str(),Some("double_skate"|"frozen_travel"|"foot_skate"|"propulsion"))),"{}",v["issues"]);
+}
+
+#[test]
+fn stage5b_strike_segment_uses_the_clip_or_hit_target() {
+    for per_hit in [false, true] {
+        let mut form = punch_form();
+        form["style"]["segments"] = json!([{"start_s":0,"end_s":1.5,"body_mask":"full",
+            "action":"strike","phase":"active","local_required":["tip_speed"]}]);
+        if per_hit {
+            form["hits"][0]["target"] = form["style"].as_object_mut().unwrap().remove("target").unwrap();
+        }
+        let mut s = made(human(), "Atk_Punch", 90, PUNCH, form);
+        let v = call(&mut s, "validate_motion", json!({})).unwrap();
+        let row = &v["policy13"]["segments"][0];
+        assert!(row["composition_error"].is_null(), "{}", row["composition_error"]);
+        assert_eq!(v["status"], "passed", "{}", v["issues"]);
+        assert!(row["signals"]["tip_speed"].as_f64().unwrap() > 5.);
+        assert_eq!(row["results"]["tip_speed"]["status"], "ideal");
+    }
+}
+
+#[test]
+fn stage5b_tip_follows_the_selected_weapon_and_never_switches_hands() {
+    let sample = |model, weapon: &str, side: &str, prop: bool| {
+        let mut s = session(model, "Idle", 120, &[]);
+        if prop {
+            call(&mut s, "attach_prop", json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+        }
+        let mut style = idle_form("human",weapon)["style"].clone();
+        style["segments"] = json!([{"start_s":0,"end_s":2,"body_mask":"full","action":"idle",
+            "side":side,"local_required":["tip_speed","tip_accel_brake"]}]);
+        call(&mut s, "lock_motion_style", style).unwrap();
+        key(&mut s, &[("hand_l",0,[0.;3]),("hand_l",60,[55.,0.,0.]),("hand_l",120,[0.;3]),
+                       ("hand_r",0,[0.;3]),("hand_r",60,[15.,0.,0.]),("hand_r",120,[0.;3])]);
+        let v = call(&mut s, "validate_motion", json!({})).unwrap();
+        let row = &v["policy13"]["segments"][0];
+        assert!(row["composition_error"].is_null(), "{}", row["composition_error"]);
+        for id in ["tip_speed", "tip_accel_brake"] {
+            assert_eq!(row["results"][id]["status"], "ideal", "{weapon} {side} {id}");
+        }
+        for k in ["accel_m_s2","brake_m_s2"] {
+            assert!(row["signals"]["tip_accel_brake"][k].as_f64().unwrap() > 0.);
+        }
+        row["signals"]["tip_speed"].as_f64().unwrap()
+    };
+    let l = sample(knife(90.), "left", "left", false);
+    let r = sample(grown("weapon_r", "hand_r", true), "right", "right", false);
+    assert!(l > r && r > 0.);
+    // Copy the left knife's joints and rigid blade onto the other hand.
+    // The right blade comes last, so always picking the first shaft cannot pass.
+    let pair = || {
+        let mut model = knife(90.);
+        let s = &mut model.skeleton;
+        let left = s.find_bone_by_name("weapon_l").unwrap();
+        let right = s.bones.len();
+        let hand = s.find_bone_by_name("hand_r").unwrap();
+        for suffix in ["", "_a", "_b"] {
+            let src = s.find_bone_by_name(&format!("weapon_l{suffix}")).unwrap();
+            let mut bone = s.bones[src].clone();
+            bone.name = format!("weapon_r{suffix}");
+            // Match the single-knife controls in world space, including the
+            // different bind rotations of the left and right hands.
+            let parent = if suffix.is_empty() {
+                let left_hand = s.bones[left].parent.unwrap();
+                let basis = s.bones[hand].inverse_bind * s.bones[left_hand].inverse_bind.inverse();
+                bone.rest_local.translation = basis.transform_vector3(bone.rest_local.translation);
+                bone.rest_local.rotation = Quat::from_mat4(&basis) * bone.rest_local.rotation;
+                hand
+            } else { right };
+            bone.parent = Some(parent);
+            bone.inverse_bind = bone.rest_local.to_mat4().inverse() * s.bones[parent].inverse_bind;
+            s.bones.push(bone);
+        }
+        let shift = s.bones[right].inverse_bind.inverse() * s.bones[left].inverse_bind;
+        let mesh = &mut model.primitives[0];
+        let base = mesh.vertices.len();
+        // The fixture's final six vertices and eight triangles are the blade.
+        for i in base-6..base {
+            let mut v = mesh.vertices[i];
+            assert_eq!(v.joints[0] as usize, left);
+            v.joints[0] = right as u32;
+            v.position = shift.transform_point3(Vec3::from(v.position)).to_array();
+            mesh.vertices.push(v);
+        }
+        for i in mesh.indices.len()-24..mesh.indices.len() {
+            mesh.indices.push(mesh.indices[i] + 6);
+        }
+        model
+    };
+    for (hand, expected) in [("left",l),("right",r)] {
+        for weapon in [hand, "dual"] {
+            let value = sample(pair(), weapon, hand, false);
+            assert!((value - expected).abs() < 1e-5, "{weapon} {hand} {value} vs {expected}");
+        }
+    }
+    assert!((sample(pair(), "dual", "both", false) - l).abs() < 1e-5);
+    assert!(sample(grown("weapon_l", "hand_l", false), "left", "left", false) > 0.);
+
+    assert!((sample(knife(90.), "two_hand", "left", false) - l).abs() < 1e-5);
+    // If an axis cannot be determined, a blade on the opposite hand must
+    // not supply the missing evidence.
+    let mut ambiguous = pair();
+    for suffix in ["a","b"] {
+        let sk = &mut ambiguous.skeleton;
+        let index = sk.find_bone_by_name(&format!("weapon_r_{suffix}")).unwrap();
+        sk.bones[index].name = format!("helper_{suffix}");
+    }
+    let right = ambiguous.skeleton.find_bone_by_name("weapon_r").unwrap();
+    let origin = ambiguous.skeleton.bones[right].inverse_bind.inverse().w_axis.truncate();
+    for v in &mut ambiguous.primitives[0].vertices {
+        if v.joints[0] as usize == right {
+            v.position = origin.to_array();
+        }
+    }
+    let mut s = session(ambiguous, "Idle", 120, &[]);
+    let mut style = idle_form("human", "dual")["style"].clone();
+    style["segments"] = json!([{"start_s":0,"end_s":2,"body_mask":"full","action":"idle",
+        "side":"right","local_required":["tip_speed"]}]);
+    call(&mut s, "lock_motion_style", style).unwrap();
+    key(&mut s, IDLE);
+    let v = call(&mut s, "validate_motion", json!({})).unwrap();
+    assert_eq!(v["policy13"]["segments"][0]["results"]["tip_speed"]["status"], "unverified");
+    assert!(v["issues"].as_array().unwrap().iter().any(|i|
+        i["code"]=="local.tip_speed" && i["severity"]=="UNVERIFIED" && i["blocking"]==true));
+    let attached = sample(human(), "right", "right", true);
+    assert!(attached > 0.);
+    assert!((sample(knife(90.), "left", "left", true) - l).abs() < 1e-5);
+    for (side, expected) in [("left",l),("right",attached),("both",l.max(attached))] {
+        assert!((sample(knife(90.), "dual", side, true) - expected).abs() < 1e-5);
+    }
+}

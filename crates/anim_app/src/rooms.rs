@@ -751,14 +751,13 @@ impl AnimApp {
                         action = Some(("merge_room_clips", name.to_owned()));
                         ui.close();
                     }
-                    if name != MAIN_ROOM {
-                        if ui.add_enabled(!active || !main_busy, egui::Button::new(t("작업실 닫기", "Close room")))
+                    if name != MAIN_ROOM
+                        && ui.add_enabled(!active || !main_busy, egui::Button::new(t("작업실 닫기", "Close room")))
                             .on_disabled_hover_text(t("메인 작업실의 명령이 끝나면 이 탭을 닫고 메인으로 돌아갈 수 있습니다.", "Wait for Main to finish before returning there."))
                             .on_hover_text(t("작업이 끝난 탭을 닫습니다. 되돌릴 수 없으니 먼저 저장하거나 메인으로 가져오세요.", "Close this tab permanently. Save or import the clips first.")).clicked() {
                             action = Some(("close_room", name.to_owned()));
                             ui.close();
                         }
-                    }
                 });
             }
             if ui.button("+").on_hover_text(t("다른 모델로 처음부터 작업할 빈 작업실을 엽니다. 같은 모델로 시작하려면 탭을 마우스 오른쪽 단추로 눌러 복제하세요.", "Open an empty room. Right-click a tab to duplicate it instead.")).clicked() {

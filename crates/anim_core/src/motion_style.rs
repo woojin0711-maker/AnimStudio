@@ -351,7 +351,7 @@ pub struct Rule {
     pub weight: f32,
     pub hint: String,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Override {
     pub ideal: Option<[f32; 2]>,
@@ -1365,16 +1365,21 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
     if q.footless() {
         rules.retain(|id, _| matches!(id.as_str(), "accel_pct" | "decel_pct"));
     }
+    for id in q.required.iter().chain(q.overrides.keys()) {
+        if let Some(rule) = policy::sensor_rule(input, id) {
+            rules.insert(id.clone(), rule);
+        }
+    }
     for id in &q.required {
         let r = rules
             .get_mut(id)
-            .ok_or_else(|| format!("적용할 수 없는 필수 항목 / Inactive rule: {id}"))?;
+            .ok_or_else(|| format!("이 동작에서는 {id} 검사를 쓰지 않습니다. 필수 항목 목록에서 빼거나 기본 동작을 바꾸세요."))?;
         r.required = true;
     }
     for (id, o) in &q.overrides {
         let r = rules
             .get_mut(id)
-            .ok_or_else(|| format!("적용할 수 없는 항목 / Inactive rule: {id}"))?;
+            .ok_or_else(|| format!("이 동작에서는 {id} 검사를 쓰지 않습니다. 항목 목록에서 빼거나 기본 동작을 바꾸세요."))?;
         if o.required == Some(false) && r.required {
             return Err(format!("필수 조건 충돌 / Conflicting requirement: {id}"));
         }
@@ -1404,6 +1409,13 @@ pub fn preview(input: &Value) -> Result<Value, String> {
     let mut v = serde_json::to_value(&b).map_err(|e| e.to_string())?;
     v["warnings"]=json!(warnings);
     v["timeline"]=plan;
+    v["sensor_targets"]=json!(policy::sensor_targets(&b,&canonical));
+    for segment in canonical["segments"].as_array().into_iter().flatten() {
+        let axes=policy::segment_input(&b,segment);
+        let targets=policy::segment_rules(&b,&axes)?;
+        if v["segment_targets"].is_null(){v["segment_targets"]=json!([]);}
+        v["segment_targets"].as_array_mut().unwrap().push(json!({"start_s":segment["start_s"],"end_s":segment["end_s"],"body_mask":segment["body_mask"],"targets":targets}));
+    }
     v["rule_owners"]=policy::taxonomy()["rules"].clone();
     v["profile"]=policy::profile(&b);
     if b.request.gait() && b.request.rig.as_deref() != Some("multiped") {

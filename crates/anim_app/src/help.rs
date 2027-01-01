@@ -652,7 +652,9 @@ mod tests {
 
     #[test]
     fn policy13_is_searchable_in_all_five_manuals() {
-        for (category, needle) in [("동작 스타일", "317값"), ("제작 의도와 내보내기 검사", "UNVERIFIED"),
+        for (category, needle) in [("동작 스타일", "x_factor_rom"), ("제작 의도와 내보내기 검사", "29~35프레임"),
+            ("타임라인", "12부위"), ("용어 사전", "실측 보행 주기"), ("AI 에이전트 연동 (MCP)", "segment_targets"),
+            ("동작 스타일", "317값"), ("제작 의도와 내보내기 검사", "UNVERIFIED"),
             ("타임라인", "L3"), ("용어 사전", "Hildebrand"), ("AI 에이전트 연동 (MCP)", "boundary_margin_s")] {
             assert!(pages().iter().any(|p| p.category == category && p.title.contains("정책 13") && p.body.contains(needle)), "{category}");
         }

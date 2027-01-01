@@ -362,10 +362,9 @@ impl AnimApp {
                 .on_hover_text(format!("박스 선택된 키가 있으면 모두 삭제하고, 아니면 현재 시간의 선택 본(전체 본 선택 시 전신) 키를 삭제합니다 (단축키: {}).", self.prefs.shortcuts.text(Action::DeleteKeys)))
                 .on_disabled_hover_text("클립과 삭제할 키/본을 선택하세요.")
                 .clicked()
+                && !self.delete_selected_keys()
             {
-                if !self.delete_selected_keys() {
-                    self.delete_keys_at_current_time(self.all_bones_selected);
-                }
+                self.delete_keys_at_current_time(self.all_bones_selected);
             }
             sticky_menu(ui, t("키 ▼", "Keys ▼"), |ui| {
                 if ui
@@ -1647,20 +1646,18 @@ impl AnimApp {
                     cur_max,
                     changed,
                     ..
-                }) => {
-                    if changed {
-                        self.record_clip("키 간격 바꾸기", base_stack);
-                        if cur_max > self.tl_view_end {
-                            self.tl_view_end = cur_max + 0.1;
-                        }
-                        let orig_f = ((orig_max - orig_min) * fps).round().max(1.0) as i64;
-                        let new_f = ((cur_max - cur_min) * fps).round().max(1.0) as i64;
-                        let ratio = (cur_max - cur_min) / (orig_max - orig_min).max(1e-4);
-                        self.status_msg =
-                            format!("구간 길이 확정: {orig_f}F → {new_f}F ({ratio:.2}x)");
+                }) if changed => {
+                    self.record_clip("키 간격 바꾸기", base_stack);
+                    if cur_max > self.tl_view_end {
+                        self.tl_view_end = cur_max + 0.1;
                     }
+                    let orig_f = ((orig_max - orig_min) * fps).round().max(1.0) as i64;
+                    let new_f = ((cur_max - cur_min) * fps).round().max(1.0) as i64;
+                    let ratio = (cur_max - cur_min) / (orig_max - orig_min).max(1e-4);
+                    self.status_msg =
+                        format!("구간 길이 확정: {orig_f}F → {new_f}F ({ratio:.2}x)");
                 }
-                None => {}
+                Some(TimelineKeyAction::Scale { .. }) | None => {}
             }
             consumed_modal_click = true;
         }
@@ -2181,21 +2178,19 @@ impl AnimApp {
                             cur_max,
                             changed,
                             ..
-                        }) => {
-                            if changed {
-                                self.record_clip("키 간격 바꾸기", base_stack);
-                                if cur_max > self.tl_view_end {
-                                    self.tl_view_end = cur_max + 0.1;
-                                }
-                                let orig_f = ((orig_max - orig_min) * fps).round().max(1.0) as i64;
-                                let new_f = ((cur_max - cur_min) * fps).round().max(1.0) as i64;
-                                let ratio = (cur_max - cur_min) / (orig_max - orig_min).max(1e-4);
-                                self.status_msg = format!(
-                                    "구간 길이 변경 완료: {orig_f}F → {new_f}F ({ratio:.2}x)"
-                                );
+                        }) if changed => {
+                            self.record_clip("키 간격 바꾸기", base_stack);
+                            if cur_max > self.tl_view_end {
+                                self.tl_view_end = cur_max + 0.1;
                             }
+                            let orig_f = ((orig_max - orig_min) * fps).round().max(1.0) as i64;
+                            let new_f = ((cur_max - cur_min) * fps).round().max(1.0) as i64;
+                            let ratio = (cur_max - cur_min) / (orig_max - orig_min).max(1e-4);
+                            self.status_msg = format!(
+                                "구간 길이 변경 완료: {orig_f}F → {new_f}F ({ratio:.2}x)"
+                            );
                         }
-                        None => {}
+                        Some(TimelineKeyAction::Scale { .. }) | None => {}
                     }
                 }
             }

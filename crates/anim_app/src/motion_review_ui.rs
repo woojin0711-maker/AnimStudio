@@ -88,7 +88,7 @@ impl AnimApp {
                 "Choose a style before editing and check the current clip and warnings.",
             ));
     }
-    fn motion_content(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn motion_content(&mut self, ui: &mut egui::Ui) {
         let locked = self.current_stack().and_then(|s| s.motion_style.clone());
         let slash = self
             .current_stack()
@@ -281,21 +281,26 @@ impl AnimApp {
                     "Enable the enemy post and disable butt strikes.",
                 ));
             }
-            if ui
+            let need_hand = matches!(defaults, Some((_, None)))
+                && matches!(input["weapon"].as_str(), None | Some("auto"));
+            let lock = ui
                 .add_enabled(
-                    ready && !need_target && matches!(plan, Some(Ok(_))),
+                    ready && !need_hand && !need_target && matches!(plan, Some(Ok(_))),
                     egui::Button::new(t("동작 스타일 잠금", "Lock motion style")),
                 )
                 .on_hover_text(t(
                     "현재 클립에 조건을 저장합니다. 처음부터 다시 고르려면 잠금 직후 되돌리세요.",
                     "Lock these requirements to this clip. Undo immediately to change them.",
                 ))
-                .on_disabled_hover_text(t(
-                    "모델과 클립을 열고 충돌하는 조건이나 누락된 목표를 확인하세요.",
-                    "Open a model and clip. Resolve conflicts and supply a target for attacks.",
-                ))
-                .clicked()
-            {
+                .on_disabled_hover_text(if need_hand {
+                    t("무기 든 손을 먼저 고르세요.", "Choose which hand holds the weapon first.")
+                } else {
+                    t("모델과 클립을 열고 충돌하는 조건이나 누락된 목표를 확인하세요.",
+                      "Open a model and clip. Resolve conflicts and supply a target for attacks.")
+                });
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("test style lock enabled"), lock.enabled()));
+            if lock.clicked() {
                 command = Some(("lock_motion_style", input));
             }
         }
@@ -336,6 +341,7 @@ impl AnimApp {
     }
 }
 fn show_result(ui: &mut egui::Ui, v: &Value) {
+    intent_ui::sensor_summary(ui, &v["policy13"]);
     let status = match v["status"].as_str() {
         Some("passed") => t("검사 통과 · 판정 전", "Passed, pending finalization"),
         Some("finalized") => t("완성 판정 통과", "Finalized"),
