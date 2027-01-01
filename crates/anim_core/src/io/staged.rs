@@ -61,7 +61,12 @@ impl Staged {
     }
 
     /// Moves everything into place, in the order it was asked for. On an error all of it is taken back.
+    /// If restoring an overwritten file also fails, its backup file is preserved and reported in the error.
     pub fn commit(self) -> Result<()> {
+        self.commit_inner(|_| {})
+    }
+
+    fn commit_inner(mut self, before_rollback: impl FnOnce(&[(PathBuf, Option<PathBuf>)])) -> Result<()> {
         // What to undo, newest last: `(file put in place, what stood there before)`, and folders made on the way.
         let mut moved: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
         let mut made: Vec<PathBuf> = Vec::new();
@@ -89,18 +94,39 @@ impl Staged {
             }
             Ok(())
         });
-        if done.is_err() {
+        if let Err(err) = done {
+            before_rollback(&moved);
+            let mut kept_backups: Vec<PathBuf> = Vec::new();
+            let mut rollback_notes: Vec<String> = Vec::new();
             for (to, old) in moved.iter().rev() {
-                let _ = std::fs::remove_file(to);
+                if to.exists() {
+                    let _ = std::fs::remove_file(to);
+                }
                 if let Some(old) = old {
-                    let _ = std::fs::rename(old, to);
+                    if let Err(restore_err) = std::fs::rename(old, to) {
+                        kept_backups.push(old.clone());
+                        rollback_notes.push(format!(
+                            "복원 실패(원본 백업 보존): {} -> {} ({restore_err})",
+                            old.display(),
+                            to.display()
+                        ));
+                    }
                 }
             }
             for dir in made.iter().rev() {
                 let _ = std::fs::remove_dir(dir);
             }
+            if !kept_backups.is_empty() {
+                // Keep staging directories that hold un-restored backups so Drop never deletes them.
+                self.0.retain(|item| !kept_backups.iter().any(|b| b.starts_with(&item.dir)));
+                return Err(Error::new(
+                    err.kind(),
+                    format!("{err}; {}", rollback_notes.join("; ")),
+                ));
+            }
+            return Err(err);
         }
-        done
+        Ok(())
     }
 }
 
@@ -171,6 +197,103 @@ mod tests {
         assert!(s.holds(&dir) && s.holds(&dir.join("a.fbx")));
         assert!(!s.holds(&root.join("a.fbx")) && !s.holds(&dir.join("../../a.fbx")) && !s.holds(&dir.join(root.join("a.fbx"))));
         drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_failure_preserves_backup_and_reports_path() {
+        let root = std::env::temp_dir().join(format!(
+            "animstudio_staged_double_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("taken.fbx")).unwrap();
+        let old_target = root.join("old.fbx");
+        std::fs::write(&old_target, b"old-precious-data").unwrap();
+
+        let mut s = Staged::default();
+        std::fs::write(s.place(old_target.to_str().unwrap()).unwrap(), b"new-1").unwrap();
+        std::fs::write(s.place(root.join("taken.fbx").to_str().unwrap()).unwrap(), b"new-2").unwrap();
+
+        let mut backup_path: Option<PathBuf> = None;
+        let err = s
+            .commit_inner(|moved| {
+                // Replace the first committed file with a directory so rollback cannot restore over it.
+                let (to, old) = &moved[0];
+                backup_path = old.clone();
+                std::fs::remove_file(to).unwrap();
+                std::fs::create_dir(to).unwrap();
+            })
+            .unwrap_err();
+
+        let backup = backup_path.expect("backup path should have been created");
+        assert!(
+            backup.is_file(),
+            "backup file must survive Drop when rollback fails: {}",
+            backup.display()
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-precious-data");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&backup.display().to_string()),
+            "error must report preserved backup path: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_locked_file_rollback_failure_preserves_backup() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "animstudio_staged_winlock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("taken.fbx")).unwrap();
+        let old_target = root.join("old.fbx");
+        std::fs::write(&old_target, b"old-windows-data").unwrap();
+
+        let mut s = Staged::default();
+        std::fs::write(s.place(old_target.to_str().unwrap()).unwrap(), b"new-1").unwrap();
+        std::fs::write(s.place(root.join("taken.fbx").to_str().unwrap()).unwrap(), b"new-2").unwrap();
+
+        let mut backup_path: Option<PathBuf> = None;
+        let mut lock_handle: Option<std::fs::File> = None;
+        let err = s
+            .commit_inner(|moved| {
+                // Hold an exclusive Windows handle on the newly committed target so rollback cannot replace it.
+                let (to, old) = &moved[0];
+                backup_path = old.clone();
+                let handle = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(to)
+                    .unwrap();
+                lock_handle = Some(handle);
+            })
+            .unwrap_err();
+        drop(lock_handle);
+
+        let backup = backup_path.expect("backup path should have been created");
+        assert!(
+            backup.is_file(),
+            "backup file must survive Drop under Windows file lock: {}",
+            backup.display()
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-windows-data");
+        assert!(
+            err.to_string().contains(&backup.display().to_string()),
+            "error must report preserved backup path: {err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

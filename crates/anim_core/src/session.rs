@@ -690,6 +690,16 @@ impl AnimSession {
 
     pub fn save_project_path(&mut self, path: &Path) -> Result<(), String> {
         let proj = self.to_project()?;
+        let mut protected: Vec<&Path> = Vec::new();
+        if let Some(model_path) = self.model_path.as_deref() {
+            protected.push(model_path);
+        }
+        for prop in &self.props {
+            if let PropSource::File(file) = &prop.source {
+                protected.push(Path::new(file));
+            }
+        }
+        crate::project::validate_save_target(path, &proj, &protected).map_err(|e| e.to_string())?;
         save_project(path, &proj).map_err(|e| e.to_string())?;
         self.project_path = Some(path.to_path_buf());
         Ok(())

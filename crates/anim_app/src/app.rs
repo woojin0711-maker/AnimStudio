@@ -1360,6 +1360,15 @@ impl AnimApp {
     fn write_snapshot(&self, path: &Path, mut proj: AnimProject, work: Option<(u64, &str)>) -> Result<AnimProject, String> {
         let source = PathBuf::from(&proj.model_path);
         let (rig, stage) = self.snapshot_rig(path,&source,work.is_some());
+        let mut protected: Vec<&Path> = vec![&source, &rig];
+        if let Some(open_model) = self.model_path.as_deref() {
+            protected.push(open_model);
+        }
+        if work.is_none() {
+            anim_core::project::validate_save_target(path, &proj, &protected).map_err(|e| e.to_string())?;
+        } else {
+            anim_core::project::validate_no_asset_collision(path, &proj, &protected).map_err(|e| e.to_string())?;
+        }
         let bake = self.rig_ui.unsaved;
         if stage {
             proj.model_path = std::path::absolute(&rig).map_err(|e| e.to_string())?.display().to_string();
@@ -14644,6 +14653,88 @@ mod tests {
             let response = call_response(app, scene, method, params);
             assert!(response.ok, "{method}: {:?}", response.error);
             response.result
+        }
+
+        #[test]
+        fn audit_window_model_safety() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            let dir = bundle_directory().unwrap();
+            let sub = dir.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let model = dir.join("my_source.glb");
+            let original = anim_core::io::glb_exporter::glb_bytes(app.model.as_ref().unwrap(), &[]).unwrap();
+            assert_eq!(&original[..4], b"glTF");
+            std::fs::write(&model, &original).unwrap();
+            app.model_path = Some(model.clone());
+            app.rig_ui.unsaved = false;
+
+            let safe = dir.join("demo.animproj.json");
+            call(&mut app, None, "save_project", json!({"path": safe}));
+            assert_eq!(std::fs::read(&model).unwrap(), original);
+            assert_eq!(app.project_path.as_deref(), Some(safe.as_path()));
+
+            // Make an unsaved edit with an Undo step so we verify rejected saves preserve all window state.
+            call(&mut app, None, "add_marker", json!({"name": "Mark", "time": 0.1}));
+            assert!(app.has_unsaved_work());
+            let undo_rev = app.history.revision();
+            let hardlink_json = dir.join("model_alias.json");
+            let hardlink_ok = std::fs::hard_link(&model, &hardlink_json).is_ok();
+
+            let mut rejected = vec![
+                model.clone(),
+                dir.join("MY_SOURCE.GLB"),
+                sub.join("..").join("my_source.glb"),
+                dir.join("bad.fbx"),
+            ];
+            if hardlink_ok {
+                rejected.push(hardlink_json.clone());
+            }
+            for target in &rejected {
+                let reply = call_response(&mut app, None, "save_project", json!({"path": target}));
+                assert!(!reply.ok, "must reject save over {}", target.display());
+                assert_eq!(std::fs::read(&model).unwrap(), original, "source file must not change");
+                assert_eq!(app.project_path.as_deref(), Some(safe.as_path()));
+                assert!(app.has_unsaved_work());
+                assert_eq!(app.history.revision(), undo_rev);
+            }
+
+            // Copy save and overwrite save both still work cleanly.
+            let copy_path = dir.join("copy.animproj.json");
+            call(&mut app, None, "save_project", json!({"path": copy_path}));
+            assert_eq!(app.project_path.as_deref(), Some(safe.as_path()));
+            assert!(app.has_unsaved_work());
+            call(&mut app, None, "save_project", json!({"path": safe}));
+            assert!(!app.has_unsaved_work());
+            // Undo recorded before rejected saves still works.
+            call(&mut app, None, "undo", json!({}));
+            assert!(app.current_stack().unwrap().markers.is_empty());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn audit_window_history_control() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            let original = app.stacks.clone();
+            call(&mut app, None, "new_clip", json!({"name": "A", "duration": 1.0}));
+            call(&mut app, None, "add_marker", json!({"name": "Beat", "time": 0.2}));
+            let marked = app.stacks.clone();
+            call(&mut app, None, "rename_clip", json!({"name": "B"}));
+            call(&mut app, None, "undo", json!({}));
+            assert_eq!(app.stacks, marked);
+            call(&mut app, None, "select_clip", json!({"index": original.len()}));
+            call(&mut app, None, "undo", json!({}));
+            assert!(app.stacks.last().unwrap().markers.is_empty());
+            call(&mut app, None, "redo", json!({}));
+            assert_eq!(app.stacks, marked);
+            call(&mut app, None, "duplicate_clip", json!({}));
+            call(&mut app, None, "undo", json!({}));
+            assert_eq!(app.stacks, marked);
+            call(&mut app, None, "delete_clip", json!({"index": original.len()}));
+            call(&mut app, None, "undo", json!({}));
+            assert_eq!(app.stacks, marked);
         }
 
         fn clone_room(app: &mut AnimApp, name: &str) {

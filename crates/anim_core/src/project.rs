@@ -241,7 +241,276 @@ impl AnimProject {
     }
 }
 
+/// Returns true when `path` is a valid filename for saving a regular AnimStudio project
+/// (`*.animproj.json` or `*.json`, case-insensitive, with a non-empty file stem).
+pub fn is_valid_project_save_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".animproj.json") {
+        !stem.trim().is_empty()
+    } else if let Some(stem) = lower.strip_suffix(".json") {
+        !stem.trim().is_empty()
+    } else {
+        false
+    }
+}
+
+/// Lexically cleans `.` and `..` components without requiring the path to exist on disk.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.pop();
+                } else if out.as_os_str().is_empty() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\` / `\\?\UNC\`) for uniform comparison.
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Canonicalizes the longest existing ancestor and appends remaining components lexically.
+fn resolve_best_effort(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let clean = normalize_lexical(&abs);
+    if let Ok(canon) = std::fs::canonicalize(&clean) {
+        return strip_verbatim(&canon);
+    }
+    let mut tail = Vec::new();
+    let mut cur = clean.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut joined = strip_verbatim(&canon);
+            for part in tail.into_iter().rev() {
+                joined.push(part);
+            }
+            return normalize_lexical(&joined);
+        }
+        let Some(name) = cur.file_name() else {
+            return strip_verbatim(&clean);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return strip_verbatim(&clean);
+        };
+        cur = parent;
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    let s = strip_verbatim(path).to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s.replace('/', "\\").to_lowercase()
+    } else {
+        s
+    }
+}
+
+#[cfg(windows)]
+fn same_file_id(a: &Path, b: &Path) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::raw::HANDLE;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
+
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: HANDLE,
+        ) -> HANDLE;
+        fn GetFileInformationByHandle(
+            h_file: HANDLE,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: HANDLE) -> i32;
+    }
+
+    fn file_id(p: &Path) -> Option<(u32, u32, u32)> {
+        let wide: Vec<u16> = OsStr::new(p).encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `info` is valid for writes.
+        // Desired access 0 queries metadata only so read-locked files still report their ID.
+        unsafe {
+            let h = CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                return None;
+            }
+            let mut info = ByHandleFileInformation::default();
+            let ok = GetFileInformationByHandle(h, &mut info);
+            CloseHandle(h);
+            (ok != 0).then_some((info.volume_serial_number, info.file_index_high, info.file_index_low))
+        }
+    }
+
+    matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(unix)]
+fn same_file_id(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn same_file_id(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+/// Returns true when `a` and `b` refer to the same file path or underlying OS file
+/// (accounting for relative paths, case differences on Windows, symlinks, and hard links).
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    let ra = resolve_best_effort(a);
+    let rb = resolve_best_effort(b);
+    if path_key(&ra) == path_key(&rb) {
+        return true;
+    }
+    same_file_id(&ra, &rb) || same_file_id(a, b)
+}
+
+/// Rejects saving over a directory or any referenced model, rig, or prop file.
+pub fn validate_no_asset_collision(
+    target: &Path,
+    project: &AnimProject,
+    extra_protected: &[&Path],
+) -> Result<(), LoadError> {
+    if target.as_os_str().is_empty() || target.file_name().is_none() {
+        return Err(LoadError::Gltf("저장할 프로젝트 파일 경로가 비어 있습니다.".into()));
+    }
+    if target.is_dir() {
+        return Err(LoadError::Gltf(format!(
+            "폴더 경로에는 프로젝트를 저장할 수 없습니다: {}",
+            target.display()
+        )));
+    }
+    let base_dir = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut protected: Vec<PathBuf> = Vec::new();
+    let mut add_ref = |raw: &Path| {
+        if raw.as_os_str().is_empty() {
+            return;
+        }
+        protected.push(raw.to_path_buf());
+        if raw.is_relative() {
+            if let Some(dir) = base_dir {
+                protected.push(dir.join(raw));
+            }
+        }
+    };
+    if !project.model_path.trim().is_empty() {
+        add_ref(Path::new(&project.model_path));
+    }
+    for prop in &project.props {
+        if let PropSource::File(file) = &prop.source {
+            add_ref(Path::new(file));
+        }
+    }
+    for p in extra_protected {
+        add_ref(p);
+    }
+    for asset in &protected {
+        if same_file_path(target, asset) {
+            return Err(LoadError::Gltf(format!(
+                "원본 모델·리그·소품 파일에는 프로젝트를 저장할 수 없습니다(.animproj.json 같은 별도 파일 이름을 지정하세요): {}",
+                target.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a regular project save destination before creating any directory or temporary file.
+pub fn validate_save_target(
+    target: &Path,
+    project: &AnimProject,
+    extra_protected: &[&Path],
+) -> Result<(), LoadError> {
+    if target.as_os_str().is_empty() || target.file_name().is_none() {
+        return Err(LoadError::Gltf("저장할 프로젝트 파일 경로가 비어 있습니다.".into()));
+    }
+    if target.is_dir() {
+        return Err(LoadError::Gltf(format!(
+            "폴더 경로에는 프로젝트를 저장할 수 없습니다: {}",
+            target.display()
+        )));
+    }
+    if !is_valid_project_save_name(target) {
+        return Err(LoadError::Gltf(format!(
+            "프로젝트 파일은 .animproj.json 또는 .json 형식으로 저장해야 합니다(모델·내보내기 파일에는 저장할 수 없습니다): {}",
+            target.display()
+        )));
+    }
+    validate_no_asset_collision(target, project, extra_protected)
+}
+
 pub fn save_project(path: &Path, project: &AnimProject) -> Result<(), LoadError> {
+    validate_save_target(path, project, &[])?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -268,6 +537,7 @@ fn check_reads_back(json: &[u8]) -> Result<(), LoadError> {
 /// `load_project` reads these as well. `work` is a number for the work being saved and what it is about; they go into
 /// the file's header, where `autosave_work` finds them without unpacking the rest.
 pub fn save_project_compressed(path: &Path, project: &AnimProject, work: (u64, &str)) -> Result<(), LoadError> {
+    validate_no_asset_collision(path, project, &[])?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -589,5 +859,110 @@ mod tests {
         let old: AnimProject = serde_json::from_value(old).expect("single-prop project loads");
         assert_eq!(old.props.len(), 1);
         assert_eq!(old.props[0].socket_bone, 5);
+    }
+
+    #[test]
+    fn save_project_rejects_model_prop_case_relative_and_hardlink_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "animstudio_save_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let model = dir.join("copy.glb");
+        let prop_file = dir.join("sword.glb");
+        let model_bytes = b"glTF-model-original-bytes".to_vec();
+        let prop_bytes = b"glTF-prop-original-bytes".to_vec();
+        std::fs::write(&model, &model_bytes).unwrap();
+        std::fs::write(&prop_file, &prop_bytes).unwrap();
+
+        let hardlink_json = dir.join("model_alias.json");
+        let hardlink_ok = std::fs::hard_link(&model, &hardlink_json).is_ok();
+        let prop_hardlink_json = dir.join("prop_alias.json");
+        let prop_hardlink_ok = std::fs::hard_link(&prop_file, &prop_hardlink_json).is_ok();
+
+        let proj = AnimProject {
+            version: PROJECT_VERSION,
+            model_path: model.display().to_string(),
+            active_stack: Some(0),
+            stacks: vec![LayerStack::from_base(Clip::new_empty("A", 1.0, 60.0))],
+            pose_library: PoseLibrary::default(),
+            colliders: None,
+            props: vec![SavedProp {
+                blade_edge_local: None,
+                double_edged: None,
+                tip_end: None,
+                grip_range: None,
+                source: PropSource::File(prop_file.display().to_string()),
+                socket_bone: 0,
+                local_offset: Transform::IDENTITY,
+                grip_local_pos: Vec3::ZERO,
+                visible: true,
+                bone_poses: Vec::new(),
+                tracks: Vec::new(),
+            }],
+            source_project: None,
+            bone_edits: Vec::new(),
+            joint_limits: BTreeMap::new(),
+            anatomical_joint_limits: BTreeMap::new(),
+            main_joint_overrides: BTreeMap::new(),
+        };
+
+        let rejected = [
+            model.clone(),
+            dir.join("COPY.GLB"),
+            sub.join("..").join("copy.glb"),
+            prop_file.clone(),
+            dir.join("out.fbx"),
+            dir.join("notes.txt"),
+            dir.join(".json"),
+            dir.join(".animproj.json"),
+            dir.clone(),
+        ];
+        for bad in &rejected {
+            assert!(
+                save_project(bad, &proj).is_err(),
+                "expected rejection for {}",
+                bad.display()
+            );
+        }
+        if hardlink_ok {
+            assert!(
+                save_project(&hardlink_json, &proj).is_err(),
+                "hard link to model with .json extension must be rejected"
+            );
+        }
+        if prop_hardlink_ok {
+            assert!(
+                save_project(&prop_hardlink_json, &proj).is_err(),
+                "hard link to prop with .json extension must be rejected"
+            );
+        }
+        assert_eq!(std::fs::read(&model).unwrap(), model_bytes);
+        assert_eq!(std::fs::read(&prop_file).unwrap(), prop_bytes);
+        // No temporary files were created during rejected saves.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "unexpected temp file: {name}");
+        }
+
+        // Valid project names (including overwrite and compound .glb.animproj.json) succeed.
+        for good in [
+            dir.join("work.animproj.json"),
+            dir.join("work.json"),
+            dir.join("copy.glb.animproj.json"),
+        ] {
+            save_project(&good, &proj).expect("valid project save");
+            save_project(&good, &proj).expect("valid project overwrite");
+            assert!(load_project(&good).is_ok());
+        }
+        assert_eq!(std::fs::read(&model).unwrap(), model_bytes);
+        assert_eq!(std::fs::read(&prop_file).unwrap(), prop_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
