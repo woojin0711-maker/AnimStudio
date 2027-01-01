@@ -1,6 +1,7 @@
 //! One verdict for the editor, MCP and generation hooks. The score cannot
 //! cancel a blocker. Recompute from the active, evaluated stack every time.
 use super::{motion_samples::Samples, *};
+mod segments;
 use crate::motion_style::{self as style, Brief, Request, Rule};
 const GROUPS: [(&str, &str, f32); 8] = [
     ("body", "신체 구조", 15.),
@@ -57,7 +58,7 @@ pub(super) fn carries_travel(q: &Request, m: &Samples) -> bool {
 }
 
 fn planted_slip_limit_cm(q: &Request, m: &Samples, moving: bool) -> f32 {
-    if q.action != "run" {
+    if !matches!(q.action.as_str(),"run"|"sprint") {
         return 1.;
     }
     // For root motion, zero ground speed means no *additional* game movement.
@@ -73,7 +74,7 @@ fn planted_slip_limit_cm(q: &Request, m: &Samples, moving: bool) -> f32 {
         return 1.;
     }
     // Allow 25% of the distance covered in 1/30 s, with a 1 cm floor.
-    (speed * (100. * 0.25 / 30.)).max(1.)
+    (speed * (100. * 0.25 / 30.)).clamp(1.,3.)
 }
 
 fn blocked(level: &str) -> bool {
@@ -341,6 +342,9 @@ impl Evaluation {
             total += points;
             groups.push(json!({"key":key,"label":label,"points":points,"max":weight,"measured":measured,"checks":rows.len()}));
         }
+        if available<=0. || !total.is_finite() || self.checks.iter().any(|x|x["required"]==true&&x["measured"]!=true) && !self.issues.iter().any(|i|i["severity"]=="UNVERIFIED") {
+            self.issues.push(issue("measurement","UNVERIFIED","검사 근거나 분모가 없습니다.",Value::Null));
+        }
         let measured = self.checks.iter().filter(|x| x["measured"] == true).count();
         let req = self.checks.iter().filter(|x| x["required"] == true).count();
         let passed = self
@@ -348,7 +352,7 @@ impl Evaluation {
             .iter()
             .filter(|x| x["required"] == true && x["passed"] == true)
             .count();
-        if !self.checks.is_empty() && self.checks.iter().all(|x| x["score"] == 100.) {
+        if !self.checks.is_empty() && self.checks.iter().all(|x| x["score"] == 100. || x["group"]=="contract" && x["passed"]==true) {
             total = 100.;
         }
         if let Some(limit) = threshold.filter(|&x| total < x) {
@@ -709,9 +713,9 @@ fn gait_cycles(
                 .iter()
                 .any(|x| x.side[0].planted() != x.side[1].planted());
             let yaw = cycle.iter().map(|x| x.turn).sum::<f32>() / cycle.len() as f32;
-            data["cross"] = json!({"strict":true,"positive_s":positive,"negative_s":negative,"lift":lift,"min_ratio":cycle.iter().map(|x|x.width).reduce(f32::min),"facing_min":cycle.iter().map(|x|x.facing_width).reduce(f32::min),"turn_deg":yaw,"exempt":m.hip_width>=0.35,"limit":[0.05,0.05]});
+            data["cross"] = json!({"strict":true,"positive_s":positive,"negative_s":negative,"lift":lift,"min_ratio":cycle.iter().map(|x|x.width).reduce(f32::min),"facing_min":cycle.iter().map(|x|x.facing_width).reduce(f32::min),"turn_deg":yaw,"exempt":m.giant && m.hip_width>=0.35,"limit":[0.05,0.05]});
             let fails = positive < 0.04999 || negative < 0.04999 || !lift;
-            if m.hip_width < 0.35 && fails {
+            if (!m.giant || m.hip_width < 0.35) && fails {
                 issues.push(issue(
                     "cross",
                     "P1",
@@ -1204,7 +1208,7 @@ fn knee_events(samples: &[(f32, f32)], fps: f32, looping: bool) -> Vec<Value> {
 
 fn matching_slash(q: &Request, existing: Option<&Value>) -> Result<Option<Value>, String> {
     let mut slash = existing.cloned();
-    if q.action == "slash" {
+    if q.has_action("slash") {
         let old = slash.clone().unwrap_or_default();
         let target = q.target.clone().unwrap_or_else(|| old["target"].clone());
         let speed = q
@@ -1329,6 +1333,7 @@ pub(super) fn weaker(old: &Value, new: &Value) -> bool {
     let resolve = |lock: &Value| style::resolve_for(&lock["request"],
         lock["intent"]["form"]["attack_type"].as_str().unwrap_or("none"));
     let (Ok(before), Ok(after)) = (resolve(old), resolve(new)) else { return true };
+    if style::policy::weaker(&old["request"],&new["request"]){return true}
     if (before.request.noble_walk() && !after.request.noble_walk())
         || (before.request.needs_crossing() && !after.request.needs_crossing())
         || (before.request.arm_posture == style::ArmPosture::Relaxed && before.request.arm_posture != after.request.arm_posture)
@@ -1349,12 +1354,14 @@ pub(super) fn weaker(old: &Value, new: &Value) -> bool {
 
 impl AnimSession {
     pub(super) fn lock_motion_style(&mut self, input: &Value) -> Result<Value, String> {
-        self.lock_resolved_style(input, style::resolve(input)?)
+        let mut input=style::policy::normalize(input)?;
+        if let Some(st)=self.current_stack(){style::policy::bind(&mut input,st.duration(),st.fps())?;}
+        self.lock_resolved_style(&input, style::resolve(&input)?)
     }
 
     pub(super) fn lock_resolved_style(&mut self, input: &Value, b: Brief) -> Result<Value, String> {
         let q = &b.request;
-        if matches!(q.action.as_str(), "slash" | "thrust" | "guard") && !q.body_thrust()
+        if (q.has_action("slash") || matches!(q.action.as_str(), "thrust" | "guard") && !q.body_thrust())
             && self.model.as_ref().is_some_and(|m| motion_samples::review_rig(&m.skeleton).kind != "human") {
             return Err("검격·방어와 무기 찌르기는 현재 사람형의 손과 무기만 지원합니다. 다족형이 침이나 다리로 찌르면 rig에 multiped와 strike_bone을 적으세요. / Human rig required.".into());
         }
@@ -1372,6 +1379,8 @@ impl AnimSession {
         }
         let slash = matching_slash(q, st.slash_intent.as_ref())?;
         let mut saved = serde_json::to_value(b).map_err(|e| e.to_string())?;
+        // The frame solver uses f32, while timeline identity keeps the source seconds.
+        if let Some(d)=input.get("duration_s"){saved["request"]["duration_s"]=d.clone()}
         // An omitted posture resolves to preserve but does not constrain the next draft.
         if input.get("arm_posture").is_none() {
             if let Some(request) = saved["request"].as_object_mut() {
@@ -1421,7 +1430,12 @@ impl AnimSession {
             Some(v) => {
                 let kind = st.production_intent.as_ref()
                     .and_then(|intent| intent["form"]["attack_type"].as_str()).unwrap_or("none");
-                let Ok(b) = style::resolve_for(&v["request"], kind) else {
+                let resolved=if v["version"]==1{
+                    style::resolve_bands(&v["request"],Some(kind),false).map(|mut b|{
+                        if b.request.needs_crossing() && !b.rules.get("width").is_some_and(|r|r.required){b.rules.remove("width");} b
+                    })
+                }else{style::resolve_for(&v["request"],kind)};
+                let Ok(b) = resolved else {
                     return Ok(unable("저장된 스타일 조건이 잘못되었습니다."));
                 };
                 let Ok(saved) = serde_json::from_value::<Brief>(v.clone()) else {
@@ -1430,13 +1444,13 @@ impl AnimSession {
                 // A GUI lock may predate the form. Verify the complete old rule set, then score with b.
                 let saved_rules = serde_json::to_value(&saved.rules).ok();
                 let matches_lock = |brief: &Brief| serde_json::to_value(&brief.rules).ok() == saved_rules;
-                if saved.version != 1
+                if !matches!(saved.version,1|2)
                     || !(matches_lock(&b)
                         || style::resolve_bands(&v["request"], Some(kind), false).as_ref().is_ok_and(matches_lock)
                         || (matches!(kind, "ranged" | "special") && style::resolve(&v["request"]).as_ref().is_ok_and(matches_lock))
                         || [false, true].into_iter().any(|legacy|
                             style::resolve_bands(&v["request"], None, legacy).as_ref().is_ok_and(matches_lock)))
-                    || slash != (b.request.action == "slash")
+                    || slash != (kind == "slash" || b.request.has_action("slash"))
                     || matching_slash(&b.request, st.slash_intent.as_ref()).is_err()
                 {
                     return Ok(unable("저장된 스타일과 판정 규칙이 충돌합니다."));
@@ -1461,7 +1475,10 @@ impl AnimSession {
             return Ok(unable("양손 필수 구간이 클립의 길이를 넘습니다."));
         }
         let mut base = if slash {
-            self.validate_slash("validate_slash", &json!({}))?
+            let mut validation = self.validate_slash("validate_slash", &json!({}))?;
+            // Preserve the slash result before adding unrelated motion issues.
+            validation["validate_slash"] = json!({"status":validation["status"],"blocking_count":validation["blocking_count"],"issues":validation["issues"]});
+            validation
         } else {
             self.motion_warnings()
         };
@@ -1484,7 +1501,7 @@ impl AnimSession {
                 Err(err) => return Ok(unable(&err)),
             }
         }
-        let strike = q.action == "strike" || sting;
+        let strike = matches!(q.action.as_str(),"strike"|"kick"|"bite") || sting;
         if strike {
             match self.strike_contact(q.strike_bone.as_deref().unwrap_or_default(), &json!(q.target), None) {
                 Ok(v) => {
@@ -1525,8 +1542,8 @@ impl AnimSession {
             if (q.gait() || lateral || !matches!(q.action.as_str(),"idle"|"guard")) && m.frames[0].side.iter().any(|x|x.sole.is_none()) {
                 e.issues.push(issue("sole_skin","UNVERIFIED","양쪽 발 스킨을 확인하세요.",Value::Null));
             }
-            if lateral || q.action == "run" {
-                base["cycles"] = gait_cycles(&m,q.action == "run",lateral,looping,&mut e.issues);
+            if lateral || matches!(q.action.as_str(),"run"|"sprint") {
+                base["cycles"] = gait_cycles(&m,matches!(q.action.as_str(),"run"|"sprint"),lateral,looping,&mut e.issues);
             }
             if !q.gait() {
                 frozen(&m.frames,&mut e.issues);
@@ -1555,7 +1572,7 @@ impl AnimSession {
                     }
                     base["propulsion"] = propulsion(&m.frames, explicit || q.action == "jump", matches!(q.action.as_str(), "hit" | "dodge"), &mut e.issues);
                 }
-                if matches!(q.action.as_str(),"strike"|"slash"|"thrust") {
+                if matches!(q.action.as_str(),"strike"|"slash"|"thrust"|"kick"|"bite") || self.current_stack().and_then(|s|s.production_intent.as_ref()).is_some_and(|v|v["form"]["hits"].is_array()) {
                     let path:Vec<_>=m.frames.iter().map(|x|(x.t,x.pose_deg)).collect();
                     for (n, intended, actual) in self.blow_times(q,impact)? {
                         if let Some(mut data)=crate::dynamics::timing_defects(&path,actual) {
@@ -1747,8 +1764,8 @@ impl AnimSession {
             "body",
             "rig",
             Some(
-                if q.rig.as_deref().unwrap_or("human") == m.rig
-                    && match m.rig {
+                if q.review_family() == m.rig
+                    && match q.review_family() {
                         "flying" | "nonhuman" => m.limbs == 0,
                         "multiped" => m.limbs > 4,
                         "quadruped" => m.limbs == 4,
@@ -1777,7 +1794,7 @@ impl AnimSession {
             "P0",
             "팔다리 길이가 기준 자세에서 3% 넘게 변했습니다.",
         );
-        if !matches!(m.rig, "flying" | "nonhuman") || m.rows.contains_key("penetration") {
+        if !q.footless() || m.rows.contains_key("penetration") {
             e.check(
                 "body",
                 "penetration_cm",
@@ -1827,6 +1844,7 @@ impl AnimSession {
         if q.weapon() != "auto" || slash || thrust {
             let ok = match q.weapon() {
                 "none" => !armed,
+                "dual" => !m.frames.is_empty() && m.frames.iter().all(|f|f.side.iter().all(|s|s.occupied)),
                 "left" => m.weapon == Some("left"),
                 "right" | "greatsword" => m.weapon == Some("right"),
                 _ => armed,
@@ -1912,7 +1930,7 @@ impl AnimSession {
         let airborne = airborne(q, &m, scope);
         // Flying rigs are exempt. Airborne winged motion, legless rigs and
         // still/accessory clips have a separate full-surface production check.
-        if scope == Scope::Motion && !airborne && !matches!(m.rig, "flying" | "nonhuman")
+        if scope == Scope::Motion && !airborne && !q.footless()
             && !m.auxiliary_bones.is_empty()
         {
             e.check("balance", "auxiliary_floor_cm", m.max("auxiliary_floor"), [0., motion_samples::AUXILIARY_FLOOR_CM], "P0",
@@ -1921,7 +1939,7 @@ impl AnimSession {
         if airborne {
             e.flight_checks(q, &m, carries_travel);
         }
-        if !airborne && !treadmill && !matches!(m.rig, "flying" | "nonhuman") && !q.gait() && matches!(q.action.as_str(), "idle" | "guard") {
+        if !airborne && !treadmill && !q.footless() && !q.gait() && matches!(q.action.as_str(), "idle" | "guard") {
             e.check(
                 "balance",
                 "balance_pct",
@@ -1947,11 +1965,11 @@ impl AnimSession {
                 "지지발이 지면에 닿아야 합니다.",
             );
         }
-        if let Some(event) = q.event_s {
+        if let Some(event) = q.event_s.filter(|_|q.action=="hit") {
             e.check(
                 "timing",
                 "impact_event",
-                Some(event),
+                Some(event as f32),
                 [0., d as f32],
                 "P1",
                 "충격 시각이 클립 범위 밖입니다.",
@@ -2006,7 +2024,7 @@ impl AnimSession {
                 "balance",
                 "support_pct",
                 m.mean("grounded"),
-                [if q.action == "run" { 10. } else { 85. }, 100.],
+                [if matches!(q.action.as_str(),"run"|"sprint") { 10. } else { 85. }, 100.],
                 "P1",
                 "보행의 지지 구간이 부족합니다.",
             );
@@ -2190,7 +2208,8 @@ impl AnimSession {
             "선택한 카메라에서 무기 또는 주 동작 부위의 가림을 확인하세요.",
         );
         if let Some(b) = &style {
-            if lateral && b.rules.contains_key("width") {
+            base["policy13"]=segments::evaluate(b,&m,&mut e);
+            if lateral && b.rules.get("width").is_some_and(|r|!r.required) {
                 let mut side = b.clone();
                 side.rules.remove("width");
                 e.styles(&side, &m, scope, airborne);
@@ -2396,6 +2415,8 @@ mod tests {
         }
         q.action = "run".into();
         assert_eq!(planted_slip_limit_cm(&q, &m, false), 2.5);
+        q.ground_speed_mps = Some(100.);
+        assert!(planted_slip_limit_cm(&q,&m,false)<=3.);
         q.ground_speed_mps = Some(0.7);
         assert_eq!(planted_slip_limit_cm(&q, &m, false), 1.);
         q.travel_m = Some(9.); // use measured travel, never the requested target
@@ -2934,6 +2955,10 @@ mod policy_ten {
         gait_cycles(&m, false, true, true, &mut v);
         assert!(has(&v, "cross"));
         m.hip_width = 0.35;
+        v.clear();
+        gait_cycles(&m, false, true, true, &mut v);
+        assert!(has(&v,"cross"));
+        m.giant=true;
         v.clear();
         gait_cycles(&m, false, true, true, &mut v);
         assert!(!has(&v, "cross"));

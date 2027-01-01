@@ -56,6 +56,9 @@ mod production_panel;
 mod slash_review;
 #[path = "motion_review_ui.rs"]
 mod motion_review_ui;
+#[path = "intent_ui.rs"]
+mod intent_ui;
+pub(crate) use intent_ui::Draft as IntentDraft;
 #[path = "manifold_ui.rs"]
 mod manifold_ui;
 #[path = "notify_ui.rs"]
@@ -4850,6 +4853,7 @@ impl AnimApp {
             }
         };
         self.active_stack = Some(next);
+        self.reset_clip_view();
         self.play_time = 0.0;
         self.selected_keys.clear();
         self.work_start = 0.0;
@@ -5381,6 +5385,7 @@ impl AnimApp {
     /// After the active clip was replaced or switched: key selection and ranges of the old one go.
     fn reset_clip_view(&mut self) {
         self.review.motion = Default::default();
+        self.review.production = Default::default();
         self.review.manifold.invalidate();
         self.selected_keys.clear();
         let dur = self.current_stack().map(|s| s.duration()).unwrap_or(2.0);
@@ -5512,6 +5517,7 @@ impl AnimApp {
         self.review.score = None;
         self.review.slash = Default::default();
         self.review.motion = Default::default();
+        self.review.production = Default::default();
         self.review.manifold.invalidate();
         self.review.read_from.clear();
     }
@@ -5803,6 +5809,7 @@ impl AnimApp {
     fn side(&self) -> Side {
         let p = &self.physics_ui;
         Side {
+            intent: None,
             colliders: p.colliders.clone(),
             joint_limits: anim_core::joint_limit_overrides(),
             anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
@@ -6027,6 +6034,12 @@ impl AnimApp {
                 self.apply_room_merge(&mut change);
                 UndoStep::RoomMerge(change)
             }
+            UndoStep::Side(mut side) if side.intent.is_some() => {
+                let (restore, reverse) = side.intent.as_deref_mut().unwrap();
+                self.restore_draft(restore);
+                std::mem::swap(restore, reverse);
+                UndoStep::Side(side)
+            }
             UndoStep::Side(side) => {
                 let now = self.side();
                 self.set_side(*side);
@@ -6102,6 +6115,7 @@ impl AnimApp {
                 return Some(label);
             }
         };
+        let draft_step = matches!(&step, UndoStep::Side(side) if side.intent.is_some());
         self.prepare_simple_history(&step, &label, undo);
         let reverse = self.apply_step(step);
         if let UndoStep::Clips { at, remove: 1, ref insert, .. } = reverse {
@@ -6115,7 +6129,7 @@ impl AnimApp {
         self.side_seen = Some(self.side());
         self.edit_run = None;
         let new_dur = self.current_stack().map(|s| s.duration());
-        if self.active_stack != clip {
+        if !draft_step && self.active_stack != clip {
             self.playing = false;
             self.play_time = 0.0;
             self.reset_clip_view();

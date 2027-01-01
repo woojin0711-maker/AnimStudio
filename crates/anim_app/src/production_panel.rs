@@ -1,10 +1,11 @@
 //! Shows a clip's production intent and runs every check for it. MCP exports obey the same verdict; the menus only show it.
 use super::{egui, grid_slider, t, AnimApp, Feature, RpcRequest};
-use crate::lang::sticky_combo;
+use super::intent_ui;
+use anim_core::motion_style::policy;
 use anim_core::session::{ATTACK_TYPES, EFFECTS};
 use serde_json::{json, Value};
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ProductionPanel {
     clip: Option<usize>,
     editing: bool,
@@ -31,16 +32,16 @@ pub(super) struct ProductionPanel {
 }
 
 /// One hit or shot: its time, and everything else the form said about it.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Moment {
-    time: f32,
+    time: f64,
     kept: Value,
 }
 impl Moment {
     fn form(&self) -> Value {
         let mut out = if self.kept.is_object() { self.kept.clone() } else { json!({}) };
-        // An untouched time keeps its exact value; the slider holds fewer digits.
-        if out["time_s"].as_f64().is_none_or(|t| t as f32 != self.time) {
+        // Preserve the original JSON number unless the source time was edited.
+        if out["time_s"].as_f64().is_none_or(|t| t != self.time) {
             out["time_s"] = json!(self.time);
         }
         out
@@ -60,13 +61,25 @@ impl Moment {
 }
 
 impl ProductionPanel {
+    pub(super) fn snapshot(&self) -> Self {
+        Self { error: None, seen: None, ..self.clone() }
+    }
+
+    pub(super) fn timeline_form(&self, i: usize, submitted: Option<&Value>) -> Value {
+        if self.clip == Some(i) && (self.editing || submitted.is_none()) {
+            self.form(&Value::Null, &Value::Null)
+        } else {
+            submitted.cloned().unwrap_or_default()
+        }
+    }
+
     pub(super) fn forget(&mut self) {
         self.seen = None;
     }
 
     fn load(&mut self, clip: Option<usize>, form: &Value) {
         let times = |key: &str| form[key].as_array().into_iter().flatten()
-            .filter_map(|h| Some(Moment { time: h["time_s"].as_f64()? as f32, kept: h.clone() })).collect();
+            .filter_map(|h| Some(Moment { time: h["time_s"].as_f64()?, kept: h.clone() })).collect();
         // A hit may leave its speed to the style, so the slider shows the first speed the form does name.
         let speed = form["hits"].as_array().into_iter().flatten().filter(|h| h["type"] != "slash").chain([&form["style"]])
             .find_map(|h| h["min_speed_mps"].as_f64()).unwrap_or(2.5) as f32;
@@ -140,7 +153,7 @@ fn melee(kind: &str) -> bool {
 }
 
 /// Sliders for the moments of one kind, and buttons that add and take away the last.
-fn moments(ui: &mut egui::Ui, id: &str, name: &str, tip: &str, times: &mut Vec<Moment>, end: f32, now: f32) {
+fn moments(ui: &mut egui::Ui, id: &str, name: &str, tip: &str, times: &mut Vec<Moment>, end: f64, now: f64) {
     egui::Grid::new(id).num_columns(3).show(ui, |ui| {
         for (n, m) in times.iter_mut().enumerate() {
             grid_slider(ui, &format!("{name} {}", n + 1), &mut m.time, 0.0..=end, egui::SliderClamping::Edits, Some(3), false, t("초", "s"), tip);
@@ -250,12 +263,20 @@ impl AnimApp {
             return;
         };
         let st = &self.stacks[i];
-        let (end, now) = (st.duration() as f32, self.play_time as f32);
+        let (end, now, fps) = (st.duration(), self.play_time, st.fps());
         let submitted = st.production_intent.as_ref().map(|v| v["form"].clone());
-        let style = st.motion_style.as_ref().map(|v| v["request"].clone());
+        let mut style = st.motion_style.as_ref().map(|v| v["request"].clone());
+        // A prop can be attached after an auto lock. Never rewrite an explicit lock.
+        if let Some(req) = style.as_mut().filter(|v| v["weapon"] == "auto" || v["weapon"].is_null()) {
+            if let Some((_, Some(hand))) = self.intent_defaults() {
+                req["weapon"] = json!(hand);
+            }
+        }
         if self.review.production.clip != Some(i) {
             self.review.production.load(Some(i), submitted.as_ref().unwrap_or(&Value::Null));
         }
+        let before = self.intent_draft();
+        let basic = self.basic();
         let status = self.production_statuses()[i]["status"].clone();
         let color = match status.as_str() {
             Some("passed") => egui::Color32::from_rgb(120, 220, 140),
@@ -286,19 +307,24 @@ impl AnimApp {
                 "One sentence on who does what and why.");
             ui.label(t("이 동작의 목적", "Purpose")).on_hover_text(tip);
             ui.add(egui::TextEdit::multiline(&mut d.purpose).desired_rows(2).desired_width(f32::INFINITY)).on_hover_text(tip);
-            let tip = t("직접 때리는지, 쏘는지, 공격이 아닌지 고릅니다. 고른 종류에 맞는 검사가 돌아갑니다.", "Pick how it attacks. The checks follow the choice.");
-            egui::Grid::new("production_kind").num_columns(2).show(ui, |ui| {
-                ui.label(t("공격 종류", "Attack type")).on_hover_text(tip);
-                sticky_combo("production_attack", t(ATTACK_TYPES[d.attack].1, ATTACK_TYPES[d.attack].2), 155.)
-                    .show_ui(ui, |ui| for (n, c) in ATTACK_TYPES.iter().enumerate() {
-                        ui.selectable_value(&mut d.attack, n, t(c.1, c.2)).on_hover_text(tip);
-                    }).response.on_hover_text(tip);
-                ui.end_row();
-            });
+            let filter = if basic { String::new() } else { intent_ui::search(ui,"attack") };
+            let mut attack = json!({"attack_type": ATTACK_TYPES[d.attack].0});
+            intent_ui::axis_picker(ui,&mut attack,"attack_type","","full",&filter,false);
+            if let Some(n) = ATTACK_TYPES.iter().position(|c|attack["attack_type"]==c.0) { d.attack=n; }
             let kind = ATTACK_TYPES[d.attack].0;
             if melee(kind) {
                 moments(ui, "production_hits", t("타격", "Hit"), t("무기나 몸이 처음 닿는 시각입니다. 이 시각 앞뒤 0.1초 안에 닿아야 합니다.",
                     "When it first touches. Contact must happen within 0.1 s."), &mut d.hits, end, now);
+                if !basic {
+                    for (n, m) in d.hits.iter_mut().enumerate() {
+                        ui.collapsing(format!("{} {}", t("타격 세부 조건", "Hit details"), n+1), |ui| {
+                            let mut h = m.form();
+                            let old = h.clone();
+                            intent_ui::hit(ui, &mut h);
+                            if h != old { m.kept = h; }
+                        }).header_response.on_hover_text(t("이 타격의 궤적, 먼저 움직이는 곳, 방향, 힘과 멈추는 길이를 정합니다.", "Set arc, initiation, side, power and hit stop for this hit."));
+                    }
+                }
                 for (n, m) in d.hits.iter_mut().enumerate().filter(|(_, m)| m.kept["type"].as_str().unwrap_or(kind) == "strike") {
                     let mut both = m.kept["simultaneous_both"] == true;
                     if ui.checkbox(&mut both, format!("{} {}: {}", t("타격", "Hit"), n + 1, t("양쪽이 함께 닿음", "Both sides land together")))
@@ -316,17 +342,11 @@ impl AnimApp {
                 }
             }
             if kind == "special" {
-                let tip = t("소환이나 분사처럼 무엇이 적에게 닿는지 고릅니다. 이름에 창이나 칼이 들어가면 꼭 고르고, 나오는 시각에 GroundSpike나 Burst 같은 마커를 놓으세요.",
-                    "What reaches the enemy. Needed when the name mentions a weapon. Mark the moment on the timeline.");
-                let word = |n: usize| if n == 0 { t("고르지 않음", "Not chosen") } else { t(EFFECTS[n - 1].1, EFFECTS[n - 1].2) };
-                egui::Grid::new("production_effect").num_columns(2).show(ui, |ui| {
-                    ui.label(t("효과 종류", "Effect")).on_hover_text(tip);
-                    sticky_combo("production_effect_kind", word(d.effect), 155.)
-                        .show_ui(ui, |ui| for n in 0..=EFFECTS.len() {
-                            ui.selectable_value(&mut d.effect, n, word(n)).on_hover_text(tip);
-                        }).response.on_hover_text(tip);
-                    ui.end_row();
-                });
+                let mut effect = json!({});
+                if d.effect>0 {effect["effect"]=json!(EFFECTS[d.effect-1].0);}
+                intent_ui::axis_picker(ui,&mut effect,"effect","","full",&filter,true);
+                d.effect=EFFECTS.iter().position(|c|effect["effect"]==c.0).map_or(0,|n|n+1);
+                ui.small(t("효과가 나오는 시각에 GroundSpike나 Burst 같은 마커를 놓으세요.", "Mark the effect time with GroundSpike or Burst."));
             }
             if kind == "none" {
                 let tip = t("쓰러진 자세처럼 1~3프레임 동안 한 자세만 담은 클립일 때 켭니다. 이름이 Pose로 끝나야 하고, 바닥을 뚫지 않는지와 실제로 자세를 잡았는지 봅니다.",
@@ -362,11 +382,30 @@ impl AnimApp {
                 "Why an attack does not strike, or why an idle or walk does not loop. Otherwise leave empty.");
             ui.label(t("이유", "Reason")).on_hover_text(tip);
             ui.add(egui::TextEdit::singleline(&mut d.reason).desired_width(f32::INFINITY)).on_hover_text(tip);
+            if d.editing {
+                let mut reason=d.kept["change_reason"].as_str().unwrap_or_default().to_owned();
+                let tip=t("전에 접수한 조건을 바꾸는 이유를 열 글자 이상 적습니다. 이전의 필수 조건은 그대로 지켜야 합니다.", "Give at least ten characters explaining the change. Keep all previous requirements.");
+                ui.label(t("변경 이유", "Change reason")).on_hover_text(tip);
+                if ui.add(egui::TextEdit::singleline(&mut reason).desired_width(f32::INFINITY)).on_hover_text(tip).changed(){
+                    d.kept["change_reason"]=json!(reason);
+                }
+            }
             let needs_post = !matches!(kind, "none" | "setup") && d.shots.iter().any(|m| m.kept["target"].is_null()) && !has_target;
-            submit = ui.add_enabled(style.is_some() && !needs_post, egui::Button::new(t("제작 의도 제출", "Submit intent")))
+            let validation = style.as_ref().map(|style| {
+                let mut f = policy::prepare_form(&d.form(style, &Value::Null))?;
+                policy::bind(&mut f["style"], end, fps)?;
+                policy::validate(&f["style"], &f, f64::from(fps))
+            });
+            if let Some(result) = &validation {
+                match result {
+                    Ok(plan) => intent_ui::warnings(ui,plan),
+                    Err(e) => intent_ui::warning(ui,e),
+                }
+            }
+            submit = ui.add_enabled(matches!(validation,Some(Ok(_))) && !needs_post, egui::Button::new(t("제작 의도 제출", "Submit intent")))
                 .on_hover_text(t("적은 뜻이 클립 이름, 동작 스타일, 든 무기와 맞는지 확인하고 클립에 저장합니다. 실행 취소로 되돌릴 수 있습니다.",
                     "Check the form against the name, style and weapon, then save it on the clip. Undo reverts it."))
-                .on_disabled_hover_text(if needs_post { t("발사 목표로 쓸 적 기둥을 먼저 켜세요.", "Show the enemy post first. Shots aim at it.") }
+                .on_disabled_hover_text(if matches!(validation,Some(Err(_))) { t("위에 표시된 구간과 사건 오류를 먼저 고치세요.", "Resolve the timing errors above first.") } else if needs_post { t("발사 목표로 쓸 적 기둥을 먼저 켜세요.", "Show the enemy post first. Shots aim at it.") }
                     else { t("바로 위의 동작 스타일과 완성도에서 동작 스타일을 먼저 잠그세요.", "Lock the motion style above first.") })
                 .clicked();
         }
@@ -376,19 +415,12 @@ impl AnimApp {
             .on_disabled_hover_text(t("먼저 제작 의도를 제출하세요.", "Submit the intent first."))
             .clicked();
 
+        self.remember_draft(before);
         if submit {
             let form = self.review.production.form(&style.unwrap_or_default(), &self.review.target_json());
-            // A person at the window may also ask for less. What was accepted before stays in the record.
-            let released = self.stacks[i].lock_history.iter().any(|e| e["event"] == "intent");
-            if released {
-                self.stacks[i].release_intent();
-            }
             let reply = self.editor_rpc(&RpcRequest { scene: None, id: 0, method: "submit_production_intent".into(), params: form }, None);
             self.review.production.error = reply.error;
             self.review.production.editing &= !reply.ok;
-            if released && !reply.ok {
-                self.stacks[i].lock_history.pop();
-            }
             self.review.production.forget();
         }
         if check {
@@ -470,6 +502,46 @@ mod tests {
         for pressed in [true, false] {
             let _ = frame(ctx, app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
         }
+    }
+
+    #[test]
+    fn policy13_draft_undo_redo_switch_and_submit() {
+        let _device = super::super::tests::TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = app("Idle",120,&[]);
+        app.stacks.push(app.stacks[0].clone());
+        let form=fixture::idle_form("human","none");
+        app.review.production.load(Some(0),&Value::Null);
+        let before=app.intent_draft();
+        let mut style=form["style"].clone();
+        style["loop_required"]=json!(true);
+        intent_ui::append(&mut style,"segments",2.,0.);
+        super::super::timeline_math::split_segment(&mut style,0,0.713456789);
+        app.review.motion.style=style.clone();
+        app.review.production.purpose=form["purpose"].as_str().unwrap().into();
+        app.remember_draft(before);
+        let before = app.intent_draft();
+        style["boundary_margin_s"]=json!(0.018);
+        app.review.motion.style=style.clone();
+        app.remember_draft(before);
+        app.cycle_clip(1);
+        assert_eq!(app.active_stack, Some(1));
+        app.step_history(true).unwrap();
+        assert_eq!(app.active_stack, Some(0));
+        assert!(app.review.motion.style.is_null() && app.review.production.purpose.is_empty());
+        app.step_history(false).unwrap();
+        assert_eq!(app.review.motion.style,style);
+        assert_eq!(app.review.production.purpose,form["purpose"]);
+        rpc(&mut app,"lock_motion_style",style.clone()).unwrap();
+        let ctx=egui::Context::default();
+        click(&ctx,&mut app,t("제작 의도 제출","Submit intent"));
+        assert_eq!(app.stacks[0].production_intent.as_ref().unwrap()["form"]["style"]["segments"],style["segments"]);
+        app.step_history(true).unwrap();
+        assert!(app.stacks[0].production_intent.is_none());
+        app.step_history(false).unwrap();
+        assert_eq!(app.stacks[0].motion_style.as_ref().unwrap()["request"]["segments"],style["segments"]);
+        app.cycle_clip(1);
+        assert!(app.review.motion.style.is_null() && app.review.production.purpose.is_empty());
+        assert!(app.stacks[1].motion_style.is_none());
     }
 
     #[test]
@@ -611,6 +683,34 @@ mod tests {
     }
 
     #[test]
+    fn audit_simple_mode_infers_hand_and_legless_rig() {
+        let _device = super::super::tests::TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        for (rig,hand) in [("human","right"), ("nonhuman","auto")] {
+            let mut app=app("Idle",120,&[]);
+            app.ui_mode=super::super::UiMode::Simple;
+            if rig=="human" {
+                rpc(&mut app,"attach_prop",json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+            } else {
+                let s=fixture::session(fixture::plant(),"Idle",120,&[]);
+                (app.model,app.stacks,app.working_pose)=(s.model,s.stacks,s.working_pose);
+            }
+            let mut input=intent_ui::initial();
+            input["action"]=json!("idle");
+            input["loop_required"]=json!(true);
+            if rig=="human" { input["weapon_class"]=json!({"right":"sword"}); }
+            intent_ui::apply_defaults(&mut input,app.intent_defaults().unwrap());
+            assert_eq!(input["rig"],rig);
+            assert_eq!(input["weapon"],hand);
+            anim_core::motion_style::preview(&input).unwrap();
+            rpc(&mut app,"lock_motion_style",input).unwrap();
+            app.review.production.load(Some(0),&Value::Null);
+            app.review.production.purpose="가만히 숨을 고르며 주변을 살핍니다".into();
+            click(&egui::Context::default(),&mut app,t("제작 의도 제출","Submit intent"));
+            assert!(app.stacks[0].production_intent.is_some(),"{:?}",app.review.production.error);
+        }
+    }
+
+    #[test]
     fn the_panel_submits_checks_and_undoes() {
         let _device = super::super::tests::TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = egui::Context::default();
@@ -672,7 +772,7 @@ mod tests {
         assert_eq!(p.form(&form["style"], &Value::Null), want);
         // One time moved: only that time changes. The speed slider moved: it speaks for every hit but the slash.
         p.hits[1].time = 1.0;
-        want["hits"][1]["time_s"] = json!(1.0f32);
+        want["hits"][1]["time_s"] = json!(1.0f64);
         assert_eq!(p.form(&form["style"], &Value::Null), want);
         p.speed = 6.0;
         let made = p.form(&form["style"], &Value::Null);
@@ -689,9 +789,10 @@ mod tests {
         let mut want = form.clone();
         want["purpose"] = json!(p.purpose);
         assert_eq!(p.form(&form["style"], &Value::Null), want);
+        // Source seconds are f64 even for a hit just added at the playhead.
         // A hit added in the panel has no speed of its own yet.
         p.hits.push(Moment { time: 1.8, kept: Value::Null });
-        want["hits"].as_array_mut().unwrap().push(json!({"time_s":1.8f32,"min_speed_mps":4.0}));
+        want["hits"].as_array_mut().unwrap().push(json!({"time_s":1.8f64,"min_speed_mps":4.0}));
         assert_eq!(p.form(&form["style"], &Value::Null), want);
         p.speed = 6.0;
         let made = p.form(&form["style"], &Value::Null);

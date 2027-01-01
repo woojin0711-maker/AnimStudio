@@ -3,9 +3,10 @@ use anim_core::motion_style::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-#[derive(Default)]
+use super::intent_ui;
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct MotionPanel {
-    selections: [usize; 9],
+    pub(super) style: Value,
     required: BTreeSet<String>,
     repeat: bool,
     goal: f32,
@@ -13,8 +14,14 @@ pub(super) struct MotionPanel {
     ground_speed: f32,
     last: Option<(Option<usize>, u64, Result<Value, String>)>,
 }
-fn title(c: &Choice) -> &'static str {
-    t(c.1, c.2)
+impl MotionPanel {
+    pub(super) fn snapshot(&self) -> Self {
+        Self { last: None, ..self.clone() }
+    }
+    pub(super) fn draft(&mut self) -> &mut Value {
+        if self.style.is_null() { self.style = intent_ui::initial(); }
+        &mut self.style
+    }
 }
 fn display(r: &Rule) -> &str {
     if crate::lang::is_english() {
@@ -22,24 +29,6 @@ fn display(r: &Rule) -> &str {
     } else {
         &r.label
     }
-}
-fn choose(ui: &mut egui::Ui, name: &str, k: &mut usize, options: &[Choice], tip: &str) {
-    ui.label(name).on_hover_text(tip);
-    egui::ComboBox::from_id_salt(name)
-        .width(137.)
-        .selected_text(title(&options[*k]))
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show_ui(ui, |ui| {
-            for (i, c) in options.iter().enumerate() {
-                ui.selectable_value(k, i, title(c))
-                    .on_hover_text(tip)
-                    .on_disabled_hover_text(t("잠근 조건은 되돌린 뒤 바꿀 수 있습니다.", "Undo the lock to change this choice."));
-            }
-        })
-        .response
-        .on_hover_text(tip)
-        .on_disabled_hover_text(t("잠근 조건은 되돌린 뒤 바꿀 수 있습니다.", "Undo the lock to change this choice."));
-    ui.end_row();
 }
 fn unit(r: &Rule) -> &str {
     if crate::lang::is_english() {
@@ -106,93 +95,12 @@ impl AnimApp {
             .is_some_and(|s| s.slash_intent.is_some());
         let ready = self.model.is_some() && self.current_stack().is_some();
         let mut command = None;
-        let roles = presets();
-        let opts: [(&str, &[Choice], &str, &str); 9] = [
-            (
-                "action",
-                ACTIONS,
-                t("동작", "Action"),
-                t(
-                    "만들 동작에 필요한 조건을 고릅니다.",
-                    "Choose the action to check.",
-                ),
-            ),
-            (
-                "preset",
-                &roles,
-                t("기본 스타일", "Preset"),
-                t(
-                    "신분과 역할에 따라 자세와 걸음 범위를 정합니다.",
-                    "Set posture and gait by role.",
-                ),
-            ),
-            (
-                "rig",
-                RIGS,
-                t("신체 유형", "Rig"),
-                t(
-                    "뼈대에 맞게 몸 유형을 선택합니다. 비사람형에는 사람의 팔과 무릎 기준을 적용하지 않습니다.",
-                    "Match the skeleton. Nonhuman rigs skip human arm and knee limits.",
-                ),
-            ),
-            (
-                "build",
-                BUILDS,
-                t("체형", "Build"),
-                t(
-                    "보폭과 발 간격 기준을 조절합니다.",
-                    "Adjust step length and stance.",
-                ),
-            ),
-            (
-                "personality",
-                TRAITS,
-                t("성격", "Personality"),
-                t(
-                    "고개, 팔과 몸짓의 기준을 바꿉니다.",
-                    "Adjust head and arm movement.",
-                ),
-            ),
-            (
-                "emotion",
-                EMOTIONS,
-                t("감정", "Emotion"),
-                t(
-                    "감정에 맞는 자세와 걸음 범위를 더합니다.",
-                    "Modify posture and gait for the emotion.",
-                ),
-            ),
-            (
-                "state",
-                STATES,
-                t("상태", "State"),
-                t(
-                    "전투, 부상 등에 맞게 지지 자세를 조절합니다.",
-                    "Change stance for combat, injury and other states.",
-                ),
-            ),
-            (
-                "weapon",
-                WEAPONS,
-                t("무기", "Weapon"),
-                t(
-                    "양손 무기는 타격·방어 또는 지정한 구간에서 두 손으로 잡습니다. 그 밖에는 보조 손을 떼어도 됩니다.",
-                    "Two-handed weapons require both hands during impact, guard or the specified interval. The off hand may release otherwise.",
-                ),
-            ),
-            ("arm_posture", ARM_POSTURES, t("걸을 때 팔 자세", "Walking arms"),
-                t("기존 자세는 팔 높이를 유지합니다. 손을 내리면 빈손만 허벅지 옆으로 내리고, 전투 자세는 높이 든 팔을 허용합니다.",
-                  "Keep the current pose, lower free hands beside the thighs, or allow raised arms for combat.")),
-        ];
+        let basic = self.basic();
+        let (duration, fps) = self.current_stack().map_or((1.,60.), |st|(st.duration(),st.fps()));
         if let Some(v) = &locked {
             let req = &v["request"];
-            let desc = opts
-                .iter()
-                .filter_map(|(key, choices, _, _)| {
-                    choices.iter().find(|x| req[*key] == x.0).map(title)
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let desc = intent_ui::summary(req);
+            if let Ok(plan) = preview(req) { intent_ui::diagnostics(ui,&plan); }
             ui.strong(format!("{} · {desc}", t("잠김", "Locked")));
             if let Ok(b) = serde_json::from_value::<Brief>(v.clone()) {
                 ui.collapsing(t("잠근 수치 보기", "Locked ranges"), |ui| {
@@ -238,36 +146,33 @@ impl AnimApp {
  if ui.add_enabled(ready,egui::Button::new(label)).on_hover_text(tip).on_disabled_hover_text(t("모델과 클립을 먼저 여세요.","Open a model and clip first.")).clicked(){command=Some((method,json!({})));}}
  });
         } else {
+            let defaults = self.intent_defaults();
             let target = self.review.target_json();
             let draft = &mut self.review.motion;
-            let old = draft.selections;
-            if slash {
-                draft.selections[0] = ACTIONS.iter().position(|x| x.0 == "slash").unwrap();
-            }
-            egui::Grid::new("motion_select")
-                .num_columns(2)
-                .show(ui, |ui| {
-                    for (i, (_, list, name, tip)) in opts.iter().enumerate() {
-                        if i == 0 && slash {
-                            ui.label(*name);
-                            ui.label(title(&list[draft.selections[0]])).on_hover_text(t(
-                                "이미 잠긴 검격 조건을 유지합니다.",
-                                "Existing slash lock is preserved.",
-                            ));
-                            ui.end_row();
-                        } else {
-                            choose(ui, name, &mut draft.selections[i], list, tip);
-                        }
+            draft.draft();
+            if slash { draft.style["action"] = json!("slash"); }
+            let before = self.intent_draft();
+            let draft = &mut self.review.motion;
+            let old = draft.style.clone();
+            intent_ui::axes(ui, &mut draft.style, basic, slash);
+            if let Some((rig, weapon)) = defaults {
+                for (key, value) in [("rig",rig), ("weapon",weapon)] {
+                    if value.is_none() {
+                        intent_ui::axis_picker(ui, &mut draft.style, key, "", "full", "", false);
                     }
-                });
-            if old != draft.selections {
-                draft.required.clear();
-                draft.last = None;
+                }
             }
-            let mut input = json!({});
-            for (i, (k, list, _, _)) in opts.iter().enumerate() {
-                input[*k] = json!(list[draft.selections[i]].0);
+            if !basic {
+                ui.collapsing(t("동작 구간과 사건", "Intervals and events"), |ui| {
+                    intent_ui::intervals(ui,&mut draft.style,duration,self.play_time);
+                }).header_response.on_hover_text(t("부위별 동작, 판정과 접촉이 일어나는 시간을 정합니다.", "Set region, event and contact times."));
             }
+            if old != draft.style { draft.last = None; }
+            let mut input = draft.style.clone();
+            // Inference belongs to the preview/lock, never overwrite the expert draft.
+            if let Some(defaults) = defaults { intent_ui::apply_defaults(&mut input, defaults); }
+            input["duration_s"]=json!(duration);
+            input["source_fps"]=json!(fps);
             let is_attack = matches!(input["action"].as_str(), Some("slash" | "thrust" | "strike"));
             if input["action"] == "strike" || input["action"] == "thrust" && input["rig"] == "multiped" {
                 let bone = self.render_opts.selected_bone.zip(self.model.as_ref()).and_then(|(b, m)| m.skeleton.bones.get(b)).map(|b| b.name.clone());
@@ -345,11 +250,11 @@ impl AnimApp {
             let preview = resolve(&input);
             match &preview {
                 Err(e) => {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    intent_ui::warning(ui, e);
                 }
                 Ok(b) => {
                     ui.collapsing(format!("{} ({})",t("권장 수치와 필수 항목","Ranges and requirements"),b.rules.len()),|ui|{
- ui.small(t("체크한 항목은 한계를 넘거나 측정할 수 없으면 완성이 차단됩니다. 조합을 바꾸면 체크가 초기화됩니다.","Checked rules block on missing data or a limit breach. Changing choices resets the checks."));
+ ui.small(t("체크한 항목은 한계를 넘거나 측정할 수 없으면 완성이 차단됩니다. 새 조합에 없는 검사는 목록에서 빠집니다.","Checked rules block on missing data or a limit breach. Unavailable checks are removed."));
  for(id,r)in &b.rules{
  let mut on=draft.required.contains(id);
  if ui.checkbox(&mut on,rule_label(r)).on_hover_text(format!("{}\n{}",bounds(r),t("이 항목을 필수 조건으로 지정합니다.","Make this a required rule."))).changed(){
@@ -359,6 +264,15 @@ impl AnimApp {
  }).header_response.on_hover_text(t("각 항목의 권장 범위를 보고, 반드시 지켜야 할 항목을 고릅니다.","View recommended ranges and mark required checks."));
                 }
             }
+            if let Ok(b) = &preview { draft.required.retain(|id| b.rules.contains_key(id)); }
+            input["required"] = json!(draft.required);
+            let plan = preview.is_ok().then(|| anim_core::motion_style::preview(&input));
+            match &plan {
+                Some(Ok(p)) => intent_ui::diagnostics(ui,p),
+                Some(Err(e)) => intent_ui::warning(ui,e),
+                None => {}
+            }
+            self.remember_draft(before);
             let need_target =
                 is_attack && !slash && (input["target"].is_null() || self.review.butt);
             if need_target {
@@ -369,7 +283,7 @@ impl AnimApp {
             }
             if ui
                 .add_enabled(
-                    ready && !need_target && preview.is_ok(),
+                    ready && !need_target && matches!(plan, Some(Ok(_))),
                     egui::Button::new(t("동작 스타일 잠금", "Lock motion style")),
                 )
                 .on_hover_text(t(
@@ -382,7 +296,6 @@ impl AnimApp {
                 ))
                 .clicked()
             {
-                input["required"] = json!(draft.required);
                 command = Some(("lock_motion_style", input));
             }
         }

@@ -651,6 +651,14 @@ mod tests {
     }
 
     #[test]
+    fn policy13_is_searchable_in_all_five_manuals() {
+        for (category, needle) in [("동작 스타일", "317값"), ("제작 의도와 내보내기 검사", "UNVERIFIED"),
+            ("타임라인", "L3"), ("용어 사전", "Hildebrand"), ("AI 에이전트 연동 (MCP)", "boundary_margin_s")] {
+            assert!(pages().iter().any(|p| p.category == category && p.title.contains("정책 13") && p.body.contains(needle)), "{category}");
+        }
+    }
+
+    #[test]
     fn every_help_file_splits_into_readable_pages() {
         let categories: Vec<&[Page]> = pages().chunk_by(|a, b| a.category == b.category).collect();
         // The manual, the tutorial, the examples and the shortcut list, each under its own name.

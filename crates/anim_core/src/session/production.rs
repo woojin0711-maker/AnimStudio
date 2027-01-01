@@ -38,7 +38,7 @@ const THROW_S: f64 = 0.1;
 /// Independent production check in addition to the diagnostic hinge checks.
 const MAX_REVERSED_KNEE_DEG: f64 = 10.;
 /// Raise this when a check or a limit changes: every earlier pass becomes void.
-pub(super) const POLICY: u32 = 12;
+pub(super) const POLICY: u32 = 13;
 const MAX_TARGET_RADIUS: f32 = 0.6;
 const MAX_TARGET_SPAN: f32 = 2.5;
 const MAX_FLOOR_SHIFT_M: f32 = 0.1;
@@ -73,6 +73,7 @@ pub const ATTACK_TYPES: &[style::Choice] = &[
 
 /// How a special attack reaches its target without a blow: `(id, 한글, English)`
 pub const EFFECTS: &[style::Choice] = &[
+    ("beam","지속 광선","Beam"),
     ("summon", "소환", "Summon"),
     ("ground", "땅에서 솟기", "From the ground"),
     ("projectile", "날아가는 공격", "Projectile"),
@@ -216,6 +217,203 @@ fn unanswered(windows: &[(f64, f64)], times: impl Iterator<Item = f64>, slack: f
     open.into_iter().map(|w| w.0).collect()
 }
 
+
+/// Probe both sides of authored discontinuities in addition to the source grid.
+/// This path only adds vetoes. It never awards points for extra samples.
+fn grip_probes(st: &LayerStack, w: &HeldWeapon<'_>, a: f64, b: f64) -> Option<Vec<f64>> {
+    let intervals = ((b - a) * f64::from(st.fps()) * 2.).ceil() as usize;
+    if intervals == 0 || intervals > 200_000 {
+        return None;
+    }
+    let mut times: Vec<_> = (0..=intervals)
+        .map(|i| a + (b - a) * i as f64 / intervals as f64)
+        .collect();
+    let mut add = |t: f64| {
+        if t >= a && t <= b {
+            if times.len() > 500_000 {
+                return None;
+            }
+            times.extend([(t - 1e-7).max(a), t, (t + 1e-7).min(b)]);
+        }
+        Some(())
+    };
+    for layer in &st.layers {
+        for &(t, _) in &layer.weight_keys {
+            add(t)?
+        }
+        if let Some((start, end)) = layer.active_range {
+            add(start)?;
+            add(end)?
+        }
+    }
+    for clip in std::iter::once(&st.base).chain(st.layers.iter().map(|l| &l.clip)) {
+        for tr in &clip.tracks {
+            for &(t, _) in &tr.rotations {
+                add(t)?
+            }
+            for &(t, _) in tr.translations.iter().chain(&tr.scales) {
+                add(t)?
+            }
+        }
+    }
+    if let Some(tr) = w.track {
+        for &(t, _) in &tr.keys {
+            add(t)?
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    Some(times)
+}
+
+impl AnimSession {
+    fn grip_proof(&self, start: f64, end: f64, mode: &str) -> Option<bool> {
+        let model = self.model.as_ref()?;
+        let s = &model.skeleton;
+        let st = self.current_stack()?;
+        let w = self.held_weapon().ok()??;
+        let (r, l) = crate::motion_ops::find_hand_pair(s)?;
+        let off = if crate::anatomy::under(s, w.prop.socket_bone, r) {
+            l
+        } else if crate::anatomy::under(s, w.prop.socket_bone, l) {
+            r
+        } else {
+            return None;
+        };
+        let main = if off == l { r } else { l };
+        let unit = crate::anatomy::physical_metres_per_unit(s);
+        let mut origin: Option<Vec3> = None;
+        let mut width = None;
+        if matches!(mode, "two_hand_close" | "two_hand_split") {
+            let bind = s.compute_world_matrices(&s.rest_pose());
+            let knuckle = |name: &str| {
+                s.bones
+                    .iter()
+                    .enumerate()
+                    .find(|(i, b)| {
+                        crate::anatomy::under(s, *i, off) && b.name.to_lowercase().contains(name)
+                    })
+                    .map(|(i, _)| bind[i].w_axis.truncate())
+            };
+            let span = knuckle("index")?.distance(knuckle("pinky")?) * unit;
+            if span < 0.001 {
+                return None;
+            }
+            width = Some(span);
+        }
+        for t in grip_probes(st, &w, start, end)? {
+            let world = s.compute_world_matrices(&st.evaluate(s, t));
+            let [tip, butt] = w.at(&world, t);
+            let axis = (tip - butt) * unit;
+            if axis.length_squared() < 1e-8 || !axis.is_finite() {
+                return None;
+            }
+            let hand = (world[off].w_axis.truncate() - butt) * unit;
+            let projection = hand.dot(axis) / axis.length_squared();
+            if hand.distance(axis * projection.clamp(0., 1.))
+                > crate::upper_body::OFFHAND_LIMIT_CM / 100.
+            {
+                return Some(false);
+            }
+            let offset = w
+                .track
+                .and_then(|tr| crate::motion_ops::PropTrack::sample_keys(&tr.keys, t))
+                .unwrap_or(w.prop.local_offset);
+            let matrix = world[w.prop.socket_bone] * offset.to_mat4();
+            if matrix.determinant().abs() < 1e-10 {
+                return None;
+            }
+            let local = matrix.inverse().transform_vector3(hand);
+            if !local.is_finite() {
+                return None;
+            }
+            if origin.get_or_insert(local).distance(local) > crate::upper_body::GRIP_DRIFT_CM / 100.
+            {
+                return Some(false);
+            }
+            if let Some(width) = width {
+                let spacing = ((world[main].w_axis.truncate() - world[off].w_axis.truncate())
+                    * unit)
+                    .dot(axis.normalize())
+                    .abs();
+                if (spacing <= 2.5 * width) != (mode == "two_hand_close") {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+    fn window_evidence(&self, q: &Request, rows: &mut Vec<Value>) {
+        let mut check = |a: f64, b: f64, mode: &str| {
+            let state = self.grip_proof(a, b, mode);
+            let status = match state {
+                None => "unverified",
+                Some(false) => "failed",
+                Some(true) => "passed",
+            };
+            let data = json!({"start_s":a,"end_s":b,"grip_mode":mode});
+            let errors = if state == Some(true) {
+                vec![]
+            } else {
+                vec![problem(
+                    "grip_window",
+                    "보조 손 위치, 손 너비와 무기 축을 확인하세요.",
+                    &data,
+                )]
+            };
+            rows.push(row(
+                "grip_window",
+                "연속 파지",
+                status,
+                data,
+                "파지와 손 간격 유지",
+                errors,
+            ));
+        };
+        if let Some([a, b]) = q
+            .grip_required()
+            .filter(|_| self.held_weapon().ok().flatten().is_some())
+        {
+            check(a as f64, b as f64, "support")
+        }
+        if let Some(mode @ ("support" | "two_hand_close" | "two_hand_split")) =
+            q.detail.get("grip_mode").and_then(Value::as_str)
+        {
+            if let Some(st) = self.current_stack() {
+                check(0., st.duration(), mode)
+            }
+        }
+        for x in ["segments", "windows"]
+            .iter()
+            .filter_map(|k| q.detail.get(*k)?.as_array())
+            .flatten()
+        {
+            if let Some(mode @ ("support" | "two_hand_close" | "two_hand_split")) =
+                x["grip_mode"].as_str()
+            {
+                check(
+                    x["start_s"].as_f64().unwrap_or_default(),
+                    x["end_s"].as_f64().unwrap_or_default(),
+                    mode,
+                );
+            }
+        }
+    }
+}
+
+fn stop_evidence(points: &[Vec3]) -> bool {
+    if points.len() < 5 || points.iter().any(|p| !p.is_finite()) {
+        return false;
+    }
+    let n = points.len();
+    let approach = points[0].distance(points[1]);
+    approach > 1e-6
+        && points[n - 1].distance(points[n - 2]) > approach * 0.01
+        && points[1..n - 1]
+            .windows(2)
+            .all(|w| w[0].distance(w[1]) <= approach * 0.2)
+}
+
 fn read_markers(st: &LayerStack) -> Events {
     let mut out = Events::default();
     let mut named: Vec<(f64, f64)> = Vec::new();
@@ -229,6 +427,7 @@ fn read_markers(st: &LayerStack) -> Events {
         let tokens = crate::ik::tokenize_bone_name(&m.name);
         let has = |words: &[&str]| tokens.iter().any(|t| words.iter().any(|w| matches_word(t, w)));
         let word: String = m.name.to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
+        if word.contains("hitstop")||word.contains("히트스톱"){continue}
         let hit = has(&["피해", "판정"]) || tokens.iter().any(|t| t.starts_with("hit") || t.ends_with("hit"))
             || word.contains("damage") || word.contains("trace");
         if has(&["end", "종료"]) {
@@ -236,7 +435,7 @@ fn read_markers(st: &LayerStack) -> Events {
             continue;
         }
         if word.contains("weapontrace") || word.contains("hitbox") || matches!(word.as_str(), "trace" | "tracestart" | "hitstart" | "hitwindow" | "damagewindow") {
-            add(&mut out.traces, m.time, m.end_time.unwrap_or(m.time + 0.3));
+            add(&mut out.traces, m.time, m.end_time.unwrap_or(m.time));
         } else if hit || matches!(word.as_str(), "hit" | "타" | "타격") {
             add(&mut named, m.time, m.end_time.unwrap_or(m.time));
         }
@@ -263,6 +462,16 @@ fn read_markers(st: &LayerStack) -> Events {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Blow {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    arc: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    side: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    initiation: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    power: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    hitstop_s: Option<f64>,
     time_s: f64,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
@@ -411,7 +620,7 @@ impl Form {
         let own = |v: &Option<Value>| v.clone().filter(|v| !v.is_null()).unwrap_or_else(|| self.style["target"].clone());
         let hits: Vec<Value> = self.hits().iter().map(|h| {
             let kind = h.kind.as_deref().unwrap_or(&self.attack_type);
-            json!({"time_s":h.time_s,"type":kind,"target":own(&h.target),"direction":h.direction.as_deref().unwrap_or("any"),
+            json!({"arc":h.arc,"side":h.side,"initiation":h.initiation,"power":h.power,"hitstop_s":h.hitstop_s,"time_s":h.time_s,"type":kind,"target":own(&h.target),"direction":h.direction.as_deref().unwrap_or("any"),
                 "strike_bone":h.strike_bone.as_deref().map_or_else(|| self.style["strike_bone"].clone(), |b| json!(b)),
                 "weapon_end":h.weapon_end.as_deref().unwrap_or("tip"),
                 "both":h.simultaneous_both.then(|| json!([h.other_bone, h.other_target])),
@@ -441,7 +650,7 @@ impl Form {
         if self.accessory_only && (!old.accessory_only || self.min_turn() < old.min_turn() - 1e-3 || !old.targets().iter().all(|b| self.targets().contains(b))) {
             return Some("부속 움직임");
         }
-        let near = |a: &Value, b: &Value| a.as_f64().zip(b.as_f64()).is_some_and(|(a, b)| (a - b).abs() < 1e-3);
+        let near = |a: &Value, b: &Value| a.as_f64().zip(b.as_f64()).is_some_and(|(a,b)|a==b);
         // The same place, no wider and no taller.
         let within = |a: &Value, b: &Value| match (crate::overlay::Target::read(a), crate::overlay::Target::read(b)) {
             (Ok(Some(a)), Ok(Some(b))) => (a.distance - b.distance).abs() < 1e-3 && (a.angle - b.angle).abs() < 1e-3
@@ -450,7 +659,7 @@ impl Form {
         };
         for (key, word) in [("hits", "타격"), ("shots", "발사")] {
             let kept = |b: &Value| new[key].as_array().into_iter().flatten().any(|a| near(&a["time_s"], &b["time_s"]) && within(&a["target"], &b["target"])
-                && ["type", "strike_bone", "weapon_end", "bone"].iter().all(|k| a[*k] == b[*k])
+                && ["type", "strike_bone", "weapon_end", "bone","arc","side","initiation","power","hitstop_s"].iter().all(|k| a[*k] == b[*k])
                 && (b["both"].is_null() || alike(&a["both"], &b["both"]))
                 && (b["direction"].is_null() || b["direction"] == "any" || a["direction"] == b["direction"])
                 && b["min_speed_mps"].as_f64().is_none_or(|v| a["min_speed_mps"].as_f64().is_some_and(|w| w >= v - 1e-4)));
@@ -481,7 +690,7 @@ impl Form {
         let attack = sense.iter().any(|s| s.attack);
         no(matches!(action, "hit" | "death") && names.iter().any(|n| explicit_move(n)),
             "백스텝·도약·회피·대시 동작을 hit 또는 death로 접수할 수 없습니다.");
-        no(action != "run" && !q.animal() && sense.iter().any(|s| s.run), "달리기 이름에는 style.action을 run으로 제출하세요.");
+        no(!matches!(action,"run"|"sprint") && !q.animal() && sense.iter().any(|s| s.run), "달리기 이름에는 style.action을 run으로 제출하세요.");
         let events = &scene.events;
         // The run of a charge is no blow yet, as long as nothing on the timeline says that anything lands or flies.
         let quiet = !events.combat_end && events.traces.is_empty() && events.blows.is_empty() && events.shots.is_empty() && events.effects == 0;
@@ -497,7 +706,7 @@ impl Form {
         let armed = sense.iter().any(|s| s.armed && !s.stage);
         let fires = sense.iter().any(|s| s.shot && !s.stage);
         no(attack && kind == "none", &format!("'{shown}'은 공격 이름인데 attack_type이 none입니다. 공격 종류를 밝히세요."));
-        no(attack && !self.melee() && !matches!(action, "gesture" | "idle"), &format!(
+        no(attack && !self.melee() && !matches!(action, "gesture" | "idle"|"aim"|"reload"|"cast"|"shoot"|"throw"), &format!(
             "'{shown}'은 공격 이름인데 동작을 {action}(으)로 낮췄습니다. 베기는 slash, 찌르기는 thrust, 몸·둔기 타격은 strike로 만드세요."));
         no(melee && !self.melee() && kind != "none", &format!(
             "'{}'은 직접 때리는 공격 이름입니다. {kind}(으)로 분류해 타격 검사를 피할 수 없습니다. 때리기 전의 돌진 반복은 이름이 Charge_Loop로 끝나고, 타격·발사·효과 마커가 없고, loop가 true인 setup만 됩니다.", named(&hits_by_name)));
@@ -508,15 +717,15 @@ impl Form {
         no(armed && !self.melee() && !matches!(kind, "none" | "ranged") && self.effect.is_none(), &format!(
             "effect: '{}'에 무기 이름이 있습니다. 손에 든 무기로 때리면 strike 등으로, 소환하거나 땅에서 솟는 공격이면 special과 effect로 제출하세요.", named(&|s| s.armed && !s.stage)));
         no(self.effect.is_some() && kind != "special", "effect는 special에만 씁니다.");
-        no(self.effect.as_deref().is_some_and(|e| !EFFECTS.iter().any(|c| c.0 == e)), "effect: summon, ground, projectile, spray, aura 중 하나입니다.");
+        no(self.effect.as_deref().is_some_and(|e| !EFFECTS.iter().any(|c| c.0 == e)), "effect: summon, ground, projectile, spray, aura, beam 중 하나입니다.");
         no(made && self.effect.is_some() && events.effects == 0, "effect: 효과가 나오는 시각에 마커가 없습니다. add_marker로 GroundSpike, Burst, Summon처럼 표시하세요.");
         match kind {
-            "slash" | "thrust" | "strike" => no(action != kind, &format!("attack_type {kind}에는 style.action도 {kind}이어야 합니다(지금 {action}).")),
+            "slash" | "thrust" | "strike" => no(action != kind && !(kind=="strike"&&matches!(action,"kick"|"bite")), &format!("attack_type {kind}에는 style.action도 {kind}이어야 합니다(지금 {action}).")),
             "ranged" | "setup" | "special" => {
-                no(!matches!(action, "gesture" | "idle"), "원거리·준비·특수 공격의 style.action은 gesture 또는 idle입니다.");
+                no(!matches!(action, "gesture" | "idle"|"shoot"|"aim"|"throw"|"equip"|"reload"|"cast"), "원거리·준비·특수 공격의 기본 동작(style.action)은 gesture, idle, shoot, aim, throw, equip, reload, cast 중에서 고르세요.");
                 no(!self.explained(), "reason: 직접 때리지 않는 공격인 이유를 10자 이상으로 쓰세요.");
             }
-            _ => no(matches!(action, "slash" | "thrust" | "strike"), "style.action이 공격인데 attack_type이 none입니다."),
+            _ => no(q.actions().any(|a| matches!(a, "slash" | "thrust" | "strike"|"kick"|"bite"|"shoot"|"throw"|"cast"|"grab")), "style.action이 공격인데 attack_type이 none입니다."),
         }
 
         no(self.looping != (q.loop_required == Some(true)), "loop와 style.loop_required가 다릅니다.");
@@ -524,14 +733,21 @@ impl Form {
         no(scene.looping && !self.looping, "loop: 이 클립은 반복 재생으로 설정되어 있습니다. loop를 true로 제출해 이음매 검사를 받으세요.");
         let tokens = names.first().map(|n| crate::ik::tokenize_bone_name(n)).unwrap_or_default();
         let has = |words: &[&str]| tokens.iter().any(|t| words.contains(&t.as_str()));
-        no(!self.looping && !self.explained() && (q.gait() || action == "idle" || has(&["loop"])),
+        no(!self.looping && !self.explained() && (q.gait() || action == "idle" || has(&["loop"])
+            || !self.melee() && q.actions().any(|a| matches!(a,"walk"|"run"|"sprint"|"side_step"|"idle"))),
             "reason: 대기·이동·Loop 동작을 반복하지 않게 만든 이유를 10자 이상으로 쓰세요.");
         no(!attack && !self.explained() && !q.gait() && scene.rig != "flying" && has(&["walk", "run"]),
             "reason: 걷기·달리기 이름인데 이동 동작으로 만들지 않은 이유를 10자 이상으로 쓰세요.");
 
-        match (q.rig.as_deref().unwrap_or("human"), motion_samples::leg_bone(scene.skeleton)) {
+        match (q.review_family(), motion_samples::leg_bone(scene.skeleton)) {
             ("nonhuman", Some(leg)) => no(true, &format!("style.rig: 이 뼈대에는 다리 뼈({leg})가 있어 다리 없는 비사람형(nonhuman)으로 제출할 수 없습니다. 실제 뼈대는 {}입니다.", scene.rig)),
             (rig, _) => no(rig != scene.rig, &format!("style.rig가 실제 뼈대({})와 다릅니다.", scene.rig)),
+        }
+        if q.rig.as_deref()==Some("winged_quadruped"){
+            let s=scene.skeleton;
+            let bind=s.compute_world_matrices(&s.rest_pose());
+            no(motion_samples::wing_tips(s,&bind).is_none_or(|(tips,hub)|tips.iter().any(|&i|i==hub||bind[i].w_axis.truncate().distance(bind[hub].w_axis.truncate())<1e-4)),
+                "UNVERIFIED: 양쪽 날개와 몸통 연결이 필요합니다.");
         }
         no(q.weapon() == "auto" && scene.holds, "style.weapon: 손에 무기를 들었으니 auto 대신 어느 손인지 밝히세요.");
         no(q.weapon() == "none" && (scene.holds || scene.built_in), "style.weapon이 none인데 손에 무기가 있습니다.");
@@ -539,7 +755,7 @@ impl Form {
             "style.weapon이 {}인데 손에 보이는 무기가 없습니다. attach_prop으로 먼저 붙이세요.", q.weapon()));
         no(q.strike_bone.as_deref().is_some_and(|b| !scene.has(b)), "style.strike_bone: 이 모델에 없는 본이거나 붙인 무기가 없습니다.");
 
-        let inside = |t: f64| t.is_finite() && t > 0. && t < scene.duration;
+        let inside = |t: f64| t.is_finite() && t >= 0. && t <= scene.duration;
         let small = |v: &Value| crate::overlay::Target::read(v).ok().flatten().is_some_and(|t|
             t.radius > 0. && t.distance > t.radius && t.radius <= MAX_TARGET_RADIUS && t.height[1] - t.height[0] <= MAX_TARGET_SPAN);
         let size = format!("거리는 반지름보다 멀게, 반지름 {MAX_TARGET_RADIUS}m, 높이 폭 {MAX_TARGET_SPAN}m 이하로 잡으세요.");
@@ -558,6 +774,8 @@ impl Form {
                 let n = n + 1;
                 let own = h.kind.as_deref().unwrap_or(kind);
                 let same = own == kind;
+                no(!style::policy::active(&self.style, own, h.time_s),
+                    &format!("hits {n}번 타격 시각을 포함하는 활성 구간의 동작이 {own}과 맞지 않습니다."));
                 no(!matches!(own, "slash" | "thrust" | "strike"), &format!("hits {n}번 type: slash, thrust, strike 중 하나입니다."));
                 no(!small(h.target.as_ref().unwrap_or(&json!(q.target))), &format!("hits {n}번 target: {size}"));
                 let floor = match own { "slash" => MIN_SLASH_MPS, "thrust" => MIN_THRUST_MPS, _ => MIN_STRIKE_MPS };
@@ -651,7 +869,7 @@ impl Form {
         } else {
             no(self.target_bones.is_some() || self.min_turn_deg.is_some(), "target_bones와 min_turn_deg는 accessory_only가 true일 때만 씁니다.");
         }
-        no(q.floor_y.is_some_and(|y| (y - scene.floor).abs() > MAX_FLOOR_SHIFT_M), "style.floor_y가 모델의 실제 바닥과 10cm 넘게 다릅니다.");
+        no(q.floor_y.is_some_and(|y| y < scene.floor-0.001 || (y - scene.floor).abs() > MAX_FLOOR_SHIFT_M), "style.floor_y가 모델의 실제 바닥보다 낮거나 10cm 넘게 높습니다.");
         out
     }
 }
@@ -823,23 +1041,27 @@ impl LayerStack {
         }
     }
 
-    /// A person may change what was asked for. An automated caller may only ask for more.
+    /// Records an explicit legacy unlock for history tests. Resubmission never unlocks automatically.
     pub fn release_intent(&mut self) {
         let before = json!({"intent":self.production_intent});
         self.lock_history.push(json!({"event":"unlock","mcp":false,"before":before,"after":Value::Null}));
     }
 
     /// The forms accepted for this clip or the ones it came from, since a person last released them.
-    fn accepted_forms(&self) -> Vec<Form> {
+    fn accepted_forms(&self) -> Result<Vec<Form>, String> {
         let from = self.lock_history.iter().rposition(|e| e["event"] == "unlock" && e["mcp"] == false).map_or(0, |i| i + 1);
-        self.lock_history[from..].iter().filter(|e| e["event"] == "intent").filter_map(|e| Form::read(&e["form"]).ok()).collect()
+        self.lock_history[from..].iter().filter(|e| e["event"] == "intent").map(|e| Form::read(&style::policy::prepare_form(&e["form"])?)).collect()
     }
 
     /// Does the form in force ask for less than one accepted before? An undo brings an older form back with its receipt,
     /// and that must not take back what was added since.
     fn weakened(&self) -> Option<String> {
-        let form = Form::read(&self.production_intent.as_ref()?["form"]).ok()?;
-        let word = self.accepted_forms().iter().find_map(|old| form.relaxes(old))?;
+        let form = Form::read(&style::policy::prepare_form(&self.production_intent.as_ref()?["form"]).ok()?).ok()?;
+        let accepted = match self.accepted_forms() {
+            Ok(forms) => forms,
+            Err(e) => return Some(format!("이전 접수 조건을 확인할 수 없습니다. {e}")),
+        };
+        let word = accepted.iter().find_map(|old| form.relaxes(old))?;
         Some(format!("되돌리기로 전에 접수한 의도보다 {word} 조건이 약해졌습니다. redo로 되살리거나, 마지막에 접수한 조건 이상으로 다시 제출하세요."))
     }
 
@@ -1070,7 +1292,11 @@ impl AnimSession {
     }
 
     pub(super) fn submit_production_intent(&mut self, params: &Value) -> Result<Value, String> {
-        let mut form = Form::read(params)?;
+        let mut canonical=style::policy::prepare_form(params)?;
+        let source=self.current_stack().ok_or("먼저 클립을 만드세요.")?;
+        style::policy::bind(&mut canonical["style"],source.duration(),source.fps())?;
+        let timeline=style::policy::validate(&canonical["style"],&canonical,f64::from(source.fps()))?;
+        let mut form = Form::read(&canonical)?;
         if form.style.get("loop_required").is_none_or(Value::is_null) {
             form.style["loop_required"] = json!(form.looping);
         }
@@ -1091,7 +1317,7 @@ impl AnimSession {
             wrong.push("Walk_Left/Right는 style.action을 side_step으로 제출하세요.".into());
         }
         wrong.extend(self.lock_differs(st, &form.style));
-        let accepted = st.accepted_forms();
+        let accepted = st.accepted_forms()?;
         if let Some(word) = accepted.iter().find_map(|old| form.relaxes(old)) {
             wrong.push(format!("전에 접수한 의도보다 {word} 조건을 낮추거나 바꿨습니다. 되돌리기를 해도 처음 조건은 남습니다. 다른 동작이면 새 클립에서 처음부터 제출하세요."));
         } else if accepted.last().is_some_and(|old| old.conditions() != form.conditions()) && !form.change_reason.as_deref().is_some_and(says_something) {
@@ -1109,7 +1335,7 @@ impl AnimSession {
         let hit_ids: Vec<String> = (1..=form.hits().len()).map(|n| format!("{id}-{n}")).collect();
         let previous = st.lock_history.iter().rfind(|e| e["event"] == "intent").map(|e| e["id"].clone());
         let event = json!({"event":"intent","id":id,"previous":previous,"hit_ids":hit_ids,"change_reason":form.change_reason,"form":form});
-        let saved = json!({"id":id,"before_edit":before_edit,"hit_ids":hit_ids,"form":form});
+        let saved = json!({"policy":POLICY,"timeline":timeline,"id":id,"before_edit":before_edit,"hit_ids":hit_ids,"form":form});
         if st.motion_style.is_none() {
             self.lock_resolved_style(&form.style, brief)?;
         } else {
@@ -1131,8 +1357,16 @@ impl AnimSession {
     /// The form may say more than an older lock did, never something else.
     fn lock_differs(&self, st: &LayerStack, asked: &Value) -> Vec<String> {
         let Some(lock) = st.motion_style.as_ref().map(|b| &b["request"]) else { return vec![] };
+        let normalized = match style::policy::normalize(lock) {
+            Ok(v) => v,
+            Err(e) => return vec![e],
+        };
+        let lock = &normalized;
         let same = |key: &str, a: &Value| {
             let b = &lock[key];
+            if matches!(key,"segments"|"contacts"|"windows"){
+                return !style::policy::weaker(lock,asked) && !style::policy::weaker(asked,lock);
+            }
             alike(a, b) || match key {
                 "rig" => b.is_null() && a == "human",
                 "weapon" => b.is_null() || b == "auto",
@@ -1141,6 +1375,7 @@ impl AnimSession {
                 _ => a.is_null(),
             }
         };
+        if style::policy::weaker(lock,asked){return vec!["잠긴 부위 또는 사건창이 누락되었거나 약해졌습니다.".into()]}
         asked.as_object().into_iter().flatten().filter(|(k, v)| !same(k, v))
             .map(|(k, v)| format!("이미 잠긴 {k}({})과 제출한 값({})이 다릅니다. 새 클립에서 의도를 다시 제출하세요.", text_of(&lock[k]), text_of(v))).collect()
     }
@@ -1149,15 +1384,21 @@ impl AnimSession {
     fn current_form(&self) -> Result<(Form, Request), Vec<String>> {
         let one = |e: String| vec![e];
         let st = self.current_stack().ok_or_else(|| one("활성 클립이 없습니다.".into()))?;
-        let form = Form::read(&st.production_intent.as_ref()
-            .ok_or_else(|| one("제작 의도를 제출하지 않았습니다. submit_production_intent로 먼저 제출하세요.".into()))?["form"]).map_err(one)?;
+        let saved = st.production_intent.as_ref()
+            .ok_or_else(|| one("제작 의도를 제출하지 않았습니다. submit_production_intent로 먼저 제출하세요.".into()))?;
+        let form = Form::read(&style::policy::prepare_form(&saved["form"]).map_err(one)?).map_err(one)?;
         let lock = st.motion_style.as_ref().ok_or_else(|| one("제작 의도와 함께 잠근 동작 스타일이 없습니다.".into()))?;
-        let mut q = style::resolve_for(&lock["request"], &form.attack_type).map_err(one)?.request;
+        style::policy::validate(&form.style,&json!(form),f64::from(st.fps())).map_err(one)?;
+        let normalized = style::policy::normalize(&lock["request"]).map_err(one)?;
+        let mut q = style::resolve_for(&normalized, &form.attack_type).map_err(one)?.request;
         let asked = style::resolve_for(&form.style, &form.attack_type).map_err(one)?.request;
         let scene = self.production_scene(st).map_err(one)?;
         // An older lock may leave the hand open; the form names it.
         if q.weapon() == "auto" {
             q.weapon = asked.weapon;
+        }
+        if form.style["segments"].is_array()&&form.style["duration_s"].as_f64().is_none_or(|d|(st.duration()-d).abs()>1e-6){
+            return Err(one("잠긴 타임라인 길이 불일치".into()))
         }
         let mut wrong = form.conflicts(&q, &st.known_names(), &scene, true);
         wrong.extend(self.lock_differs(st, &form.style));
@@ -1232,7 +1473,7 @@ impl AnimSession {
         let status = if failed.is_empty() { "passed" } else if rows.iter().any(|r| r["status"] == "failed") { "failed" } else { "unverified" };
         let next = if failed.is_empty() { "이 상태 그대로 내보낼 수 있습니다. 고치면 다시 검사하세요." } else { REMAKE };
         let st = self.current_stack();
-        json!({"status":status,"clip_index":self.active_stack,"clip":st.map(|s| &s.base.name),
+        json!({"policy":POLICY,"status":status,"clip_index":self.active_stack,"clip":st.map(|s| &s.base.name),
             "intent":st.and_then(|s| s.production_intent.as_ref()),"score":score,"failed":failed,"checks":rows,"next":next})
     }
 
@@ -1240,9 +1481,13 @@ impl AnimSession {
         let human = !q.animal();
         let armless = motion_samples::review_rig(&self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton).armless;
         let scope = form.scope();
-        // `finalize_motion` runs everything `validate_motion` does and, for a slash, `finalize_slash` too.
+        // finalize_motion includes validate_slash. Finalize the slash separately below.
         let verdict = self.motion_verdict_of(true, &json!({}), scope)?;
         *score = verdict["score"].clone();
+        self.window_evidence(q,rows);
+        if verdict["policy13"].is_object(){
+            rows.push(row("style_diagnostics","구간별 동작 참고값","advisory",verdict["policy13"].clone(),"점수 제외",vec![]));
+        }
         let blocking: Vec<&Value> = verdict["issues"].as_array().into_iter().flatten().filter(|i| i["blocking"] == true).collect();
         let list = |pick: &dyn Fn(&Value) -> bool| -> Vec<Value> {
             blocking.iter().filter(|i| pick(i)).map(|i| {
@@ -1279,11 +1524,31 @@ impl AnimSession {
             rows.push(row(check, label, if bad.is_empty() { "passed" } else { "failed" }, json!(bad.len()), if check == "check_body_limits" { "차단 0건, 무릎 역꺾임 10° 이하" } else { "차단 0건" }, bad));
         }
         let state = if verdict["status"] == "finalized" { "passed" } else if verdict["status"] == "unverified" { "unverified" } else { "failed" };
-        let names: &[(&str, &str)] = if form.attack_type == "slash" {
-            &[("validate_motion", "동작 검사"), ("finalize_motion", "동작 완성 판정"), ("validate_slash", "검격 검사"), ("finalize_slash", "검격 완성 판정")]
-        } else {
-            &[("validate_motion", "동작 검사"), ("finalize_motion", "동작 완성 판정")]
-        };
+        if form.attack_type == "slash" || q.has_action("slash") {
+            let validation = &verdict["validate_slash"];
+            let finalized = if validation.is_object() {
+                self.validate_slash("finalize_slash", &json!({}))?
+            } else { Value::Null };
+            for (check, label, result, expected) in [
+                ("validate_slash", "검격 검사", validation, "passed"),
+                ("finalize_slash", "검격 완성 판정", &finalized, "finalized"),
+            ] {
+                let status = match result["status"].as_str() {
+                    Some(s) if s == expected => "passed",
+                    Some("blocked") => "failed",
+                    _ => "unverified",
+                };
+                let mut problems: Vec<_> = result["issues"].as_array().into_iter().flatten()
+                    .filter(|v| v["blocking"] == true)
+                    .map(|i| problem(i["code"].as_str().unwrap_or(check), i["message"].as_str().unwrap_or_default(), &i["data"]))
+                    .collect();
+                if !result.is_object() {
+                    problems.push(problem(check, "검격 검사를 실행할 수 없습니다. 잠금과 무기를 확인하세요.", &Value::Null));
+                }
+                rows.push(row(check, label, status, result["blocking_count"].clone(), "차단 0건", problems));
+            }
+        }
+        let names = [("validate_motion", "동작 검사"), ("finalize_motion", "동작 완성 판정")];
         for (n, (check, label)) in names.iter().enumerate() {
             let bad = if n == 1 { list(&|i| i["source"].is_null()) } else { vec![] };
             rows.push(row(check, label, state, verdict["blocking_count"].clone(), "차단 0건", bad));
@@ -1315,14 +1580,14 @@ impl AnimSession {
             rows.push(row("check_loop", "반복 연결", "not_applicable", Value::Null, "반복하지 않는 동작", vec![]));
         }
 
-        if q.rig.as_deref() == Some("nonhuman") {
+        if q.review_family() == "nonhuman" {
             rows.push(row("support", "지지발", "not_applicable", Value::Null, "디딜 다리가 없는 뼈대입니다. 바닥 관통은 표면 전체를 0mm로 잽니다.", vec![]));
         }
         let airborne = verdict["flight"].is_object();
         if airborne {
             rows.push(row("support", "지지발", "not_applicable", Value::Null, "발이 한 번도 닿지 않는 비행입니다. 떠 있는 높이와 날갯짓을 대신 잽니다.", vec![]));
         }
-        if airborne || q.rig.as_deref() == Some("nonhuman") || scope != Scope::Motion {
+        if airborne || q.review_family() == "nonhuman" || scope != Scope::Motion {
             let gap = self.floor_gap()?;
             let mut r = judged("floor_contact", "바닥 관통", Some(gap.depth_mm), |v| v <= FLOOR_MM, "0mm", "몸의 표면이 바닥 아래로 내려갑니다.");
             if let Some(p) = r["problems"].get_mut(0) {
@@ -1342,7 +1607,7 @@ impl AnimSession {
         };
         let mut review = crate::motion_review::review(self, &json!({"bone":focus}))?;
         // That reading follows limbs. Where the parts that move are none, every bone is followed.
-        if airborne || armless || scope == Scope::Accessory || q.rig.as_deref() == Some("nonhuman") || crate::limbs::read_body(s).limbs.is_empty() {
+        if airborne || armless || scope == Scope::Accessory || q.review_family() == "nonhuman" || crate::limbs::read_body(s).limbs.is_empty() {
             if let Some(t) = self.local_turns()?.into_iter().max_by(|a, b| a.fastest.total_cmp(&b.fastest)).filter(|t| t.fastest > 0.) {
                 review["current"]["fastest_joint"] = json!({"bone":s.bones[t.bone].name,"degrees_per_second":t.fastest,"frame":t.frame});
             }
@@ -1362,7 +1627,7 @@ impl AnimSession {
             rows.push(judged("review_motion", "관절 속도", fastest, |v| v <= MAX_JOINT_DEG_S, "초당 2400° 이하",
                 &format!("{}이(가) 한순간에 튑니다.", review["current"]["fastest_joint"]["bone"].as_str().unwrap_or("관절"))));
         }
-        let genre = match (q.rig.as_deref().unwrap_or("human"), q.action.as_str()) {
+        let genre = match (q.review_family(), q.action.as_str()) {
             ("quadruped", _) => Some("quadruped"),
             ("human", _) if q.gait() => Some("locomotion"),
             ("human", "hit" | "death") => Some("hit_reaction"),
@@ -1380,7 +1645,7 @@ impl AnimSession {
         } else {
             rows.push(row("review_attack", "공격 검사", "not_applicable", Value::Null, "직접 때리는 동작이 아닙니다.", vec![]));
             if let Some((speed, frame)) = self.weapon_speed()? {
-                let limit = if matches!(q.action.as_str(), "hit" | "death") { FLUNG_WEAPON_MPS } else { HIDDEN_BLOW_MPS };
+                let limit = if q.actions().all(|a| matches!(a, "hit" | "death")) { FLUNG_WEAPON_MPS } else { HIDDEN_BLOW_MPS };
                 let mut r = judged("hidden_attack", "숨긴 공격", Some(speed), |v| v < limit, &format!("무기 끝 {limit} m/s 미만"),
                     "공격이 아니라고 했지만 무기를 타격 속도로 휘두릅니다. 실제 공격 종류로 다시 제출하세요.");
                 if let Some(p) = r["problems"].get_mut(0) {
@@ -1544,17 +1809,8 @@ impl AnimSession {
         impact: Option<f32>,
     ) -> Result<Vec<(usize, f32, f32)>, String> {
         let st = self.current_stack().ok_or("활성 클립 없음")?;
-        let stop = |time: f64| {
-            st.markers.iter().any(|m| {
-                let name = m.name.to_ascii_lowercase().replace([' ', '_', '-'], "");
-                (name.contains("hitstop") || name.contains("히트스톱"))
-                    && m.time <= time + 0.1
-                    && m.end_time.unwrap_or(m.time) >= time - 0.1
-            })
-        };
         let Some(intent) = &st.production_intent else {
             return Ok(impact
-                .filter(|&t| !stop(t as f64))
                 .map(|t| (1, t, t))
                 .into_iter()
                 .collect());
@@ -1588,14 +1844,7 @@ impl AnimSession {
                 crate::attack::review(self, &ask)?["surface_contact"].clone()
             };
             if let Some(t) = contact["first_s"].as_f64() {
-                if !stop(t)
-                    && !form
-                        .hits()
-                        .iter()
-                        .any(|other| other.time_s > h.time_s && other.time_s - t <= 0.20)
-                {
-                    times.push((n + 1, h.time_s as f32, t as f32));
-                }
+                times.push((n + 1, h.time_s as f32, t as f32));
             }
         }
         Ok(times)
@@ -1618,8 +1867,17 @@ impl AnimSession {
                 sides.push((n, h, own, Some(bone), target, Some("other_bone")));
             }
         }
-        let mut windows = read_markers(self.current_stack().ok_or("활성 클립 없음")?).blows;
-        let assigned: Vec<_> = form.hits().iter().map(|h| take_window(&mut windows, h.time_s, HIT_WINDOW_S)).collect();
+        let markers=read_markers(self.current_stack().ok_or("활성 클립 없음")?);
+        let trace_expected=!markers.blows.is_empty();
+        let mut windows=markers.traces;
+        let assigned: Vec<_> = form.hits().iter().map(|h| take_window(&mut windows, h.time_s, 0.)).collect();
+        let st=self.current_stack().ok_or("활성 클립 없음")?;
+        let mut stops:Vec<_>=st.markers.iter().filter(|m|{
+            let name=m.name.to_ascii_lowercase().replace([' ', '_','-'],"");
+            name.contains("hitstop")||name.contains("히트스톱")
+        }).map(|m|(m.time,m.end_time.unwrap_or(m.time))).collect();
+        stops.extend(form.style["windows"].as_array().into_iter().flatten().filter(|w|w["kind"]=="hitstop")
+            .filter_map(|w|Some((w["start_s"].as_f64()?,w["end_s"].as_f64()?))));
         let mut landed: Option<(usize, Option<f64>)> = None;
         for (n, h, own, bone, target, side) in sides {
             let same = own == form.attack_type;
@@ -1730,11 +1988,41 @@ impl AnimSession {
                     bad.push(problem("grip", "손으로 잡은 구간이 먼저 닿았습니다.", &json!({"value":along,"limit":format!("{from:.2}~{to:.2} 밖")})));
                 }
             }
-            if h.simultaneous_both && !assigned[n].is_some_and(|(start, end)| {
-                let inside = |t: f64| (start - 1e-6..=end + 1e-6).contains(&t);
+            // Stops do not suppress timing. Verify the striking point before, during and after each hold.
+            if side!=Some("other_bone") {
+                if let Some(t)=contact["first_s"].as_f64(){
+                    let dt=1./f64::from(st.fps());
+                    let mut holds=Vec::new();
+                    stops.retain(|&(a,b)|{if (a-t).abs()<=dt&&b>t {holds.push((a,b));false}else{true}});
+                    if let Some(length) = h.hitstop_s {
+                        // A contact interpolated between keys can only freeze at the next sample.
+                        let start = ((t / dt - 1e-9).ceil() * dt).max(t);
+                        holds.push((start, start + length));
+                    }
+                    for (a,b) in holds {
+                        let point=|at:f64|->Option<Vec3>{
+                            let w=s.compute_world_matrices(&st.evaluate(s,at));
+                            if let Some(held)=&weapon {return Some(held.at(&w,at)[usize::from(butt)])}
+                            Some(w[s.find_bone_by_name(bone?)?].w_axis.truncate())
+                        };
+                        let count=((b-a)/dt - 1e-9).ceil() as usize;
+                        let measured=if (2..=240).contains(&count)&&a>=dt&&b+dt<=st.duration()&&b-a>=2.*dt-1e-9 {
+                            (0..=count+2).map(|i|point(if i==0{a-dt}else if i==count+2{b+dt}else{a+(b-a)*(i-1) as f64/count as f64})).collect::<Option<Vec<_>>>()
+                        }else{None};
+                        if !measured.as_deref().is_some_and(stop_evidence){
+                            bad.push(problem("hitstop_hold","접촉 전 움직임과 정지 유지, 해제 후 움직임을 확인할 수 없습니다.",&json!([a,b])));
+                        }
+                    }
+                }
+            }
+            if !trace_expected && contact["first_s"].as_f64().is_some_and(|t|!style::policy::active(&form.style,own,t)){
+                bad.push(problem("active","실제 접촉이 활성 구간 밖입니다.",&contact["first_s"]));
+            }
+            if (trace_expected || h.simultaneous_both) && !assigned[n].is_some_and(|(start, end)| {
+                let inside = |t: f64| start<=t && t<end && style::policy::active(&form.style,own,t);
                 inside(h.time_s) && contact["first_s"].as_f64().is_some_and(inside)
             }) {
-                bad.push(problem("hit_window", "양쪽 모두 같은 타격 마커 구간 안에 닿아야 합니다.",
+                bad.push(problem("hit_window", "선언 시각과 실제 접촉 모두 같은 WeaponTrace 및 active 구간 안에 있어야 합니다.",
                     &json!({"value":contact["first_s"],"range":assigned[n]})));
             }
             rows.push(tag(row("hit_contact", "타격 접촉", if bad.is_empty() { "passed" } else { "failed" },
@@ -1754,6 +2042,9 @@ impl AnimSession {
                     Err(e) => row("score_motion", "공격 품질 점수", "unverified", Value::Null, "45점 이상", vec![problem("score_motion", &e, &Value::Null)]),
                 }));
             }
+        }
+        if !stops.is_empty(){
+            rows.push(row("hitstop_hold","히트스톱","failed",json!(stops),"실제 접촉과 일치",vec![problem("hitstop_hold","접촉과 일치하지 않는 히트스톱입니다.",&Value::Null)]));
         }
         Ok(())
     }
@@ -1881,7 +2172,7 @@ impl AnimSession {
         self.sync_working_pose();
         let has = |state: &str| clips.iter().any(|c| c["status"] == state);
         let status = if has("unverified") { "unverified" } else if has("failed") { "failed" } else { "passed" };
-        Ok(json!({"status":status,"clips":clips}))
+        Ok(json!({"policy":POLICY,"status":status,"clips":clips}))
     }
 
     /// What the export gate would say about clip `i` now.
@@ -1903,11 +2194,11 @@ impl AnimSession {
         match scene.clone().and_then(|scene| self.production_fingerprint(i, scene)) {
             Err(e) => doubt(&e),
             Ok(key) => match recall(key) {
-                Some(mut report) => {
+                Some(mut report) if report["policy"]==POLICY && report["fingerprint"]==format!("{key:016x}") => {
                     report["clip_index"] = json!(i);
                     report
                 }
-                None => json!({"clip_index":i,"clip":name,"status":"not_checked","intent":st.production_intent}),
+                _ => json!({"clip_index":i,"clip":name,"status":"not_checked","intent":st.production_intent}),
             },
         }
     }
@@ -1918,7 +2209,7 @@ impl AnimSession {
             let r = self.production_state(i, &scene);
             json!({"clip_index":i,"clip":r["clip"],"status":r["status"],"failed":r["failed"],"checks":r["checks"],"intent":r["intent"],"can_export":r["status"] == "passed"})
         }).collect();
-        json!({"clips":clips})
+        json!({"policy":POLICY,"clips":clips})
     }
 
     /// Runs an automated export: nothing is touched before every clip has passed, and the files appear only when all
@@ -2013,6 +2304,22 @@ mod tests {
     thread_local! {
         /// Runs between a measurement and the look at whether the state is still the same.
         pub(super) static MID_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn t05_t19_stop_proof_and_discontinuity_grid() {
+        assert!(!stop_evidence(&[Vec3::ZERO,Vec3::X,2.*Vec3::X,3.*Vec3::X,4.*Vec3::X]));
+        assert!(!stop_evidence(&[Vec3::ZERO,Vec3::X,Vec3::X,Vec3::X,Vec3::X]));
+        assert!(stop_evidence(&[Vec3::ZERO,Vec3::X,Vec3::X,Vec3::X,2.*Vec3::X]));
+        let dir=Scratch::new("subframe");
+        let mut s=session(human(),"Idle",120,&[]);
+        call(&mut s,"attach_prop",json!({"bone":"hand_r","path":pole(&dir)})).unwrap();
+        call(&mut s,"add_layer",json!({"name":"jump"})).unwrap();
+        let key=0.5-0.1/60.;
+        s.stacks[0].layers[0].weight_keys=vec![(key,1.)];
+        let w=s.held(0).unwrap();
+        let probes=grip_probes(&s.stacks[0],&w,0.,1.).unwrap();
+        for t in [key-1e-7,key,key+1e-7,0.5]{assert!(probes.contains(&t))}
     }
 
     #[test]
@@ -2339,15 +2646,96 @@ mod tests {
         assert_eq!(call(&mut s, "validate_motion", json!({})).unwrap()["status"], "unverified");
     }
 
+    // Simulate a version-one project without invoking a legacy binary in the suite.
+    // Keep its original bands and history, lose the process-local receipt on reopen.
+    fn reopen_legacy(s: &mut AnimSession, form: &Value) {
+        let req=&form["style"];
+        let old=style::resolve_bands(req,form["attack_type"].as_str(),false).unwrap();
+        assert_eq!(old.version,1);
+        let stack=&mut s.stacks[0];
+        stack.motion_style=Some(json!(old));
+        stack.lock_history.push(json!({"event":"intent","form":form}));
+        stack.production_intent=Some(json!({"form":form,"id":"legacy"}));
+        stack.base.looping=form["loop"]==true;
+        *stack=serde_json::from_value(json!(stack)).unwrap();
+        assert_ne!(s.production_status()["clips"][0]["can_export"],true);
+        call(s,"submit_production_intent",form.clone()).unwrap();
+        assert_eq!(s.stacks[0].motion_style.as_ref().unwrap()["rules"],json!(old.rules));
+    }
+
     #[test]
-    fn policy_twelve_rejects_a_previously_cached_clip_digest() {
-        assert_eq!(POLICY, 12);
+    fn audit_legacy_emotions_and_greatsword_reopen_and_export() {
+        for name in ["alert","confident","indifferent","injured","mad","proud","tired","greatsword"] {
+            let mut s=session(human(),"Idle",120,&[]);
+            let mut f=idle_form("human","none");
+            f["style"]["loop_required"]=json!(true);
+            if name=="greatsword" {
+                call(&mut s,"attach_prop",json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+                f["style"]["weapon"]=json!(name);
+            } else { f["style"]["emotion"]=json!(name); }
+            reopen_legacy(&mut s,&f);
+            key(&mut s,IDLE);
+            let v=call(&mut s,"run_production_checks",json!({})).unwrap();
+            assert_eq!(v["status"],"passed","{name}: {}",v["clips"][0]["failed"]);
+            let dir=Scratch::new(name);
+            call(&mut s,"export_glb",json!({"path":dir.0.join("idle.glb")})).unwrap();
+        }
+    }
+
+    #[test]
+    fn audit_legacy_slash_directions_reopen_and_export() {
+        for (direction,edge,length) in [("left",90.,0.4),("right",270.,0.85),("up",0.,0.85),("down",180.,0.85)] {
+            let vertical=matches!(direction,"up"|"down");
+            let target=match direction {
+                "left"=>json!({"distance":0.75,"height":[0.3,1.7],"radius":0.22}),
+                "right"=>json!({"distance":0.9,"height":[0.3,1.7],"radius":0.16}),
+                _=>json!({"distance":1.0,"angle":-21,"height":if direction=="up" {[1.07,1.4]}else{[0.4,0.73]},"radius":0.135}),
+            };
+            let mut s=session(knife_with_length(edge,length),"Atk_Finisher",90,&[]);
+            let f=json!({"purpose":"앞에 선 적에게 검날을 향해 크게 한 번 벤다","attack_type":"slash","loop":false,
+                "hits":[{"time_s":0.74,"min_speed_mps":8,"target":target,"direction":direction}],
+                "style":{"preset":"knight","action":"slash","rig":"human","weapon":"left","loop_required":false,
+                    "target":target,"min_speed_mps":8,"direction":direction}});
+            s.stacks[0].slash_intent=Some(slash::brief(&json!({"target":target,"direction":direction,"min_speed_mps":8})).unwrap());
+            reopen_legacy(&mut s,&f);
+            call(&mut s,"add_marker",json!({"name":"WeaponTrace","time":0.69,"end_time":0.82})).unwrap();
+            let mut keys: Vec<(&str,u32,[f32;3])>=vec![];
+            if vertical {
+                let sign=if direction=="up"{1.}else{-1.};
+                for (i,r) in [(0,70.),(41,70.),(48,-90.),(90,-90.)] {keys.push(("hand_l",i,[r*sign,0.,0.]));}
+                for (i,r) in [(0,-15.),(41,-5.),(48,5.),(90,10.)] {keys.push(("root",i,[0.,r,0.]));}
+            } else {
+                let (a,b)=if direction=="left"{(-100.,60.)}else{(38.,-122.)};
+                for (i,r) in [(0,a),(41,a),(52,b),(90,b)] {keys.push(("root",i,[0.,r,0.]));}
+            }
+            for bone in ["spine_02","head","upperarm_r","lowerarm_r","clavicle_l"] {
+                for (i,r) in [(0,0.),(25,5.),(55,-3.),(90,0.)] {keys.push((bone,i,[0.,0.,r]));}
+            }
+            // Use the editor path, including its joint limits, for the wrist swing.
+            for (bone,frame,rotation) in keys {
+                call(&mut s,"set_bone_pose",json!({"bone":bone,"time":frame as f64/60.,
+                    "from":"rest","space":"world","rotate_by_deg":rotation})).unwrap();
+            }
+            let v=call(&mut s,"run_production_checks",json!({})).unwrap();
+            let clip=&v["clips"][0];
+            assert_eq!(v["status"],"passed","{direction}: {}",explain(clip));
+            for name in ["validate_slash","finalize_slash"] {
+                assert!(clip["checks"].as_array().unwrap().iter().any(|r| r["check"]==name && r["status"]=="passed"));
+            }
+            let dir=Scratch::new(direction);
+            call(&mut s,"export_glb",json!({"path":dir.0.join("cut.glb")})).unwrap();
+        }
+    }
+
+    #[test]
+    fn policy_thirteen_rejects_a_previously_cached_clip_digest() {
+        assert_eq!(POLICY, 13);
         let s = session(human(), "Idle", 60, IDLE);
         let scene = s.production_scene_digest().unwrap();
         let mut old = Digest(Default::default());
         let mut st = s.stacks[0].clone();
         st.active_layer = None;
-        serde_json::to_writer(&mut old, &(11u32, scene, st.receipt, &st, &s.props)).unwrap();
+        serde_json::to_writer(&mut old, &(12u32, scene, st.receipt, &st, &s.props)).unwrap();
         let previous = old.0.finish();
         remember(previous, json!({"status":"passed"}));
         assert_ne!(s.production_fingerprint(0, scene).unwrap(), previous);

@@ -1,6 +1,8 @@
 //! The toolbar handles its own widgets. Paint the canvas before dispatching pointer input.
 use super::*;
 use super::timeline_math::TimeAxis;
+#[path = "intent_track.rs"]
+mod intent_track;
 
 type TrackRow = (usize, String, Vec<f64>, Vec<(f64, f64)>);
 
@@ -34,6 +36,9 @@ struct TimelineFrame {
 impl AnimApp {
     pub(super) fn draw_timeline_panel(&mut self, ui: &mut egui::Ui) {
         self.draw_timeline_toolbar(ui);
+        if self.shown(Feature::IntentTrack) {
+            self.intent_track(ui);
+        }
         let (response, frame) = self.paint_timeline(ui);
         self.timeline_input(ui, response, frame);
     }
@@ -91,8 +96,9 @@ impl AnimApp {
             {
                 self.cycle_clip(1);
             }
-            if stack_switched {
+            if stack_switched && prev_active != self.active_stack {
                 self.abandon_clip_edits(prev_active);
+                self.reset_clip_view();
                 self.selected_keys.clear();
                 if let Some(dur) = self.current_stack().map(|s| s.duration()) {
                     self.work_start = 0.0;
@@ -468,6 +474,9 @@ impl AnimApp {
             }
 
             ui.separator();
+            if self.shown(Feature::IntentTrack) && has_stack {
+                self.interval_menu(ui);
+            }
             sticky_menu(ui, t("옵션 ▼", "Options ▼"), |ui| {
                 ui.checkbox(&mut self.auto_key, t("자동 키", "Auto-Key"))
                     .on_hover_text("켜면 본을 움직일 때마다 지금 시각에 키가 저절로 찍힙니다. 맨 아래 줄에도 켜짐이 보입니다.");

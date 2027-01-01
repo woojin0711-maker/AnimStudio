@@ -834,3 +834,28 @@ AI 에이전트가 상황별 JSON 레시피, 15개 도구 파라미터, W00 합�
 ```
 
 적용 뒤 결과가 과하면 `{"name":"motion_quality","arguments":{"mode":"toggle_all","enabled":false}}`로 모든 `Quality: ` 레이어만 끄고 원본과 비교하거나 `undo`로 한 번에 되돌립니다.
+
+## 정책 13 구간 입력 예시
+
+모델을 열고 60fps, 2초인 새 Idle 클립을 준비합니다. list_motion_styles에서 axes와 gait_rigs를 확인합니다. preview_motion_style에는 아래 style 객체에 duration_s 2와 source_fps 60을 더해 보냅니다. timeline.boundaries의 advisory_s는 설명용이며 required_s는 0입니다.
+
+submit_production_intent에는 아래 객체 전체를 보냅니다. 첫 편집 전에 접수 ID를 확인하세요.
+
+```json
+{
+  "purpose": "적이 없는 동안 숨을 고르며 주위를 살피는 대기 동작",
+  "attack_type": "none",
+  "loop": true,
+  "style": {
+    "preset": "knight", "action": "idle",
+    "rig": "human", "weapon": "none",
+    "boundary_margin_s": 0.02,
+    "segments": [
+      {"start_s":0,"end_s":1,"body_mask":"full","action":"idle"},
+      {"start_s":1,"end_s":2,"body_mask":"full","action":"idle"}
+    ]
+  }
+}
+```
+
+시간 배열은 style 안과 폼 맨 위 중 한 곳에만 보냅니다. 접촉은 contacts의 part, on, start_s, end_s로, 사건창은 windows의 kind, start_s, end_s로 지정합니다. 예를 들어 48~54프레임의 판정창은 `{"kind":"active","start_s":0.8,"end_s":0.9}`입니다. 무기를 가지고 있는 경우 weapon_class는 `{"right":"sword"}`처럼 손별로 보냅니다. 타격은 hits의 time_s와 arc, initiation, side, power, hitstop_s를 확인하세요. 제작 후 run_production_checks와 get_production_status로 필수 결과와 보류 이유를 확인합니다.

@@ -30,6 +30,7 @@ pub enum Feature {
     GraphEditor,
     WorkRange,
     Markers,
+    IntentTrack,
     StretchButtons,
     GenreScore,
     SlashReview,
@@ -61,6 +62,7 @@ impl Feature {
                 | Feature::LayersTab
                 | Feature::WorkRange
                 | Feature::Markers
+                | Feature::IntentTrack
                 | Feature::StretchButtons
                 | Feature::StageTools
                 | Feature::BodyPicker
@@ -126,6 +128,7 @@ const GROUPS: &[(&str, &[(Feature, &str)])] = &[
             (Feature::LayersTab, "타임라인: 레이어 고르기"),
             (Feature::GraphEditor, "타임라인: 커브 편집 탭"),
             (Feature::WorkRange, "타임라인: 작업 구간"),
+            (Feature::IntentTrack, "타임라인: 의도 구간"),
             (Feature::Markers, "타임라인: 마커"),
             (Feature::StretchButtons, "타임라인: 줄이기·늘리기 버튼"),
         ],
@@ -143,6 +146,7 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
             let label = match *f {
                 Feature::AgentChat => crate::lang::t("에이전트 채팅", "Agent chat"),
                 Feature::Rooms => crate::lang::t("작업실 탭", "Room tabs"),
+                Feature::IntentTrack => crate::lang::t("타임라인: 의도 구간", "Timeline: Intent intervals"),
                 Feature::MotionReview => crate::lang::t("검수 탭: 동작 스타일과 완성도", "Review: Style and quality"),
                 Feature::NotifyDraft => crate::lang::t("검수 탭: 전투 알림 초안", "Review: Combat notify draft"),
                 Feature::ManifoldReview => crate::lang::t("검수 탭: 움직임 비교", "Review: Motion comparison"),
@@ -157,6 +161,9 @@ pub fn feature_checkboxes(ui: &mut egui::Ui, hidden: &mut Vec<Feature>, locked: 
             }
             if *f == Feature::Rooms {
                 r = r.on_hover_text(crate::lang::t("여러 작업을 오갈 때 쓰는 맨 위 작업실 탭 줄을 보이거나 숨깁니다.", "Show or hide the room tabs at the top of the window."));
+            }
+            if *f == Feature::IntentTrack {
+                r = r.on_hover_text(crate::lang::t("타임라인에 동작 구간, 사건과 접촉 시각을 표시합니다.", "Show motion intervals, events and contacts on the timeline."));
             }
             if *f == Feature::MotionReview {
                 r = r.on_hover_text(crate::lang::t("스타일을 고르고 동작이 조건을 지켰는지 확인하는 칸을 보이거나 숨깁니다.", "Show or hide style and quality checks."));

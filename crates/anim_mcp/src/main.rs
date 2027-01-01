@@ -208,7 +208,28 @@ fn round_to(v: &mut Value, unit: f64) {
         || v.get("format").and_then(Value::as_str) == Some("AnimNotifyDraft_v1") { return; }
     match v {
         Value::Array(a) => a.iter_mut().for_each(|x| round_to(x, unit)),
-        Value::Object(o) => o.iter_mut().for_each(|(k, x)| round_to(x, if k.contains("quat") { 1e6 } else { unit })),
+        Value::Object(o) => {
+            // These seconds and sample rates are inputs to the next call, including
+            // in nested batch results. Rounding 2/60 to 0.0333 invalidates a window.
+            // Do not exempt every "_s" suffix: speed_m_s and speed_deg_s are rates.
+            let boundary = o.contains_key("advisory_s") || o.contains_key("required_s");
+            for (key, value) in o {
+                let seconds = matches!(key.as_str(),
+                    "start_s" | "end_s" | "time_s" | "event_s" | "cancel_s" | "duration_s"
+                    | "cycle_s" | "boundary_margin_s" | "hitstop_s" | "source_fps"
+                    | "advisory_s" | "required_s" | "minimum_segment_s" | "minimum_window_s"
+                    | "protected_margin_s" | "end_pose_s" | "peak_time" | "fast_seconds"
+                    | "first_s" | "contact_s" | "intended_s" | "peak_s" | "peak_time_s"
+                    | "response_s" | "response_delay_s" | "outside_s" | "fast_s"
+                    | "positive_s" | "negative_s"
+                ) || (boundary && key == "t");
+                let window = matches!(key.as_str(), "hit_window" | "grip_window" | "required_window")
+                    && value.as_array().is_some_and(|a| a.iter().all(Value::is_number));
+                if !(seconds && value.is_number() || window) {
+                    round_to(value, if key.contains("quat") { 1e6 } else { unit });
+                }
+            }
+        }
         Value::Number(n) if n.is_f64() => {
             if let Some(x) = n.as_f64() {
                 *v = json!((x * unit).round() / unit + 0.0);
@@ -783,6 +804,50 @@ mod tests {
         round_numbers(&mut v);
         assert_eq!(v.to_string(), r#"{"a":[0.3,0.0,3],"b":{"c":1.0},"world_rotation_quat":[[0.123457]]}"#);
         assert_eq!(["", "f", "fo", "foo", "foob"].map(|s| base64(s.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+    }
+
+    #[test]
+    fn policy13_times_survive_nested_results_without_changing_other_rounding() {
+        let time = 0.713456789;
+        let mut fields = json!({
+            "start_s": time, "end_s": 2.0/60.0, "time_s": time, "event_s": time, "cancel_s": time,
+            "duration_s": time, "cycle_s": time, "boundary_margin_s": time, "hitstop_s": time,
+            "source_fps": 59.94005994, "grip_window": [time, 1.0], "hit_window": [0., time],
+            "required_window": [0., time], "peak_time":time, "fast_seconds":time,
+            "timeline": {"boundaries":[{"t":time, "advisory_s":time, "required_s":time}],
+                "minimum_segment_s":time, "minimum_window_s":2.0/60.0, "protected_margin_s":time, "end_pose_s":time}
+        });
+        let exact = fields.clone();
+        fields["target"] = json!({"position":[time], "angle":time, "score":time,
+            "speed_m_s":time, "speed_deg_s":time, "t":time, "quat":[time]});
+        let mut v = json!({"results":[{"result":{"intent":{"motion_style":{"request":fields}}}}]});
+        round_numbers(&mut v);
+        let req = &mut v["results"][0]["result"]["intent"]["motion_style"]["request"];
+        let target = req.as_object_mut().unwrap().remove("target").unwrap();
+        assert_eq!(*req, exact);
+        assert_eq!(target, json!({"position":[0.7135], "angle":0.7135, "score":0.7135,
+            "speed_m_s":0.7135, "speed_deg_s":0.7135, "t":0.7135, "quat":[0.713457]}));
+    }
+
+    #[test]
+    fn policy13_failed_batch_keeps_replayable_earlier_results() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        let mut server = Server::default();
+        let span = 2.0 / 60.0;
+        let r = server.answer("batch", json!({"calls":[
+            {"name":"preview_motion_style","arguments":{
+                "preset":"knight","action":"idle","source_fps":60,"duration_s":2.0,
+                "windows":[{"kind":"parry","start_s":0.0,"end_s":span}]}},
+            {"name":"preview_motion_style","arguments":{"action":"invalid"}}
+        ]}));
+        assert_eq!(r["isError"], true);
+        let text = r["content"][0]["text"].as_str().unwrap();
+        let (_, partial) = text.rsplit_once("앞의 결과: ").unwrap();
+        let earlier: Value = serde_json::from_str(partial).unwrap();
+        let request = &earlier[0]["result"]["request"];
+        assert_eq!(request["windows"][0]["end_s"], span, "{text}");
+        assert_eq!(server.answer("preview_motion_style", request.clone())["isError"], false);
     }
 
     #[test]

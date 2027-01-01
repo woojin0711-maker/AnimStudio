@@ -9,7 +9,7 @@ const QUALITY_GUIDE: &str = include_str!("../../../../docs/동작품질_에이�
 fn style_schema() -> Value {
     use crate::motion_style::*;
     let options = |items:&[Choice]| json!({"type":"string","enum":items.iter().map(|c|c.0).collect::<Vec<_>>()});
-    json!({"type":"object","additionalProperties":false,"required":["action","preset"],"properties":{
+    let mut schema=json!({"type":"object","additionalProperties":false,"required":["action","preset"],"properties":{
         "action":options(ACTIONS),"preset":options(&presets()),"rig":options(RIGS),"build":options(BUILDS),
         "personality":options(TRAITS),"emotion":options(EMOTIONS),"state":options(STATES),
         "weapon":options(WEAPONS),"arm_posture":options(ARM_POSTURES),"power":options(STRENGTHS),
@@ -27,7 +27,9 @@ fn style_schema() -> Value {
         "ground_speed_mps":{"type":"number","description":"제자리 이동에 더할 캐릭터 이동 속도(m/s). 루트 이동이 이미 있으면 0. 날개형이 뜬 채 제자리에서 나는 이동은 게임의 실제 속도를 꼭 적으세요."},
         "ground_angle":{"type":"number","description":"추가 이동 방향(도). 정면 0, 오른쪽 90."},
         "floor_y":{"type":"number","description":"바닥 높이(m)"},"view":{"type":"object","description":"검사 카메라 yaw, pitch(도)"}
-    }})
+    }});
+    policy::schema(&mut schema["properties"]);
+    schema
 }
 
 
@@ -74,7 +76,7 @@ pub fn tool_definitions() -> Value {
         "palm_dir":{"oneOf":[{"type":"string","enum":["in","out","down","up","forward","back"]},xyz]},
         "hand_roll_deg":{"type":"number"},"wrist_relief":{"type":"boolean","default":true}
     }});
-    json!([
+    let mut tools=json!([
         {
             "name": "list_rooms",
             "description": "모든 작업실의 이름, 메인·활성 여부, 모델, 클립 수·이름, 재생 시각을 확인합니다.",
@@ -1922,7 +1924,16 @@ pub fn tool_definitions() -> Value {
                 "required": ["calls"]
             }
         }
-    ])
+    ]);
+    for tool in tools.as_array_mut().unwrap(){
+        match tool["name"].as_str(){
+            Some("submit_production_intent")=>crate::motion_style::policy::extend_form_schema(&mut tool["inputSchema"]),
+            Some("list_motion_styles")=>tool["description"]=json!("정책 13의 31개 축, 317개 값, 별칭, 부위별 검사 규칙과 적용 조건을 확인합니다."),
+            Some("preview_motion_style")=>tool["description"]=json!("스타일과 구간의 부위·관측 시간 충돌을 검사하고 규칙별 담당 부위와 기준을 확인합니다."),
+            _=>{}
+        }
+    }
+    tools
 }
 
 fn tip_end_schema() -> Value {
@@ -2007,8 +2018,9 @@ fn check_value(name: &str, want: &Value, v: &Value) -> Result<(), String> {
     }
     let len = v.as_array().map_or(0, Vec::len) as u64;
     match (want["minItems"].as_u64(), want["maxItems"].as_u64()) {
-        (Some(a), Some(b)) if len < a || len > b => Err(format!("{name}에는 값이 {a}개 있어야 하는데 {len}개입니다.")),
-        (Some(a), None) if len < a => Err(format!("{name}에는 값이 {a}개 이상 있어야 합니다.")),
+        (_, Some(b)) if len > b => Err(crate::motion_style::policy::limit_message(name, b, len)),
+        (Some(a), Some(b)) if len < a && a == b => Err(format!("{name}에는 값이 {a}개 있어야 하는데 {len}개입니다.")),
+        (Some(a), _) if len < a => Err(format!("{name}에는 값이 {a}개 이상 있어야 합니다.")),
         _ => Ok(()),
     }
 }

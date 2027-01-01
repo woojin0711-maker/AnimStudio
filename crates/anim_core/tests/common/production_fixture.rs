@@ -96,9 +96,12 @@ pub fn boiler() -> Model {
 
 /// A person with bones of these names from a hand on, with skin. `ends` adds the marks `_a` behind and `_b` in front.
 pub fn grown(weapon: &str, hand: &str, ends: bool) -> Model {
+    grown_with_length(weapon, hand, ends, 0.4)
+}
+fn grown_with_length(weapon: &str, hand: &str, ends: bool, length: f32) -> Model {
     let mut draft = rig::humanoid_template(Vec3::new(-0.3, 0., -0.2), Vec3::new(0.3, 1.75, 0.2));
     let at = |z: f32| (draft.joints.iter().find(|j| j.name == hand).unwrap().pos + z * Vec3::Z).to_array();
-    let (grip, butt, tip) = (at(0.02), at(-0.15), at(0.4));
+    let (grip, butt, tip) = (at(0.02), at(-0.15), at(length));
     joints(&mut draft, &[(weapon, Some(hand), grip)]);
     if ends {
         joints(&mut draft, &[(&format!("{weapon}_a"), Some(weapon), butt), (&format!("{weapon}_b"), Some(weapon), tip)]);
@@ -185,7 +188,10 @@ pub fn chassis() -> Model {
 
 /// `grown` with a knife along the marks: a thick back, and an edge towards `deg` around the blade (0 is up, 90 the left).
 pub fn knife(deg: f32) -> Model {
-    let mut model = grown("weapon_l", "hand_l", true);
+    knife_with_length(deg, 0.4)
+}
+pub fn knife_with_length(deg: f32, length: f32) -> Model {
+    let mut model = grown_with_length("weapon_l", "hand_l", true, length);
     let s = &model.skeleton;
     let world = s.compute_world_matrices(&s.rest_pose());
     let at = |name: &str| (s.find_bone_by_name(name).unwrap(), world[s.find_bone_by_name(name).unwrap()].w_axis.truncate());

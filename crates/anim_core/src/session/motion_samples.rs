@@ -12,6 +12,7 @@ use glam::Mat4;
 
 #[derive(Default, Clone)]
 pub(super) struct Side {
+    pub hand: Option<Vec3>,
     pub knee: f32,
     pub thigh: f32,
     pub thigh_rotation: Quat,
@@ -38,6 +39,10 @@ pub(super) struct Frame {
     pub chest: Quat,
     pub turn: f32,
     pub torso_yaw: f32,
+    pub x_factor: Option<f32>,
+    pub pelvis_yaw: Option<f32>,
+    pub measured_spine: bool,
+    pub tip_world: Option<Vec3>,
     pub width: f32,
     pub facing_width: f32,
     pub side: [Side; 2],
@@ -50,6 +55,7 @@ pub(super) struct Samples {
     pub rows: BTreeMap<&'static str, Vec<(usize, f32)>>,
     pub frames: Vec<Frame>,
     pub hip_width: f32,
+    pub giant: bool,
     pub leg_length: f32,
     pub lateral: Vec3,
     pub ground_velocity: Vec3,
@@ -123,7 +129,7 @@ fn pct(v: usize, n: usize) -> f32 {
 pub(super) struct ReviewRig {
     pub kind: &'static str,
     hub: Option<usize>,
-    feet: Vec<crate::limbs::Limb>,
+    pub(super) feet: Vec<crate::limbs::Limb>,
     compact: bool,
     /// Has no leg at all: a plant, a carpet, a bust. `kind` stays `human`, since a pair of arms on its own is read that way.
     pub legless: bool,
@@ -133,7 +139,7 @@ pub(super) struct ReviewRig {
 impl ReviewRig {
     /// Read as the caller asks, when the skeleton bears it out. A rig with legs is never `nonhuman`.
     pub fn asked(mut self, s: &crate::skeleton::Skeleton, rig: Option<&str>) -> Self {
-        if rig == Some("nonhuman") && self.legless {
+        if crate::motion_style::review_family(rig) == "nonhuman" && self.legless {
             self.kind = "nonhuman";
             self.hub = self.hub.or_else(|| crate::pose_tools::find_pelvis_or_root_bone(s));
         }
@@ -151,7 +157,7 @@ pub(super) fn body_center(s: &crate::skeleton::Skeleton) -> Option<usize> {
 }
 
 /// The tips of both wings, left first, and the bone that carries both of them.
-fn wing_tips(s: &crate::skeleton::Skeleton, bind: &[Mat4]) -> Option<([usize; 2], usize)> {
+pub(super) fn wing_tips(s: &crate::skeleton::Skeleton, bind: &[Mat4]) -> Option<([usize; 2], usize)> {
     use crate::ik::{detect_side_from_tokens, has_any_token, tokenize_bone_name, BoneSide};
     let names: Vec<_> = s.bones.iter().map(|b| tokenize_bone_name(&b.name)).collect();
     let far = |side: BoneSide, from: Vec3| (0..s.bones.len())
@@ -662,7 +668,7 @@ impl AnimSession {
         let s = &model.skeleton;
         let st = self.current_stack().ok_or("클립 없음 / No clip")?;
         let body = read_body(s);
-        let rig = review_rig(s).asked(s, q.rig.as_deref());
+        let rig = review_rig(s).asked(s,Some(q.review_family()));
         // Without legs or a body to go by, every bone is read.
         let whole = matches!(rig.kind, "flying" | "nonhuman");
         let hub = rig
@@ -949,6 +955,7 @@ impl AnimSession {
             let (a, b) = pair.ok_or("양쪽 다리를 찾을 수 없습니다.")?;
             let hips = pos(bind[feet[b].joints[0]]) - pos(bind[feet[a].joints[0]]);
             out.hip_width = hips.length() * unit;
+            out.giant = q.build.as_deref()==Some("giant") || q.preset=="golem";
             out.leg_length = [a, b].iter().map(|&k| {
                 feet[k].joints.windows(2).map(|w| pos(bind[w[0]]).distance(pos(bind[w[1]]))).sum::<f32>()
             }).sum::<f32>() * unit * 0.5;
@@ -1024,6 +1031,7 @@ impl AnimSession {
             let mut frame = Frame { t:t as f32, root:p(root), hip, ..Default::default() };
             if !out.animal {
                 if let Some(c) = upper_spine {
+                    frame.measured_spine = true;
                     frame.chest = rot(w[hub]).inverse() * rot(w[c]);
                     let forward = delta(hub).inverse() * (delta(c) * f0);
                     frame.torso_yaw = axis(forward);
@@ -1124,6 +1132,7 @@ impl AnimSession {
                 let (a, b, c) = (l.joints[0], l.joints[1], l.end());
                 shoulders.push(p(a));
                 let arm = &mut frame.side[usize::from(!left(l.part))];
+                arm.hand = Some(p(c));
                 arm.arm = pose[a].rotation;
                 arm.clavicle = l.carrier.map(|b| pose[b].rotation);
                 arm.elbow = bend(p(a),p(b),p(c));
@@ -1165,6 +1174,9 @@ impl AnimSession {
                 let spread = upper.dot(right).abs().atan2(-upper.y).to_degrees();
                 opened.push(spread);
                 out.push("arm_open", i, spread);
+                out.push("arm_hh",i,(p(c)-hip).y*100./h);
+                out.push("arm_hf",i,(p(c)-hip).dot(fw)*100./h);
+                out.push("arm_elev",i,angle(upper,-Vec3::Y));
                 out.push("elbow", i, bend(p(a), p(b), p(c)));
                 let wrist = delta(b).angle_between(delta(c)).to_degrees();
                 out.push("wrist", i, wrist);
@@ -1182,6 +1194,21 @@ impl AnimSession {
                         })
                         .sum();
                     out.push("fist", i, 100. * sum / fingers[k].len() as f32);
+                }
+            }
+            // Signed inter-girdle yaw, measured from anatomical left to right on both axes.
+            if !out.animal && feet.len() == 2 {
+                let line = |a: Vec3, b: Vec3, left_first: bool| {
+                    let v = if left_first { b - a } else { a - b };
+                    let x = flat(v);
+                    (v.length() > 1e-5 && x.length() > v.length() * 0.25).then(|| axis(x))
+                };
+                if left(feet[0].part) != left(feet[1].part) {
+                    frame.pelvis_yaw = line(p(feet[0].joints[0]), p(feet[1].joints[0]), left(feet[0].part));
+                }
+                if shoulders.len() == 2 && left(arms[0].part) != left(arms[1].part) {
+                    let upper = line(shoulders[0], shoulders[1], left(arms[0].part));
+                    frame.x_factor = upper.zip(frame.pelvis_yaw).map(|(u,l)| wrap(u-l));
                 }
             }
             if shoulders.len() == 2 {
@@ -1494,7 +1521,12 @@ impl AnimSession {
                         }
                     }
                     out.push("weapon_body", i, penetration * 100.);
-                    if primary { point = tip; }
+                    if primary {
+                        point = tip;
+                        if let Some(sample) = out.frames.last_mut() {
+                            sample.tip_world = Some(tip);
+                        }
+                    }
                 }
             }
             let initial = *arm_start.get_or_insert(point - hip);
@@ -1586,13 +1618,12 @@ impl AnimSession {
             out.rows.remove("double_support");
             out.push("double_support", 0, r);
         }
-        if let Some(event) = q.event_s {
-            let from = (event * fps).round() as usize;
+        if let Some(event) = q.event_s.filter(|_| q.action=="hit") {
             let response = (1..=n).find(|&i| {
                 out.rows["hip_speed"][i - 1].1 > 0.18 || out.rows["torso_speed"][i - 1].1 > 55.
             });
             if let Some(f) = response {
-                out.push("response_s", f, (f as f32 - from as f32) / fps);
+                out.push("response_s", f, (f as f64/f64::from(fps)-event) as f32);
             }
         }
         if !leg_motion.is_empty() {
@@ -1697,7 +1728,7 @@ impl AnimSession {
         if q.loop_required == Some(true) && out.steps.len() >= 2 {
             intervals.push((n + out.steps[0] - out.steps.last().unwrap()) as f32);
         }
-        if intervals.len() >= 2 {
+        if intervals.len() >= 2 && intervals.iter().all(|v| *v > 0.) {
             let mean = intervals.iter().sum::<f32>() / intervals.len() as f32;
             if mean > 0. {
                 out.push(

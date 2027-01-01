@@ -1,0 +1,1003 @@
+[
+  {
+    "purpose": "앞의 적을 두 번 이어 베어 밀어낸다",
+    "attack_type": "slash",
+    "loop": false,
+    "style": {
+      "preset": "knight",
+      "action": "slash",
+      "rig": "human",
+      "build": "muscular",
+      "weapon": "right",
+      "weapon_class": {
+        "right": "greatsword"
+      },
+      "duration_s": 2.4
+    },
+    "hits": [
+      {
+        "time_s": 0.74,
+        "type": "slash",
+        "target": {
+          "distance": 1.7,
+          "angle": 0,
+          "height": [
+            0.9,
+            1.5
+          ]
+        },
+        "min_speed_mps": 16,
+        "arc": "diagonal_down",
+        "side": "right",
+        "initiation": "proximal",
+        "power": "strong",
+        "hitstop_s": 0.08
+      },
+      {
+        "time_s": 1.38,
+        "type": "slash",
+        "target": {
+          "distance": 1.7,
+          "angle": 0,
+          "height": [
+            0.9,
+            1.5
+          ]
+        },
+        "min_speed_mps": 16,
+        "arc": "horizontal",
+        "side": "left",
+        "initiation": "proximal",
+        "power": "strong",
+        "hitstop_s": 0.1
+      }
+    ],
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 0.62,
+        "body_mask": "full",
+        "label": "감기",
+        "phase": "anticipation",
+        "action": "slash",
+        "stance": "athletic",
+        "footwork": "step_in",
+        "tempo": "sustained"
+      },
+      {
+        "start_s": 0.62,
+        "end_s": 0.88,
+        "body_mask": "full",
+        "label": "1타",
+        "phase": "active",
+        "action": "slash",
+        "stance": "lunge",
+        "footwork": "planted",
+        "tempo": "sudden",
+        "weight": "strong"
+      },
+      {
+        "start_s": 0.88,
+        "end_s": 1.26,
+        "body_mask": "full",
+        "label": "1타 여운 겸 2타 준비",
+        "phase": "transition",
+        "action": "slash",
+        "stance": "athletic",
+        "footwork": "pivot"
+      },
+      {
+        "start_s": 1.26,
+        "end_s": 1.52,
+        "body_mask": "full",
+        "label": "2타",
+        "phase": "active",
+        "action": "slash",
+        "stance": "lunge",
+        "footwork": "pass_step",
+        "tempo": "sudden",
+        "weight": "strong"
+      },
+      {
+        "start_s": 1.52,
+        "end_s": 1.9,
+        "body_mask": "full",
+        "label": "여운",
+        "phase": "follow_through",
+        "action": "slash",
+        "stance": "lunge",
+        "footwork": "planted"
+      },
+      {
+        "start_s": 1.9,
+        "end_s": 2.4,
+        "body_mask": "full",
+        "label": "나간 자리에서 복귀",
+        "phase": "recovery",
+        "action": "idle",
+        "stance": "athletic",
+        "footwork": "planted"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 0.3,
+        "body_mask": "weapon_hands",
+        "grip_mode": "one_hand",
+        "side": "right"
+      },
+      {
+        "start_s": 0.3,
+        "end_s": 0.44,
+        "body_mask": "weapon_hands",
+        "grip_mode": "regrip",
+        "side": "left"
+      },
+      {
+        "start_s": 0.44,
+        "end_s": 1.58,
+        "body_mask": "weapon_hands",
+        "grip_mode": "two_hand_close"
+      },
+      {
+        "start_s": 1.58,
+        "end_s": 2.4,
+        "body_mask": "weapon_hands",
+        "grip_mode": "one_hand",
+        "side": "right"
+      }
+    ]
+  },
+  {
+    "purpose": "엄폐물로 달리며 탄창을 갈고 곧바로 겨눈다",
+    "attack_type": "setup",
+    "loop": false,
+    "style": {
+      "preset": "soldier",
+      "action": "run",
+      "rig": "human",
+      "weapon": "two_hand",
+      "weapon_class": {
+        "right": "rifle"
+      },
+      "duration_s": 2.2
+    },
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 2.2,
+        "body_mask": "lower_body",
+        "phase": "cycle",
+        "action": "run",
+        "gait": "alternate",
+        "ground_speed_mps": 3.2,
+        "facing": "travel"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 1.4,
+        "body_mask": "upper_body",
+        "label": "재장전",
+        "phase": "active",
+        "action": "reload",
+        "arm_posture": "chest_brace"
+      },
+      {
+        "start_s": 1.4,
+        "end_s": 2.2,
+        "body_mask": "upper_body",
+        "label": "조준",
+        "phase": "hold",
+        "action": "aim",
+        "arm_posture": "aim_level"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 0.2,
+        "body_mask": "weapon_hands",
+        "grip_mode": "support",
+        "side": "left"
+      },
+      {
+        "start_s": 0.2,
+        "end_s": 1.25,
+        "body_mask": "weapon_hands",
+        "label": "탄창 빼고 끼우기",
+        "grip_mode": "one_hand",
+        "side": "right"
+      },
+      {
+        "start_s": 1.25,
+        "end_s": 1.4,
+        "body_mask": "weapon_hands",
+        "grip_mode": "regrip",
+        "side": "left"
+      },
+      {
+        "start_s": 1.4,
+        "end_s": 2.2,
+        "body_mask": "weapon_hands",
+        "grip_mode": "support",
+        "side": "left"
+      },
+      {
+        "start_s": 1.1,
+        "end_s": 2.2,
+        "body_mask": "head_gaze",
+        "facing": "target"
+      }
+    ],
+    "contacts": [
+      {
+        "part": "left_hand",
+        "on": "object",
+        "start_s": 0.45,
+        "end_s": 1.05
+      }
+    ]
+  },
+  {
+    "purpose": "다가오는 적과 거리를 벌리며 견제 사격한다",
+    "attack_type": "ranged",
+    "loop": false,
+    "style": {
+      "preset": "tactical",
+      "action": "walk",
+      "rig": "human",
+      "state": "combat",
+      "weapon": "two_hand",
+      "weapon_class": {
+        "right": "rifle"
+      },
+      "duration_s": 2.4
+    },
+    "shots": [
+      {
+        "time_s": 0.8,
+        "target": {
+          "distance": 12,
+          "angle": 0,
+          "height": [
+            1.1,
+            1.4
+          ]
+        }
+      },
+      {
+        "time_s": 1.6,
+        "target": {
+          "distance": 12,
+          "angle": 0,
+          "height": [
+            1.1,
+            1.4
+          ]
+        }
+      }
+    ],
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 2.4,
+        "body_mask": "lower_body",
+        "phase": "cycle",
+        "action": "walk",
+        "gait": "alternate",
+        "stance": "athletic",
+        "foot_contact": "toe",
+        "travel_angle": 180,
+        "ground_speed_mps": 1.0,
+        "facing": "target"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 0.7,
+        "body_mask": "upper_body",
+        "phase": "hold",
+        "action": "aim",
+        "arm_posture": "aim_level"
+      },
+      {
+        "start_s": 0.7,
+        "end_s": 1.0,
+        "body_mask": "upper_body",
+        "label": "1발",
+        "phase": "active",
+        "action": "shoot",
+        "arm_posture": "aim_level"
+      },
+      {
+        "start_s": 1.0,
+        "end_s": 1.5,
+        "body_mask": "upper_body",
+        "phase": "recovery",
+        "action": "aim",
+        "arm_posture": "aim_level"
+      },
+      {
+        "start_s": 1.5,
+        "end_s": 1.8,
+        "body_mask": "upper_body",
+        "label": "2발",
+        "phase": "active",
+        "action": "shoot",
+        "arm_posture": "aim_level"
+      },
+      {
+        "start_s": 1.8,
+        "end_s": 2.4,
+        "body_mask": "upper_body",
+        "phase": "recovery",
+        "action": "aim",
+        "arm_posture": "aim_level"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 2.4,
+        "body_mask": "weapon_hands",
+        "grip_mode": "support",
+        "side": "left"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 2.4,
+        "body_mask": "head_gaze",
+        "facing": "target"
+      }
+    ]
+  },
+  {
+    "purpose": "허리 높이 난간을 속도를 잃지 않고 넘는다",
+    "attack_type": "none",
+    "loop": false,
+    "style": {
+      "preset": "ranger",
+      "action": "vault",
+      "rig": "human",
+      "weapon": "none",
+      "duration_s": 1.9
+    },
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 0.5,
+        "body_mask": "full",
+        "phase": "cycle",
+        "action": "run",
+        "gait": "alternate",
+        "ground_speed_mps": 4.0,
+        "surface": "flat"
+      },
+      {
+        "start_s": 0.5,
+        "end_s": 0.68,
+        "body_mask": "full",
+        "label": "도움닫기 끝발",
+        "phase": "anticipation",
+        "action": "vault",
+        "footwork": "planted",
+        "surface": "wall"
+      },
+      {
+        "start_s": 0.68,
+        "end_s": 1.08,
+        "body_mask": "full",
+        "label": "손 짚고 다리 넘김",
+        "phase": "flight",
+        "action": "vault",
+        "surface": "wall"
+      },
+      {
+        "start_s": 1.08,
+        "end_s": 1.36,
+        "body_mask": "full",
+        "label": "한 발 흡수",
+        "phase": "landing",
+        "action": "land",
+        "stance": "athletic",
+        "surface": "flat"
+      },
+      {
+        "start_s": 1.36,
+        "end_s": 1.9,
+        "body_mask": "full",
+        "phase": "cycle",
+        "action": "run",
+        "gait": "alternate",
+        "ground_speed_mps": 3.6,
+        "surface": "flat"
+      }
+    ],
+    "contacts": [
+      {
+        "part": "right_foot",
+        "on": "ground",
+        "start_s": 0.48,
+        "end_s": 0.68
+      },
+      {
+        "part": "left_hand",
+        "on": "surface",
+        "start_s": 0.66,
+        "end_s": 0.96
+      },
+      {
+        "part": "left_foot",
+        "on": "ground",
+        "start_s": 1.08,
+        "end_s": 1.36
+      }
+    ]
+  },
+  {
+    "purpose": "쓰러진 뒤 적을 경계하며 일어선다",
+    "attack_type": "none",
+    "loop": false,
+    "style": {
+      "preset": "soldier",
+      "action": "get_up",
+      "rig": "human",
+      "weapon": "none",
+      "duration_s": 2.6
+    },
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 0.7,
+        "body_mask": "full",
+        "label": "1단계 옆으로 돌아 짚기",
+        "phase": "anticipation",
+        "action": "get_up",
+        "stance": "supine",
+        "state": "stunned",
+        "tempo": "sustained"
+      },
+      {
+        "start_s": 0.7,
+        "end_s": 1.5,
+        "body_mask": "full",
+        "label": "2단계 한 무릎",
+        "phase": "active",
+        "action": "get_up",
+        "stance": "kneeling",
+        "state": "exhausted"
+      },
+      {
+        "start_s": 1.5,
+        "end_s": 2.1,
+        "body_mask": "full",
+        "label": "3단계 밀어 서기",
+        "phase": "active",
+        "action": "get_up",
+        "stance": "lunge",
+        "state": "combat",
+        "shape": [
+          "rise"
+        ]
+      },
+      {
+        "start_s": 2.1,
+        "end_s": 2.6,
+        "body_mask": "full",
+        "label": "경계 자세",
+        "phase": "recovery",
+        "action": "idle",
+        "stance": "athletic",
+        "state": "combat"
+      }
+    ],
+    "contacts": [
+      {
+        "part": "trunk",
+        "on": "ground",
+        "start_s": 0.0,
+        "end_s": 0.55
+      },
+      {
+        "part": "pelvis",
+        "on": "ground",
+        "start_s": 0.0,
+        "end_s": 0.85
+      },
+      {
+        "part": "right_hand",
+        "on": "ground",
+        "start_s": 0.4,
+        "end_s": 1.45
+      },
+      {
+        "part": "left_knee",
+        "on": "ground",
+        "start_s": 0.75,
+        "end_s": 1.6
+      },
+      {
+        "part": "right_foot",
+        "on": "ground",
+        "start_s": 1.0,
+        "end_s": 2.6
+      },
+      {
+        "part": "left_foot",
+        "on": "ground",
+        "start_s": 1.65,
+        "end_s": 2.6
+      }
+    ]
+  },
+  {
+    "purpose": "달려와 구덩이를 뛰어넘고 계속 쫓는다",
+    "attack_type": "none",
+    "loop": false,
+    "style": {
+      "preset": "wolf",
+      "action": "run",
+      "rig": "quadruped",
+      "weapon": "none",
+      "duration_s": 3.0
+    },
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 1.2,
+        "body_mask": "full",
+        "phase": "cycle",
+        "action": "run",
+        "gait": "rotary_gallop",
+        "ground_speed_mps": 8.0
+      },
+      {
+        "start_s": 1.2,
+        "end_s": 1.42,
+        "body_mask": "full",
+        "label": "뒷발 모아 밀기",
+        "phase": "anticipation",
+        "action": "jump",
+        "footwork": "planted",
+        "shape": [
+          "sink"
+        ]
+      },
+      {
+        "start_s": 1.42,
+        "end_s": 1.92,
+        "body_mask": "full",
+        "phase": "flight",
+        "action": "jump"
+      },
+      {
+        "start_s": 1.92,
+        "end_s": 2.22,
+        "body_mask": "full",
+        "label": "앞발 먼저 흡수",
+        "phase": "landing",
+        "action": "land"
+      },
+      {
+        "start_s": 2.22,
+        "end_s": 3.0,
+        "body_mask": "full",
+        "phase": "cycle",
+        "action": "run",
+        "gait": "transverse_gallop",
+        "ground_speed_mps": 7.0
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 3.0,
+        "body_mask": "secondary",
+        "secondary": "active"
+      }
+    ],
+    "contacts": [
+      {
+        "part": "left_hind_foot",
+        "on": "ground",
+        "start_s": 1.2,
+        "end_s": 1.42
+      },
+      {
+        "part": "right_hind_foot",
+        "on": "ground",
+        "start_s": 1.2,
+        "end_s": 1.42
+      },
+      {
+        "part": "left_front_foot",
+        "on": "ground",
+        "start_s": 1.92,
+        "end_s": 2.08
+      },
+      {
+        "part": "right_front_foot",
+        "on": "ground",
+        "start_s": 1.96,
+        "end_s": 2.12
+      },
+      {
+        "part": "left_hind_foot",
+        "on": "ground",
+        "start_s": 2.1,
+        "end_s": 2.24
+      },
+      {
+        "part": "right_hind_foot",
+        "on": "ground",
+        "start_s": 2.12,
+        "end_s": 2.26
+      }
+    ]
+  },
+  {
+    "purpose": "죽기 직전 분노로 깨어나 두 번째 싸움을 알린다",
+    "attack_type": "special",
+    "loop": false,
+    "effect": "aura",
+    "style": {
+      "preset": "berserker",
+      "action": "gesture",
+      "rig": "human",
+      "build": "muscular",
+      "weapon": "none",
+      "event_s": 2.0,
+      "duration_s": 4.2
+    },
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 0.9,
+        "body_mask": "full",
+        "label": "무릎 꿇고 무너짐",
+        "phase": "transition",
+        "action": "stagger",
+        "stance": "kneeling",
+        "state": "stunned",
+        "weight": "passive",
+        "shape": [
+          "sink"
+        ]
+      },
+      {
+        "start_s": 0.9,
+        "end_s": 1.8,
+        "body_mask": "full",
+        "label": "웅크려 모으기",
+        "phase": "anticipation",
+        "action": "gesture",
+        "stance": "crouched",
+        "state": "combat",
+        "emotion": "angry",
+        "emotion_intensity": 0.6,
+        "flow": "bound",
+        "shape": [
+          "enclose"
+        ]
+      },
+      {
+        "start_s": 1.8,
+        "end_s": 2.3,
+        "body_mask": "full",
+        "label": "폭발하며 포효",
+        "phase": "active",
+        "action": "gesture",
+        "stance": "athletic",
+        "state": "combat",
+        "emotion": "angry",
+        "emotion_intensity": 1.0,
+        "weight": "strong",
+        "tempo": "sudden",
+        "flow": "free",
+        "shape": [
+          "rise",
+          "spread"
+        ]
+      },
+      {
+        "start_s": 2.3,
+        "end_s": 3.3,
+        "body_mask": "full",
+        "label": "포효 유지",
+        "phase": "follow_through",
+        "action": "gesture",
+        "stance": "athletic",
+        "state": "combat",
+        "emotion": "angry",
+        "emotion_intensity": 1.0,
+        "flow": "free"
+      },
+      {
+        "start_s": 3.3,
+        "end_s": 4.2,
+        "body_mask": "full",
+        "label": "전투 대기",
+        "phase": "recovery",
+        "action": "idle",
+        "stance": "athletic",
+        "state": "combat",
+        "emotion": "angry",
+        "emotion_intensity": 0.8
+      }
+    ]
+  },
+  {
+    "purpose": "동료와 나란히 걸으며 계획을 설명한다",
+    "attack_type": "none",
+    "loop": false,
+    "style": {
+      "preset": "civilian",
+      "action": "walk",
+      "rig": "human",
+      "personality": "relaxed",
+      "weapon": "none",
+      "duration_s": 6.0
+    },
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 6.0,
+        "body_mask": "full",
+        "emotion": "joy",
+        "emotion_intensity": 0.3,
+        "state": "normal"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 6.0,
+        "body_mask": "lower_body",
+        "phase": "cycle",
+        "action": "walk",
+        "gait": "alternate",
+        "ground_speed_mps": 1.1,
+        "foot_contact": "heel_toe"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 2.4,
+        "body_mask": "upper_body",
+        "label": "설명",
+        "action": "talk",
+        "arm_posture": "relaxed",
+        "flow": "free"
+      },
+      {
+        "start_s": 2.4,
+        "end_s": 3.6,
+        "body_mask": "upper_body",
+        "label": "앞을 가리킴",
+        "phase": "active",
+        "action": "gesture",
+        "arm_posture": "reach_forward",
+        "side": "right",
+        "space": "direct"
+      },
+      {
+        "start_s": 3.6,
+        "end_s": 6.0,
+        "body_mask": "upper_body",
+        "label": "마무리",
+        "action": "talk",
+        "arm_posture": "relaxed"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 2.2,
+        "body_mask": "head_gaze",
+        "facing": "target"
+      },
+      {
+        "start_s": 2.2,
+        "end_s": 3.7,
+        "body_mask": "head_gaze",
+        "facing": "travel"
+      },
+      {
+        "start_s": 3.7,
+        "end_s": 6.0,
+        "body_mask": "head_gaze",
+        "facing": "target"
+      }
+    ]
+  },
+  {
+    "purpose": "적의 베기를 흘리고 빈틈을 찌른다",
+    "attack_type": "thrust",
+    "loop": false,
+    "style": {
+      "preset": "paladin",
+      "action": "guard",
+      "rig": "human",
+      "weapon": "dual",
+      "weapon_class": {
+        "right": "sword",
+        "left": "shield"
+      },
+      "duration_s": 2.2
+    },
+    "hits": [
+      {
+        "time_s": 1.38,
+        "type": "thrust",
+        "target": {
+          "distance": 1.6,
+          "angle": 0,
+          "height": [
+            1.0,
+            1.4
+          ]
+        },
+        "min_speed_mps": 8,
+        "arc": "line",
+        "side": "right",
+        "initiation": "proximal",
+        "power": "light",
+        "hitstop_s": 0.06
+      }
+    ],
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 0.8,
+        "body_mask": "full",
+        "label": "버티기",
+        "phase": "hold",
+        "action": "guard",
+        "stance": "athletic",
+        "footwork": "planted",
+        "arm_posture": "guard_high",
+        "side": "left",
+        "facing": "target"
+      },
+      {
+        "start_s": 0.8,
+        "end_s": 1.0,
+        "body_mask": "full",
+        "label": "쳐내기",
+        "phase": "active",
+        "action": "parry",
+        "stance": "athletic",
+        "footwork": "pivot",
+        "tempo": "sudden"
+      },
+      {
+        "start_s": 1.0,
+        "end_s": 1.24,
+        "body_mask": "full",
+        "label": "쳐낸 회전을 찌르기 준비로",
+        "phase": "transition",
+        "action": "thrust",
+        "stance": "athletic",
+        "footwork": "step_in"
+      },
+      {
+        "start_s": 1.24,
+        "end_s": 1.5,
+        "body_mask": "full",
+        "label": "반격",
+        "phase": "active",
+        "action": "thrust",
+        "stance": "lunge",
+        "footwork": "planted",
+        "tempo": "sudden",
+        "weight": "strong"
+      },
+      {
+        "start_s": 1.5,
+        "end_s": 2.2,
+        "body_mask": "full",
+        "label": "나간 자리에서 수습",
+        "phase": "recovery",
+        "action": "guard",
+        "stance": "athletic",
+        "footwork": "planted"
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 2.2,
+        "body_mask": "weapon_hands",
+        "grip_mode": "dual"
+      }
+    ],
+    "contacts": [
+      {
+        "part": "left_hand",
+        "on": "object",
+        "start_s": 0.86,
+        "end_s": 0.93
+      }
+    ]
+  },
+  {
+    "purpose": "절벽에서 떠올라 먹이를 향해 내리꽂는다",
+    "attack_type": "none",
+    "loop": false,
+    "style": {
+      "preset": "beast",
+      "action": "fly",
+      "rig": "winged",
+      "weapon": "none",
+      "duration_s": 6.0
+    },
+    "segments": [
+      {
+        "start_s": 0.0,
+        "end_s": 0.4,
+        "body_mask": "full",
+        "label": "웅크려 밀기",
+        "phase": "anticipation",
+        "action": "takeoff",
+        "stance": "crouched",
+        "shape": [
+          "sink"
+        ]
+      },
+      {
+        "start_s": 0.4,
+        "end_s": 1.2,
+        "body_mask": "full",
+        "label": "첫 내려치기로 상승",
+        "phase": "flight",
+        "action": "takeoff",
+        "weight": "strong"
+      },
+      {
+        "start_s": 1.2,
+        "end_s": 3.6,
+        "body_mask": "full",
+        "label": "순항",
+        "phase": "cycle",
+        "action": "fly",
+        "tempo": "neutral"
+      },
+      {
+        "start_s": 3.6,
+        "end_s": 4.0,
+        "body_mask": "full",
+        "label": "날개 접고 고개 숙임",
+        "phase": "transition",
+        "action": "dive",
+        "shape": [
+          "enclose"
+        ]
+      },
+      {
+        "start_s": 4.0,
+        "end_s": 5.2,
+        "body_mask": "full",
+        "label": "급강하",
+        "phase": "flight",
+        "action": "dive",
+        "space": "direct"
+      },
+      {
+        "start_s": 5.2,
+        "end_s": 6.0,
+        "body_mask": "full",
+        "label": "날개 펴 받기",
+        "phase": "recovery",
+        "action": "glide",
+        "shape": [
+          "spread"
+        ]
+      },
+      {
+        "start_s": 0.0,
+        "end_s": 6.0,
+        "body_mask": "secondary",
+        "secondary": "active"
+      }
+    ],
+    "contacts": [
+      {
+        "part": "left_foot",
+        "on": "ground",
+        "start_s": 0.0,
+        "end_s": 0.42
+      },
+      {
+        "part": "right_foot",
+        "on": "ground",
+        "start_s": 0.0,
+        "end_s": 0.42
+      }
+    ]
+  }
+]

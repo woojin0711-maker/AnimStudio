@@ -16,6 +16,35 @@ mod production;
 pub mod contract;
 mod strike;
 pub use production::{export_target, ATTACK_TYPES, EFFECTS};
+
+/// The same skeleton and visible hand sockets used by production admission.
+/// None means the panel must offer a choice instead of guessing.
+pub fn intent_defaults(
+    skeleton: &crate::Skeleton,
+    visible_sockets: impl Iterator<Item = usize>,
+) -> (Option<&'static str>, Option<&'static str>) {
+    let rig = motion_samples::review_rig(skeleton);
+    let family = if skeleton.bones.is_empty() { None }
+        else if rig.legless { Some("nonhuman") }
+        else if rig.kind == "human" && rig.feet.is_empty() { None }
+        else { Some(rig.kind) };
+    let hands = crate::motion_ops::find_hand_pair(skeleton);
+    let mut held = [0usize; 2];
+    for bone in visible_sockets {
+        let Some((right, left)) = hands else { return (family, None) };
+        if bone >= skeleton.bones.len() { return (family, None); }
+        for (i, hand) in [right, left].into_iter().enumerate() {
+            if crate::anatomy::under(skeleton, bone, hand) { held[i] += 1; }
+        }
+    }
+    (family, match held {
+        [0, 0] => Some("auto"),
+        [1, 0] => Some("right"),
+        [0, 1] => Some("left"),
+        [1, 1] => Some("dual"),
+        _ => None,
+    })
+}
 mod surface;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

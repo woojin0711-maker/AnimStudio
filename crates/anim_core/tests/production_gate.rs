@@ -176,7 +176,9 @@ fn every_blow_and_shot_the_name_promises_is_declared() {
     }
     // A target as big as a house is always hit.
     assert!(ask("Atk_Punch", &|f| f["style"]["target"] = json!({"distance":3,"radius":2.9})).unwrap_err().contains("target"));
-    for key in ["purpose", "attack_type", "loop", "style"] {
+    let derived = ask("Atk_Punch",&|f|{f.as_object_mut().unwrap().remove("attack_type");}).unwrap();
+    assert_eq!(derived["intent"]["form"]["attack_type"],"strike");
+    for key in ["purpose", "loop", "style"] {
         let e = ask("Atk_Punch", &|f| { f.as_object_mut().unwrap().remove(key); }).unwrap_err();
         assert!(e.contains(key), "{e}");
     }
@@ -1752,7 +1754,10 @@ fn every_sting_names_its_own_part() {
 fn cut(deg: f32) -> AnimSession {
     let form = json!({"purpose":"앞에 선 적의 옆구리를 단검으로 크게 벤다","attack_type":"slash","loop":false,"hits":[{"time_s":0.8,"min_speed_mps":8}],
         "style":{"preset":"knight","action":"slash","rig":"human","weapon":"left","min_speed_mps":8,"target":{"distance":0.75,"height":[0.3,1.7],"radius":0.22}}});
-    made(knife(deg), "Atk_Finisher", 90, &[("root", 0, [0.; 3]), ("root", 41, [0., -100., 0.]), ("root", 52, [0., 60., 0.]), ("root", 90, [0., 60., 0.])], form)
+    let mut s=made(knife(deg), "Atk_Finisher", 90, &[("root", 0, [0.; 3]), ("root", 41, [0., -100., 0.]), ("root", 52, [0., 60., 0.]), ("root", 90, [0., 60., 0.])], form);
+    // The blade touches at 0.737 s. Keep the edge test independent of the trace regression.
+    s.stacks[0].markers[0].time=0.70;
+    s
 }
 
 #[test]
@@ -1865,4 +1870,226 @@ fn setup_loop_cannot_declare_motion_over_stationary_feet() {
     f["style"]["loop_required"] = json!(false);
     let mut s = session(human(), "Atk_Ready", 60, &[]);
     assert!(call(&mut s, "submit_production_intent", f).is_err());
+}
+
+#[test]
+fn t05_t06_t12_t27_real_contact_evidence_is_mandatory() {
+    let punch = || made(human(), "Atk_Punch", 90, PUNCH, punch_form());
+    let mut early = cut(90.);
+    early.stacks[0].markers[0].time = 0.75;
+    assert_eq!(codes(&mut early, "hit_contact"), ["hit_window"]);
+    let mut control = punch();
+    passed(&mut control);
+    let actual = check_row(&mut control, "hit_contact").1["measured"]["first_s"]
+        .as_f64()
+        .unwrap();
+    for (i, start) in [actual - 0.09, actual - 0.06, actual - 0.03, actual]
+        .into_iter()
+        .enumerate()
+    {
+        let mut s = punch();
+        call(
+            &mut s,
+            "add_marker",
+            json!({"name":"히트스톱","time":start,"end_time":start+0.04}),
+        )
+        .unwrap();
+        let report = call(&mut s, "run_production_checks", json!({})).unwrap();
+        assert_ne!(report["status"], "passed", "{i}");
+        assert!(report.to_string().contains("hitstop_hold"));
+        never_leaves(&mut s, "false_stop");
+    }
+    for i in 0..3 {
+        let mut s = punch();
+        let m = &mut s.stacks[0].markers[0];
+        match i {
+            0 => m.time = actual + 0.06,
+            1 => m.end_time = None,
+            _ => m.name = "Hit".into(),
+        }
+        assert!(codes(&mut s, "hit_contact").contains(&"hit_window".into()));
+        never_leaves(&mut s, "trace");
+    }
+}
+#[test]
+fn t03_t08_t09_t10_t16_t20_t21_t22_t28_segment_obligations_and_export() {
+    let mut form = idle_form("human", "none");
+    form["segments"] = json!([{"body_mask":"full","start_s":0.0,"end_s":2.0,"action":"idle"}]);
+    let mut s = made(human(), "Idle", 120, IDLE, form.clone());
+    passed(&mut s);
+    assert_eq!(
+        call(&mut s, "get_production_status", json!({})).unwrap()["policy"],
+        13
+    );
+    let before = check_row(&mut s, "finalize_motion").0;
+    form["segments"] = json!([{"body_mask":"full","start_s":0.0,"end_s":1.0,"action":"idle"},{"body_mask":"full","start_s":1.0,"end_s":2.0,"action":"idle"}]);
+    let mut split = made(human(), "Idle", 120, IDLE, form.clone());
+    let after = check_row(&mut split, "finalize_motion").0;
+    assert_eq!(before["score"], after["score"]);
+    assert_eq!(before["status"], after["status"]);
+    for (k, change) in [
+        (
+            "contacts",
+            json!([{"part":"left_hand","on":"surface","start_s":0.0,"end_s":0.5}]),
+        ),
+        (
+            "windows",
+            json!([{"kind":"grip_mode","grip_mode":"two_hand_split","start_s":0.1,"end_s":0.3}]),
+        ),
+    ] {
+        let mut next = form.clone();
+        next[k] = change;
+        let mut bad = session(human(), "Idle", 120, &[]);
+        if k == "windows" {
+            // Empty hands already contradict the proposed two-hand grip at submission.
+            assert!(call(&mut bad, "submit_production_intent", next.clone()).unwrap_err().contains("grip_mode"));
+            call(&mut bad, "attach_prop", json!({"bone":"hand_r","builtin":"sword"})).unwrap();
+            next["style"]["weapon"] = json!("right");
+        }
+        call(&mut bad, "submit_production_intent", next).unwrap();
+        key(&mut bad, IDLE);
+        assert_ne!(
+            call(&mut bad, "run_production_checks", json!({})).unwrap()["status"],
+            "passed"
+        );
+        never_leaves(&mut bad, "missing_evidence");
+    }
+    let mut fake = form.clone();
+    fake["style"]["rig"] = json!("winged_quadruped");
+    let mut bare = session(human(), "Idle", 120, &[]);
+    assert!(call(&mut bare, "submit_production_intent", fake).is_err());
+    form["style"]["state"] = json!("wounded");
+    for action in ["slide", "tumble", "walk"] {
+        let mut v = form.clone();
+        v["style"]["action"] = json!(action);
+        v["segments"][0]["surface"] = json!("water");
+        v["segments"][0]["ignore_floor"] = json!(true);
+        assert!(call(&mut bare, "submit_production_intent", v).is_err());
+    }
+}
+
+#[test]
+fn t08_surface_declarations_alone_do_not_establish_geometry() {
+    for surface in ["water", "wall", "cover", "stairs_up", "stairs_down"] {
+        let mut form=idle_form("human", "none");
+        form["style"]["surface"]=json!(surface);
+        let mut s=made(human(),"Idle",120,IDLE,form);
+        let result=call(&mut s,"run_production_checks",json!({})).unwrap();
+        assert_ne!(result["status"],"passed","{surface}");
+        assert!(result.to_string().contains("surface_geometry"),"{surface} {result}");
+        never_leaves(&mut s, "unknown_surface");
+    }
+}
+
+#[test]
+fn t01_t03_t04_partition_cannot_cover_a_floor_failure() {
+    let mut results = vec![];
+    for n in [1, 2, 20] {
+        let mut form=idle_form("human", "none");
+        form["boundary_margin_s"]=json!(1.);
+        form["segments"]=json!((0..n).rev().map(|i|json!({
+            "start_s":2.*i as f64/n as f64,"end_s":2.*(i+1) as f64/n as f64,
+            "body_mask":"full","action":"idle"})).collect::<Vec<_>>());
+        let mut s=made(human(),"Idle",120,IDLE,form);
+        shift(&mut s,"pelvis",&[(59,[0.;3]), (60,[0.,-0.4,0.]), (61,[0.;3])]);
+        let (report,row)=check_row(&mut s,"finalize_motion");
+        assert_ne!(report["status"],"passed");
+        assert!(row.to_string().contains("floor"),"{row}");
+        results.push((report["score"].clone(),row["problems"].clone(),row["measured"].clone()));
+        never_leaves(&mut s,"floor_partition");
+    }
+    assert!(results.windows(2).all(|w|w[0]==w[1]));
+}
+
+#[test]
+fn audit_side_step_and_slash_segments_keep_clip_obligations() {
+    let mut f=idle_form("human","none");
+    f["style"]["action"]=json!("walk");
+    f["style"]["ground_speed_mps"]=json!(0.);
+    f["segments"]=json!([{"body_mask":"full","start_s":0,"end_s":2,"action":"side_step"}]);
+    let mut s=made(human(),"Walk",120,IDLE,f);
+    let v=call(&mut s,"finalize_motion",json!({})).unwrap();
+    assert!(v["issues"].as_array().unwrap().iter().any(|i|i["code"]=="cross" && i["blocking"]==true));
+    never_leaves(&mut s,"cross");
+    let mut s=session(knife(90.),"Atk_Finisher",90,&[]);
+    let input=json!({"preset":"knight","action":"gesture","rig":"human","weapon":"left",
+        "segments":[{"body_mask":"full","start_s":0,"end_s":1.5,"action":"slash"}]});
+    let mut input=input;
+    input["target"]=json!({"distance":0.75,"height":[0.3,1.7],"radius":0.22});
+    call(&mut s,"lock_motion_style",input).unwrap();
+    assert!(s.stacks[0].slash_intent.is_some());
+    let mut s=cut(90.);
+    let (_,row)=check_row(&mut s,"finalize_slash");
+    assert_eq!(row["status"],"failed");
+    assert!(row["problems"].as_array().unwrap().iter().any(|p|p["code"]=="cut_edge"));
+    s.stacks[0].slash_intent=None;
+    assert_ne!(check_row(&mut s,"validate_slash").1["status"],"passed");
+    never_leaves(&mut s,"no_slash");
+}
+
+#[test]
+fn audit_new_rigs_require_floor_and_bipeds_keep_genre() {
+    for rig in ["serpentine","aquatic","amorphous"] {
+        let mut s=made(plant(),"Idle",120,POT_SWAY,idle_form(rig,"none"));
+        passed(&mut s);
+        assert_eq!(check_row(&mut s,"floor_contact").1["status"],"passed");
+        let dir=Scratch::new(rig);
+        call(&mut s,"export_glb",json!({"path":dir.0.join("plant.glb")})).unwrap();
+        for depth in [0.1,0.4] {
+            shift(&mut s,"pot",&[(60,[0.,-depth,0.])]);
+            assert_eq!(check_row(&mut s,"floor_contact").1["status"],"failed");
+            never_leaves(&mut s,"floor");
+        }
+    }
+    let mut f=idle_form("human","none");
+    f["style"]["rig"]=json!("biped_digitigrade");
+    let mut s=made(human(),"Idle",120,IDLE,f);
+    assert!(check_row(&mut s,"score_genre").1["measured"].is_number());
+}
+
+#[test]
+fn audit_subframe_hitstop_holds_and_releases() {
+    let mut f=punch_form();
+    f["hits"][0]["hitstop_s"]=json!(0.1);
+    let mut keys=vec![];
+    for &(bone,frame,start) in PUNCH {
+        if matches!(frame,30|36) { continue; }
+        keys.push((bone,frame,start));
+        if frame!=20 {continue;}
+        let at=|n|PUNCH.iter().find(|k|k.0==bone&&k.1==n).map(|k|k.2);
+        let end=at(30).unwrap();
+        for i in 28..=34 {
+            let mut r=std::array::from_fn(|j|start[j]+(end[j]-start[j])*8./9.);
+            r[0]+=0.6*(i%2) as f32;
+            keys.push((bone,i,r));
+        }
+        keys.extend([(bone,36,end),(bone,42,at(36).unwrap_or(end))]);
+    }
+    let mut s=made(human(),"Atk_Punch",90,&keys,f.clone());
+    let (report,contact)=check_row(&mut s,"hit_contact");
+    assert!((contact["measured"]["first_s"].as_f64().unwrap()-0.4575).abs()<1e-5,"{contact}");
+    assert_eq!(report["status"],"passed","{} {contact}",report["failed"]);
+    for (a,b) in [(29.,35.),(22.,27.)] {
+        let mut delayed=made(human(),"Atk_Punch",90,&keys,f.clone());
+        call(&mut delayed,"add_marker",json!({"name":"HitStop","time":a/60.,"end_time":b/60.})).unwrap();
+        assert!(failed(&mut delayed).contains(&"hitstop_hold".into()));
+    }
+    let mut fake=made(human(),"Atk_Punch",90,PUNCH,f);
+    assert!(codes(&mut fake,"hit_contact").contains(&"hitstop_hold".into()));
+}
+
+#[test]
+fn audit_fast_weapon_uses_strictest_segment_limit() {
+    for action in ["hit","death"] {
+        let mut f=idle_form("human","left");
+        f["loop"]=json!(false);
+        f["style"]["action"]=json!(action);
+        f["segments"]=json!([{"body_mask":"full","start_s":0,"end_s":1.5,"action":"gesture"}]);
+        let mut s=made(knife(90.),"Test",90,&[("root",0,[0.;3]),("root",41,[0.;3]),
+            ("root",49,[0.,140.69272,0.]),("root",90,[0.,140.69272,0.])],f);
+        let (_,r)=check_row(&mut s,"hidden_attack");
+        assert_eq!(r["status"],"failed","{r}");
+        assert!((r["measured"].as_f64().unwrap()-11.2405).abs()<0.01,"{r}");
+        never_leaves(&mut s,"hidden_attack");
+    }
 }

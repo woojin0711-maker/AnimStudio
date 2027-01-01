@@ -215,7 +215,9 @@ fn tools_hidden_and_refused_directly_and_in_batch() {
 
 #[test]
 fn undo_and_regeneration_keep_planner_inputs() {
-    let (dir, _) = fixture("contract_undo", true);
+    let (dir, mut plan) = fixture("contract_undo", true);
+    plan["clips"][0]["form"]["segments"]=json!([{"start_s":0.,"end_s":2.,"body_mask":"full","action":"idle","phase":"cycle"}]);
+    save(&dir,"C.json",&plan);
     let r = author(
         &dir,
         vec![
@@ -250,6 +252,7 @@ fn undo_and_regeneration_keep_planner_inputs() {
         assert_eq!(st["base"]["duration"], 2.0);
         assert_eq!(st["markers"][0]["name"], "Breath");
         assert_eq!(st["production_intent"]["form"]["style"]["action"], "idle");
+        assert_eq!(st["motion_style"]["request"]["segments"],plan["clips"][0]["form"]["segments"]);
         assert_eq!(
             st["production_intent"],
             original["stacks"][0]["production_intent"]
@@ -408,7 +411,7 @@ fn resume_export_receipt_and_native_hashes() {
     check_advisory_independence(&dir, &receipt);
     assert_eq!(receipt["schema"], "anim-receipt/1");
     assert_eq!(receipt["status"], "passed");
-    assert_eq!(receipt["policy"], 12);
+    assert_eq!(receipt["policy"], 13);
     assert_eq!(receipt["contract_sha256"], hash(&dir));
     assert!(!receipt["checks"].as_array().unwrap().is_empty());
     assert!(receipt["clip_fingerprint"].is_string());
@@ -795,4 +798,217 @@ fn cx_contract_refusal_and_redo() {
         r.last().unwrap()["result"].clone()
     };
     assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn policy13_segment_contract_and_stdio_smoke() {
+    let (dir, mut plan) = fixture("policy13", false);
+    let form = &mut plan["clips"][0]["form"];
+    form["segments"] =
+        json!([{"start_s":0.0,"end_s":2.0,"body_mask":"full","action":"idle","phase":"cycle"}]);
+    let args = form.clone();
+    save(&dir, "C.json", &plan);
+    let pre = invoke(&dir, &["--verify"], vec![], 0);
+    assert_eq!(pre[0]["contract_sha256"], hash(&dir));
+    let mut style = args["style"].clone();
+    style["segments"] = args["segments"].clone();
+    style["duration_s"] = json!(2.);
+    let requests = [
+        rpc("list_motion_styles", json!({})),
+        rpc("preview_motion_style", style),
+        rpc("load_model", json!({"path":dir.0.join("body.glb")})),
+        rpc(
+            "new_clip",
+            json!({"name":"Idle","duration":2.,"rest":true,"fps":60}),
+        ),
+        rpc("submit_production_intent", args),
+        rpc("get_production_status", json!({})),
+        rpc("save_project", json!({"path":dir.0.join("P.json")})),
+        rpc("open_project", json!({"path":dir.0.join("P.json")})),
+        rpc("save_project", json!({"path":dir.0.join("compat.json"),"legacy_compatible":true})),
+    ];
+    let mut child = Command::new(EXE)
+        .current_dir(&dir.0)
+        .env("ANIMSTUDIO_RPC_PORT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap()
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let rows: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| ok(&serde_json::from_str(line).unwrap()))
+        .collect();
+    assert_eq!(rows.len(), 9);
+    let compat:Value=serde_json::from_slice(&fs::read(dir.0.join("compat.json")).unwrap()).unwrap();
+    for state in [project(&dir),compat] {
+        let stack=&state["stacks"][0];
+        let expected=&plan["clips"][0]["form"]["segments"];
+        assert_eq!(stack["production_intent"]["form"]["style"]["segments"],*expected);
+        assert_eq!(stack["motion_style"]["request"]["segments"],*expected);
+    }
+    assert_eq!(rows[0]["axes"].as_object().unwrap().len(), 31);
+    assert_eq!(rows[1]["rule_owners"].as_object().unwrap().len(), 60);
+    assert_eq!(rows[4]["status"], "submitted");
+    assert_eq!(rows[5]["policy"], 13);
+}
+
+/// Read each response before constructing the next input. A scripted list of
+/// original requests would miss precision loss at the stdio boundary.
+#[test]
+fn policy13_direct_and_batch_replay_source_seconds() {
+    use std::io::{BufRead, BufReader};
+
+    let (dir, _) = fixture("policy13-replay", false);
+    let edge = 0.713456789;
+    let span = 2.0 / 60.0;
+    let margin = 0.016123456789;
+    let style = json!({
+        "action":"idle","preset":"knight","rig":"human","weapon":"none",
+        "duration_s":2.0,"source_fps":60,"loop_required":true,"boundary_margin_s":margin,
+        "segments":[
+            {"body_mask":"full","action":"idle","start_s":0.0,"end_s":edge},
+            {"body_mask":"full","action":"idle","start_s":edge,"end_s":2.0}
+        ],
+        "windows":[{"kind":"parry","start_s":0.0,"end_s":span}]
+    });
+    for batch in [false, true] {
+        let mut child = Command::new(EXE)
+            .current_dir(&dir.0)
+            .env("ANIMSTUDIO_RPC_PORT", "1")
+            .env("ANIMSTUDIO_MANIFOLD_DIR", dir.0.join("model-pack"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut call = |name: &str, args: Value| {
+            let req = if batch {
+                rpc("batch", json!({"calls":[{"name":name,"arguments":args}]}))
+            } else {
+                rpc(name, args)
+            };
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            assert!(out.read_line(&mut line).unwrap() > 0, "{name}, batch={batch}");
+            let mut response = ok(&serde_json::from_str(&line).unwrap());
+            if batch {
+                assert_eq!(response["results"][0]["name"], name);
+                response["results"][0]["result"].take()
+            } else {
+                response
+            }
+        };
+        let preview = call("preview_motion_style", style.clone());
+        call("load_model", json!({"path":dir.0.join("body.glb")}));
+        call("new_clip", json!({"name":"Idle","duration":2.0,"rest":true,"fps":60}));
+        let lock = call("lock_motion_style", preview["request"].clone());
+        let mut form = idle_form("human", "none");
+        form["style"] = lock["style"]["request"].clone();
+        let submit = call("submit_production_intent", form);
+        assert_eq!(submit["status"], "submitted");
+        let status = call("get_production_status", json!({}));
+        for &(bone, frame, rotation) in IDLE {
+            call("set_bone_pose", key_at(bone, frame, rotation)["params"]["arguments"].clone());
+        }
+        let checks = call("run_production_checks", json!({"clips":[0]}));
+        assert_eq!(checks["status"], "passed");
+        let cached = call("get_production_status", json!({}));
+        assert_eq!(cached["clips"][0]["can_export"], true);
+        for intent in [
+            &submit["intent"],
+            &status["clips"][0]["intent"],
+            &checks["clips"][0]["intent"],
+            &cached["clips"][0]["intent"],
+        ] {
+            let timeline = &intent["timeline"];
+            assert_eq!(timeline["minimum_window_s"], span);
+            assert_eq!(timeline["boundaries"][0]["t"], edge);
+            assert_eq!(timeline["boundaries"][0]["advisory_s"], margin);
+            assert_eq!(timeline["boundaries"][0]["required_s"], 0.0);
+        }
+        for returned in [
+            &preview["request"],
+            &lock["style"]["request"],
+            &submit["intent"]["form"]["style"],
+            &status["clips"][0]["intent"]["form"]["style"],
+            &checks["clips"][0]["intent"]["form"]["style"],
+            &cached["clips"][0]["intent"]["form"]["style"],
+        ] {
+            let replay = call("preview_motion_style", returned.clone());
+            for key in ["segments", "windows", "boundary_margin_s"] {
+                assert_eq!(returned[key], style[key], "{key}, batch={batch}");
+                assert_eq!(replay["request"][key], style[key], "{key}, batch={batch}");
+            }
+        }
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn audit_segments_cannot_downgrade_direct_or_batch_or_export() {
+    use std::io::{BufRead, BufReader};
+    let (dir,_)=fixture("audit-segments",false);
+    anim_core::export_glb(&dir.0.join("knife.glb"),&knife(90.),&[]).unwrap();
+    for batch in [false,true] {
+        let mut child=Command::new(EXE).current_dir(&dir.0).env("ANIMSTUDIO_RPC_PORT","1")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut out=BufReader::new(child.stdout.take().unwrap());
+        let mut call=|name:&str,args:Value| {
+            let req=if batch {rpc("batch",json!({"calls":[{"name":name,"arguments":args}]}))}else{rpc(name,args)};
+            let stdin=child.stdin.as_mut().unwrap();
+            writeln!(stdin,"{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line=String::new();
+            assert!(out.read_line(&mut line).unwrap()>0);
+            serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+        };
+        for action in ["gesture","talk","hit","idle","walk"] {
+            let attack=matches!(action,"gesture"|"talk");
+            let armed=attack || action=="hit";
+            let file=if armed {"knife.glb"}else{"body.glb"};
+            let name=if attack {"Atk_Finisher"}else{"Test"};
+            assert_eq!(call("load_model",json!({"path":dir.0.join(file)}))["isError"],false);
+            assert_eq!(call("new_clip",json!({"name":name,"duration":1.5,"fps":60,"rest":true}))["isError"],false);
+            let mut form=idle_form("human",if armed {"left"}else{"none"});
+            form["loop"]=json!(action=="walk");
+            form["style"]["action"]=json!(action);
+            let reason=if attack {
+                form["attack_type"]=json!("slash");
+                form["hits"]=json!([{"time_s":0.74,"min_speed_mps":8,"target":{"distance":0.75,"height":[0.3,1.7],"radius":0.22}}]);
+                form["style"]["segments"]=json!([
+                    {"body_mask":"full","start_s":0,"end_s":0.6,"action":"slash","phase":"anticipation"},
+                    {"body_mask":"full","start_s":0.6,"end_s":0.9,"action":"slash","phase":"active"},
+                    {"body_mask":"full","start_s":0.9,"end_s":1.5,"action":"slash","phase":"recovery"}]);
+                "style.action"
+            } else {
+                let segment=match action {
+                    "hit"=>{form["attack_type"]=json!("special");form["effect"]=json!("ground");"cast"},
+                    "walk"=>{form["style"]["required"]=json!(["width"]);"side_step"},
+                    _=>"idle",
+                };
+                form["style"]["segments"]=json!([{"body_mask":"full","start_s":0,"end_s":1.5,"action":segment}]);
+                if action=="walk" {"width"} else {"reason"}
+            };
+            let result=call("submit_production_intent",form);
+            assert!(result["isError"]==true && result.to_string().contains(reason),"{action} batch={batch}: {result}");
+            for (method,args,path) in exports(&dir.0) {
+                let result=call(method,args);
+                assert!(result["isError"]==true && result.to_string().contains("내보내지 않았습니다"),"{method}: {result}");
+                assert!(!path.exists(),"{path:?}");
+            }
+        }
+        drop(call);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
 }

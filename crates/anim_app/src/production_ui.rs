@@ -213,6 +213,8 @@ pub fn draw_production_panel(
             .id_salt("prod_prop_grip")
             .default_open(true)
             .show(ui, |ui| {
+                ui.small(t("쥐는 손이 바뀌는 시각은 검수의 동작 구간과 사건에서 정합니다.", "Set grip changes under Review → Intervals and events."))
+                    .on_hover_text(t("여기서는 소품을 붙입니다. 동작을 잠그기 전에 전문가 모드에서 손을 바꿀 시간을 정하세요.", "Attach the prop here. Set grip windows in Expert before locking."));
                 bone_selector_combo(
                     ui,
                     "prod_prop_socket_bone",

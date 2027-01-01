@@ -51,6 +51,8 @@ impl UndoStep {
 /// Compared every frame, so any panel or MCP call that changes it becomes a step by itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Side {
+    /// Set only for a draft step. Passive status refreshes never create history entries.
+    pub(crate) intent: Option<Box<(crate::app::IntentDraft, crate::app::IntentDraft)>>,
     pub colliders: Vec<BodyCollider>,
     pub joint_limits: BTreeMap<String, JointLimit>,
     pub anatomical_joint_limits: BTreeMap<String, AnatomicalJointLimit>,
@@ -124,6 +126,7 @@ mod tests {
     #[test]
     fn a_side_step_is_named_after_what_changed_and_nan_is_no_change() {
         let mut a = Side {
+            intent: None,
             colliders: vec![],
             joint_limits: BTreeMap::new(),
             anatomical_joint_limits: BTreeMap::new(),

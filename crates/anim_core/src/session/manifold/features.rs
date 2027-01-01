@@ -37,10 +37,10 @@ fn family(q: &Value, name: &str) -> Option<&'static str> {
         }
     };
     Some(match q["action"].as_str().unwrap_or("") {
-        "run" => "run",
+        "run" | "sprint" => "run",
         "idle" => "idle",
         "thrust" => "attack_thrust",
-        "slash" | "strike" | "attack" => attack(),
+        "slash" | "strike" | "kick" | "bite" | "attack" => attack(),
         "walk" => {
             if angle.is_some_and(|v| v.abs() > 135.) || (angle.is_none() && has("walk_bwd")) {
                 "walk_bwd"
@@ -483,8 +483,8 @@ pub(super) fn extract(s: &Skeleton, st: &LayerStack) -> Result<Features, &'stati
         .or_else(|| st.production_intent.as_ref().map(|v| &v["form"]["style"]))
         .unwrap_or(&Value::Null);
     if matches!(
-        q["rig"].as_str(),
-        Some("quadruped" | "winged" | "multiped" | "flying" | "nonhuman")
+        crate::motion_style::review_family(q["rig"].as_str()),
+        "quadruped" | "winged" | "multiped" | "flying" | "nonhuman"
     ) {
         return Err("non_biped");
     }

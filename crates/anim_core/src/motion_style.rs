@@ -4,11 +4,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub mod policy;
+#[cfg(test)]
+mod tests_v13 { use super::policy::*; use super::*; include!("motion_style/tests.rs"); }
 pub type Choice = (&'static str, &'static str, &'static str);
 pub const ARM_POSTURES: &[Choice] = &[
     ("preserve", "기존 자세 유지", "Preserve"),
     ("relaxed", "자유로운 손 내리기", "Relax free arms"),
     ("threat", "전투·위협 자세", "Threat"),
+    ("akimbo", "허리 짚기", "Akimbo"),
+    ("folded", "팔짱", "Folded"),
+    ("behind_back", "뒷짐", "Behind Back"),
+    ("clasped", "앞에 모음", "Clasped"),
+    ("guard_high", "얼굴 앞 방어", "Guard High"),
+    ("reach_forward", "앞으로 뻗음", "Reach Forward"),
+    ("raised", "머리 위", "Raised"),
+    ("spread_side", "옆으로 펼침", "Spread Side"),
+    ("hand_to_head", "머리에 손", "Hand To Head"),
+    ("low_ready", "무기 낮게 들기", "Low Ready"),
+    ("aim_level", "눈높이 겨눔", "Aim Level"),
+    ("shoulder_rest", "어깨에 걸침", "Shoulder Rest"),
+    ("chest_brace", "가슴에 붙임", "Chest Brace"),
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -17,6 +33,20 @@ pub enum ArmPosture {
     Preserve,
     Relaxed,
     Threat,
+    Akimbo,
+    Folded,
+    BehindBack,
+    Clasped,
+    GuardHigh,
+    ReachForward,
+    Raised,
+    SpreadSide,
+    HandToHead,
+    LowReady,
+    AimLevel,
+    ShoulderRest,
+    ChestBrace,
+
 }
 
 pub const ACTIONS: &[Choice] = &[
@@ -33,6 +63,51 @@ pub const ACTIONS: &[Choice] = &[
     ("hit", "피격", "Hit reaction"),
     ("death", "사망", "Fall"),
     ("gesture", "몸짓", "Gesture"),
+    ("turn_in_place", "제자리 회전", "Turn In Place"),
+    ("sprint", "전력 질주", "Sprint"),
+    ("crawl", "기기", "Crawl"),
+    ("move_start", "출발", "Move Start"),
+    ("move_stop", "정지", "Move Stop"),
+    ("pivot_turn", "급선회", "Pivot Turn"),
+    ("fall", "낙하", "Fall"),
+    ("land", "착지", "Land"),
+    ("tumble", "구르기·재주", "Tumble"),
+    ("parry", "쳐내기", "Parry"),
+    ("kick", "차기", "Kick"),
+    ("bite", "물기", "Bite"),
+    ("throw", "던지기", "Throw"),
+    ("shoot", "쏘기", "Shoot"),
+    ("cast", "시전", "Cast"),
+    ("grab", "잡기", "Grab"),
+    ("stagger", "비틀거림", "Stagger"),
+    ("knockdown", "쓰러짐", "Knockdown"),
+    ("get_up", "일어나기", "Get Up"),
+    ("vault", "짚고 넘기", "Vault"),
+    ("mantle", "올라서기", "Mantle"),
+    ("climb", "오르기", "Climb"),
+    ("hang", "매달리기", "Hang"),
+    ("slide", "미끄러지기", "Slide"),
+    ("wall_run", "벽 달리기", "Wall Run"),
+    ("swim", "헤엄", "Swim"),
+    ("takeoff", "이륙", "Takeoff"),
+    ("fly", "날갯짓 비행", "Fly"),
+    ("glide", "활공", "Glide"),
+    ("hover", "제자리 비행", "Hover"),
+    ("dive", "급강하", "Dive"),
+    ("pick_up", "집기·받기", "Pick Up"),
+    ("put_down", "내려놓기·건네기", "Put Down"),
+    ("carry", "들고 있기", "Carry"),
+    ("push_pull", "밀기·당기기", "Push Pull"),
+    ("interact", "만지기·조작", "Interact"),
+    ("aim", "겨누기", "Aim"),
+    ("reload", "재장전", "Reload"),
+    ("equip", "뽑기·넣기", "Equip"),
+    ("use_item", "소모품 쓰기", "Use Item"),
+    ("stance_change", "자세 바꾸기", "Stance Change"),
+    ("mount", "타고 내리기", "Mount"),
+    ("ride", "타고 있기", "Ride"),
+    ("talk", "말하기", "Talk"),
+    ("perform", "리듬 수행", "Perform"),
 ];
 pub const RIGS: &[Choice] = &[
     ("human", "사람형", "Humanoid"),
@@ -41,6 +116,11 @@ pub const RIGS: &[Choice] = &[
     ("multiped", "다족형", "Multi-legged"),
     ("flying", "비행체", "Flying machine"),
     ("nonhuman", "다리 없는 비사람형", "Legless creature"),
+    ("biped_digitigrade", "역관절 이족", "Biped Digitigrade"),
+    ("winged_quadruped", "날개 사족", "Winged Quadruped"),
+    ("serpentine", "뱀·촉수", "Serpentine"),
+    ("aquatic", "수중 유영체", "Aquatic"),
+    ("amorphous", "부정형", "Amorphous"),
 ];
 pub const BUILDS: &[Choice] = &[
     ("standard", "보통", "Average"),
@@ -49,6 +129,8 @@ pub const BUILDS: &[Choice] = &[
     ("muscular", "근육질", "Muscular"),
     ("slim", "마름", "Slim"),
     ("giant", "거구", "Giant"),
+    ("petite", "작은 체구", "Petite"),
+    ("hunched", "굽은 등", "Hunched"),
 ];
 pub const TRAITS: &[Choice] = &[
     ("neutral", "기본", "Default"),
@@ -81,6 +163,9 @@ pub const STATES: &[Choice] = &[
     ("exhausted", "탈진", "Exhausted"),
     ("wounded", "부상", "Wounded"),
     ("patrol", "순찰", "Patrol"),
+    ("stunned", "그로기", "Stunned"),
+    ("drunk", "취함", "Drunk"),
+    ("burdened", "무거운 짐", "Burdened"),
 ];
 pub const WEAPONS: &[Choice] = &[
     ("auto", "자동 감지", "Auto"),
@@ -89,6 +174,7 @@ pub const WEAPONS: &[Choice] = &[
     ("left", "왼손 무기", "Left hand"),
     ("two_hand", "양손 무기", "Two hands"),
     ("greatsword", "오른손 대검", "Right greatsword"),
+    ("dual", "양손 따로", "Dual"),
 ];
 pub const STRENGTHS: &[Choice] = &[
     ("custom", "기존 설정", "Use slash setting"),
@@ -227,14 +313,27 @@ const PROFILES: &[Profile] = &[
         1,
         [0., 0., -7., 22., 0., 0.],
     ),
+    (("drill", "의장병", "Drill"), 1, [0.; 6]),
+    (("swagger", "건달", "Swagger"), 1, [0.; 6]),
+    (("tactical", "전술요원", "Tactical"), 1, [0.; 6]),
+    (("automaton", "자동인형", "Automaton"), 1, [0.; 6]),
+    (("feline", "고양이과", "Feline"), 1, [0.; 6]),
+    (("avian", "새·맹금", "Avian"), 1, [0.; 6]),
+    (("ape", "유인원", "Ape"), 1, [0.; 6]),
+    (("child", "어린이", "Child"), 1, [0.; 6]),
+    (("bear", "곰·중량 맹수", "Bear"), 1, [0.; 6]),
 ];
 pub fn presets() -> Vec<Choice> {
     PROFILES.iter().map(|x| x.0).collect()
 }
 pub fn catalog() -> Value {
-    json!({"presets":presets(),"action":ACTIONS,"rig":RIGS,"build":BUILDS,"personality":TRAITS,"emotion":EMOTIONS,"state":STATES,"weapon":WEAPONS,"arm_posture":ARM_POSTURES,"power":STRENGTHS,
+    let mut value=json!({"presets":presets(),"action":ACTIONS,"rig":RIGS,"build":BUILDS,"personality":TRAITS,"emotion":EMOTIONS,"state":STATES,"weapon":WEAPONS,"arm_posture":ARM_POSTURES,"power":STRENGTHS,
  "columns":["id","ko","en"],"units":"degrees, cm, seconds, percent (100 = 1), steps/min",
- "workflow":"preview_motion_style → new_clip → lock_motion_style → make_gait / compose_motion / edit → validate_motion → finalize_motion"})
+ "workflow":"preview_motion_style → new_clip → lock_motion_style → make_gait / compose_motion / edit → validate_motion → finalize_motion"});
+    value.as_object_mut().unwrap().extend(policy::taxonomy().as_object().unwrap().clone());
+    value["policy"]=json!(13);
+    value
+
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,8 +362,10 @@ pub struct Override {
     pub required: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Request {
+    /// Policy 13 axes and source windows, validated against the shared catalog.
+    #[serde(flatten)]
+    pub detail: BTreeMap<String,Value>,
     pub preset: String,
     pub action: String,
     pub rig: Option<String>,
@@ -289,7 +390,7 @@ pub struct Request {
     pub grip_window: Option<[f32; 2]>,
     pub target: Option<Value>,
     pub min_score: Option<f32>,
-    pub event_s: Option<f32>,
+    pub event_s: Option<f64>,
     pub ground_speed_mps: Option<f32>,
     pub ground_angle: Option<f32>,
     pub floor_y: Option<f32>,
@@ -308,12 +409,28 @@ pub struct Brief {
     pub request: Request,
     pub rules: BTreeMap<String, Rule>,
 }
+pub(crate) fn review_family(rig: Option<&str>) -> &str {
+    match rig.unwrap_or("human") {
+        "winged_quadruped" => "quadruped",
+        "biped_digitigrade" => "human",
+        "aquatic" | "serpentine" | "amorphous" => "nonhuman",
+        other => other,
+    }
+}
 impl Request {
+    /// Include defaults even if segments cover the entire timeline.
+    pub(crate) fn actions(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.action.as_str()).chain(self.detail.get("segments")
+            .and_then(Value::as_array).into_iter().flatten().filter_map(|x| x["action"].as_str()))
+    }
+    pub(crate) fn has_action(&self, name: &str) -> bool {
+        self.actions().any(|a| a == name)
+    }
+    pub fn review_family(&self) -> &str {
+        review_family(self.rig.as_deref())
+    }
     pub fn animal(&self) -> bool {
-        matches!(
-            self.rig.as_deref(),
-            Some("quadruped" | "winged" | "multiped" | "flying" | "nonhuman")
-        )
+        matches!(self.review_family(), "quadruped" | "winged" | "multiped" | "flying" | "nonhuman")
     }
     /// Stabs with a part of the body. Only creatures on many legs do: a hound or a toad rams with its head, which is a strike.
     pub fn stings(&self) -> bool {
@@ -324,10 +441,10 @@ impl Request {
     }
     /// Stands on no leg: nothing about steps, support or balance can be asked of it.
     pub fn footless(&self) -> bool {
-        matches!(self.rig.as_deref(), Some("flying" | "nonhuman"))
+        matches!(self.review_family(), "flying" | "nonhuman")
     }
     pub fn gait(&self) -> bool {
-        matches!(self.action.as_str(), "walk" | "run" | "side_step")
+        matches!(self.action.as_str(), "walk" | "run" | "sprint" | "side_step")
     }
     pub(crate) fn noble_walk(&self) -> bool {
         !self.animal()
@@ -335,7 +452,7 @@ impl Request {
             && matches!(self.action.as_str(), "walk" | "side_step")
     }
     pub(crate) fn needs_crossing(&self) -> bool {
-        !self.animal() && self.action == "side_step"
+        !self.animal() && self.has_action("side_step")
     }
     pub fn grip_required(&self) -> Option<[f32; 2]> {
         if self.weapon() == "two_hand" { self.grip_window.or(self.hit_window) } else { None }
@@ -372,8 +489,14 @@ pub fn resolve(input: &Value) -> Result<Brief, String> {
 
 // Ranged and special attacks share their style action with ordinary gestures and idles.
 pub(crate) fn resolve_for(input: &Value, attack_type: &str) -> Result<Brief, String> {
-    let mut b = resolve_bands(input, Some(attack_type), false)?;
+    let canonical=policy::normalize(input)?;
+    policy::validate(&canonical,&Value::Null,60.)?;
+    let mut b=policy::compose(&canonical,attack_type)?;
+    b.version=2;
     if b.request.needs_crossing() {
+        if b.request.required.iter().any(|s|s=="width") || b.request.overrides.contains_key("width") {
+            return Err("교차 걸음에는 width를 지정할 수 없습니다. / Inactive rule: width".into());
+        }
         b.rules.remove("width");
     }
     Ok(b)
@@ -383,6 +506,11 @@ pub(crate) fn resolve_for(input: &Value, attack_type: &str) -> Result<Brief, Str
 pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bool) -> Result<Brief, String> {
     let mut q: Request = serde_json::from_value(input.clone())
         .map_err(|e| format!("스타일 입력 오류 / Invalid style: {e}"))?;
+    for k in q.detail.keys(){
+        if !policy::EXTRA.contains(&k.as_str()) && !policy::TIMELINE.contains(&k.as_str()) {
+            return Err(format!("동작 스타일에서 지원하지 않는 항목입니다({k})."));
+        }
+    }
     if q.grip_window.is_some() && q.weapon() == "auto" {
         q.weapon = Some("two_hand".into());
     }
@@ -420,7 +548,7 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
         );
     }
     if q.event_s
-        .is_some_and(|v| q.action != "hit" || !(0.0..=q.duration_s.unwrap_or(7200.)).contains(&v))
+        .is_some_and(|v| q.action!="hit" && !q.detail.contains_key("segments") || !(0.0..=q.duration_s.unwrap_or(7200.) as f64).contains(&v))
         || q.ground_speed_mps
             .is_some_and(|v| !(0.0..=100.).contains(&v)
                 || !(q.gait() || attack_type == Some("setup") && q.loop_required == Some(true)
@@ -433,8 +561,8 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
         );
     }
     // A sting has no grip and no edge to read, so it follows the rules of a strike.
-    let strike = q.action == "strike" || q.body_thrust();
-    let attack = matches!(q.action.as_str(), "slash" | "thrust") && !strike;
+    let strike = matches!(q.action.as_str(),"strike"|"kick"|"bite") || q.body_thrust();
+    let attack = q.has_action("slash") || (q.action == "thrust" && !strike);
     if q.strike_bone.as_deref().is_some_and(|b| b.trim().is_empty()) || q.strike_bone.is_some() != strike {
         return Err("몸·둔기 타격과 다족형의 찌르기에는 strike_bone(때리는 본 이름, 둔기는 prop_tip)이 필요하고 다른 동작에는 쓸 수 없습니다. / strike_bone belongs to strike and to the thrust of a multiped rig.".into());
     }
@@ -444,7 +572,7 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
     if (!attack && !strike && (q.target.is_some() || q.min_speed_mps.is_some()))
         || (!attack && !strike && q.action != "guard" && q.hit_window.is_some())
         || (q.grip_window.is_some() && q.weapon() != "two_hand")
-        || (q.action != "slash"
+        || (!q.has_action("slash")
             && (q.cut_edge.is_some()
                 || q.direction.is_some()
                 || q.power.as_deref().and_then(min_speed).is_some()))
@@ -726,7 +854,7 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
         }
         regularity = 100.;
     }
-    if q.action == "run" {
+    if matches!(q.action.as_str(),"run"|"sprint") {
         offsets[0] += 10.;
         offsets[1] += 10.;
         offsets[3] += 65.;
@@ -1025,7 +1153,7 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
                 "%",
                 "cycle",
                 "balance",
-                if q.action == "run" {
+                if matches!(q.action.as_str(),"run"|"sprint") {
                     [0., 10.]
                 } else {
                     [8., 45.]
@@ -1164,7 +1292,7 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
             "%",
             "peak",
             "balance",
-            if q.action == "run" {
+            if matches!(q.action.as_str(),"run"|"sprint") {
                 [5., 25.]
             } else {
                 [1., 10.]
@@ -1271,7 +1399,13 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
 
 pub fn preview(input: &Value) -> Result<Value, String> {
     let b = resolve(input)?;
+    let (canonical, warnings) = policy::normalize_with_warnings(input)?;
+    let plan=policy::validate(&canonical,&Value::Null,60.)?;
     let mut v = serde_json::to_value(&b).map_err(|e| e.to_string())?;
+    v["warnings"]=json!(warnings);
+    v["timeline"]=plan;
+    v["rule_owners"]=policy::taxonomy()["rules"].clone();
+    v["profile"]=policy::profile(&b);
     if b.request.gait() && b.request.rig.as_deref() != Some("multiped") {
         let mid = |key: &str| {
             b.rules
@@ -1289,6 +1423,11 @@ pub fn preview(input: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crossing_never_drops_required_width() {
+        let q=json!({"preset":"knight","action":"side_step","required":["width"]});
+        assert!(resolve(&q).is_err());
+    }
     #[test]
     fn gait_hint_has_two_strides_per_cycle() {
         for (rig,preset) in [("human","noble"),("quadruped","wolf")] {
@@ -1311,12 +1450,12 @@ mod tests {
             .unwrap();
             assert!(b.rules.values().all(Rule::valid), "{id}");
             assert!(
-                ranges.insert(serde_json::to_string(&b.rules).unwrap()),
+                ranges.insert(serde_json::to_string(&(&b.rules,policy::profile(&b))).unwrap()),
                 "{id}"
             );
             assert_eq!(b.rules.contains_key("support_knee"), !animal);
         }
-        assert_eq!(names.len(), 32);
+        assert_eq!(names.len(), 41);
     }
     #[test]
     fn action_phase_and_expression_layers_change_the_right_targets() {
@@ -1327,7 +1466,10 @@ mod tests {
         let proud = rule(
             json!({"preset":"noble","action":"walk","personality":"proud","weapon":"greatsword"}),
         );
-        assert_eq!(proud["head_down"].ideal, [-8., -3.]);
+        // New personality shifts are capped at half the starting band.
+        assert_eq!(proud["head_down"].ideal, [-2.5, 2.5]);
+        let old=resolve_bands(&json!({"preset":"noble","action":"walk","personality":"proud","weapon":"greatsword"}),Some("none"),false).unwrap();
+        assert_eq!(old.rules["head_down"].ideal,[-8.,-3.]);
         assert!(!proud.contains_key("arm_asym"));
         assert_eq!(
             rule(json!({"preset":"knight","action":"idle"}))["fist"].ideal,

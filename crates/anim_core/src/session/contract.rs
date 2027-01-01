@@ -102,6 +102,9 @@ impl Take {
                 "fps(1~120), frames(1 이상), duration_s(최대 7200초)가 맞지 않습니다.".into(),
             );
         }
+        let mut form=crate::motion_style::policy::prepare_form(&self.form)?;
+        crate::motion_style::policy::bind(&mut form["style"],end,self.fps)?;
+        crate::motion_style::policy::validate(&form["style"],&form,f64::from(self.fps))?;
         for m in &self.markers {
             if m.name.trim().is_empty()
                 || !(0.0..=end).contains(&m.time)
@@ -284,7 +287,7 @@ impl Contract {
             if !names.insert(&c.name) || !files.insert(c.fbx.to_lowercase()) {
                 return Err(fail("클립 또는 파일 이름 중복".into()));
             }
-            if c.form["attack_type"] == "none"
+            if crate::motion_style::policy::prepare_form(&c.form).map_err(fail)?["attack_type"] == "none"
                 && session.contract_attack_name(&c.fbx[..c.fbx.len() - 4])
             {
                 return Err(fail("공격 파일 이름과 의도가 다릅니다.".into()));

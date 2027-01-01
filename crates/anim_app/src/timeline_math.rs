@@ -286,3 +286,44 @@ mod tests {
         );
     }
 }
+
+/// Move adjoining L1 edges in original seconds. Independent windows and other regions stay put.
+pub(super) fn move_edge(style: &mut serde_json::Value, group: &str, n: usize, key: &str, time: f64) {
+    let Some(rows) = style[group].as_array_mut().filter(|r| n < r.len()) else { return };
+    let other = if key == "start_s" { "end_s" } else { "start_s" };
+    let previous = rows[n][key].clone();
+    let mask = rows[n]["body_mask"].clone();
+    if !time.is_finite() || time < 0. { return; }
+    rows[n][key] = time.into();
+    if group == "segments" {
+        for (i,row) in rows.iter_mut().enumerate() {
+            if i != n && row["body_mask"] == mask && row[other] == previous {
+                row[other] = time.into();
+            }
+        }
+    }
+}
+
+pub(super) fn split_segment(style: &mut serde_json::Value, n: usize, time: f64) {
+    let Some(rows) = style["segments"].as_array_mut().filter(|r| n < r.len()) else { return };
+    let mut right = rows[n].clone();
+    if !right["start_s"].as_f64().zip(right["end_s"].as_f64()).is_some_and(|(a,b)| a < time && time < b) { return; }
+    right.as_object_mut().unwrap().remove("id");
+    right["start_s"] = time.into();
+    rows[n]["end_s"] = time.into();
+    rows.insert(n+1,right);
+}
+
+#[test]
+fn policy13_source_edges_are_shared_only_within_one_region() {
+    use serde_json::json;
+    let mut s=json!({"segments":[{"id":"base","body_mask":"full","start_s":0.0,"end_s":1.0},
+      {"body_mask":"upper_body","start_s":0.413457,"end_s":0.9}]});
+    split_segment(&mut s,0,0.413457);
+    assert!(s["segments"][1].get("id").is_none());
+    move_edge(&mut s,"segments",0,"end_s",0.510123456789);
+    assert_eq!(s["segments"][1]["start_s"],0.510123456789);
+    assert_eq!(s["segments"][2]["start_s"],0.413457);
+    assert!(anim_core::motion_style::policy::owns(&s["segments"][1],1.,1.));
+    assert!(!anim_core::motion_style::policy::owns(&s["segments"][0],0.510123456789,1.));
+}
