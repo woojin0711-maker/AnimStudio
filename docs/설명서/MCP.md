@@ -171,9 +171,9 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 작업을 이어 갈 파일은 `save_project {"path":"D:/Work/Knight.animproj.json"}`으로 저장합니다. 프로젝트 파일은 `.animproj.json` 또는 `.json`으로 끝나야 합니다. 모델·리그·소품 파일을 프로젝트 JSON의 저장 경로로 지정할 수 없습니다.
 
-창에서 리그를 함께 기록할 때는 먼저 `Knight.rig.glb`를 확인합니다. 현재 열린 프로젝트를 같은 경로에 일반 저장할 때만 그 프로젝트의 동반 리그를 갱신할 수 있습니다. 소품으로 쓰는 파일은 항상 보호합니다. 첫 저장이나 사본·호환본 저장에서 원본 모델과 겹치거나 이미 다른 파일이 있으면 `Knight.animproj.json.rig.glb`를 확인합니다. 이 경로도 쓸 수 없으면 두 파일을 쓰기 전에 저장을 거절합니다. 정션으로 연결된 같은 프로젝트 경로도 원본으로 봅니다.
+창에서 리그를 함께 기록할 때는 저장 대상 프로젝트가 이미 참조하는 동반 리그를 갱신할 수 있습니다. 같은 경로에 사본·호환본을 다시 쓰거나 자동 저장본을 복구할 때도 적용됩니다. `Knight.json`과 `Knight.animproj.json`이 `Knight.rig.glb`를 공유하면 그 리그는 덮어쓰지 않습니다. 소품과 다른 프로젝트의 리그, 첫 저장이나 사본 저장 때 열린 원본 모델도 보호합니다. 기본 경로가 겹치면 `Knight.animproj.json.rig.glb`를 확인하고, 이 이름도 쓸 수 없으면 저장을 거절합니다. 정션으로 연결된 같은 프로젝트 경로도 원본으로 봅니다.
 
-`open_project`의 `warning`에 `stacks[0].base.x_future`처럼 보존할 수 없는 내부 확장 필드가 나오면 열린 원본 덮어쓰기가 차단됩니다. `save_project {"path":"D:/Work/Knight_copy.json"}`으로 다른 파일에 저장하고 `compatibility_warning`에서 빠진 경로를 확인하세요. 호환 사본에서는 `dropped_metadata`에 나옵니다. 일반 저장은 프로젝트·소품·스택·레이어 바로 아래에 보존된 확장 필드를 유지합니다.
+`open_project`의 `warning`에 `stacks[0].base.x_future`처럼 보존할 수 없는 내부 확장 필드가 나오면 원본 덮어쓰기가 차단됩니다. 사본을 저장하거나 작업실을 복제해도 원본 보호는 유지됩니다. 경고에는 경로를 최대 6개까지 표시하고 나머지는 개수로 알립니다. `save_project {"path":"D:/Work/Knight_copy.json"}`으로 다른 파일에 저장하고 `compatibility_warning`에서 빠진 경로를 확인하세요. 호환 사본에서는 `dropped_metadata`에 나옵니다. 일반 저장은 프로젝트·소품·스택·레이어 바로 아래에 보존된 확장 필드를 유지합니다.
 
 동작 품질 도구로 만든 관리 레이어가 있으면 1.6.0 이하에서 다시 저장할 때 보정 종류와 설정이 사라질 수 있습니다. 일반 저장 응답에 `compatibility_warning`이 있는지 확인하세요.
 

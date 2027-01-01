@@ -303,6 +303,10 @@ impl RoomStore for Server {
         if let Some(src) = source.and_then(|n| self.room(n)) {
             room.model = src.model.clone();
             room.model_path = src.model_path.clone();
+            room.project_version = src.project_version;
+            room.project_extra_fields = src.project_extra_fields.clone();
+            room.project_lost_unknown_fields = src.project_lost_unknown_fields.clone();
+            room.project_lost_unknown_source = src.project_lost_unknown_source.clone();
             room.pose_library = src.pose_library.clone();
             room.colliders = src.colliders.clone();
             room.props = src.props.clone();
@@ -1776,6 +1780,32 @@ mod tests {
         assert!(server.session.undo().is_none());
         server.session.redo().unwrap();
         assert!(server.session.props[0].tracks.is_empty());
+    }
+
+    #[test]
+    fn r2_f_headless_cloned_room_keeps_source_guard() {
+        let mut server = Server::default();
+        let (path, handle) =
+            anim_core::project::create_sibling(&std::env::temp_dir().join("r2-clone"), "json").unwrap();
+        drop(handle);
+        let original = b"preserve this file";
+        std::fs::write(&path, original).unwrap();
+        server.session.model_path = Some(path.with_extension("glb"));
+        server.session.project_path = Some(path.clone());
+        server.session.project_lost_unknown_source = Some(path.clone());
+        server
+            .session
+            .project_lost_unknown_fields
+            .push("stacks[0].base.x_future".into());
+        server
+            .room_tool("create_room", &json!({"name":"r1","clone_from":"main"}))
+            .unwrap();
+        let room = server.parked.get_mut("r1").unwrap();
+        let result = room.save_project_path(&path);
+        let contents = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.unwrap_err().contains("stacks[0].base.x_future"));
+        assert_eq!(contents, original);
     }
 
     #[test]

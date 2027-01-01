@@ -27,6 +27,7 @@ impl AnimApp {
             project_version: self.project_version,
             project_extra_fields: self.project_extra_fields.clone(),
             project_lost_unknown_fields: self.project_lost_unknown_fields.clone(),
+            project_lost_unknown_source: self.project_lost_unknown_source.clone(),
         };
         let res = sess.execute_rpc(method, params);
         self.model = sess.model;
@@ -190,6 +191,7 @@ impl AnimApp {
                 project_version: self.project_version,
                 project_extra_fields: self.project_extra_fields.clone(),
                 project_lost_unknown_fields: self.project_lost_unknown_fields.clone(),
+                project_lost_unknown_source: self.project_lost_unknown_source.clone(),
             };
 
             #[cfg(test)]
@@ -225,6 +227,7 @@ impl AnimApp {
             self.project_version = sess.project_version;
             self.project_extra_fields = sess.project_extra_fields;
             self.project_lost_unknown_fields = sess.project_lost_unknown_fields;
+            self.project_lost_unknown_source = sess.project_lost_unknown_source;
 
             if rpc_res.is_ok() && !reload_gpu {
                 // Main-joint marks are recorded by `track_side_edits`; only the clip is taken here.
