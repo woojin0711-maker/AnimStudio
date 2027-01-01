@@ -99,8 +99,10 @@ impl Staged {
             let mut kept_backups: Vec<PathBuf> = Vec::new();
             let mut rollback_notes: Vec<String> = Vec::new();
             for (to, old) in moved.iter().rev() {
-                if to.exists() {
-                    let _ = std::fs::remove_file(to);
+                if let Err(remove_err) = std::fs::remove_file(to) {
+                    if old.is_none() && remove_err.kind() != std::io::ErrorKind::NotFound {
+                        rollback_notes.push(format!("새 파일 삭제 실패: {} ({remove_err})", to.display()));
+                    }
                 }
                 if let Some(old) = old {
                     if let Err(restore_err) = std::fs::rename(old, to) {
@@ -116,7 +118,7 @@ impl Staged {
             for dir in made.iter().rev() {
                 let _ = std::fs::remove_dir(dir);
             }
-            if !kept_backups.is_empty() {
+            if !rollback_notes.is_empty() {
                 // Keep staging directories that hold un-restored backups so Drop never deletes them.
                 self.0.retain(|item| !kept_backups.iter().any(|b| b.starts_with(&item.dir)));
                 return Err(Error::new(
@@ -198,6 +200,38 @@ mod tests {
         assert!(!s.holds(&root.join("a.fbx")) && !s.holds(&dir.join("../../a.fbx")) && !s.holds(&dir.join(root.join("a.fbx"))));
         drop(s);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_reports_new_file_removal_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "animstudio_staged_remove_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let new = root.join("new.fbx");
+        let taken = root.join("taken.fbx");
+        std::fs::create_dir_all(&taken).unwrap();
+        let mut staged = Staged::default();
+        for dest in [&new, &taken] {
+            std::fs::write(staged.place(dest.to_str().unwrap()).unwrap(), b"new").unwrap();
+        }
+        let err = staged
+            .commit_inner(|moved| {
+                assert_eq!(moved[0], (new.clone(), None));
+                std::fs::remove_file(&new).unwrap();
+                std::fs::create_dir(&new).unwrap();
+            })
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            err.contains("새 파일 삭제 실패") && err.contains(&new.display().to_string()),
+            "{err}"
+        );
     }
 
     #[test]

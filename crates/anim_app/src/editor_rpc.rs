@@ -26,6 +26,7 @@ impl AnimApp {
             room_name: self.room_name.clone(),
             project_version: self.project_version,
             project_extra_fields: self.project_extra_fields.clone(),
+            project_lost_unknown_fields: self.project_lost_unknown_fields.clone(),
         };
         let res = sess.execute_rpc(method, params);
         self.model = sess.model;
@@ -44,7 +45,7 @@ impl AnimApp {
         // What an agent saves under another name is a copy: the window stays on its own project.
         let saves_to = req.params["path"].as_str().map(PathBuf::from).filter(|_| req.method == "save_project");
         let legacy_copy = req.method == "save_project" && req.params["legacy_compatible"].as_bool() == Some(true);
-        let copy = legacy_copy || saves_to.as_ref().zip(self.project_path.as_ref()).is_some_and(|(to, open)| !same_path(to, open));
+        let copy = legacy_copy || saves_to.as_ref().zip(self.project_path.as_ref()).is_some_and(|(to, open)| !same_file_path(to, open));
         let resp = if let Some(path) = saves_to {
             if legacy_copy {
                 let abs_path = anim_core::project::resolve_stored_path(&path);
@@ -54,8 +55,9 @@ impl AnimApp {
                     self.build_project()
                         .ok_or_else(|| "저장할 모델이 없습니다.".to_string())
                         .and_then(|proj| {
-                            let (legacy, dropped) = proj.into_legacy_compatible_copy();
-                            self.write_snapshot(&abs_path, legacy, None).map(|_| dropped)
+                            let (legacy, mut dropped) = proj.into_legacy_compatible_copy();
+                            dropped.extend_from_slice(&self.project_lost_unknown_fields);
+                            self.write_snapshot(&abs_path, legacy, Some(SnapshotKind::Project { copy_save: true })).map(|_| dropped)
                         })
                 };
                 match result {
@@ -187,6 +189,7 @@ impl AnimApp {
                 room_name: self.room_name.clone(),
                 project_version: self.project_version,
                 project_extra_fields: self.project_extra_fields.clone(),
+                project_lost_unknown_fields: self.project_lost_unknown_fields.clone(),
             };
 
             #[cfg(test)]
@@ -221,6 +224,7 @@ impl AnimApp {
             self.main_joint_overrides = sess.main_joint_overrides;
             self.project_version = sess.project_version;
             self.project_extra_fields = sess.project_extra_fields;
+            self.project_lost_unknown_fields = sess.project_lost_unknown_fields;
 
             if rpc_res.is_ok() && !reload_gpu {
                 // Main-joint marks are recorded by `track_side_edits`; only the clip is taken here.

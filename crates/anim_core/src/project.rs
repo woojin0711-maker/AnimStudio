@@ -818,7 +818,150 @@ pub fn locate(project: &Path, file: &str) -> PathBuf {
     locate_detailed(project, file).path
 }
 
+/// Load-only diagnostics must never be serialized as project extensions.
+pub struct ProjectLoad {
+    pub project: AnimProject,
+    pub warnings: Vec<String>,
+    pub lost_unknown_fields: Vec<String>,
+}
+
+// The input was already accepted by serde. A known key missing on output at
+// its specific schema location was skipped by its skip_serializing_if predicate.
+// Never suppress a future key just because its value is false, null or empty.
+fn omitted_default(parent: &str, key: &str) -> bool {
+    match parent {
+        "" => matches!(
+            key,
+            "colliders"
+                | "props"
+                | "source_project"
+                | "bone_edits"
+                | "joint_limits"
+                | "anatomical_joint_limits"
+                | "main_joint_overrides"
+        ),
+        "props[]" => matches!(
+            key,
+            "blade_edge_local" | "double_edged" | "tip_end" | "grip_range" | "tracks"
+        ),
+        "stacks[]" => matches!(
+            key,
+            "constraints"
+                | "morph_tracks"
+                | "slash_intent"
+                | "motion_style"
+                | "production_intent"
+                | "lock_history"
+        ),
+        "stacks[].markers[]" => matches!(key, "auto_draft" | "end_time"),
+        "stacks[].constraints[]" => matches!(key, "enabled_before_isolation" | "weight_keys"),
+        "stacks[].layers[]" => matches!(
+            key,
+            "enabled_before_isolation"
+                | "active_range"
+                | "weight_keys"
+                | "is_auto_fix"
+                | "managed_quality"
+                | "managed_quality_params"
+        ),
+        "stacks[].base" | "stacks[].layers[].clip" => key == "morph_tracks",
+        "stacks[].base.tracks[]" | "stacks[].layers[].clip.tracks[]" => {
+            matches!(key, "key_kinds" | "key_tangents")
+        }
+        "stacks[].base.tracks[].key_tangents[][]" | "stacks[].layers[].clip.tracks[].key_tangents[][]" => {
+            matches!(
+                key,
+                "interpolation" | "smooth" | "t" | "r" | "s" | "ease" | "custom_bezier"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn missing_keys(
+    raw: &serde_json::Value,
+    saved: &serde_json::Value,
+    path: &str,
+    schema: &str,
+    lost: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    if raw == saved {
+        return;
+    }
+    match raw {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let dot = if path.is_empty() { "" } else { "." };
+                let child = format!("{path}{dot}{key}");
+                if let Some(out) = saved.get(key) {
+                    missing_keys(value, out, &child, &format!("{schema}{dot}{key}"), lost);
+                } else if !omitted_default(schema, key) {
+                    lost.push(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if item.is_object() || item.is_array() {
+                    missing_keys(item, &saved[i], &format!("{path}[{i}]"), &format!("{schema}[]"), lost);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lost_fields(mut raw: serde_json::Value, project: &AnimProject) -> Result<Vec<String>, LoadError> {
+    use serde_json::Value;
+    // Old projects used either a single prop object or a list under either spelling.
+    if let Some(root) = raw.as_object_mut() {
+        if let Some(mut props) = root.remove("prop").or_else(|| root.remove("props")) {
+            if props.is_object() {
+                props = Value::Array(vec![props]);
+            }
+            root.insert("props".into(), props);
+        }
+    }
+    let saved = serde_json::to_value(project)
+        .map_err(|e| LoadError::Gltf(format!("프로젝트 확장 필드 검사 실패: {e}")))?;
+    let mut lost = Vec::new();
+    missing_keys(&raw, &saved, "", "", &mut lost);
+    Ok(lost)
+}
+
+pub fn loss_warning(lost: &[String]) -> String {
+    format!("다시 저장하면 다음 내부 확장 필드가 사라집니다. {}. 원본 덮어쓰기는 차단됩니다. 다른 파일로 저장하거나 legacy_compatible: true 사본을 사용하세요.", lost.join(", "))
+}
+
+pub fn protect_original(open: Option<&Path>, to: &Path, lost: &[String]) -> Result<(), String> {
+    if !lost.is_empty() && open.is_some_and(|p| same_file_path(p, to)) {
+        return Err(loss_warning(lost));
+    }
+    Ok(())
+}
+impl AnimProject {
+    pub fn save_warning(&self, lost: &[String]) -> Option<String> {
+        let mut warning = self.compatibility_warning_for_save();
+        if !lost.is_empty() {
+            let detail = format!(
+                "저장본에서 빠진 내부 확장 필드 목록은 다음과 같습니다. {}",
+                lost.join(", ")
+            );
+            warning = Some(match warning {
+                Some(w) => format!("{w} {detail}"),
+                None => detail,
+            });
+        }
+        warning
+    }
+}
+
 pub fn load_project_with_warnings(path: &Path) -> Result<(AnimProject, Vec<String>), LoadError> {
+    load_project_detailed(path).map(|load| (load.project, load.warnings))
+}
+
+pub fn load_project_detailed(path: &Path) -> Result<ProjectLoad, LoadError> {
     use std::io::Read;
     if !path.exists() {
         return Err(LoadError::NotFound(path.display().to_string()));
@@ -833,10 +976,13 @@ pub fn load_project_with_warnings(path: &Path) -> Result<(AnimProject, Vec<Strin
     };
     let mut project: AnimProject = serde_json::from_str(&text)
         .map_err(|e| LoadError::Gltf(format!("프로젝트 역직렬화 실패: {e}")))?;
+    let raw = serde_json::from_str(&text)
+        .map_err(|e| LoadError::Gltf(format!("프로젝트 JSON 검사 실패: {e}")))?;
+    let lost_unknown_fields = lost_fields(raw, &project)?;
     let mut warnings = Vec::new();
     if project.version > PROJECT_VERSION {
         warnings.push(format!(
-            "이 프로젝트는 현재 형식(v{PROJECT_VERSION})보다 상위 버전(v{})으로 저장되었습니다. 알 수 없는 필드는 보존되지만 일부 기능은 반영되지 않을 수 있습니다.",
+            "이 프로젝트는 현재 형식(v{PROJECT_VERSION})보다 상위 버전(v{})으로 저장되었습니다. 일부 기능은 반영되지 않을 수 있습니다.",
             project.version
         ));
     }
@@ -846,10 +992,13 @@ pub fn load_project_with_warnings(path: &Path) -> Result<(AnimProject, Vec<Strin
         let more = unknown.len().saturating_sub(shown.len());
         let suffix = if more > 0 { format!(" 외 {more}개") } else { String::new() };
         warnings.push(format!(
-            "현재 버전에서 해석하지 않는 확장 필드({}{})가 들어 있습니다. 다시 저장해도 원본 필드는 보존됩니다.",
+            "현재 버전에서 해석하지 않는 확장 필드({}{})가 들어 있습니다. 일반 저장 시 여기에 표시한 확장 필드는 보존됩니다.",
             shown.join(", "),
             suffix
         ));
+    }
+    if !lost_unknown_fields.is_empty() {
+        warnings.push(loss_warning(&lost_unknown_fields));
     }
     for prop in &mut project.props {
         if let PropSource::File(file) = &mut prop.source {
@@ -861,7 +1010,7 @@ pub fn load_project_with_warnings(path: &Path) -> Result<(AnimProject, Vec<Strin
             *file = resolve_stored_path(&found.path).display().to_string();
         }
     }
-    Ok((project, warnings))
+    Ok(ProjectLoad { project, warnings, lost_unknown_fields })
 }
 
 pub fn load_project(path: &Path) -> Result<AnimProject, LoadError> {
@@ -895,6 +1044,64 @@ mod tests {
         let turning = track(2).unwrap();
         assert_eq!((turning.translations[0].1, turning.rotations.len()), (was[2].translation, 1), "its own keys stay as they are");
         assert!(turning.rotations[0].1.angle_between(Quat::from_rotation_y(0.9)) < 1e-5);
+    }
+
+    fn load_known_project(path: &Path) -> Result<AnimProject, LoadError> {
+        let load = load_project_detailed(path)?;
+        assert!(load.lost_unknown_fields.is_empty(), "{:?}", load.lost_unknown_fields);
+        Ok(load.project)
+    }
+
+    #[test]
+    fn legacy_alias_and_explicit_defaults_are_not_lost_extensions() {
+        use serde_json::json;
+        let mut raw = json!({
+            "version": 1, "model_path": "test.glb", "active_stack": 0,
+            "colliders": null, "source_project": null, "bone_edits": [], "joint_limits": {},
+            "main_joint_overrides": {}, "anatomical_joint_limits": {},
+            "prop": {
+                "source": {"File": "sword.glb"}, "socket_bone": 0, "local_offset": Transform::IDENTITY,
+                "grip_local_pos": [0,0,0], "visible": true, "tracks": [], "double_edged": null
+            },
+            "stacks": [{
+                "base": {
+                    "name": "A", "fps": 30, "duration": 1, "morph_tracks": {},
+                    "tracks": [{
+                        "bone_index": 0, "translations": [], "rotations": [], "scales": [], "key_kinds": [],
+                        "key_tangents": [[0, {"t": [null,null,null], "smooth": [null,null,null], "ease": null}]]
+                    }]
+                },
+                "layers": [{
+                    "name": "B", "mode": "Additive", "enabled": true, "weight": 1,
+                    "clip": {"name": "B", "fps": 30, "duration": 1, "tracks": [], "morph_tracks": {}},
+                    "is_auto_fix": false, "weight_keys": [], "managed_quality": null
+                }],
+                "active_layer": null, "markers": [{"name": "M", "time": 0, "auto_draft": false, "end_time": null}],
+                "constraints": [], "morph_tracks": {}, "production_intent": null, "lock_history": []
+            }]
+        });
+        let check =
+            |v: &serde_json::Value| lost_fields(v.clone(), &serde_json::from_value(v.clone()).unwrap()).unwrap();
+        assert_eq!(check(&raw), Vec::<String>::new());
+        raw["version"] = json!(2);
+        raw["props"] = json!([raw.as_object_mut().unwrap().remove("prop").unwrap()]);
+        assert_eq!(check(&raw), Vec::<String>::new());
+        // Unknown values identical to omitted defaults still need protection.
+        raw["stacks"][0]["base"]["auto_draft"] = json!(false);
+        raw["stacks"][0]["base"]["tracks"][0]["future"] = json!([]);
+        raw["stacks"][0]["markers"][0]["unknown"] = json!(null);
+        raw["stacks"][0]["layers"][0]["clip"]["other"] = json!({});
+        let mut keys = check(&raw);
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "stacks[0].base.auto_draft",
+                "stacks[0].base.tracks[0].future",
+                "stacks[0].layers[0].clip.other",
+                "stacks[0].markers[0].unknown"
+            ]
+        );
     }
 
     #[test]
@@ -931,7 +1138,7 @@ mod tests {
         save_project_compressed(&gz, &proj, (7, r"D:\내 작업\hero.glb")).unwrap();
         save_project(&plain, &proj).unwrap();
         let (gz_len, plain_len) = (std::fs::metadata(&gz).unwrap().len(), std::fs::metadata(&plain).unwrap().len());
-        let loaded = load_project(&gz).unwrap();
+        let loaded = load_known_project(&gz).unwrap();
         assert_eq!(autosave_work(&gz), Some((7, r"D:\내 작업\hero.glb".to_string())));
         assert_eq!(autosave_work(&plain), None);
         let _ = (std::fs::remove_file(&gz), std::fs::remove_file(&plain));
@@ -1048,7 +1255,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("animstudio_test_roundtrip_{}.animproj.json", std::process::id()));
         save_project(&tmp, &proj).expect("save project");
-        let loaded = load_project(&tmp).expect("load project");
+        let loaded = load_known_project(&tmp).expect("load project");
         let _ = std::fs::remove_file(&tmp);
 
         let cols = loaded.colliders.expect("colliders saved");
@@ -1205,7 +1412,7 @@ mod tests {
         ] {
             save_project(&good, &proj).expect("valid project save");
             save_project(&good, &proj).expect("valid project overwrite");
-            assert!(load_project(&good).is_ok());
+            assert!(load_known_project(&good).is_ok());
         }
         assert_eq!(std::fs::read(&model).unwrap(), model_bytes);
         assert_eq!(std::fs::read(&prop_file).unwrap(), prop_bytes);
@@ -1271,7 +1478,9 @@ mod tests {
         });
         std::fs::write(&proj_path, serde_json::to_string_pretty(&future_json).unwrap()).unwrap();
 
-        let (loaded, warnings) = load_project_with_warnings(&proj_path).unwrap();
+        let load = load_project_detailed(&proj_path).unwrap();
+        assert!(load.lost_unknown_fields.is_empty());
+        let (loaded, warnings) = (load.project, load.warnings);
         assert!(warnings.iter().any(|w| w.contains("상위 버전")), "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("future_root_flag")), "{warnings:?}");
         assert!(loaded.compatibility_warning_for_save().is_some());

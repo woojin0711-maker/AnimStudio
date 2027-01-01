@@ -42,7 +42,7 @@ impl UndoStep {
     pub fn session_slots(change: anim_core::session::ClipMerge, index: Option<usize>, len: usize,
                          layout: impl FnOnce() -> StageLayout) -> Self {
         let (at, remove, insert, active) = change.into_slots(index, len);
-        let layout = (remove != insert.len()).then(|| Box::new(layout()));
+        let layout = (!insert.is_empty() && remove != insert.len()).then(|| Box::new(layout()));
         Self::Clips { at, remove, insert, active: Some(active), layout }
     }
 }

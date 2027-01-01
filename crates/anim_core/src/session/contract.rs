@@ -692,10 +692,11 @@ impl AnimSession {
                 plan[duration] = json!(target.base.duration);
             }
         }
-        let rev = self.history.revision();
+        // Even a single key can implicitly lengthen a clip. Keep both history stacks
+        // outside the tentative edit until its contract invariants have passed.
+        let original = (!matches!(method, "undo" | "redo")).then(|| self.history.begin_edit());
         let result = self.execute_inner(method, &args, false, true);
-        // Even a single key can implicitly lengthen a clip. Discard that step, including its redo.
-        if rev != self.history.revision() && !matches!(method, "undo" | "redo") {
+        if let Some(original) = original {
             if let (Some(before), Some(now)) = (
                 self.history.last().and_then(|h| h.stack.as_ref()),
                 self.current_stack(),
@@ -711,11 +712,14 @@ impl AnimSession {
                     || before.receipt != now.receipt
                 {
                     self.undo();
-                    self.history.take(false);
+                    self.history = original;
                     return Err(format!(
                         "고정된 길이, 반복, 마커, 의도는 바꿀 수 없습니다. {REQUEST}"
                     ));
                 }
+            }
+            if let Some((label, step)) = self.history.end_edit(original) {
+                self.history.record(label, step);
             }
         }
         match result {

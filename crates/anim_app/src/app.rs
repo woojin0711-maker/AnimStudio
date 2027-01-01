@@ -27,6 +27,7 @@ use anim_core::{
 };
 use anim_core::humanize::{bake_humanize_to_layer, HumanizeConfig};
 use anim_core::camera::screen_ray;
+use anim_core::project::same_file_path;
 use anim_core::cleanup::ClipTimeEdit;
 use anim_core::rig::{
     apply_rig, arachnid_template, fit_humanoid_template, interior_point, mirror_model_weights_lr,
@@ -322,6 +323,11 @@ fn bundle_directory() -> Result<PathBuf, String> {
     }
 }
 
+enum SnapshotKind<'a> {
+    Project { copy_save: bool },
+    Autosave(u64, &'a str),
+}
+
 fn owned_rig(path: &Path) -> bool {
     path.to_string_lossy().to_ascii_lowercase().ends_with(".rig.glb")
 }
@@ -446,11 +452,6 @@ fn remove_autosaves(slots: impl IntoIterator<Item = PathBuf>) {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    let whole = |p: &Path| std::path::absolute(p).unwrap_or(p.to_path_buf()).to_string_lossy().to_lowercase();
-    whole(a) == whole(b)
 }
 
 #[cfg(test)]
@@ -821,6 +822,7 @@ pub struct AnimApp {
     project_version: u32,
     /// Unknown top-level project fields preserved across load/save round-trips.
     project_extra_fields: BTreeMap<String, serde_json::Value>,
+    project_lost_unknown_fields: Vec<String>,
     /// The question asked before saving over a project that something else wrote is on screen.
     overwrite_prompt: bool,
     window_title: String,
@@ -1061,6 +1063,7 @@ impl AnimApp {
             project_time: None,
             project_version: PROJECT_VERSION,
             project_extra_fields: BTreeMap::new(),
+            project_lost_unknown_fields: Vec::new(),
             overwrite_prompt: false,
             window_title: String::new(),
             reduce_pos_tol: 0.001,
@@ -1113,6 +1116,7 @@ impl AnimApp {
                 self.project_path = None;
                 self.project_version = PROJECT_VERSION;
                 self.project_extra_fields.clear();
+                self.project_lost_unknown_fields.clear();
                 self.work_id = None;
                 self.pose_library = PoseLibrary::default();
                 // Hand-set joint limits belonged to the previous model's project.
@@ -1184,8 +1188,9 @@ impl AnimApp {
 
     fn load_project_into_window(&mut self, path: &Path, render_state: &egui_wgpu::RenderState, bundle: bool) -> bool {
         let abs_project = anim_core::project::resolve_stored_path(path);
-        match anim_core::project::load_project_with_warnings(&abs_project) {
-            Ok((mut proj, mut load_warnings)) => {
+        match anim_core::project::load_project_detailed(&abs_project) {
+            Ok(load) => {
+                let (mut proj, mut load_warnings) = (load.project, load.warnings);
                 let located = anim_core::project::locate_detailed(&abs_project, &proj.model_path);
                 if let Some(w) = located.ambiguity_warning("모델", &proj.model_path) {
                     load_warnings.push(w);
@@ -1218,6 +1223,7 @@ impl AnimApp {
                         self.project_path = Some(abs_project.clone());
                         self.project_version = proj.version.max(PROJECT_VERSION);
                         self.project_extra_fields = proj.extra_fields;
+                        self.project_lost_unknown_fields = load.lost_unknown_fields;
                         self.project_time = modified(&abs_project);
                         self.work_id = None;
                         self.pose_library = proj.pose_library;
@@ -1374,25 +1380,76 @@ impl AnimApp {
 
     // Approval cards and the writer must agree on the companion path, including copy collisions.
     fn snapshot_rig(&self, path: &Path, source: &Path, autosave: bool) -> (PathBuf, bool) {
-        let mut rig = rig_glb_path(path);
-        // A.json and A.animproj.json otherwise resolve to the same companion file.
-        if !autosave && same_path(source, &rig) && self.project_path.as_ref().is_some_and(|p| !same_path(p, path)) {
-            rig = path.with_added_extension("rig.glb");
-        } else if !autosave
-            && owned_rig(source)
-            && self.project_path.as_ref().is_some_and(|p| same_path(p, path))
-            && same_path(source, &path.with_added_extension("rig.glb"))
-        {
-            rig = source.to_path_buf();
-        }
-        let bake = self.rig_ui.unsaved;
-        let stage = bake || (owned_rig(source) && !same_path(source, &rig));
-        (rig,stage)
+        let props = self.saved_props();
+        self.plan_snapshot_rig(path, source, &props, autosave, false)
     }
 
-    fn write_snapshot(&self, path: &Path, mut proj: AnimProject, work: Option<(u64, &str)>) -> Result<AnimProject, String> {
+    fn plan_snapshot_rig(
+        &self,
+        path: &Path,
+        source: &Path,
+        props: &[SavedProp],
+        autosave: bool,
+        copy_save: bool,
+    ) -> (PathBuf, bool) {
+        let primary = rig_glb_path(path);
+        let stage = self.rig_ui.unsaved || (owned_rig(source) && !same_file_path(source, &primary));
+        if autosave {
+            return (primary, stage);
+        }
+        let alternate = path.with_added_extension("rig.glb");
+        let overwrite = !copy_save && self.project_path.as_deref().is_some_and(|p| same_file_path(p, path));
+        if overwrite && owned_rig(source) && same_file_path(source, &alternate) {
+            return (alternate, self.rig_ui.unsaved);
+        }
+        // A first save or copy must not take ownership of a directly loaded *.rig.glb.
+        let stage = stage || (!overwrite && owned_rig(source));
+        if stage && !self.rig_target_available(&primary, source, props, overwrite) {
+            (alternate, true)
+        } else {
+            (primary, stage)
+        }
+    }
+
+    fn rig_target_available(&self, rig: &Path, source: &Path, props: &[SavedProp], overwrite: bool) -> bool {
+        if props
+            .iter()
+            .any(|p| matches!(&p.source, PropSource::File(file) if same_file_path(rig, Path::new(file))))
+        {
+            return false;
+        }
+        let is_source = same_file_path(rig, source);
+        let is_model = self.model_path.as_deref().is_some_and(|p| same_file_path(rig, p));
+        // Only an ordinary save back to the owning project may replace its own companion.
+        (overwrite && owned_rig(source) && is_source && is_model)
+            || (!is_source
+                && !is_model
+                && matches!(std::fs::symlink_metadata(rig), Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+    }
+
+    fn write_snapshot(
+        &self,
+        path: &Path,
+        mut proj: AnimProject,
+        // None is the recovery pair exclusively reserved by agent_editor::protect_chat_close.
+        kind: Option<SnapshotKind<'_>>,
+    ) -> Result<AnimProject, String> {
         let source = PathBuf::from(&proj.model_path);
-        let (rig, stage) = self.snapshot_rig(path,&source,work.is_some());
+        let work = match kind {
+            Some(SnapshotKind::Autosave(id, about)) => Some((id, about)),
+            _ => None,
+        };
+        let copy_save = matches!(kind, Some(SnapshotKind::Project { copy_save: true }));
+        let (rig, stage) = self.plan_snapshot_rig(path, &source, &proj.props, work.is_some() || kind.is_none(), copy_save);
+        if stage && matches!(kind, Some(SnapshotKind::Project { .. })) {
+            let overwrite = !copy_save && self.project_path.as_deref().is_some_and(|p| same_file_path(p, path));
+            if !self.rig_target_available(&rig, &source, &proj.props, overwrite) {
+                return Err(format!(
+                    "동반 리그 파일이 모델·소품 또는 기존 파일과 겹칩니다. 다른 이름으로 저장하세요. {}",
+                    rig.display()
+                ));
+            }
+        }
         let mut protected: Vec<&Path> = vec![&source, &rig];
         if let Some(open_model) = self.model_path.as_deref() {
             protected.push(open_model);
@@ -1434,7 +1491,7 @@ impl AnimApp {
             )?;
         } else {
             commit()?;
-            if work.is_some() && !same_path(&source, &rig) {
+            if work.is_some() && !same_file_path(&source, &rig) {
                 let _ = std::fs::remove_file(rig);
             }
         }
@@ -1443,10 +1500,12 @@ impl AnimApp {
 
     fn commit_project(&mut self, path: &Path, copy: bool) -> Result<Option<String>, String> {
         let abs_path = anim_core::project::resolve_stored_path(path);
+        anim_core::project::protect_original(self.project_path.as_deref(), &abs_path, &self.project_lost_unknown_fields)?;
         let proj = self.build_project().ok_or("저장할 모델이 없습니다.")?;
-        let proj = self.write_snapshot(&abs_path, proj, None)?;
-        let warning = proj.compatibility_warning_for_save();
+        let proj = self.write_snapshot(&abs_path, proj, Some(SnapshotKind::Project { copy_save: copy }))?;
+        let warning = proj.save_warning(&self.project_lost_unknown_fields);
         if !copy {
+            self.project_lost_unknown_fields.clear();
             self.model_path = Some(anim_core::project::resolve_stored_path(Path::new(&proj.model_path)));
             self.bone_edits = proj.bone_edits;
             self.rig_ui.unsaved = false;
@@ -1635,7 +1694,7 @@ impl AnimApp {
         if self.room_name != MAIN_ROOM {
             about = format!("[{}] {about}", self.room_name);
         }
-        self.write_snapshot(&slot, proj, Some((id, &about))).map(drop)
+        self.write_snapshot(&slot, proj, Some(SnapshotKind::Autosave(id, &about))).map(drop)
     }
 
     fn stash_unsaved_work(&mut self, avoid: Option<&Path>) -> bool {
@@ -1677,6 +1736,13 @@ impl AnimApp {
         if self.open_project_file(path, rs) {
             self.work_id = autosave_work(path).map(|(id, _)| self.recovered_work_id(id));
             self.project_path = source.map(PathBuf::from);
+            // Autosaves cannot carry fields the reader did not understand. Recheck the
+            // original before allowing recovery to save back to it.
+            if let Some(original) = self.project_path.as_deref() {
+                if let Ok(load) = anim_core::project::load_project_detailed(original) {
+                    self.project_lost_unknown_fields.extend(load.lost_unknown_fields);
+                }
+            }
             // A project file newer than the autosave was written by something else since.
             let saved = self.project_path.as_deref().and_then(modified);
             self.project_time = saved.filter(|t| modified(path) > Some(*t)).or(Some(SystemTime::UNIX_EPOCH));
@@ -1685,6 +1751,10 @@ impl AnimApp {
             self.rig_ui.unsaved = self.model_path.as_deref() == Some(autosave_rig_path(path).as_path());
             self.status_msg =
                 "자동 저장본에서 복구했습니다. 저장해야 프로젝트 파일에 반영됩니다.".to_string();
+            if !self.project_lost_unknown_fields.is_empty() {
+                self.status_msg.push(' ');
+                self.status_msg.push_str(&anim_core::project::loss_warning(&self.project_lost_unknown_fields));
+            }
         }
     }
 
@@ -4324,7 +4394,7 @@ impl AnimApp {
                     // What came after the drop point is cut away, and its markers with it.
                     markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), production_intent: st.production_intent.clone(), receipt: st.receipt, lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
+                        *st = LayerStack { markers, auto_fix, extra_fields: st.extra_fields.clone(), slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), production_intent: st.production_intent.clone(), receipt: st.receipt, lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
                         st.keep_loop();
                     }
                     self.reset_clip_view();
@@ -11190,6 +11260,271 @@ mod tests {
             }
         }
 
+        struct AuditDir(PathBuf);
+        impl AuditDir {
+            fn new() -> Self {
+                Self(bundle_directory().unwrap())
+            }
+        }
+        impl Drop for AuditDir {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+
+        #[test]
+        fn cx_w1_nla_after_undo_of_added_clip() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            for method in ["new_clip", "duplicate_clip"] {
+                let mut app = regression_app();
+                call(&mut app, None, method, json!({"name":"B"}));
+                for k in 0..3 {
+                    app.stage_tools.nla.strips.push(anim_core::sequencer::NlaStrip {
+                        clip_index: 0,
+                        start_time: k as f64,
+                        speed: 1.,
+                        repeats: 1.,
+                        blend_in: 0.,
+                        blend_out: 0.,
+                        weight: 1.,
+                        bone_mask: vec![],
+                    });
+                }
+                app.stage_tools
+                    .blend_space
+                    .nodes
+                    .push(anim_core::sequencer::BlendSpaceNode {
+                        clip_index: 0,
+                        x: 0.5,
+                        y: 0.5,
+                    });
+                let check = |a: &AnimApp| {
+                    assert_eq!(a.stage_tools.nla.strips.len(), 3, "{method}");
+                    assert_eq!(a.stage_tools.blend_space.nodes.len(), 1);
+                };
+                check(&app);
+                for command in ["undo", "redo", "undo"] {
+                    call(&mut app, None, command, json!({}));
+                    check(&app);
+                }
+                call(&mut app, None, "add_marker", json!({"name":"m","time":0.1}));
+                assert!(!call_response(&mut app, None, "redo", json!({})).ok);
+                check(&app);
+            }
+        }
+
+        fn edit_rig(app: &mut AnimApp) {
+            app.model.as_mut().unwrap().skeleton.bones[1].name = "tip_edited".into();
+            app.rig_ui.unsaved = true;
+        }
+
+        fn check_companion(case: &str) {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = AuditDir::new();
+            let mut app = rig_fixture();
+            let rig = dir.0.join("hero.rig.glb");
+            let body = dir.0.join("body.glb");
+            let path = dir.0.join(if matches!(case, "other" | "legacy") {
+                "hero.json"
+            } else {
+                "hero.animproj.json"
+            });
+            let bytes = anim_core::io::glb_exporter::glb_bytes(app.model.as_ref().unwrap(), &[]).unwrap();
+            std::fs::write(&rig, &bytes).unwrap();
+            app.model_path = Some(rig.clone());
+            if case == "prop" {
+                std::fs::write(&body, &bytes).unwrap();
+                app.model_path = Some(body);
+                app.rig_ui.unsaved = false;
+                call(&mut app, None, "attach_prop", json!({"bone":0,"path":rig}));
+            } else if case == "other" {
+                std::fs::remove_file(&rig).unwrap();
+                let mut owner = rig_fixture();
+                call(
+                    &mut owner,
+                    None,
+                    "save_project",
+                    json!({"path":dir.0.join("hero.animproj.json")}),
+                );
+                app.model_path = Some(body);
+            }
+            let before = std::fs::read(&rig).unwrap();
+            edit_rig(&mut app);
+            let alt = path.with_added_extension("rig.glb");
+            let args = json!({"path":path,"legacy_compatible":case=="legacy"});
+            // Both names occupied. Even a temporary file or an undo change is a failure.
+            std::fs::write(&alt, b"reserved").unwrap();
+            let count = || std::fs::read_dir(&dir.0).unwrap().count();
+            let state = |a: &AnimApp| {
+                (
+                    a.project_path.clone(),
+                    a.model_path.clone(),
+                    a.rig_ui.unsaved,
+                    a.history.revision(),
+                    count(),
+                )
+            };
+            let saved = state(&app);
+            assert!(!call_response(&mut app, None, "save_project", args.clone()).ok);
+            assert_eq!(saved, state(&app));
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(&rig).unwrap(), before);
+            assert_eq!(std::fs::read(&alt).unwrap(), b"reserved");
+            std::fs::remove_file(&alt).unwrap();
+            call(&mut app, None, "save_project", args);
+            assert_eq!(std::fs::read(&rig).unwrap(), before);
+            assert_eq!(PathBuf::from(load_project(&path).unwrap().model_path), alt);
+            assert_ne!(std::fs::read(&alt).unwrap(), before);
+            if case != "legacy" {
+                // Later edits update the owned fallback, leaving the primary untouched.
+                let previous = std::fs::read(&alt).unwrap();
+                app.model.as_mut().unwrap().skeleton.bones[1].name = "edited_again".into();
+                app.rig_ui.unsaved = true;
+                call(&mut app, None, "save_project", json!({"path":path}));
+                assert_ne!(std::fs::read(&alt).unwrap(), previous);
+                assert_eq!(std::fs::read(&rig).unwrap(), before);
+            }
+        }
+
+        #[test]
+        fn cx_w2a_prop() {
+            check_companion("prop");
+        }
+        #[test]
+        fn cx_w2b_other_project() {
+            check_companion("other");
+        }
+        #[test]
+        fn cx_w2c_legacy() {
+            check_companion("legacy");
+        }
+        #[test]
+        fn cx_w2d_first_save() {
+            check_companion("first");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn cx_w3_copy_and_w3b_overwrite_via_junction() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            for via_link in [false, true] {
+                let dir = AuditDir::new();
+                let real = dir.0.join("real");
+                std::fs::create_dir(&real).unwrap();
+                let link = dir.0.join("link");
+                assert!(std::process::Command::new("cmd")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&real)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+                let mut app = rig_fixture();
+                let open = real.join("hero.animproj.json");
+                call(&mut app, None, "save_project", json!({"path":open}));
+                let rig = rig_glb_path(&open);
+                let before = std::fs::read(&rig).unwrap();
+                let text = std::fs::read(&open).unwrap();
+                edit_rig(&mut app);
+                let to = if via_link { &link } else { &real }.join("hero.json");
+                let copy = call(&mut app, None, "save_project", json!({"path":to}));
+                assert!(copy["note"].is_string());
+                assert_eq!(std::fs::read(&rig).unwrap(), before);
+                assert_eq!(std::fs::read(&open).unwrap(), text);
+                assert!(app.rig_ui.unsaved);
+                let saved = call(
+                    &mut app,
+                    None,
+                    "save_project",
+                    json!({"path":link.join("hero.animproj.json")}),
+                );
+                assert!(saved["note"].is_null());
+                assert!(!app.has_unsaved_work() && !app.project_changed_outside());
+                assert_ne!(std::fs::read(&rig).unwrap(), before);
+                std::fs::remove_dir(&link).unwrap();
+            }
+        }
+
+        #[test]
+        fn cx_w6_gui_preset_drop_keeps_future_fields() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = AuditDir::new();
+            let mut app = regression_app();
+            app.preset_drawer.store = anim_core::presets::PresetStore::new(dir.0.clone());
+            let skel = app.model.as_ref().unwrap().skeleton.clone();
+            let id = app
+                .preset_drawer
+                .store
+                .save_anim_preset("aud", &skel, &Clip::new_empty("p", 1.0, 60.0))
+                .unwrap()
+                .id;
+            app.stacks[0].extra_fields.insert("future_stack".into(), json!(5));
+            app.handle_preset_drawer_action(
+                crate::preset_drawer::PresetDrawerAction::ApplyAnim {
+                    id,
+                    stitch_at_time: Some(0.5),
+                },
+                None,
+            );
+            assert!(app.status_msg.contains("이어붙이기 완료"), "{}", app.status_msg);
+            assert_eq!(serde_json::to_value(&app.stacks[0]).unwrap()["future_stack"], 5);
+        }
+
+        #[test]
+        fn cx_nested_unknown_protects_window_and_session() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = AuditDir::new();
+            let mut app = rig_fixture();
+            let path = dir.0.join("future.json");
+            call(&mut app, None, "save_project", json!({"path":path}));
+            let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            raw["version"] = json!(3);
+            raw["stacks"][0]["base"]["x_future"] = json!({"x":42});
+            let before = serde_json::to_vec(&raw).unwrap();
+            std::fs::write(&path, &before).unwrap();
+            let key = "stacks[0].base.x_future";
+            for window in [false, true] {
+                let mut session = AnimSession::default();
+                let mut rpc = |method: &str, args: Value| -> Result<Value, String> {
+                    if window {
+                        let r = call_response(&mut app, None, method, args);
+                        if r.ok {
+                            Ok(r.result)
+                        } else {
+                            Err(r.error.unwrap())
+                        }
+                    } else {
+                        session.execute_rpc(method, &args)
+                    }
+                };
+                let opened = rpc("open_project", json!({"path":path})).unwrap();
+                assert!(opened["warning"].as_str().unwrap().contains(key));
+                let alias = dir.0.join(format!("alias{window}.json"));
+                std::fs::hard_link(&path, &alias).unwrap();
+                for target in [&path, &alias] {
+                    assert!(rpc("save_project", json!({"path":target})).unwrap_err().contains(key));
+                }
+                assert_eq!(std::fs::read(&alias).unwrap(), before);
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                let legacy = rpc(
+                    "save_project",
+                    json!({"path":dir.0.join(format!("legacy{window}.json")),"legacy_compatible":true}),
+                )
+                .unwrap();
+                assert!(legacy["dropped_metadata"].as_array().unwrap().contains(&json!(key)));
+                let saved = rpc("save_project", json!({"path":dir.0.join(format!("copy{window}.json"))})).unwrap();
+                assert!(saved["compatibility_warning"].as_str().unwrap().contains(key));
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                rpc("load_model", json!({"path":rig_glb_path(&path)})).unwrap();
+                if window {
+                    assert!(app.project_lost_unknown_fields.is_empty());
+                } else {
+                    assert!(session.project_lost_unknown_fields.is_empty());
+                }
+            }
+        }
+
         fn clone_room(app: &mut AnimApp, name: &str) {
             call(app, None, "create_room", json!({"name": name, "clone_from": "main"}));
         }
@@ -11899,7 +12234,7 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         let app = rig_fixture();
         std::fs::create_dir(rig_glb_path(&path)).unwrap();
-        assert!(app.write_snapshot(&path, app.build_project().unwrap(), Some((1, "test"))).is_err());
+        assert!(app.write_snapshot(&path, app.build_project().unwrap(), Some(SnapshotKind::Autosave(1, "test"))).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"old");
         std::fs::remove_dir_all(dir).unwrap();
     }

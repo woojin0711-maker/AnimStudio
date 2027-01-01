@@ -774,3 +774,25 @@ fn check_advisory_independence(dir: &Scratch, receipt: &Value) {
         sha256(&file("first", "Idle.fbx.receipt.json"))
     );
 }
+
+#[test]
+fn cx_contract_refusal_and_redo() {
+    let (dir, _) = fixture("cx_redo", false);
+    let run = |reject| {
+        let mut cmds = vec![key_at("head", 10, [5., 0., 0.]), rpc("undo", json!({}))];
+        if reject {
+            cmds.push(key_at("head", 200, [5., 0., 0.]));
+        }
+        cmds.push(rpc("redo", json!({})));
+        let r = author(&dir, cmds);
+        assert_eq!(r.len(), if reject { 4 } else { 3 });
+        for (i, v) in r.iter().enumerate() {
+            assert_eq!(v["result"]["isError"], reject && i == 2, "{v}");
+        }
+        if reject {
+            assert!(r[2].to_string().contains("고정된 길이"));
+        }
+        r.last().unwrap()["result"].clone()
+    };
+    assert_eq!(run(false), run(true));
+}

@@ -101,6 +101,7 @@ impl AnimApp {
             project_path,
             project_version,
             project_extra_fields,
+            project_lost_unknown_fields,
             project_time,
             mesh_identity,
             bone_hulls,
@@ -542,6 +543,7 @@ impl RoomStore for AnimApp {
             r.model_path = src.model_path.clone();
             r.project_version = src.project_version;
             r.project_extra_fields = src.project_extra_fields.clone();
+            r.project_lost_unknown_fields = src.project_lost_unknown_fields.clone();
             r.mesh_identity = src.mesh_identity.clone();
             r.bone_hulls = src.bone_hulls.clone();
             r.rig_ui.unsaved = src.rig_ui.unsaved;
