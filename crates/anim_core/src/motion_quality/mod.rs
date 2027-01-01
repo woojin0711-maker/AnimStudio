@@ -2905,12 +2905,12 @@ mod tests {
             let mut ptf = skel.bones[pelvis].rest_local;
             // Accelerating forward curve for leaning & motion warping.
             ptf.translation.z += (t as f32) * (t as f32) * 1.2;
-            ptf.translation.x += ((t as f32) * 3.14).sin() * 0.25;
+            ptf.translation.x += ((t as f32) * std::f32::consts::PI).sin() * 0.25;
             clip.set_bone_key(pelvis, t, ptf, 1e-6);
 
             // Add high-frequency jitter on upperarm_r for One-Euro filter check.
             let jitter = if f % 2 == 0 { 0.06 } else { -0.06 };
-            let swing = ((t as f32) * 3.14159).sin() * 0.8 + jitter;
+            let swing = ((t as f32) * std::f32::consts::PI).sin() * 0.8 + jitter;
             clip.set_bone_key(
                 arm_r,
                 t,

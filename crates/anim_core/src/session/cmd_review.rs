@@ -110,6 +110,6 @@ impl AnimSession {
             Some(moving) => crate::style_ai::score_motion_genre_with_travel(skel, st, genre, moving),
             None => score_motion_genre(skel, st, genre),
         };
-        Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+        serde_json::to_value(report).map_err(|e| e.to_string())
     }
 }

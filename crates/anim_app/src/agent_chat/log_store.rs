@@ -275,9 +275,7 @@ fn masked_log_round_trip_and_retention() {
     c.used_effort = Some(ReasoningEffort::XHigh);
     c.custom_instructions = "instruction-canary".into();
     c.profiles[0].key = "key-canary".into();
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target")
-        .join(secrets::token().unwrap());
+    let dir = std::env::temp_dir().join(format!("AnimStudio-log-{}", secrets::token().unwrap()));
     fs::create_dir(&dir).unwrap();
     for _ in 0..52 {
         c.record_result("failed","new_clip",&json!({"nested":{"Authorization":"auth-canary","path":"folder-canary","key":"key-canary","note":"ANIMSTUDIO_CHAT_TOKEN=token-canary","other":r"C:\private-canary\foo"}}),"Bearer header-canary",1);

@@ -942,10 +942,44 @@ mod tests {
         assert!(call("batch", two).1.contains("\"ran\":2"));
 
         let glb = Path::new(r"D:\3dmaking\outputs\heavenly_demon_motion\HeavenlyDemon_motions.glb");
-        if !glb.exists() {
-            return;
+        if glb.exists() {
+            check_layer_ik_undo(&mut server, glb);
         }
+    }
 
+    #[test]
+    fn synthetic_glb_layer_ik_undo_headless() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANIMSTUDIO_RPC_PORT", "1");
+        // JSON-only GLB with a shoulder, elbow and hand. No external files or exporter required.
+        let mut chunk = serde_json::to_vec(&json!({
+            "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+            "nodes": [
+                {"name":"Root", "children":[1]},
+                {"name":"upperarm_l", "children":[2], "translation":[0.1,1.4,0.0]},
+                {"name":"lowerarm_l", "children":[3], "translation":[0.3,0.0,-0.05]},
+                {"name":"hand_l", "translation":[0.25,0.0,0.05]}
+            ],
+            "skins": [{"joints":[0,1,2,3]}]
+        })).unwrap();
+        chunk.resize(chunk.len().next_multiple_of(4), b' ');
+        let len = chunk.len() as u32;
+        let mut bytes = b"glTF".to_vec();
+        for word in [2, len + 20, len] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(b"JSON");
+        bytes.extend(chunk);
+        let path = std::env::temp_dir().join(format!("animstudio-ik-{}.glb", std::process::id()));
+        {
+            use std::io::Write;
+            std::fs::File::create_new(&path).unwrap().write_all(&bytes).unwrap();
+        }
+        check_layer_ik_undo(&mut Server::default(), &path);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn check_layer_ik_undo(server: &mut Server, glb: &Path) {
         let load_res = server.handle(&json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -953,7 +987,7 @@ mod tests {
                 "params": { "name": "load_model", "arguments": { "path": glb.to_string_lossy() } }
             }))
         .unwrap();
-        assert_eq!(load_res["result"]["isError"], false);
+        assert_eq!(load_res["result"]["isError"], false, "{load_res}");
 
         let layer_res = server.handle(&json!({
                 "jsonrpc": "2.0",
@@ -962,7 +996,9 @@ mod tests {
                 "params": { "name": "add_layer", "arguments": { "name": "mcp_fix", "mode": "additive" } }
             }))
         .unwrap();
-        assert_eq!(layer_res["result"]["isError"], false);
+        assert_eq!(layer_res["result"]["isError"], false, "{layer_res}");
+        let index = server.session.active_stack.unwrap();
+        let before = server.session.stacks[index].clone();
 
         let ik_res = server.handle(&json!({
                 "jsonrpc": "2.0",
@@ -974,7 +1010,8 @@ mod tests {
                 }
             }))
         .unwrap();
-        assert_eq!(ik_res["result"]["isError"], false);
+        assert_eq!(ik_res["result"]["isError"], false, "{ik_res}");
+        assert_ne!(server.session.stacks[index], before);
 
         let undo_res = server.handle(&json!({
                 "jsonrpc": "2.0",
@@ -983,7 +1020,8 @@ mod tests {
                 "params": { "name": "undo", "arguments": {} }
             }))
         .unwrap();
-        assert_eq!(undo_res["result"]["isError"], false);
+        assert_eq!(undo_res["result"]["isError"], false, "{undo_res}");
+        assert_eq!(server.session.stacks[index], before);
     }
 
     #[test]

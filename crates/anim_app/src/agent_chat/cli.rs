@@ -1071,11 +1071,7 @@ struct WorkingDir {
 }
 impl WorkingDir {
     fn root() -> Option<PathBuf> {
-        #[cfg(not(test))]
-        let base = std::env::temp_dir();
-        #[cfg(test)]
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        base.canonicalize().ok()
+        std::env::temp_dir().canonicalize().ok()
     }
     fn create() -> Option<Self> {
         let root = Self::root()?;
@@ -1144,12 +1140,11 @@ mod tests {
         let nested = dir.join("Program Files");
         std::fs::create_dir(&nested).unwrap();
         std::fs::write(nested.join("cli.exe"), "mock").unwrap();
-        let raw = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
+        let raw = std::env::temp_dir()
             .join(&work.name)
             .join("Program Files/cli.exe");
-        let unrelated = std::env::temp_dir().canonicalize().unwrap();
-        assert!(eligible(&raw, &unrelated, false));
+        let other = WorkingDir::create().unwrap();
+        assert!(eligible(&raw, &other.path, false));
         assert!(!eligible(&raw, &dir, false));
         assert!(!eligible(std::path::Path::new("cli.exe"), &dir, false));
         assert!(eligible(&raw, &dir, true));
