@@ -2275,7 +2275,11 @@ mod tests {
         calm();
         assert_eq!((v["status"].as_str(), v["clips"][0]["status"].as_str()), (Some("unverified"), Some("unverified")), "{v:#}");
         assert!(v["clips"][0]["failed"].as_array().unwrap().contains(&json!("state")));
+        // Approval precedes even staging: an empty destination would fail in Staged::place.
+        let blocked = call(&mut s, "export_fbx", json!({"path":""})).unwrap_err();
+        assert!(blocked.contains("파일을 만들거나 덮어쓰지 않았습니다"), "{blocked}");
         call(&mut s, "export_fbx", json!({"path":out.join("a.fbx")})).unwrap_err();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
         std::fs::write(&path, &bytes).unwrap();
         let v = call(&mut s, "run_production_checks", json!({})).unwrap();
         assert_eq!(v["status"], "passed", "{} {:#}", v["clips"][0]["failed"], v["clips"][0]["checks"].as_array().unwrap().iter().filter(|c| c["status"] == "failed").map(|c| c["problems"].to_string()).collect::<String>());
@@ -2283,7 +2287,20 @@ mod tests {
         std::fs::write(out.join("a.fbx"), b"delivered").unwrap();
         for (tool, args) in [("export_fbx", json!({"path":out.join("a.fbx")})), ("batch_export", json!({"out_dir":out.join("all"),"format":"glb"}))] {
             let swap = path.clone();
-            midway(move || std::fs::write(&swap, b"other").unwrap());
+            let destination = out.clone();
+            midway(move || {
+                // The writer finished, but the previous delivery must still be visible until revalidation.
+                assert_eq!(std::fs::read(destination.join("a.fbx")).unwrap(), b"delivered");
+                assert!(!destination.join("all").exists());
+                let staged = std::fs::read_dir(&destination).unwrap()
+                    .map(|entry| entry.unwrap().path()).find(|p| p.is_dir()).unwrap();
+                if tool == "export_fbx" {
+                    assert!(staged.join("a.fbx").metadata().unwrap().len() > 0);
+                } else {
+                    assert!(std::fs::read_dir(staged.join("all")).unwrap().next().is_some());
+                }
+                std::fs::write(&swap, b"other").unwrap();
+            });
             let e = call(&mut s, tool, args).unwrap_err();
             calm();
             assert!(e.contains("쓰는 동안"), "{tool}: {e}");
@@ -2292,6 +2309,10 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["a.fbx"]);
         assert_eq!(std::fs::read(out.join("a.fbx")).unwrap(), b"delivered");
+        let delivered = call(&mut s, "export_fbx", json!({"path":out.join("a.fbx")})).unwrap();
+        assert_eq!(delivered["exported"], json!(out.join("a.fbx")));
+        assert!(std::fs::metadata(out.join("a.fbx")).unwrap().len() > b"delivered".len() as u64);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
         // A prop file that is gone is an error, not an empty prop.
         std::fs::remove_file(&path).unwrap();
         let status = call(&mut s, "get_production_status", json!({})).unwrap();

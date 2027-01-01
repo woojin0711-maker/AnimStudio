@@ -30,8 +30,24 @@ fn style_schema() -> Value {
     }})
 }
 
+
+fn vector3_schema() -> Value {
+    json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3})
+}
+
+fn bone_list_schema() -> Value {
+    json!({"type":"array","items":{"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]}})
+}
+
+fn path_input_schema() -> Value {
+    json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})
+}
+
 pub fn tool_definitions() -> Value {
-    let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let xyz = vector3_schema();
+    let bone_list = bone_list_schema();
+    let seconds = json!({"type":"number"});
+    let path = json!({"type":"string"});
     let motion_plan = json!({"type":"object","additionalProperties":true,"required":["duration"],
         "description":"전체 키 형식은 animation_guide의 attack, 시안 작성과 비교 예시는 review를 참고하세요.","properties":{
         "name":{"type":"string","description":"같은 시작 클립에서 시안을 보관하려면 매번 다른 이름을 쓰세요."},
@@ -87,29 +103,17 @@ pub fn tool_definitions() -> Value {
         {
             "name": "load_model",
             "description": "GLB 또는 FBX 캐릭터 모델을 불러옵니다.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"]
-            }
+            "inputSchema": path_input_schema()
         },
         {
             "name": "load_anim",
             "description": "현재 모델 스켈레톤에 외부 FBX/GLB 애니메이션 클립을 추가합니다. 본은 이름으로만 맞추므로 결과의 matched_bones와 warning을 확인하세요. 이름 체계가 다른 파일(Mixamo 등)은 retarget_anim을 쓰세요.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"]
-            }
+            "inputSchema": path_input_schema()
         },
         {
             "name": "open_project",
             "description": ".animproj.json 프로젝트를 불러옵니다.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"]
-            }
+            "inputSchema": path_input_schema()
         },
         {
             "name": "save_project",
@@ -117,7 +121,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": path,
                     "legacy_compatible": {
                         "type": "boolean",
                         "default": false,
@@ -132,7 +136,7 @@ pub fn tool_definitions() -> Value {
             "description": "현재 재생/편집 시간을 초 단위로 이동합니다.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "time": { "type": "number" } },
+                "properties": { "time": seconds },
                 "required": ["time"]
             }
         },
@@ -143,7 +147,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "bone": {},
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
+                    "bones": bone_list,
                     "add": { "type": "boolean" }
                 }
             }
@@ -161,14 +165,14 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "from": { "type": "string", "enum": ["start", "rest"] },
                     "bone": {},
-                    "time": { "type": "number" },
-                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "time": seconds,
+                    "translation": xyz,
+                    "rotation_deg": xyz,
                     "rotation_quat": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
-                    "rotate_by_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotate_by_deg": xyz,
                     "space": { "type": "string", "enum": ["local", "world", "character"] },
-                    "move_by_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "move_by_world": xyz,
+                    "scale": xyz,
                     "apply_limits": { "type": "boolean" }
                 },
                 "required": ["bone"]
@@ -178,7 +182,7 @@ pub fn tool_definitions() -> Value {
             "name": "pose_upper_body",
             "description": "한 시각에 척추와 고개, 양팔, 양손 파지를 맞춰 한 번에 키를 찍습니다. 팔 위치는 target_world, shoulder_offset(오른쪽·위·앞 m), angles 중 하나를 줍니다. 결과의 miss_m, clamped, warnings를 확인하세요. animation_guide의 upper_body 참고.",
             "inputSchema": {"type":"object","properties":{
-                "time":{"type":"number"},"from":{"type":"string","enum":["current","start","rest"]},
+                "time":seconds,"from":{"type":"string","enum":["current","start","rest"]},
                 "apply_limits":{"type":"boolean"},"auto_twist":{"type":"boolean","default":false},
                 "spine":{"type":"object","properties":{"turn_deg":{"type":"number"},"lean_deg":{"type":"number"},"tilt_deg":{"type":"number"},"c_curve_deg":{"type":"number"}}},
                 "head":{"type":"object","properties":{"look_at_world":xyz,"look_dir":xyz,"turn_deg":{"type":"number"},"pitch_deg":{"type":"number"},"tilt_deg":{"type":"number"},"stabilize":{"type":"number","minimum":0,"maximum":1}}},
@@ -189,7 +193,7 @@ pub fn tool_definitions() -> Value {
         {
             "name":"analyze_upper_body",
             "description":"상체 각도와 양손 간격을 읽습니다. two_handed를 생략하면 검사 시작 자세에서 손에 든 무기 축과 보조 손의 거리가 8cm 이내이거나, 축까지 20cm 이내이면서 양손 간격이 35cm 이내일 때 양손 파지로 봅니다. 쇄골 고정·역꺾임, 팔꿈치 잠김, 손목 꼬임, 몸통 관통, 파지 이탈을 진단합니다. time은 단일 자세, 생략하면 구간 전체와 최대 거상 시각을 봅니다. issues는 종류와 부위별 최악 프레임, affected_frames와 time_range를 보여 줍니다. 읽기 전용입니다.",
-            "inputSchema":{"type":"object","properties":{"time":{"type":"number"},"start_time":{"type":"number"},"end_time":{"type":"number"},"two_handed":{"type":"boolean"},"grip_window":style_schema()["properties"]["grip_window"]}}
+            "inputSchema":{"type":"object","properties":{"time":seconds,"start_time":seconds,"end_time":seconds,"two_handed":{"type":"boolean"},"grip_window":style_schema()["properties"]["grip_window"]}}
         },
         {
             "name":"polish_upper_body",
@@ -200,7 +204,7 @@ pub fn tool_definitions() -> Value {
                 "soften_elbow_lock":{"type":"boolean","default":true},"min_elbow_bend_deg":{"type":"number","default":6},
                 "spine_distribution":{"type":"boolean","default":false},"keep_two_hand_grip":{"type":"boolean","default":false},
                 "auto_twist":{"type":"boolean","default":true},"apply_limits":{"type":"boolean"},"layer_name":{"type":"string"},
-                "start_time":{"type":"number"},"end_time":{"type":"number"},"blend_sec":{"type":"number","default":0.08}
+                "start_time":seconds,"end_time":seconds,"blend_sec":{"type":"number","default":0.08}
             }}
         },
         {
@@ -210,18 +214,18 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "end_bone": {},
-                    "target_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "pole_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "target_world": xyz,
+                    "pole_world": xyz,
                     "auto_clavicle":{"type":"boolean","default":false},
                     "wrist_relief":{"type":"boolean","default":false},
                     "elbow_flare":{"type":"number","minimum":-1,"maximum":1},
-                    "aim_prop_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "aim_prop_dir": xyz,
                     "keep_rotation": { "type": "boolean" },
                     "world_rotation_quat": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                     "apply_limits": { "type": "boolean" },
                     "full_body_pull": { "type": "boolean" },
                     "body_pull_strength": { "type": "number" },
-                    "time": { "type": "number" }
+                    "time": seconds
                 },
                 "required": ["end_bone", "target_world"]
             }
@@ -273,10 +277,10 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
-                    "time": { "type": "number" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" }
+                    "bones": bone_list,
+                    "time": seconds,
+                    "start_time": seconds,
+                    "end_time": seconds
                 }
             }
         },
@@ -286,7 +290,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
+                    "bones": bone_list,
                     "position_tolerance": { "type": "number" },
                     "rotation_tolerance_deg": { "type": "number" }
                 }
@@ -309,8 +313,8 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "bone": {},
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "start_time": seconds,
+                    "end_time": seconds,
                     "blend_time": { "type": "number" },
                     "lock_rotation": { "type": "boolean" }
                 },
@@ -352,8 +356,8 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "bone": {},
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "start_time": seconds,
+                    "end_time": seconds,
                     "radius_frames": { "type": "integer" },
                     "strength": { "type": "number" }
                 },
@@ -392,8 +396,8 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" }
+                    "start_time": seconds,
+                    "end_time": seconds
                 },
                 "required": ["start_time", "end_time"]
             }
@@ -444,7 +448,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "time": { "type": "number" },
+                    "time": seconds,
                     "kind": { "type": "string", "enum": ["key", "breakdown", "extreme"] },
                     "bones": { "type": "array", "items": { "type": ["string", "integer"] } }
                 },
@@ -504,7 +508,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": path,
                     "clip": { "type": "integer", "minimum":0, "description":"선택과 되돌리기 기록을 유지하고 촬영할 클립 번호입니다. times를 생략한 한 장은 0초입니다." },
                     "times": { "type": "array", "items": { "type": "number" } },
                     "view": { "type": "string", "enum": ["front", "back", "left", "right", "three_quarter", "top"] },
@@ -578,7 +582,7 @@ pub fn tool_definitions() -> Value {
             "description": "현재 모델과 애니메이션(레이어를 합친 결과)을 GLB 파일로 내보냅니다. clips에 번호나 이름을 주면 그 클립만, 안 주면 열려 있는 클립이 모두 들어갑니다. 결과의 clips가 파일에 든 클립입니다. run_production_checks를 통과한 클립만 내보냅니다. 하나라도 통과하지 못하면 아무 파일도 만들지 않습니다.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "path": { "type": "string" }, "clips": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} } },
+                "properties": { "path": path, "clips": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} } },
                 "required": ["path"]
             }
         },
@@ -588,7 +592,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": path,
                     "dqs_bake": { "type": "boolean", "default": false, "description": "FBX 전용. 기존 보조 본에 비틀림과 두께 보정을 굽습니다. volume_bones_per_clip은 클립별 두께 보정 본 수입니다." },
                     "clips": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
                     "preset": { "type": "string", "enum": ["unreal", "unity"] }
@@ -653,7 +657,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": path,
                     "scale_root_translation": { "type": "boolean" },
                     "preserve_target_bone_lengths": { "type": "boolean" },
                     "root_scale_override": { "type": "number" },
@@ -705,9 +709,9 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "bone": {},
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "bones": bone_list,
+                    "start_time": seconds,
+                    "end_time": seconds,
                     "step": { "type": "number" },
                     "include": { "type": "array", "items": { "type": "string", "enum": ["world_position", "world_rotation_quat", "local_rotation_deg"] } }
                 }
@@ -719,8 +723,8 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "start_time": seconds,
+                    "end_time": seconds,
                     "insert_at": { "type": "number" },
                     "blend_sec": { "type": "number" }
                 },
@@ -889,7 +893,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "time": { "type": "number" },
+                    "time": seconds,
                     "compare_clip": { "type": "integer" },
                     "weapon_end": { "type": "string", "enum": ["tip", "butt"] }
                 }
@@ -906,8 +910,8 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "time": seconds,
+                    "end_time": seconds,
                     "name": { "type": "string" },
                     "markers": { "type": "array", "items": { "type": "object" } },
                     "replace": { "type": "boolean", "description": "true면 같은 이름의 기존 마커를 모두 지우고 이번에 준 것만 남깁니다. 기본 false" }
@@ -923,8 +927,8 @@ pub fn tool_definitions() -> Value {
                     "limits": { "type": "object" },
                     "show_limits": { "type": "boolean" },
                     "show_rig": { "type": "boolean" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" }
+                    "start_time": seconds,
+                    "end_time": seconds
                 }
             }
         },
@@ -935,8 +939,8 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "limits": { "type": "object" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" }
+                    "start_time": seconds,
+                    "end_time": seconds
                 }
             }
         },
@@ -956,9 +960,9 @@ pub fn tool_definitions() -> Value {
                 "time": {"type": "number", "minimum": 0},
                 "reset": {"type": "boolean"},
                 "clear_keys": {"type": "boolean"},
-                "translation": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "rotation_deg": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "scale": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "translation": xyz,
+                "rotation_deg": xyz,
+                "scale": xyz,
                 "tip_end": tip_end_schema(),
                 "grip_range": grip_range_schema()
             }, "required": ["index"]}
@@ -973,9 +977,9 @@ pub fn tool_definitions() -> Value {
                 "apply_limits": {"type": "boolean"},
                 "reset": {"type": "boolean"},
                 "clear_keys": {"type": "boolean"},
-                "translation": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "rotation_deg": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "scale": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+                "translation": xyz,
+                "rotation_deg": xyz,
+                "scale": xyz
             }, "required": ["index", "bone"]}
         },
         {
@@ -985,19 +989,19 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "bone": {},
-                    "path": { "type": "string" },
+                    "path": path,
                     "builtin": { "type": "string", "enum": ["sword", "greatsword", "staff", "shield", "gun"] },
                     "blade_edge": { "oneOf": [
                         { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"] },
-                        { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                        xyz
                     ] },
                     "double_edged": { "type": "boolean" },
                     "tip_end": tip_end_schema(),
                     "grip_range": grip_range_schema(),
                     "visible": { "type": "boolean" },
-                    "offset_translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "offset_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "offset_scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "offset_translation": xyz,
+                    "offset_rotation_deg": xyz,
+                    "offset_scale": xyz
                 },
                 "required": ["bone"]
             }
@@ -1040,7 +1044,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
+                    "bones": bone_list,
                     "stiffness": { "type": "number", "description": "원래 자세로 돌아가는 힘. 기본 18. 클수록 뻣뻣합니다." },
                     "tip_stiffness_scale": { "type": "number", "description": "끝 본의 stiffness를 첫 본의 몇 배로 할지. 기본 1. 1보다 작으면 끝자락이 더 흔들립니다." },
                     "damping": { "type": "number", "description": "흔들림이 잦아드는 정도. 기본 0.25. 1이면 출렁이지 않습니다." },
@@ -1099,10 +1103,10 @@ pub fn tool_definitions() -> Value {
                     "elbow_flare":{"type":"number","minimum":-1,"maximum":1},
                     "along_m": { "type": "number" },
                     "slide": { "type": "boolean" },
-                    "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "offset": xyz,
                     "hand": {},
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "start_time": seconds,
+                    "end_time": seconds,
                     "blend_time": { "type": "number" },
                     "apply_limits": { "type": "boolean" }
                 }
@@ -1128,10 +1132,10 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
-                    "time": { "type": "number" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "bones": bone_list,
+                    "time": seconds,
+                    "start_time": seconds,
+                    "end_time": seconds,
                     "preset": {
                         "type": "string",
                         "enum": [
@@ -1151,10 +1155,10 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "bone": {},
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
-                    "time": { "type": "number" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "bones": bone_list,
+                    "time": seconds,
+                    "start_time": seconds,
+                    "end_time": seconds,
                     "channels": { "type": "array", "items": { "type": "string", "enum": ["t", "r", "s", "tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"] } },
                     "mode": { "type": "string", "enum": ["auto", "aligned", "free", "linear", "step", "flat"] },
                     "in_tangent": {},
@@ -1179,10 +1183,10 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "bone": {},
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} },
-                    "time": { "type": "number" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" }
+                    "bones": bone_list,
+                    "time": seconds,
+                    "start_time": seconds,
+                    "end_time": seconds
                 }
             }
         },
@@ -1199,7 +1203,7 @@ pub fn tool_definitions() -> Value {
                         "minItems": 2,
                         "items": {
                             "type": "object",
-                            "properties": { "time": { "type": "number" }, "speed": { "type": "number" } },
+                            "properties": { "time": seconds, "speed": { "type": "number" } },
                             "required": ["time", "speed"]
                         }
                     },
@@ -1214,11 +1218,11 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "time": { "type": "number" },
+                    "time": seconds,
                     "hold_frames": { "type": "integer" },
                     "shake_amplitude": { "type": "number" },
                     "squash_amount": { "type": "number" },
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} }
+                    "bones": bone_list
                 }
             }
         },
@@ -1231,8 +1235,8 @@ pub fn tool_definitions() -> Value {
                     "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]}, "minItems": 2 },
                     "frames_per_bone": { "type": "number" },
                     "bone_offsets": { "type": "object" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" }
+                    "start_time": seconds,
+                    "end_time": seconds
                 }
             }
         },
@@ -1244,9 +1248,9 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "apply_limits": { "type": "boolean" },
                     "factor": { "type": "number" },
-                    "time": { "type": "number" },
+                    "time": seconds,
                     "reference_time": { "type": "number" },
-                    "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]} }
+                    "bones": bone_list
                 },
                 "required": ["factor"]
             }
@@ -1270,13 +1274,13 @@ pub fn tool_definitions() -> Value {
                     "kind": { "type": "string", "enum": ["ik_target", "foot_roll", "aim", "space_switch"] },
                     "bone": {},
                     "name": { "type": "string" },
-                    "time": { "type": "number" },
-                    "start_time": { "type": "number" },
-                    "end_time": { "type": "number" },
+                    "time": seconds,
+                    "start_time": seconds,
+                    "end_time": seconds,
                     "blend_frames": { "type": "number" },
                     "weight": { "type": "number" },
-                    "target_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "pole_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "target_world": xyz,
+                    "pole_world": xyz,
                     "auto_pole": { "type": "boolean" },
                     "lock_rotation": { "type": "boolean" },
                     "toe_bone": {},
@@ -1307,11 +1311,7 @@ pub fn tool_definitions() -> Value {
         {
             "name": "export_bvh",
             "description": "활성 클립을 표준 모션캡처 BVH(.bvh) 파일로 내보냅니다. run_production_checks를 통과한 클립만 내보냅니다. 하나라도 통과하지 못하면 아무 파일도 만들지 않습니다.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"]
-            }
+            "inputSchema": path_input_schema()
         },
         {
             "name": "export_usda",
@@ -1319,7 +1319,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": path,
                     "anim_only": { "type": "boolean" }
                 },
                 "required": ["path"]
@@ -1347,7 +1347,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": path,
                     "clips": { "type": "array", "items": { "oneOf": [{"type":"integer","minimum":0},{"type":"string"}] } },
                     "auto_draft": { "type":"boolean", "default":false },
                     "preset": { "type":"string", "enum":["fast_pressure","heavy_deliberate","custom"], "default":"fast_pressure" },
@@ -1364,7 +1364,7 @@ pub fn tool_definitions() -> Value {
             "description": "모델의 모프 타겟(블렌드셰이프) 이름 목록과 time 시각의 현재 가중치(0~1)를 조회합니다(읽기 전용). FBX·GLB를 열면 파일에 든 모프와 그 애니메이션 키가 함께 들어옵니다.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "time": { "type": "number" } }
+                "properties": { "time": seconds }
             }
         },
         {
@@ -1373,7 +1373,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "time": { "type": "number" },
+                    "time": seconds,
                     "morph": { "type": "string" },
                     "weight": { "type": "number" },
                     "weights": { "type": "object" }
@@ -1446,7 +1446,7 @@ pub fn tool_definitions() -> Value {
                     "apply_limits": { "type": "boolean" },
                     "hand": { "type": "string", "enum": ["right", "left", "both"] },
                     "preset": { "type": "string", "enum": ["open", "relaxed", "fist", "sword", "trigger", "point", "peace"] },
-                    "time": { "type": "number" },
+                    "time": seconds,
                     "thumb": { "type": "number" },
                     "index": { "type": "number" },
                     "middle": { "type": "number" },
@@ -1464,7 +1464,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "apply_limits": { "type": "boolean" },
                     "bones": { "type": "array", "items": {"oneOf":[{"type":"string"},{"type":"integer","minimum":0}]}, "minItems": 1 },
-                    "time": { "type": "number" },
+                    "time": seconds,
                     "pitch_deg": { "type": "number" },
                     "yaw_deg": { "type": "number" },
                     "s_curve_deg": { "type": "number" },
@@ -1542,7 +1542,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "boundary_s": { "type": "number", "minimum": 0.0, "description": "전환 각속도 차이를 잴 경계 시각(초)" },
-                    "bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "bones": bone_list,
                     "floor_y": { "type": "number", "default": 0.0 },
                     "virtual_ground_vel_mps": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "제자리 보행의 가상 지면 속도 [x,y,z](m/s)" },
                     "weapon_mass_kg": { "type": "number", "minimum": 0.0, "maximum": 100.0, "default": 0.0 },
@@ -1550,9 +1550,9 @@ pub fn tool_definitions() -> Value {
                     "prop_name": { "type": "string" },
                     "primary_hand": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
                     "secondary_hand": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
-                    "primary_hand_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "secondary_hand_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "prop_primary_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "primary_hand_local": xyz,
+                    "secondary_hand_local": xyz,
+                    "prop_primary_local": xyz,
                     "grip_windows": {
                         "type": "array",
                         "items": {
@@ -1561,8 +1561,8 @@ pub fn tool_definitions() -> Value {
                             "properties": {
                                 "start_s": { "type": "number", "minimum": 0.0 },
                                 "end_s": { "type": "number", "minimum": 0.0 },
-                                "prop_local_start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                                "prop_local_end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "prop_local_start": xyz,
+                                "prop_local_end": xyz,
                                 "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
                             }
                         }
@@ -1600,7 +1600,7 @@ pub fn tool_definitions() -> Value {
                     "boundary_s": { "type": "number", "minimum": 0.0, "default": 0.5, "description": "전환 경계 시각(초)" },
                     "boundaries_s": { "type": "array", "items": { "type": "number", "minimum": 0.0 }, "description": "여러 경계 시각(초) 목록" },
                     "decay_s": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.15, "description": "감쇠 시간(초). 0이면 변경 없음." },
-                    "bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "bones": bone_list,
                     "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
                     "protected_ranges_s": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "description": "타격 창·의도된 급정지 등 보호 구간 [[시작, 끝], ...]" },
                     "include_root": { "type": "boolean", "default": false },
@@ -1625,7 +1625,7 @@ pub fn tool_definitions() -> Value {
                     "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.05 },
                     "in_place": { "type": "boolean", "default": false, "description": "제자리 보행 여부. true면 virtual_ground_vel_mps 지정 필요." },
                     "floor_y": { "type": "number", "default": 0.0 },
-                    "virtual_ground_vel_mps": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "virtual_ground_vel_mps": xyz,
                     "enter_height_m": { "type": "number", "minimum": 0.005, "maximum": 0.5, "default": 0.045 },
                     "exit_height_m": { "type": "number", "minimum": 0.005, "maximum": 0.5, "default": 0.085 },
                     "enter_speed_mps": { "type": "number", "minimum": 0.01, "maximum": 3.0, "default": 0.28 },
@@ -1664,9 +1664,9 @@ pub fn tool_definitions() -> Value {
                     "prop_name": { "type": "string" },
                     "primary_hand": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
                     "secondary_hand": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
-                    "primary_hand_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "secondary_hand_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "prop_primary_local": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "primary_hand_local": xyz,
+                    "secondary_hand_local": xyz,
+                    "prop_primary_local": xyz,
                     "grip_windows": {
                         "type": "array",
                         "items": {
@@ -1675,8 +1675,8 @@ pub fn tool_definitions() -> Value {
                             "properties": {
                                 "start_s": { "type": "number", "minimum": 0.0 },
                                 "end_s": { "type": "number", "minimum": 0.0 },
-                                "prop_local_start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                                "prop_local_end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "prop_local_start": xyz,
+                                "prop_local_end": xyz,
                                 "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.06 }
                             }
                         }
@@ -1705,7 +1705,7 @@ pub fn tool_definitions() -> Value {
                     "expected_version": { "type": "string" },
                     "start_s": { "type": "number", "minimum": 0.0 },
                     "end_s": { "type": "number", "minimum": 0.0 },
-                    "target_pos": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "target_pos": xyz,
                     "warp_translation": { "type": "boolean", "default": true },
                     "warp_y": { "type": "boolean", "default": false },
                     "target_yaw_deg": { "type": "number", "minimum": -180.0, "maximum": 180.0 },
@@ -1784,7 +1784,7 @@ pub fn tool_definitions() -> Value {
                     "expected_version": { "type": "string" },
                     "hit_region": { "type": "string", "default": "shoulder_r" },
                     "hit_bone": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] },
-                    "direction_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction_world": xyz,
                     "hit_time_s": { "type": "number", "minimum": 0.0, "default": 0.2 },
                     "strength": { "type": "number", "minimum": 0.1, "maximum": 3.0, "default": 1.0 },
                     "rise_s": { "type": "number", "minimum": 0.01, "maximum": 1.0, "default": 0.08 },
@@ -1805,14 +1805,14 @@ pub fn tool_definitions() -> Value {
                     "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "expected_version": { "type": "string" },
-                    "bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "bones": bone_list,
                     "start_s": { "type": "number", "minimum": 0.0 },
                     "end_s": { "type": "number", "minimum": 0.0 },
                     "stiffness": { "type": "number", "minimum": 2.0, "maximum": 400.0, "default": 65.0 },
                     "damping_ratio": { "type": "number", "minimum": 0.1, "maximum": 3.0, "default": 0.85 },
                     "muscle_strength": { "type": "number", "minimum": 0.05, "maximum": 1.0, "default": 0.75 },
                     "gravity_scale": { "type": "number", "minimum": 0.0, "maximum": 2.5, "default": 0.35 },
-                    "impulse_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "impulse_world": xyz,
                     "impulse_time_s": { "type": "number", "minimum": 0.0 },
                     "blend_s": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.08 },
                     "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
@@ -1829,7 +1829,7 @@ pub fn tool_definitions() -> Value {
                     "mode": { "type": "string", "enum": ["preview", "apply"], "default": "apply" },
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "expected_version": { "type": "string" },
-                    "target_world": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "target_world": xyz,
                     "aim_yaw_deg": { "type": "number", "minimum": -90.0, "maximum": 90.0, "default": 25.0 },
                     "aim_pitch_deg": { "type": "number", "minimum": -60.0, "maximum": 60.0, "default": 0.0 },
                     "start_s": { "type": "number", "minimum": 0.0 },
@@ -1858,7 +1858,7 @@ pub fn tool_definitions() -> Value {
                     "min_cutoff_hz": { "type": "number", "minimum": 0.1, "maximum": 30.0, "default": 2.5 },
                     "beta": { "type": "number", "minimum": 0.0, "maximum": 5.0, "default": 0.35 },
                     "d_cutoff_hz": { "type": "number", "minimum": 0.1, "maximum": 20.0, "default": 1.0 },
-                    "bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
+                    "bones": bone_list,
                     "locked_bones": { "type": "array", "items": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }] } },
                     "start_s": { "type": "number", "minimum": 0.0 },
                     "end_s": { "type": "number", "minimum": 0.0 },
@@ -1928,7 +1928,7 @@ pub fn tool_definitions() -> Value {
 fn tip_end_schema() -> Value {
     json!({ "description": "때리거나 쏘는 끝의 방향(무기 로컬 축). 생략하면 원점에서 더 먼 끝으로 추정하므로, 가운데를 잡는 장대나 활은 지정하세요.", "oneOf": [
         { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"] },
-        { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+        vector3_schema()
     ] })
 }
 

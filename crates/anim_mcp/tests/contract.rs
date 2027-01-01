@@ -165,6 +165,18 @@ fn tools_hidden_and_refused_directly_and_in_batch() {
         msg.push(rpc(name, json!({"plan":{"name":"Other","duration":2}})));
     }
     let r = author(&dir, msg);
+    let allowed: Vec<Value> = include_str!("fixtures/catalog_24cc216.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["forbidden"] == false)
+        .map(|mut row| row["tool"].take())
+        .collect();
+    assert_eq!(allowed.len(), 112);
+    let listed = r[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(listed.len(), allowed.len());
+    for (actual, expected) in listed.iter().zip(&allowed) {
+        assert_eq!(actual, expected, "{}", expected["name"]);
+    }
     let names: Vec<_> = r[0]["result"]["tools"]
         .as_array()
         .unwrap()

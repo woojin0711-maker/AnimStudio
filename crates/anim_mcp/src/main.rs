@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anim_core::session::contract::{Contract, Failure, REQUEST};
@@ -221,7 +221,37 @@ fn round_to(v: &mut Value, unit: f64) {
 /// Where work done before any scene was named is kept.
 const UNNAMED: &str = "default";
 
-/// Every tool takes `scene`, which the server reads before the tool sees its arguments.
+// Raw validation must never see the scene field that the server strips before dispatch.
+// The chat catalog (anim_core::tools::tools) has a different scene policy for room tools.
+fn raw_tools() -> &'static Value {
+    static RAW: OnceLock<Value> = OnceLock::new();
+    RAW.get_or_init(tool_definitions)
+}
+
+fn raw_definition(name: &str) -> Option<&'static Value> {
+    static INDEX: OnceLock<HashMap<&str, &Value>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        raw_tools().as_array().unwrap().iter()
+            .map(|tool| (tool["name"].as_str().unwrap(), tool))
+            .collect()
+    }).get(name).copied()
+}
+
+fn listed_tools(contract: bool) -> &'static Value {
+    static PUBLIC: OnceLock<Value> = OnceLock::new();
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    if contract {
+        CONTRACT.get_or_init(|| {
+            Value::Array(raw_tools().as_array().unwrap().iter()
+                .filter(|tool| !forbidden(tool["name"].as_str().unwrap()))
+                .cloned()
+                .collect())
+        })
+    } else {
+        PUBLIC.get_or_init(|| with_scene(raw_tools().clone()))
+    }
+}
+
 fn forbidden(name: &str) -> bool {
     name.starts_with("export_") || matches!(name,
         "submit_production_intent" | "lock_motion_style" | "lock_slash" | "batch_export"
@@ -397,8 +427,7 @@ impl Server {
         if self.contract.is_some() && forbidden(name) {
             return Err(format!("계약 모드에서 사용할 수 없는 도구입니다({name}). {REQUEST}."));
         }
-        let tools = tool_definitions();
-        let tool = tools.as_array().into_iter().flatten().find(|t| t["name"] == name).ok_or_else(|| format!("없는 도구입니다: {name}"))?;
+        let tool = raw_definition(name).ok_or_else(|| format!("없는 도구입니다: {name}"))?;
         check_args(&tool["inputSchema"], args).map_err(|e| format!("{name}: {e}"))?;
         match name {
             "animation_guide" => return Ok(anim_core::tools::guide(args)),
@@ -505,12 +534,12 @@ impl Server {
                 } else { INSTRUCTIONS }
             }),
             "ping" => json!({}),
-            "tools/list" if self.contract.is_some() => {
-                let mut tools = tool_definitions();
-                tools.as_array_mut().unwrap().retain(|t| !forbidden(t["name"].as_str().unwrap_or_default()));
-                json!({ "tools": tools })
+            "tools/list" => {
+                // Build the owned response once, without copying the catalog into an intermediate result.
+                return Some(json!({
+                    "jsonrpc":"2.0", "id":id, "result":{"tools":listed_tools(self.contract.is_some())}
+                }));
             }
-            "tools/list" => json!({ "tools": with_scene(tool_definitions()) }),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let args = match params.get("arguments") {
@@ -609,8 +638,7 @@ fn start(server: &mut Server, args: Vec<String>) -> Result<Option<Value>, Failur
     if (!preflight && verify && out.is_none()) || (!verify && (out.is_some() || get("--clip").is_some())) {
         return Err(fail(2, "출고에는 --verify --project 파일 --out 폴더 [--clip 이름]을 함께 쓰세요."));
     }
-    let tools = tool_definitions();
-    let schema = &tools.as_array().unwrap().iter().find(|t| t["name"] == "attach_prop").unwrap()["inputSchema"];
+    let schema = &raw_definition("attach_prop").unwrap()["inputSchema"];
     let mut contract = Contract::load(path.as_ref(), expected, project, get("--clip"), |args| {
         check_args(schema, args)?;
         if args.as_object().unwrap().keys().any(|k| schema["properties"].get(k).is_none()) || !args["builtin"].is_null() {
@@ -684,6 +712,68 @@ fn main() {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    // Recorded from the unmodified 24cc216 catalog, risk table, chat policy and forbidden().
+    #[test]
+    fn mcp_catalog_matches_24cc216() {
+        use anim_core::tools::{definition, risk, tools, RISKS};
+
+        let fixture = include_str!("../tests/fixtures/catalog_24cc216.jsonl");
+        let raw = tool_definitions();
+        let raw = raw.as_array().unwrap();
+        let mut server = Server::default();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let response = server.handle(&request).unwrap();
+        let listed = response["result"]["tools"].as_array().unwrap();
+        let mut names = std::collections::HashSet::new();
+        for count in [fixture.lines().count(), raw.len(), RISKS.len(), tools().len(), listed.len()] {
+            assert_eq!(count, 145);
+        }
+        for (i, line) in fixture.lines().enumerate() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let tool = &row["tool"];
+            let name = tool["name"].as_str().unwrap();
+            assert!(names.insert(name.to_owned()), "{name}");
+            assert_eq!(&raw[i], tool, "{name}");
+            assert_eq!(raw_definition(name), Some(tool), "{name}");
+            assert_eq!(format!("{:?}", risk(name).unwrap()), row["risk"], "{name}");
+            assert_eq!(forbidden(name), row["forbidden"].as_bool().unwrap(), "{name}");
+            assert_eq!(!is_room_tool(name), row["chat_scene"].as_bool().unwrap(), "{name}");
+
+            let mut chat = tool.clone();
+            if row["chat_scene"] == true {
+                chat["inputSchema"]["properties"]["scene"] = json!({
+                    "type":"string", "description":"기존 작업실 이름. 생략하면 현재 작업실에서 실행합니다."
+                });
+            }
+            assert_eq!(tools()[i], chat, "{name}");
+            assert_eq!(definition(name), Some(&chat), "{name}");
+
+            let mut public = tool.clone();
+            public["inputSchema"]["properties"]["scene"] = json!({
+                "type":"string", "description":"여러 작업자가 이 서버를 함께 쓸 때 자기 장면의 이름. 이름마다 모델·클립이 따로 있습니다. 쓰기 시작하면 모든 호출에 같은 이름을 넣으세요. 창이 열려 있으면 해당 이름의 작업실(Room)에서 격리 실행됩니다."
+            });
+            assert_eq!(listed[i], public, "{name}");
+        }
+    }
+
+    #[test]
+    fn chat_scene_and_camera_normalization_stay_separate_from_raw_validation() {
+        use anim_core::tools::{chat_args, normalize_for_tool};
+
+        let args = json!({"scene":"other"});
+        assert_eq!(chat_args("get_scene_info", args.clone()).unwrap(), args);
+        assert!(chat_args("list_rooms", args.clone()).is_err());
+        let raw = raw_definition("get_scene_info").unwrap();
+        assert!(check_args(&raw["inputSchema"], &args).is_err());
+        let mut server = Server::default();
+        assert!(server.call_tool("get_scene_info", &args, None).unwrap_err().contains("scene"));
+        let angles = json!({"yaw_deg":90, "pitch_deg":100});
+        assert_eq!(normalize_for_tool("apply_chain_curve", &angles), angles);
+        let camera = normalize_for_tool("capture_viewport", &angles);
+        assert_eq!(camera["yaw"], std::f64::consts::FRAC_PI_2);
+        assert_eq!(camera["pitch"], 1.55);
+    }
 
     static TEST_RPC_LOCK: Mutex<()> = Mutex::new(());
 
