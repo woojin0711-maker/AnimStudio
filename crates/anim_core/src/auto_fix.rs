@@ -293,6 +293,7 @@ pub fn refresh_auto_fix(
             managed_quality: None,
             managed_quality_params: None,
             managed_replay_cache: None,
+            extra_fields: Default::default(),
         });
         report.layer_present = true;
     }

@@ -99,6 +99,8 @@ impl AnimApp {
             model,
             model_path,
             project_path,
+            project_version,
+            project_extra_fields,
             project_time,
             mesh_identity,
             bone_hulls,
@@ -123,6 +125,7 @@ impl AnimApp {
             edit_run,
             pose_library,
             attached_props,
+            prop_extra_fields,
             physics_ui.colliders,
             bone_edits,
             main_joint_overrides,
@@ -537,6 +540,8 @@ impl RoomStore for AnimApp {
             mode = src.ui_mode;
             r.model = src.model.clone();
             r.model_path = src.model_path.clone();
+            r.project_version = src.project_version;
+            r.project_extra_fields = src.project_extra_fields.clone();
             r.mesh_identity = src.mesh_identity.clone();
             r.bone_hulls = src.bone_hulls.clone();
             r.rig_ui.unsaved = src.rig_ui.unsaved;
@@ -560,6 +565,7 @@ impl RoomStore for AnimApp {
             }
             r.pose_library = src.pose_library.clone();
             r.attached_props = src.attached_props.clone();
+            r.prop_extra_fields = src.prop_extra_fields.clone();
             for (i, prop) in r.attached_props.iter_mut().enumerate() {
                 if let Some(saved) = src.committed_prop(i) {
                     saved.apply_to(prop);

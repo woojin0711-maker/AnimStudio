@@ -113,10 +113,17 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "save_project",
-            "description": "현재 레이어·클립 상태를 .animproj.json 프로젝트로 저장합니다.",
+            "description": "현재 레이어·클립 상태를 .animproj.json(또는 .json) 프로젝트로 저장합니다. 모델·리그·소품 파일 경로에는 덮어쓸 수 없습니다. 동작 품질 관리 레이어가 있는 프로젝트를 1.6.0 이하 구버전과 공유하려면 legacy_compatible: true로 별도 사본을 저장하세요(제거된 관리 정보가 응답에 표시됩니다).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "path": { "type": "string" } },
+                "properties": {
+                    "path": { "type": "string" },
+                    "legacy_compatible": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "true면 관리 품질 메타데이터와 상위 확장 필드를 제거한 구버전 호환 사본을 별도 경로에 저장하고 손실 항목을 반환합니다."
+                    }
+                },
                 "required": ["path"]
             }
         },

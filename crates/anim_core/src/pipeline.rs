@@ -305,6 +305,7 @@ mod tests {
             joint_limits: Default::default(),
             anatomical_joint_limits: Default::default(),
             main_joint_overrides: Default::default(),
+            extra_fields: Default::default(),
         };
         let tmp = std::env::temp_dir().join(format!("animstudio_pack_test_{}.animpack", std::process::id()));
         save_animpack(&tmp, &proj, "hero.glb", vec![1, 2, 3, 4]).unwrap();

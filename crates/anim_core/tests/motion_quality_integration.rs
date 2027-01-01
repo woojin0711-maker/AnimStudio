@@ -547,6 +547,7 @@ fn audit_p0_01_user_layers_and_auto_fix_never_deleted_or_corrupted() {
         managed_quality: None,
         managed_quality_params: None,
         managed_replay_cache: None,
+        extra_fields: Default::default(),
     });
     let u_active = stack.add_layer("user active", LayerMode::Additive);
     stack.active_layer = Some(u_active);

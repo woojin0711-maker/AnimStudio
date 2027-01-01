@@ -15,7 +15,7 @@ use anim_core::{
     enforce_floor_collision, evaluate_morph_weights, export_bvh, export_engine_notifies_json, export_fbx, export_glb, export_usda,
     extract_root_motion, filter_leaf_selected_bones, find_hand_pair, find_mirror_bone,
     find_pelvis_or_root_bone, fix_rotation_flips, generate_smart_inbetweens, load_and_retarget_clips, load_animpack,
-    autosave_work, body_travel, load_clips_for_skeleton, load_model, load_project, locate, make_in_place, make_seamless_loop, offset_chain_keys, travel_clip,
+    autosave_work, body_travel, load_clips_for_skeleton, load_model, load_project, make_in_place, make_seamless_loop, offset_chain_keys, travel_clip,
     mirror_edit, mirror_pose, paste_copied_pose, pick_bone_2d, pick_bones_in_rect_2d, plant_feet_to_floor,
     project_point, push_pull_pose, read_body, reduce_keys, resolve_self_collision_pose, retarget_clip,
     sample_bone_motion_arc, save_animpack, save_project, save_project_compressed, score_motion_genre, smooth_bone_range, solve_viewport_translate_drag, stitch_clips_crossfade,
@@ -791,6 +791,8 @@ pub struct AnimApp {
     motion_quality_ui: MotionQualityUiState,
     production_ui: ProductionUiState,
     attached_props: Vec<AttachedProp>,
+    // AttachedProp is a rendering type. Keep the project extensions with its slot.
+    prop_extra_fields: Vec<BTreeMap<String, serde_json::Value>>,
     prop_target: Option<(usize, Option<usize>)>,
     prop_drag: Option<prop_gizmo::PropDrag>,
     preset_drawer: PresetDrawerState,
@@ -811,6 +813,10 @@ pub struct AnimApp {
     work_id: Option<u64>,
     /// When the project file was last read or written here, to notice that something else wrote it since.
     project_time: Option<SystemTime>,
+    /// Highest project format version loaded into this editor (preserved on save).
+    project_version: u32,
+    /// Unknown top-level project fields preserved across load/save round-trips.
+    project_extra_fields: BTreeMap<String, serde_json::Value>,
     /// The question asked before saving over a project that something else wrote is on screen.
     overwrite_prompt: bool,
     window_title: String,
@@ -1034,6 +1040,7 @@ impl AnimApp {
             motion_quality_ui: MotionQualityUiState::default(),
             production_ui: ProductionUiState::default(),
             attached_props: Vec::new(),
+            prop_extra_fields: Vec::new(),
             prop_target: None,
             prop_drag: None,
             preset_drawer: PresetDrawerState::new(),
@@ -1048,6 +1055,8 @@ impl AnimApp {
             recovery_prompt: false,
             work_id: None,
             project_time: None,
+            project_version: PROJECT_VERSION,
+            project_extra_fields: BTreeMap::new(),
             overwrite_prompt: false,
             window_title: String::new(),
             reduce_pos_tol: 0.001,
@@ -1094,9 +1103,12 @@ impl AnimApp {
                 self.reset_bone_indexed_state();
                 // The props hung off bones of the old skeleton.
                 self.attached_props.clear();
+                self.prop_extra_fields.clear();
                 self.window.as_mut().unwrap().renderer.upload_props(&render_state.device, &render_state.queue, &[]);
-                self.model_path = Some(path.to_path_buf());
+                self.model_path = Some(anim_core::project::resolve_stored_path(path));
                 self.project_path = None;
+                self.project_version = PROJECT_VERSION;
+                self.project_extra_fields.clear();
                 self.work_id = None;
                 self.pose_library = PoseLibrary::default();
                 // Hand-set joint limits belonged to the previous model's project.
@@ -1167,9 +1179,14 @@ impl AnimApp {
     }
 
     fn load_project_into_window(&mut self, path: &Path, render_state: &egui_wgpu::RenderState, bundle: bool) -> bool {
-        match load_project(path) {
-            Ok(mut proj) => {
-                let mpath = locate(path, &proj.model_path);
+        let abs_project = anim_core::project::resolve_stored_path(path);
+        match anim_core::project::load_project_with_warnings(&abs_project) {
+            Ok((mut proj, mut load_warnings)) => {
+                let located = anim_core::project::locate_detailed(&abs_project, &proj.model_path);
+                if let Some(w) = located.ambiguity_warning("모델", &proj.model_path) {
+                    load_warnings.push(w);
+                }
+                let mpath = located.path;
                 match proj.load_model(&mpath) {
                     Ok(model) => {
                         let lost_props = proj.drop_lost_props(model.skeleton.bones.len());
@@ -1192,11 +1209,12 @@ impl AnimApp {
                         self.vp_box_select_cur = None;
                         self.selected_keys.clear();
                         self.forget_history();
-                        let moved = mpath != path.parent().unwrap_or(Path::new("")).join(&proj.model_path);
-                        let moved = moved.then(|| format!(" (모델은 옮겨진 자리에서 찾음: {})", mpath.display()));
-                        self.model_path = Some(mpath);
-                        self.project_path = Some(path.to_path_buf());
-                        self.project_time = modified(path);
+                        let moved = located.moved.then(|| format!(" (모델은 옮겨진 자리에서 찾음: {})", mpath.display()));
+                        self.model_path = Some(anim_core::project::resolve_stored_path(&mpath));
+                        self.project_path = Some(abs_project.clone());
+                        self.project_version = proj.version.max(PROJECT_VERSION);
+                        self.project_extra_fields = proj.extra_fields;
+                        self.project_time = modified(&abs_project);
                         self.work_id = None;
                         self.pose_library = proj.pose_library;
                         self.bone_hulls = model.compute_bone_local_hulls();
@@ -1218,10 +1236,10 @@ impl AnimApp {
                         self.frame_model();
                         self.mark_saved();
                         if !bundle {
-                            self.add_recent(path);
+                            self.add_recent(&abs_project);
                         }
-                        self.status_msg = format!("프로젝트 로드 완료: {}{}", path.display(), moved.unwrap_or_default());
-                        for w in lost_props.into_iter().chain(prop_warning) {
+                        self.status_msg = format!("프로젝트 로드 완료: {}{}", abs_project.display(), moved.unwrap_or_default());
+                        for w in load_warnings.into_iter().chain(lost_props).chain(prop_warning) {
                             self.status_msg = format!("{} (주의: {w})", self.status_msg);
                         }
                         return true;
@@ -1261,7 +1279,13 @@ impl AnimApp {
 
     fn saved_props(&self) -> Vec<SavedProp> {
         self.attached_props.iter().enumerate()
-            .map(|(i, prop)| self.committed_prop(i).cloned().unwrap_or_else(|| SavedProp::from(prop)))
+            .map(|(i, prop)| {
+                let mut saved = self.committed_prop(i).cloned().unwrap_or_else(|| SavedProp::from(prop));
+                if let Some(extra) = self.prop_extra_fields.get(i) {
+                    saved.extra_fields.clone_from(extra);
+                }
+                saved
+            })
             .collect()
     }
 
@@ -1280,25 +1304,29 @@ impl AnimApp {
     fn add_prop(&mut self, prop: AttachedProp, rs: &egui_wgpu::RenderState) {
         self.status_msg = format!("소품 부착: {} (모두 {}개)", prop.name, self.attached_props.len() + 1);
         self.attached_props.push(prop);
+        self.prop_extra_fields.resize_with(self.attached_props.len(), BTreeMap::new);
         self.window.as_mut().unwrap().renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
     }
 
     fn build_project(&self) -> Option<AnimProject> {
         let model_path = self.model_path.as_ref()?;
         let stacks = self.committed_stacks().into_iter().cloned().collect();
+        let mut props = self.saved_props();
+        props.iter_mut().for_each(SavedProp::normalize_source);
         Some(AnimProject {
-            version: PROJECT_VERSION,
-            model_path: model_path.display().to_string(),
+            version: self.project_version.max(PROJECT_VERSION),
+            model_path: anim_core::project::resolve_stored_path(model_path).display().to_string(),
             active_stack: self.active_stack,
             stacks,
             pose_library: self.pose_library.clone(),
             colliders: Some(self.physics_ui.colliders.clone()),
-            props: self.saved_props(),
+            props,
             source_project: None,
             bone_edits: self.bone_edits.clone(),
             joint_limits: anim_core::joint_limit_overrides(),
             anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
             main_joint_overrides: self.main_joint_overrides.clone(),
+            extra_fields: self.project_extra_fields.clone(),
         })
     }
 
@@ -1329,6 +1357,7 @@ impl AnimApp {
             })
         });
         self.attached_props = rebuilt.collect();
+        self.prop_extra_fields = saved.iter().map(|p| p.extra_fields.clone()).collect();
         (!failed.is_empty()).then(|| format!("소품을 불러오지 못해 보이지 않습니다(프로젝트에는 남습니다): {}", failed.join(", ")))
     }
 
@@ -1408,26 +1437,31 @@ impl AnimApp {
         Ok(proj)
     }
 
-    fn commit_project(&mut self, path: &Path, copy: bool) -> Result<(), String> {
+    fn commit_project(&mut self, path: &Path, copy: bool) -> Result<Option<String>, String> {
+        let abs_path = anim_core::project::resolve_stored_path(path);
         let proj = self.build_project().ok_or("저장할 모델이 없습니다.")?;
-        let proj = self.write_snapshot(path, proj, None)?;
+        let proj = self.write_snapshot(&abs_path, proj, None)?;
+        let warning = proj.compatibility_warning_for_save();
         if !copy {
-            self.model_path = Some(proj.model_path.into());
+            self.model_path = Some(anim_core::project::resolve_stored_path(Path::new(&proj.model_path)));
             self.bone_edits = proj.bone_edits;
             self.rig_ui.unsaved = false;
-            self.project_path = Some(path.to_path_buf());
-            self.project_time = modified(path);
+            self.project_path = Some(abs_path.clone());
+            self.project_time = modified(&abs_path);
             self.mark_saved();
             self.remove_own_autosaves();
         }
-        Ok(())
+        Ok(warning)
     }
 
     fn save_project_to_path(&mut self, save_path: &Path) {
         match self.commit_project(save_path, false) {
-            Ok(()) => {
+            Ok(warning) => {
                 self.add_recent(save_path);
                 self.status_msg = format!("저장 완료: {}", save_path.display());
+                if let Some(w) = warning {
+                    self.status_msg.push_str(&format!(" ({w})"));
+                }
             }
             Err(e) => self.status_msg = format!("저장 실패: {e}"),
         }
@@ -4459,7 +4493,7 @@ impl AnimApp {
                         Ok(prop_model) => {
                             let prop = attach_model_as_prop(
                                 prop_model,
-                                PropSource::File(path.display().to_string()),
+                                PropSource::File(anim_core::project::resolve_stored_path(&path).display().to_string()),
                                 self.new_prop_socket(),
                             );
                             self.add_prop(prop, rs);
@@ -4473,6 +4507,9 @@ impl AnimApp {
             ProductionUiAction::RemoveProp(index) => {
                 self.clear_prop_target();
                 let prop = self.attached_props.remove(index);
+                if index < self.prop_extra_fields.len() {
+                    self.prop_extra_fields.remove(index);
+                }
                 if let Some(rs) = render_state {
                     self.window.as_mut().unwrap().renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
                 }
@@ -5717,6 +5754,7 @@ impl AnimApp {
         if side.props != self.saved_props() {
             if side.props.len() == self.attached_props.len() && side.props.iter().zip(&self.attached_props)
                 .all(|(saved, p)| saved.source == p.source && !p.model.primitives.is_empty()) {
+                self.prop_extra_fields = side.props.iter().map(|p| p.extra_fields.clone()).collect();
                 for (saved, p) in side.props.iter().zip(&mut self.attached_props) {
                     saved.apply_to(p);
                 }
@@ -6523,6 +6561,8 @@ impl AnimApp {
             joint_limits: anim_core::joint_limit_overrides(),
             anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
             room_name: self.room_name.clone(),
+            project_version: self.project_version,
+            project_extra_fields: self.project_extra_fields.clone(),
         };
         let res = sess.execute_rpc(method, params);
         self.model = sess.model;
@@ -6596,18 +6636,53 @@ impl AnimApp {
         let req_id = req.id;
         // What an agent saves under another name is a copy: the window stays on its own project.
         let saves_to = req.params["path"].as_str().map(PathBuf::from).filter(|_| req.method == "save_project");
-        let copy = saves_to.as_ref().zip(self.project_path.as_ref()).is_some_and(|(to, open)| !same_path(to, open));
+        let legacy_copy = req.method == "save_project" && req.params["legacy_compatible"].as_bool() == Some(true);
+        let copy = legacy_copy || saves_to.as_ref().zip(self.project_path.as_ref()).is_some_and(|(to, open)| !same_path(to, open));
         let resp = if let Some(path) = saves_to {
-            let result = if !copy && self.project_changed_outside() {
-                Err("다른 프로그램이 이 프로젝트 파일을 바꿔서 덮어쓰지 않았습니다. 다른 이름으로 저장하세요.".to_string())
+            if legacy_copy {
+                let abs_path = anim_core::project::resolve_stored_path(&path);
+                let result = if self.project_path.as_deref().is_some_and(|open| anim_core::project::same_file_path(&abs_path, open)) {
+                    Err("구버전 호환 사본(legacy_compatible)은 현재 열린 원본 프로젝트에 덮어쓸 수 없습니다. 별도 파일 경로를 지정하세요.".to_string())
+                } else {
+                    self.build_project()
+                        .ok_or_else(|| "저장할 모델이 없습니다.".to_string())
+                        .and_then(|proj| {
+                            let (legacy, dropped) = proj.into_legacy_compatible_copy();
+                            self.write_snapshot(&abs_path, legacy, None).map(|_| dropped)
+                        })
+                };
+                match result {
+                    Ok(dropped) => {
+                        let mut value = serde_json::json!({
+                            "saved": path,
+                            "legacy_compatible": true,
+                            "dropped_metadata": dropped,
+                        });
+                        if !dropped.is_empty() {
+                            value["warning"] = serde_json::json!(format!(
+                                "구버전 호환 사본 저장 완료: 관리/확장 정보 {}건이 제거되었습니다. 원본 프로젝트는 유지됩니다.",
+                                dropped.len()
+                            ));
+                        }
+                        RpcResponse { id: req_id, ok: true, result: value, error: None }
+                    }
+                    Err(e) => RpcResponse { id: req_id, ok: false, result: serde_json::Value::Null, error: Some(e) },
+                }
             } else {
-                self.commit_project(&path, copy)
-            };
-            let mut value = serde_json::json!({ "saved": path });
-            if let Some(open) = self.project_path.as_ref().filter(|_| copy) {
-                value["note"] = serde_json::json!(format!("사본으로 저장했습니다. 창에서 저장하면 계속 {}에 들어갑니다.", open.display()));
+                let result = if !copy && self.project_changed_outside() {
+                    Err("다른 프로그램이 이 프로젝트 파일을 바꿔서 덮어쓰지 않았습니다. 다른 이름으로 저장하세요.".to_string())
+                } else {
+                    self.commit_project(&path, copy)
+                };
+                let mut value = serde_json::json!({ "saved": path });
+                if let Some(open) = self.project_path.as_ref().filter(|_| copy) {
+                    value["note"] = serde_json::json!(format!("사본으로 저장했습니다. 창에서 저장하면 계속 {}에 들어갑니다.", open.display()));
+                }
+                if let Ok(Some(w)) = &result {
+                    value["compatibility_warning"] = serde_json::json!(w);
+                }
+                RpcResponse {id: req_id, ok: result.is_ok(), result: if result.is_ok() {value} else {serde_json::Value::Null}, error: result.err()}
             }
-            RpcResponse {id: req_id, ok: result.is_ok(), result: if result.is_ok() {value} else {serde_json::Value::Null}, error: result.err()}
         } else if matches!(req.method.as_str(), "load_model" | "open_project") && !self.stash_unsaved_work(None) {
             RpcResponse {id: req_id, ok: false, result: serde_json::Value::Null, error: Some(self.status_msg.clone())}
         } else if req.method == "capture_viewport" {
@@ -6703,6 +6778,8 @@ impl AnimApp {
                 joint_limits: anim_core::joint_limit_overrides(),
                 anatomical_joint_limits: anim_core::anatomical_limit_overrides(),
                 room_name: self.room_name.clone(),
+                project_version: self.project_version,
+                project_extra_fields: self.project_extra_fields.clone(),
             };
 
             #[cfg(test)]
@@ -6739,6 +6816,8 @@ impl AnimApp {
             self.pose_library = sess.pose_library;
             self.bone_edits = sess.bone_edits;
             self.main_joint_overrides = sess.main_joint_overrides;
+            self.project_version = sess.project_version;
+            self.project_extra_fields = sess.project_extra_fields;
 
             if let (Ok(res), false) = (&rpc_res, reload_gpu) {
                 let at = res["clip_index"].as_u64().or(req.params["index"].as_u64()).map(|i| i as usize);
@@ -14737,6 +14816,63 @@ mod tests {
             assert_eq!(app.stacks, marked);
         }
 
+        #[test]
+        fn audit_window_relative_assets_future_metadata_and_legacy_copy() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            let dir = PathBuf::from("../../target").join(format!("경로검사-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let model = dir.join("모델.glb");
+            let prop = dir.join("소품.glb");
+            let file = dir.join("원본.animproj.json");
+            let copy = dir.join("구버전.animproj.json");
+            let bytes = anim_core::io::glb_exporter::glb_bytes(app.model.as_ref().unwrap(), &[]).unwrap();
+            std::fs::write(&model, &bytes).unwrap();
+            std::fs::write(&prop, &bytes).unwrap();
+            let mut session = AnimSession::default();
+            session.execute_rpc("load_model", &json!({"path":model})).unwrap();
+            session.execute_rpc("new_clip", &json!({"name":"A","duration":1.0})).unwrap();
+            session.execute_rpc("attach_prop", &json!({"bone":0,"path":prop})).unwrap();
+            let idx = session.stacks[0].add_layer("transition", anim_core::LayerMode::Additive);
+            let layer = &mut session.stacks[0].layers[idx];
+            layer.managed_quality = Some("transition".into());
+            layer.managed_quality_params = Some(json!({"boundary_s":0.5}));
+            session.project_version = PROJECT_VERSION + 1;
+            session.project_extra_fields.insert("future".into(), json!(42));
+            session.props[0].extra_fields.insert("rune".into(), json!(7));
+            let saved = session.execute_rpc("save_project", &json!({"path":file})).unwrap();
+            assert!(saved["compatibility_warning"].as_str().unwrap().contains("1.6.0"));
+            assert!(session.model_path.as_ref().unwrap().is_absolute());
+            assert!(matches!(&session.props[0].source, PropSource::File(f) if Path::new(f).is_absolute()));
+            std::fs::remove_file(&prop).unwrap();
+            let opened = session.execute_rpc("open_project", &json!({"path":file})).unwrap();
+            assert!(opened["warning"].as_str().unwrap().contains("소품"));
+            assert!(session.project_path.as_ref().unwrap().is_absolute());
+            assert!(session.execute_rpc("save_project", &json!({"path":file,"legacy_compatible":true})).is_err());
+            let loss = session.execute_rpc("save_project", &json!({"path":copy,"legacy_compatible":true})).unwrap();
+            assert!(loss["dropped_metadata"].to_string().contains("rune"));
+            assert_eq!(session.props[0].extra_fields["rune"], 7);
+            app.rig_ui.unsaved = false;
+            app.mark_saved();
+            call(&mut app, None, "open_project", json!({"path":file}));
+            assert!(!call_response(&mut app, None, "save_project", json!({"path":file,"legacy_compatible":true})).ok);
+            let original = std::fs::read(&file).unwrap();
+            let result = call(&mut app, None, "save_project", json!({"path":copy,"legacy_compatible":true}));
+            assert!(result["dropped_metadata"].to_string().contains("managed_quality"));
+            assert_eq!(original, std::fs::read(&file).unwrap());
+            assert!(load_project(&copy).unwrap().unknown_field_keys().is_empty());
+            let result = call(&mut app, None, "save_project", json!({"path":file}));
+            assert!(result["compatibility_warning"].is_string());
+            let reopened = load_project(&file).unwrap();
+            assert_eq!(reopened.version, PROJECT_VERSION + 1);
+            assert_eq!(reopened.extra_fields["future"], 42);
+            assert_eq!(reopened.props[0].extra_fields["rune"], 7);
+            session.open_project_path(&file).unwrap();
+            session.execute_rpc("motion_quality", &json!({"mode":"toggle_all","enabled":false})).unwrap();
+            assert!(!session.stacks[0].layers[idx].enabled);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
         fn clone_room(app: &mut AnimApp, name: &str) {
             call(app, None, "create_room", json!({"name": name, "clone_from": "main"}));
         }
@@ -18030,6 +18166,7 @@ impl AnimApp {
                     joint_limits: jl,
                     anatomical_joint_limits: al,
                     main_joint_overrides: self.main_joint_overrides.clone(),
+                    extra_fields: self.project_extra_fields.clone(),
                 };
                 match evaluate_clip_quality_with_project(
                     &model,

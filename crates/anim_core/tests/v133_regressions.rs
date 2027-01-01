@@ -220,6 +220,7 @@ fn p0_3_a_prop_on_a_bone_the_model_lacks_is_dropped() {
         local_offset: Transform::IDENTITY,
         grip_local_pos: Vec3::ZERO,
         visible: true,
+        extra_fields: Default::default(),
     };
     let mut s = stand(&skel);
     s.props.push(lost.clone());

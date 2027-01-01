@@ -215,6 +215,7 @@ pub(crate) fn write_quality_layer(
         managed_quality: Some(op.as_str().to_string()),
         managed_quality_params: params_snapshot,
         managed_replay_cache: None,
+        extra_fields: Default::default(),
     };
 
     let canonical_upper = stack

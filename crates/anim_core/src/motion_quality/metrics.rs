@@ -1424,6 +1424,7 @@ pub fn verify_project_roundtrip(
         joint_limits: Default::default(),
         anatomical_joint_limits: Default::default(),
         main_joint_overrides: Default::default(),
+        extra_fields: Default::default(),
     };
     verify_full_project_roundtrip(skeleton, &proj, 0, focus_times_s, case_id)
 }

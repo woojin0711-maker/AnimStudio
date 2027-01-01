@@ -38,6 +38,9 @@ pub struct SavedProp {
     pub bone_poses: Vec<(String, Transform)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracks: Vec<crate::motion_ops::PropTrack>,
+    /// Preserves unknown fields written by newer AnimStudio versions across save/load round-trips.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl From<&crate::motion_ops::AttachedProp> for SavedProp {
@@ -58,11 +61,22 @@ impl From<&crate::motion_ops::AttachedProp> for SavedProp {
             visible: prop.visible,
             bone_poses,
             tracks: prop.tracks.clone(),
+            extra_fields: BTreeMap::new(),
         }
     }
 }
 
 impl SavedProp {
+    pub fn update_from_prop(&mut self, prop: &crate::motion_ops::AttachedProp) {
+        *self = Self { extra_fields: std::mem::take(&mut self.extra_fields), ..Self::from(prop) };
+    }
+
+    pub fn normalize_source(&mut self) {
+        if let PropSource::File(file) = &mut self.source {
+            *file = resolve_stored_path(Path::new(file)).display().to_string();
+        }
+    }
+
     /// Loads the prop's mesh again from where it came from.
     pub fn rebuild(&self, store: &crate::presets::PresetStore) -> Result<crate::motion_ops::AttachedProp, String> {
         use crate::motion_ops::{attach_model_as_prop, create_builtin_weapon_prop};
@@ -177,9 +191,137 @@ pub struct AnimProject {
     /// Bones the user showed as main joints (`true`) or hid as helper bones (`false`); the rest are automatic.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub main_joint_overrides: BTreeMap<String, bool>,
+    /// Preserves unknown fields written by newer AnimStudio versions across save/load round-trips.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl AnimProject {
+    /// Lists `(clip_name, layer_name, op_id)` for every quality-managed layer in this project.
+    pub fn managed_quality_layers(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for stack in &self.stacks {
+            for layer in &stack.layers {
+                if let Some(op) = &layer.managed_quality {
+                    out.push((stack.base.name.clone(), layer.name.clone(), op.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects field paths for unknown extension fields preserved from newer versions.
+    pub fn unknown_field_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for k in self.extra_fields.keys() {
+            keys.push(format!("project.{k}"));
+        }
+        for (pi, prop) in self.props.iter().enumerate() {
+            for k in prop.extra_fields.keys() {
+                keys.push(format!("props[{pi}].{k}"));
+            }
+        }
+        for (si, stack) in self.stacks.iter().enumerate() {
+            for k in stack.extra_fields.keys() {
+                keys.push(format!("stacks[{si}].{k}"));
+            }
+            for (li, layer) in stack.layers.iter().enumerate() {
+                for k in layer.extra_fields.keys() {
+                    keys.push(format!("stacks[{si}].layers[{li}].{k}"));
+                }
+            }
+        }
+        keys
+    }
+
+    /// Warns when this project contains quality-managed layers that pre-2.0 builds drop on re-save.
+    pub fn compatibility_warning_for_save(&self) -> Option<String> {
+        let managed = self.managed_quality_layers();
+        if managed.is_empty() {
+            return None;
+        }
+        let sample: Vec<String> = managed
+            .iter()
+            .take(4)
+            .map(|(c, l, op)| format!("{c}/{l}({op})"))
+            .collect();
+        let more = managed.len().saturating_sub(sample.len());
+        let suffix = if more > 0 {
+            format!(" 외 {more}개")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "이 프로젝트에는 동작 품질 관리 레이어 {}개({}{})가 들어 있습니다. AnimStudio 1.6.0 이하 구버전에서 열어 다시 저장하면 관리 설정(managed_quality/managed_quality_params)이 유실되어 일괄 전환이 동작하지 않습니다. 구버전과 공유하려면 legacy_compatible: true로 별도 사본을 저장하세요.",
+            managed.len(),
+            sample.join(", "),
+            suffix
+        ))
+    }
+
+    /// Builds a copy stripped of post-1.6 managed metadata and unknown future fields,
+    /// returning explicit loss descriptions for every stripped item.
+    pub fn into_legacy_compatible_copy(&self) -> (AnimProject, Vec<String>) {
+        let mut copy = self.clone();
+        let mut dropped = Vec::new();
+        if copy.version > PROJECT_VERSION {
+            dropped.push(format!(
+                "프로젝트 형식 버전 v{} -> v{} 하향",
+                copy.version, PROJECT_VERSION
+            ));
+            copy.version = PROJECT_VERSION;
+        }
+        if !copy.extra_fields.is_empty() {
+            let names: Vec<_> = copy.extra_fields.keys().cloned().collect();
+            dropped.push(format!("프로젝트 확장 필드 제거: {}", names.join(", ")));
+            copy.extra_fields.clear();
+        }
+        for (pi, prop) in copy.props.iter_mut().enumerate() {
+            if !prop.extra_fields.is_empty() {
+                let names: Vec<_> = prop.extra_fields.keys().cloned().collect();
+                dropped.push(format!("소품[{pi}] 확장 필드 제거: {}", names.join(", ")));
+                prop.extra_fields.clear();
+            }
+        }
+        for stack in &mut copy.stacks {
+            let clip_name = stack.base.name.clone();
+            if !stack.extra_fields.is_empty() {
+                let names: Vec<_> = stack.extra_fields.keys().cloned().collect();
+                dropped.push(format!("클립 '{clip_name}' 확장 필드 제거: {}", names.join(", ")));
+                stack.extra_fields.clear();
+            }
+            for layer in &mut stack.layers {
+                if let Some(op) = layer.managed_quality.take() {
+                    let had_params = layer.managed_quality_params.take().is_some();
+                    layer.managed_replay_cache = None;
+                    let fields = if had_params {
+                        "managed_quality, managed_quality_params"
+                    } else {
+                        "managed_quality"
+                    };
+                    dropped.push(format!(
+                        "클립 '{clip_name}' 레이어 '{}'({op}): {fields} 제거(일반 레이어로 고정되며 motion_quality 일괄 제어 불가)",
+                        layer.name
+                    ));
+                } else if layer.managed_quality_params.take().is_some() {
+                    dropped.push(format!(
+                        "클립 '{clip_name}' 레이어 '{}': managed_quality_params 제거",
+                        layer.name
+                    ));
+                }
+                if !layer.extra_fields.is_empty() {
+                    let names: Vec<_> = layer.extra_fields.keys().cloned().collect();
+                    dropped.push(format!(
+                        "클립 '{clip_name}' 레이어 '{}' 확장 필드 제거: {}",
+                        layer.name,
+                        names.join(", ")
+                    ));
+                    layer.extra_fields.clear();
+                }
+            }
+        }
+        (copy, dropped)
+    }
     /// Drops the props that hang on a bone the model does not have (its file was replaced by one with fewer bones),
     /// and says so. `None` when all fit.
     pub fn drop_lost_props(&mut self, bone_count: usize) -> Option<String> {
@@ -588,21 +730,95 @@ pub fn autosave_work(path: &Path) -> Option<(u64, String)> {
     Some((id.parse().ok()?, about.to_string()))
 }
 
+/// Normalizes an input or stored path to a clean absolute path without `\\?\` verbatim prefixes.
+pub fn resolve_stored_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim(&normalize_lexical(&abs))
+}
+
+/// Result of resolving an asset path referenced by a project file.
+#[derive(Debug, Clone)]
+pub struct LocateResult {
+    pub path: PathBuf,
+    pub moved: bool,
+    pub ambiguous: Vec<PathBuf>,
+}
+
+impl LocateResult {
+    pub fn ambiguity_warning(&self, kind: &str, original: &str) -> Option<String> {
+        if self.ambiguous.len() < 2 {
+            return None;
+        }
+        let list: Vec<String> = self.ambiguous.iter().map(|p| p.display().to_string()).collect();
+        Some(format!(
+            "원래 {kind} 경로({original})를 찾지 못해 후보 {}개를 발견했습니다({}). 먼저 찾은 {}을(를) 사용했으니 원래 파일이 맞는지 확인하세요.",
+            self.ambiguous.len(),
+            list.join(", "),
+            self.path.display()
+        ))
+    }
+}
+
+/// Resolves an asset referenced by `project`, preserving moved-folder search while reporting
+/// when multiple distinct candidate files match after a move.
+pub fn locate_detailed(project: &Path, file: &str) -> LocateResult {
+    let project_abs = resolve_stored_path(project);
+    let dir = project_abs.parent().unwrap_or(Path::new(""));
+    let raw_dir = project.parent().unwrap_or(Path::new(""));
+    let named_raw = raw_dir.join(file);
+    let named = normalize_lexical(&dir.join(file));
+    if named.is_file() {
+        return LocateResult {
+            path: named,
+            moved: false,
+            ambiguous: Vec::new(),
+        };
+    }
+    if named_raw.is_file() {
+        return LocateResult {
+            path: resolve_stored_path(&named_raw),
+            moved: false,
+            ambiguous: Vec::new(),
+        };
+    }
+    let parts: Vec<_> = named_raw.components().collect();
+    let last = |n: usize| parts[parts.len().saturating_sub(n)..].iter().collect::<PathBuf>();
+    let above = raw_dir
+        .ancestors()
+        .take(4)
+        .flat_map(|up| [up.join(last(2)), up.join(last(3))]);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for cand in std::iter::once(raw_dir.join(last(1))).chain(above) {
+        if cand.is_file() && !candidates.iter().any(|existing| same_file_path(existing, &cand)) {
+            candidates.push(cand);
+        }
+    }
+    if let Some(first) = candidates.first().cloned() {
+        let ambiguous = if candidates.len() > 1 { candidates } else { Vec::new() };
+        LocateResult {
+            path: first,
+            moved: true,
+            ambiguous,
+        }
+    } else {
+        LocateResult {
+            path: named_raw,
+            moved: false,
+            ambiguous: Vec::new(),
+        }
+    }
+}
+
 /// Where a file named in a project is. When the project's folder was moved or copied with everything in it, the
 /// written path is gone, but the file lies where it lay as seen from the project.
 pub fn locate(project: &Path, file: &str) -> PathBuf {
-    let dir = project.parent().unwrap_or(Path::new(""));
-    let named = dir.join(file);
-    if named.exists() {
-        return named;
-    }
-    let parts: Vec<_> = named.components().collect();
-    let last = |n: usize| parts[parts.len().saturating_sub(n)..].iter().collect::<PathBuf>();
-    let above = dir.ancestors().take(4).flat_map(|up| [up.join(last(2)), up.join(last(3))]);
-    std::iter::once(dir.join(last(1))).chain(above).find(|p| p.is_file()).unwrap_or(named)
+    locate_detailed(project, file).path
 }
 
-pub fn load_project(path: &Path) -> Result<AnimProject, LoadError> {
+pub fn load_project_with_warnings(path: &Path) -> Result<(AnimProject, Vec<String>), LoadError> {
     use std::io::Read;
     if !path.exists() {
         return Err(LoadError::NotFound(path.display().to_string()));
@@ -617,15 +833,39 @@ pub fn load_project(path: &Path) -> Result<AnimProject, LoadError> {
     };
     let mut project: AnimProject = serde_json::from_str(&text)
         .map_err(|e| LoadError::Gltf(format!("프로젝트 역직렬화 실패: {e}")))?;
+    let mut warnings = Vec::new();
+    if project.version > PROJECT_VERSION {
+        warnings.push(format!(
+            "이 프로젝트는 현재 형식(v{PROJECT_VERSION})보다 상위 버전(v{})으로 저장되었습니다. 알 수 없는 필드는 보존되지만 일부 기능은 반영되지 않을 수 있습니다.",
+            project.version
+        ));
+    }
+    let unknown = project.unknown_field_keys();
+    if !unknown.is_empty() {
+        let shown: Vec<_> = unknown.iter().take(6).cloned().collect();
+        let more = unknown.len().saturating_sub(shown.len());
+        let suffix = if more > 0 { format!(" 외 {more}개") } else { String::new() };
+        warnings.push(format!(
+            "현재 버전에서 해석하지 않는 확장 필드({}{})가 들어 있습니다. 다시 저장해도 원본 필드는 보존됩니다.",
+            shown.join(", "),
+            suffix
+        ));
+    }
     for prop in &mut project.props {
         if let PropSource::File(file) = &mut prop.source {
-            let found = locate(path, file);
-            if found.exists() {
-                *file = found.display().to_string();
+            let found = locate_detailed(path, file);
+            if let Some(w) = found.ambiguity_warning("소품", file) {
+                warnings.push(w);
             }
+            // Missing references are still relative to this project, never to the process.
+            *file = resolve_stored_path(&found.path).display().to_string();
         }
     }
-    Ok(project)
+    Ok((project, warnings))
+}
+
+pub fn load_project(path: &Path) -> Result<AnimProject, LoadError> {
+    load_project_with_warnings(path).map(|(project, _)| project)
 }
 
 #[cfg(test)]
@@ -681,6 +921,7 @@ mod tests {
             props: Vec::new(),
             source_project: Some("work.animproj.json".to_string()),
             bone_edits: Vec::new(),
+            extra_fields: BTreeMap::new(),
         };
         let (dir, pid) = (std::env::temp_dir(), std::process::id());
         let (gz, plain) = (
@@ -727,6 +968,7 @@ mod tests {
             local_offset: Transform::IDENTITY,
             grip_local_pos: Vec3::Y,
             visible: true,
+            extra_fields: BTreeMap::new(),
         };
         let kept = saved.stand_in();
         assert_eq!((&kept.source, kept.socket_bone, kept.grip_local_pos, kept.visible), (&saved.source, 4, Vec3::Y, true));
@@ -780,6 +1022,7 @@ mod tests {
                     local_offset: Transform::IDENTITY,
                     grip_local_pos: Vec3::new(0.0, -0.1, 0.0),
                     visible: false,
+                    extra_fields: BTreeMap::new(),
                 },
                 SavedProp {
                     blade_edge_local: None,
@@ -795,10 +1038,12 @@ mod tests {
                     local_offset: Transform::IDENTITY,
                     grip_local_pos: Vec3::ZERO,
                     visible: true,
+                    extra_fields: BTreeMap::new(),
                 },
             ],
             source_project: None,
             bone_edits: vec![BoneEdit::Remove { name: "twist".into() }],
+            extra_fields: BTreeMap::new(),
         };
 
         let tmp = std::env::temp_dir().join(format!("animstudio_test_roundtrip_{}.animproj.json", std::process::id()));
@@ -823,7 +1068,7 @@ mod tests {
         let prop = legacy.props[1].rebuild(&store).unwrap();
         assert_eq!(prop.bone_poses, prop.model.skeleton.rest_pose());
         assert!(prop.tracks.is_empty());
-        assert_eq!(loaded.props[0].source, PropSource::File("sword.glb".to_string()));
+        assert_eq!(loaded.props[0].source, PropSource::File(tmp.with_file_name("sword.glb").display().to_string()));
         assert_eq!(loaded.props[0].socket_bone, 5);
         assert!(!loaded.props[0].visible);
         assert_eq!(loaded.props[1].source, PropSource::Builtin(BuiltinPropKind::Shield));
@@ -904,12 +1149,14 @@ mod tests {
                 visible: true,
                 bone_poses: Vec::new(),
                 tracks: Vec::new(),
+                extra_fields: BTreeMap::new(),
             }],
             source_project: None,
             bone_edits: Vec::new(),
             joint_limits: BTreeMap::new(),
             anatomical_joint_limits: BTreeMap::new(),
             main_joint_overrides: BTreeMap::new(),
+            extra_fields: BTreeMap::new(),
         };
 
         let rejected = [
@@ -962,6 +1209,92 @@ mod tests {
         }
         assert_eq!(std::fs::read(&model).unwrap(), model_bytes);
         assert_eq!(std::fs::read(&prop_file).unwrap(), prop_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moved_korean_paths_ambiguity_warnings_and_unknown_field_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "animstudio_stage2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let work = dir.join("작업폴더").join("하위");
+        let models = dir.join("작업폴더").join("모델");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        // Ambiguous candidates: same filename in both sibling folder and moved folder structure.
+        let beside = work.join("영웅.glb");
+        let in_models = models.join("영웅.glb");
+        std::fs::write(&beside, b"beside").unwrap();
+        std::fs::write(&in_models, b"models").unwrap();
+
+        let proj_path = work.join("검수.animproj.json");
+        let loc = locate_detailed(&proj_path, r"Q:\예전\모델\영웅.glb");
+        assert!(loc.moved);
+        assert_eq!(loc.ambiguous.len(), 2, "expected both candidates: {:?}", loc.ambiguous);
+        assert!(loc.ambiguity_warning("모델", r"Q:\예전\모델\영웅.glb").is_some());
+
+        // Unknown future fields on root, stack, layer, and prop survive load -> save -> load.
+        let future_json = serde_json::json!({
+            "version": PROJECT_VERSION + 1,
+            "model_path": beside.display().to_string(),
+            "active_stack": 0,
+            "future_root_flag": {"enabled": true, "level": 3},
+            "props": [{
+                "source": {"File": "없는소품.glb"},
+                "socket_bone": 0,
+                "local_offset": {"translation": [0.0,0.0,0.0], "rotation": [0.0,0.0,0.0,1.0], "scale": [1.0,1.0,1.0]},
+                "grip_local_pos": [0.0,0.0,0.0],
+                "visible": true,
+                "future_prop_tag": "rune"
+            }],
+            "stacks": [{
+                "base": {"name": "Attack", "duration": 1.0, "fps": 60.0, "tracks": []},
+                "layers": [{
+                    "name": "Quality: Inertialization",
+                    "mode": "Additive",
+                    "enabled": true,
+                    "weight": 1.0,
+                    "clip": {"name": "layer", "duration": 1.0, "fps": 60.0, "tracks": []},
+                    "managed_quality": "transition",
+                    "managed_quality_params": {"boundary_s": 0.5},
+                    "future_layer_meta": {"policy": 99}
+                }],
+                "active_layer": 0,
+                "future_stack_note": "keep-me"
+            }]
+        });
+        std::fs::write(&proj_path, serde_json::to_string_pretty(&future_json).unwrap()).unwrap();
+
+        let (loaded, warnings) = load_project_with_warnings(&proj_path).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("상위 버전")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("future_root_flag")), "{warnings:?}");
+        assert!(loaded.compatibility_warning_for_save().is_some());
+
+        let resaved = work.join("다시저장.animproj.json");
+        save_project(&resaved, &loaded).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&resaved).unwrap()).unwrap();
+        assert_eq!(raw["version"], PROJECT_VERSION + 1);
+        assert_eq!(raw["future_root_flag"]["level"], 3);
+        assert_eq!(raw["props"][0]["future_prop_tag"], "rune");
+        assert_eq!(raw["stacks"][0]["future_stack_note"], "keep-me");
+        assert_eq!(raw["stacks"][0]["layers"][0]["future_layer_meta"]["policy"], 99);
+        assert_eq!(raw["stacks"][0]["layers"][0]["managed_quality"], "transition");
+
+        // Legacy-compatible copy explicitly strips managed/future fields and reports every loss.
+        let (legacy, dropped) = loaded.into_legacy_compatible_copy();
+        assert_eq!(legacy.version, PROJECT_VERSION);
+        assert!(legacy.extra_fields.is_empty());
+        assert!(legacy.stacks[0].layers[0].managed_quality.is_none());
+        assert!(legacy.stacks[0].layers[0].managed_quality_params.is_none());
+        assert!(dropped.iter().any(|d| d.contains("managed_quality")));
+        assert!(dropped.iter().any(|d| d.contains("future_root_flag")));
+        assert!(dropped.iter().any(|d| d.contains("future_layer_meta")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -68,7 +68,10 @@ use crate::posing_studio::{apply_chain_curve, apply_finger_grip, FingerGripParam
 use crate::presets::PresetStore;
 use crate::quality::{motion_from_stack, reference, score_motion};
 use crate::refine::{refine_with_soles, Goals, Hit};
-use crate::project::{load_project, locate, save_project, AnimProject, SavedProp, PROJECT_VERSION};
+use crate::project::{
+    load_project_with_warnings, locate_detailed, resolve_stored_path, same_file_path,
+    save_project, AnimProject, SavedProp, PROJECT_VERSION,
+};
 use crate::skeleton::Transform;
 use crate::style_ai::{
     apply_style_transfer_layer, generate_smart_inbetweens, score_motion_genre, MotionGenre,
@@ -374,6 +377,10 @@ pub struct AnimSession {
     pub anatomical_joint_limits: BTreeMap<String, crate::ik::AnatomicalJointLimit>,
     /// Canonical room/scene identifier for this session (used in preview/apply version fingerprints).
     pub room_name: String,
+    /// Highest project format version read into this session (preserved on save so newer files are not downgraded).
+    pub project_version: u32,
+    /// Unknown top-level project fields preserved across load/save round-trips.
+    pub project_extra_fields: BTreeMap<String, Value>,
 }
 
 /// What one undo step puts back: the target clip (or active clip) and the main-joint marks.
@@ -420,6 +427,8 @@ impl Default for AnimSession {
             joint_limits: BTreeMap::new(),
             anatomical_joint_limits: BTreeMap::new(),
             room_name: MAIN_ROOM.to_string(),
+            project_version: PROJECT_VERSION,
+            project_extra_fields: BTreeMap::new(),
         }
     }
 }
@@ -600,8 +609,10 @@ impl AnimSession {
         self.selected_bone = None;
         self.selected_bones.clear();
         self.history.clear();
-        self.model_path = Some(path.to_path_buf());
+        self.model_path = Some(resolve_stored_path(path));
         self.project_path = None;
+        self.project_version = PROJECT_VERSION;
+        self.project_extra_fields.clear();
         self.pose_library = PoseLibrary::default();
         self.colliders = None;
         self.props.clear();
@@ -633,10 +644,17 @@ impl AnimSession {
 
     /// Returns a warning when a part of the project could not be kept.
     pub fn open_project_path(&mut self, path: &Path) -> Result<Option<String>, String> {
-        let mut proj = load_project(path).map_err(|e| e.to_string())?;
-        let mpath = locate(path, &proj.model_path);
-        let model = proj.load_model(&mpath)?;
-        let warning = proj.drop_lost_props(model.skeleton.bones.len());
+        let abs_project = resolve_stored_path(path);
+        let (mut proj, mut warnings) =
+            load_project_with_warnings(&abs_project).map_err(|e| e.to_string())?;
+        let located = locate_detailed(&abs_project, &proj.model_path);
+        if let Some(w) = located.ambiguity_warning("모델", &proj.model_path) {
+            warnings.push(w);
+        }
+        let model = proj.load_model(&located.path)?;
+        if let Some(w) = proj.drop_lost_props(model.skeleton.bones.len()) {
+            warnings.push(w);
+        }
         self.bone_edits = proj.bone_edits;
         self.stacks = proj.stacks;
         self.active_stack = proj
@@ -653,8 +671,10 @@ impl AnimSession {
         self.selected_bone = None;
         self.selected_bones.clear();
         self.history.clear();
-        self.model_path = Some(mpath);
-        self.project_path = Some(path.to_path_buf());
+        self.model_path = Some(resolve_stored_path(&located.path));
+        self.project_path = Some(abs_project);
+        self.project_version = proj.version.max(PROJECT_VERSION);
+        self.project_extra_fields = proj.extra_fields;
         self.pose_library = proj.pose_library;
         self.colliders = proj.colliders;
         self.props = proj.props;
@@ -664,7 +684,7 @@ impl AnimSession {
         self.main_joint_overrides = proj.main_joint_overrides;
         self.model = Some(model);
         self.sync_working_pose();
-        Ok(warning)
+        Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
     }
 
     pub fn to_project(&self) -> Result<AnimProject, String> {
@@ -672,23 +692,31 @@ impl AnimSession {
             .model_path
             .as_ref()
             .ok_or_else(|| "로드된 모델이 없습니다.".to_string())?;
+        let mut props = self.props.clone();
+        props.iter_mut().for_each(SavedProp::normalize_source);
         Ok(AnimProject {
-            version: PROJECT_VERSION,
-            model_path: model_path.display().to_string(),
+            version: self.project_version.max(PROJECT_VERSION),
+            model_path: resolve_stored_path(model_path).display().to_string(),
             active_stack: self.active_stack,
             stacks: self.stacks.clone(),
             pose_library: self.pose_library.clone(),
             colliders: self.colliders.clone(),
-            props: self.props.clone(),
+            props,
             source_project: None,
             bone_edits: self.bone_edits.clone(),
             joint_limits: self.joint_limits.clone(),
             anatomical_joint_limits: self.anatomical_joint_limits.clone(),
             main_joint_overrides: self.main_joint_overrides.clone(),
+            extra_fields: self.project_extra_fields.clone(),
         })
     }
 
     pub fn save_project_path(&mut self, path: &Path) -> Result<(), String> {
+        self.save_with_warning(path).map(drop)
+    }
+
+    fn save_with_warning(&mut self, path: &Path) -> Result<Option<String>, String> {
+        let abs_path = resolve_stored_path(path);
         let proj = self.to_project()?;
         let mut protected: Vec<&Path> = Vec::new();
         if let Some(model_path) = self.model_path.as_deref() {
@@ -699,10 +727,40 @@ impl AnimSession {
                 protected.push(Path::new(file));
             }
         }
-        crate::project::validate_save_target(path, &proj, &protected).map_err(|e| e.to_string())?;
-        save_project(path, &proj).map_err(|e| e.to_string())?;
-        self.project_path = Some(path.to_path_buf());
-        Ok(())
+        crate::project::validate_save_target(&abs_path, &proj, &protected).map_err(|e| e.to_string())?;
+        save_project(&abs_path, &proj).map_err(|e| e.to_string())?;
+        self.project_path = Some(abs_path);
+        Ok(proj.compatibility_warning_for_save())
+    }
+
+    /// Writes a copy stripped of post-1.6 managed quality metadata and unknown future fields.
+    /// Does not overwrite the currently open project file or change `self.project_path`.
+    pub fn save_project_legacy_copy(&self, path: &Path) -> Result<Vec<String>, String> {
+        let abs_path = resolve_stored_path(path);
+        if self
+            .project_path
+            .as_deref()
+            .is_some_and(|open| same_file_path(&abs_path, open))
+        {
+            return Err(
+                "구버전 호환 사본(legacy_compatible)은 현재 열린 원본 프로젝트에 덮어쓸 수 없습니다. 별도 파일 경로를 지정하세요."
+                    .into(),
+            );
+        }
+        let proj = self.to_project()?;
+        let (legacy, dropped) = proj.into_legacy_compatible_copy();
+        let mut protected: Vec<&Path> = Vec::new();
+        if let Some(model_path) = self.model_path.as_deref() {
+            protected.push(model_path);
+        }
+        for prop in &self.props {
+            if let PropSource::File(file) = &prop.source {
+                protected.push(Path::new(file));
+            }
+        }
+        crate::project::validate_save_target(&abs_path, &legacy, &protected).map_err(|e| e.to_string())?;
+        save_project(&abs_path, &legacy).map_err(|e| e.to_string())?;
+        Ok(dropped)
     }
 
     pub fn merge_room(&mut self, mut change: ClipMerge) {
@@ -1552,8 +1610,28 @@ impl AnimSession {
                 let p = params["path"]
                     .as_str()
                     .ok_or_else(|| "path 파라미터가 필요합니다.".to_string())?;
-                self.save_project_path(Path::new(p))?;
-                Ok(json!({ "saved": p }))
+                if params["legacy_compatible"].as_bool() == Some(true) {
+                    let dropped = self.save_project_legacy_copy(Path::new(p))?;
+                    let mut out = json!({
+                        "saved": p,
+                        "legacy_compatible": true,
+                        "dropped_metadata": dropped,
+                    });
+                    if !dropped.is_empty() {
+                        out["warning"] = json!(format!(
+                            "구버전 호환 사본 저장 완료: 관리/확장 정보 {}건이 제거되었습니다. 원본 프로젝트는 유지됩니다.",
+                            dropped.len()
+                        ));
+                    }
+                    Ok(out)
+                } else {
+                    let compat_warning = self.save_with_warning(Path::new(p))?;
+                    let mut out = json!({ "saved": p });
+                    if let Some(w) = compat_warning {
+                        out["compatibility_warning"] = json!(w);
+                    }
+                    Ok(out)
+                }
             }
             "set_time" => {
                 let t = params["time"]
@@ -2700,7 +2778,7 @@ impl AnimSession {
                     markers.retain(|m| m.time <= before.duration + KEY_EPS);
                     let dur = stitched.duration;
                     if let Some(st) = self.current_stack_mut() {
-                        *st = LayerStack { markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), production_intent: st.production_intent.clone(), receipt: st.receipt, lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
+                        *st = LayerStack { extra_fields: st.extra_fields.clone(), markers, auto_fix, slash_intent: st.slash_intent.clone(), motion_style: st.motion_style.clone(), production_intent: st.production_intent.clone(), receipt: st.receipt, lock_history: st.lock_history.clone(), ..LayerStack::from_base(stitched) };
                         st.keep_loop();
                     }
                     self.sync_working_pose();
@@ -3527,7 +3605,7 @@ impl AnimSession {
                     if let Some(d) = read_axis(&params["tip_end"], "tip_end")? { prop.tip_end = Some(d); }
                     if let Some(r) = read_grip_range(&params["grip_range"])? { prop.grip_range = Some(r); }
                     if !changed {
-                        self.props[index] = SavedProp::from(&prop);
+                        self.props[index].update_from_prop(&prop);
                         return Ok(json!({"index": index, "props": self.props_info()}));
                     }
                 }
@@ -3540,7 +3618,7 @@ impl AnimSession {
                     value = next[b];
                 }
                 prop.set_local(bone, value, key);
-                self.props[index] = SavedProp::from(&prop);
+                self.props[index].update_from_prop(&prop);
                 let mut result = json!({"index": index, "bone": bone, "local": value, "time":time});
                 if bone.is_some() { result["clamped"] = json!(clamped); }
                 Ok(result)
@@ -3548,7 +3626,7 @@ impl AnimSession {
             "attach_prop" => {
                 let bone = self.resolve_bone(&params["bone"])?;
                 let source = if let Some(p) = params["path"].as_str() {
-                    let abs = std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
+                    let abs = resolve_stored_path(Path::new(p));
                     PropSource::File(abs.display().to_string())
                 } else {
                     match params["builtin"].as_str().unwrap_or("sword").to_ascii_lowercase().as_str() {
@@ -3579,6 +3657,7 @@ impl AnimSession {
                     local_offset: grip.unwrap_or_else(|| prop_offset(params)),
                     grip_local_pos: Vec3::new(0.0, -0.15, 0.0),
                     visible: params["visible"].as_bool().unwrap_or(true),
+                    extra_fields: BTreeMap::new(),
                 };
                 // Fail now rather than at the next capture or project load.
                 let prop = saved.rebuild(&PresetStore::new(PresetStore::default_root_dir()))?;
@@ -4587,6 +4666,7 @@ impl AnimSession {
             joint_limits: self.joint_limits.clone(),
             anatomical_joint_limits: self.anatomical_joint_limits.clone(),
             main_joint_overrides: self.main_joint_overrides.clone(),
+            extra_fields: self.project_extra_fields.clone(),
         };
         crate::motion_quality::evaluate_clip_quality_with_project(
             model,

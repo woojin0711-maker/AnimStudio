@@ -70,6 +70,9 @@ pub struct AnimLayer {
     /// Runtime-only replay context for direct Rust downstream replay (never serialized).
     #[serde(skip)]
     pub managed_replay_cache: Option<QualityReplayCache>,
+    /// Preserves unknown fields written by newer AnimStudio versions across save/load round-trips.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl AnimLayer {
@@ -168,6 +171,9 @@ pub struct LayerStack {
     /// The clip state is undoable. The record of previous lock decisions is not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lock_history: Vec<serde_json::Value>,
+    /// Preserves unknown fields written by newer AnimStudio versions across save/load round-trips.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -290,6 +296,7 @@ impl LayerStack {
             production_intent: None,
             receipt: 0,
             lock_history: Vec::new(),
+            extra_fields: BTreeMap::new(),
         }
     }
 
@@ -384,6 +391,7 @@ impl LayerStack {
             managed_quality: None,
             managed_quality_params: None,
             managed_replay_cache: None,
+            extra_fields: BTreeMap::new(),
         };
         self.layers.push(layer);
         let idx = self.layers.len() - 1;
