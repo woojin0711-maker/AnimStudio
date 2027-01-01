@@ -36,12 +36,21 @@ impl AnimApp {
         self.sync_working_pose();
     }
     fn stamp(&self) -> TargetStamp {
+        let cur = self.current_stack();
+        let active_layer = cur.and_then(|s| s.active_layer);
+        let layer_name = cur
+            .and_then(|s| active_layer.and_then(|i| s.layers.get(i)))
+            .map(|l| l.name.clone());
         TargetStamp {
             room: self.chat_room,
             project: self.chat_generation,
             revision: self.history.revision(),
             clip: self.active_stack,
-            layer: self.current_stack().and_then(|s| s.active_layer),
+            clip_name: cur.map(|s| s.base.name.clone()),
+            clip_count: self.stacks.len(),
+            layer: active_layer,
+            layer_name,
+            layer_count: cur.map_or(0, |s| s.layers.len()),
             bones: self.render_opts.selected_bones.iter().copied().collect(),
             primary: self.render_opts.selected_bone,
             options: [self.basic(), self.symmetry, self.kinematics.apply_limits],
@@ -229,10 +238,12 @@ impl AnimApp {
         if dirty
             || self.prefs.chat_effort != self.chat.effort
             || self.prefs.chat_no_log == self.chat.autosave
+            || self.prefs.chat_consent != self.chat.consent
             || self.prefs.chat_review_secs != self.chat.approval_secs as u16
         {
             self.prefs.chat_effort = self.chat.effort;
             self.prefs.chat_no_log = !self.chat.autosave;
+            self.prefs.chat_consent = self.chat.consent;
             self.prefs.chat_review_secs = self.chat.approval_secs as u16;
             self.persist_ui_prefs();
         }
@@ -517,17 +528,404 @@ impl AnimApp {
         }
         Ok(false)
     }
+    fn same_room_targets(a: &[(String, TargetStamp)], b: &[(String, TargetStamp)]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|((na, sa), (nb, sb))| {
+                na == nb && sa.room == sb.room && sa.project == sb.project
+            })
+    }
+
+    fn tool_target_requirement(name: &str, args: &Value) -> u8 {
+        // 0 = no implicit clip/layer dependency, 1 = needs implicit active clip, 2 = needs implicit active clip + layer
+        if chat_read_only(name, args) {
+            return 0;
+        }
+        if anim_core::tools::is_motion_quality_tool(name) {
+            return if args.get("clip_index").is_some_and(|v| !v.is_null()) { 0 } else { 1 };
+        }
+        match name {
+            "select_clip"
+            | "new_clip"
+            | "load_model"
+            | "open_project"
+            | "load_anim"
+            | "retarget_anim"
+            | "save_project"
+            | "create_room"
+            | "close_room"
+            | "merge_room_clips"
+            | "set_time"
+            | "set_joint_limit"
+            | "set_main_joint"
+            | "attach_prop"
+            | "detach_prop"
+            | "batch_export"
+            | "save_mesh_preset"
+            | "stitch_clips" => 0,
+            "set_prop_transform" | "set_prop_bone_pose" => {
+                if args.get("time").is_some_and(|v| !v.is_null())
+                    || args.get("clear_keys").and_then(Value::as_bool) == Some(true)
+                {
+                    1
+                } else {
+                    0
+                }
+            }
+            "delete_clip" | "duplicate_clip" | "rename_clip" => {
+                if args.get("index").is_some_and(|v| !v.is_null()) { 0 } else { 1 }
+            }
+            "select_layer"
+            | "save_anim_preset"
+            | "export_fbx"
+            | "export_glb"
+            | "export_bvh"
+            | "export_usda"
+            | "add_layer"
+            | "set_layer_weight"
+            | "delete_layer"
+            | "bake_layers"
+            | "isolate_items"
+            | "add_marker"
+            | "add_constraint"
+            | "remove_constraint"
+            | "bake_constraints"
+            | "set_auto_fix"
+            | "submit_production_intent"
+            | "lock_motion_style"
+            | "finalize_motion"
+            | "finalize_slash"
+            | "trim_clip"
+            | "retime_segments"
+            | "copy_range"
+            | "extract_root_motion"
+            | "make_in_place"
+            | "make_seamless_loop"
+            | "apply_hitstop"
+            | "auto_foot_lock"
+            | "auto_blink"
+            | "auto_lipsync"
+            | "set_morph"
+            | "bake_auto_physics"
+            | "bake_auto_twist"
+            | "bake_spring_physics"
+            | "apply_style_transfer"
+            | "smart_inbetween"
+            | "export_notifies"
+            | "compose_motion"
+            | "refine_motion"
+            | "make_gait"
+            | "apply_anim_preset"
+            | "hold_with_both_hands"
+            | "polish_upper_body" => 1,
+            _ => 2,
+        }
+    }
+
+    fn implicit_target_drift(
+        &self,
+        name: &str,
+        args: &Value,
+        bound: &TargetStamp,
+        live: &TargetStamp,
+    ) -> Option<String> {
+        let targets_self = self
+            .chat_target(args)
+            .is_ok_and(|target| target.chat_room == self.chat_room);
+        if !targets_self {
+            return None;
+        }
+        let drift_msg = || {
+            let fmt_target = |s: &TargetStamp| {
+                if s.clip == Some(usize::MAX) {
+                    return "재확인 필요(클립 삭제됨)".to_string();
+                }
+                let c = match (s.clip, &s.clip_name) {
+                    (Some(i), Some(n)) => format!("클립 #{i}({n})"),
+                    (Some(i), None) => format!("클립 #{i}"),
+                    _ => "클립 없음".to_string(),
+                };
+                let l = match (s.layer, &s.layer_name) {
+                    (Some(i), Some(n)) => format!("레이어 #{i}({n})"),
+                    (Some(i), None) => format!("레이어 #{i}"),
+                    _ => "바탕(base)".to_string(),
+                };
+                format!("{c} / {l}")
+            };
+            format!(
+                "편집 대상이 변경되었거나 삭제되어 해당 호출을 적용하지 않았습니다(기존: {}, 현재: {}). get_scene_info로 현재 상태를 확인하거나 select_clip·select_layer로 대상을 명시한 뒤 다시 호출하세요.",
+                fmt_target(bound),
+                fmt_target(live)
+            )
+        };
+        if name == "batch" {
+            let mut cur_clip = bound.clip.filter(|&i| i != usize::MAX);
+            let mut clip_synced = bound.same_clip_target(live);
+            let mut layer_synced = bound.same_edit_target(live);
+            for (cname, cargs) in children(args) {
+                let child_self = self
+                    .chat_target(&cargs)
+                    .is_ok_and(|target| target.chat_room == self.chat_room);
+                if !child_self {
+                    continue;
+                }
+                if cname == "select_clip" {
+                    cur_clip = cargs
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                    clip_synced = true;
+                    layer_synced = true;
+                    continue;
+                }
+                if cname == "duplicate_clip" {
+                    if cargs.get("index").is_none_or(Value::is_null) && !clip_synced {
+                        return Some(drift_msg());
+                    }
+                    cur_clip = None;
+                    clip_synced = true;
+                    layer_synced = true;
+                    continue;
+                }
+                if matches!(
+                    cname,
+                    "new_clip"
+                        | "open_project"
+                        | "load_model"
+                        | "load_anim"
+                        | "retarget_anim"
+                        | "stitch_clips"
+                ) {
+                    cur_clip = None;
+                    clip_synced = true;
+                    layer_synced = true;
+                    continue;
+                }
+                if cname == "select_layer" {
+                    if !clip_synced {
+                        return Some(drift_msg());
+                    }
+                    layer_synced = true;
+                    continue;
+                }
+                if cname == "delete_clip" {
+                    let del_idx = cargs
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                    if del_idx.is_none() && !clip_synced {
+                        return Some(drift_msg());
+                    }
+                    // Deleting at or before the current clip (or unknown index) invalidates
+                    // subsequent implicit edits inside the same batch until explicit re-selection.
+                    let strictly_after = matches!((del_idx, cur_clip), (Some(d), Some(b)) if d > b);
+                    if !strictly_after {
+                        cur_clip = None;
+                        clip_synced = false;
+                        layer_synced = false;
+                    }
+                    continue;
+                }
+                let req = Self::tool_target_requirement(cname, &cargs);
+                if (req >= 1 && !clip_synced) || (req >= 2 && !layer_synced) {
+                    return Some(drift_msg());
+                }
+                if matches!(cname, "compose_motion" | "refine_motion" | "make_gait") {
+                    cur_clip = None;
+                }
+            }
+            return None;
+        }
+        let req = Self::tool_target_requirement(name, args);
+        if (req >= 1 && !bound.same_clip_target(live)) || (req >= 2 && !bound.same_edit_target(live)) {
+            return Some(drift_msg());
+        }
+        None
+    }
+
+    fn update_run_target_after_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        live_now: &TargetStamp,
+        after: &TargetStamp,
+        stamp: &mut TargetStamp,
+    ) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PostSync {
+            Keep,
+            SyncLayer,
+            SyncAll,
+            Invalidated,
+        }
+
+        let mut state = PostSync::Keep;
+        let mut cur_clip = stamp.clip.filter(|&i| i != usize::MAX);
+        let mut saw_rename = false;
+        let mut saw_count_preserving_clip = false;
+
+        let mut steps: Vec<(&str, Value)> = Vec::new();
+        if name == "batch" {
+            steps.extend(children(args));
+        } else {
+            steps.push((name, args.clone()));
+        }
+
+        for (cname, cargs) in &steps {
+            let child_self = self
+                .chat_target(cargs)
+                .is_ok_and(|target| target.chat_room == self.chat_room);
+            if !child_self {
+                continue;
+            }
+            match *cname {
+                "get_scene_info" => {
+                    cur_clip = if state == PostSync::Keep && !saw_count_preserving_clip {
+                        live_now.clip
+                    } else {
+                        None
+                    };
+                    state = PostSync::SyncAll;
+                }
+                "select_clip" => {
+                    state = PostSync::SyncAll;
+                    cur_clip = cargs
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                }
+                "new_clip"
+                | "duplicate_clip"
+                | "load_anim"
+                | "retarget_anim"
+                | "open_project"
+                | "load_model"
+                | "stitch_clips" => {
+                    // Never substitute post-batch `after.clip` into an intermediate step; a later
+                    // `delete_clip` in the same batch must invalidate rather than guess indices.
+                    state = PostSync::SyncAll;
+                    cur_clip = None;
+                }
+                "compose_motion" | "refine_motion" | "make_gait" => {
+                    if live_now.clip != after.clip {
+                        state = PostSync::SyncAll;
+                    }
+                    cur_clip = None;
+                }
+                "select_layer" | "add_layer" | "delete_layer" | "bake_layers" => {
+                    if state == PostSync::Keep {
+                        state = PostSync::SyncLayer;
+                    }
+                }
+                "rename_clip" => {
+                    saw_rename = true;
+                }
+                "merge_room_clips" => {
+                    saw_count_preserving_clip = true;
+                }
+                "delete_clip" => {
+                    let del_idx = cargs
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                    let strictly_after = state != PostSync::Invalidated
+                        && matches!((del_idx, cur_clip), (Some(d), Some(b)) if d > b);
+                    if strictly_after {
+                        saw_count_preserving_clip = true;
+                    } else {
+                        // Deleting at or before the active/bound clip invalidates any earlier
+                        // binding, query, or selection in this call/batch until explicitly re-verified.
+                        state = PostSync::Invalidated;
+                        cur_clip = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match state {
+            PostSync::Invalidated => {
+                stamp.clip = Some(usize::MAX);
+                stamp.clip_name = None;
+                stamp.clip_count = usize::MAX;
+                stamp.layer = Some(usize::MAX);
+                stamp.layer_name = None;
+                stamp.layer_count = usize::MAX;
+            }
+            PostSync::SyncAll => {
+                *stamp = after.clone();
+            }
+            PostSync::SyncLayer => {
+                stamp.layer = after.layer;
+                stamp.layer_name = after.layer_name.clone();
+                stamp.layer_count = after.layer_count;
+                if saw_rename {
+                    if let Some(idx) = stamp.clip.filter(|&i| i != usize::MAX) {
+                        if let Some(st) = self.stacks.get(idx) {
+                            stamp.clip_name = Some(st.base.name.clone());
+                        }
+                    }
+                }
+                if saw_count_preserving_clip {
+                    stamp.clip_count = after.clip_count;
+                }
+            }
+            PostSync::Keep => {
+                if stamp.same_edit_target(live_now) && !live_now.same_edit_target(after) {
+                    stamp.layer = after.layer;
+                    stamp.layer_name = after.layer_name.clone();
+                    stamp.layer_count = after.layer_count;
+                }
+                if saw_rename {
+                    if let Some(idx) = stamp.clip.filter(|&i| i != usize::MAX) {
+                        if let Some(st) = self.stacks.get(idx) {
+                            stamp.clip_name = Some(st.base.name.clone());
+                        }
+                    }
+                }
+                if saw_count_preserving_clip {
+                    stamp.clip_count = after.clip_count;
+                }
+            }
+        }
+    }
+
     pub(super) fn chat_logic(&mut self, ctx: &egui::Context, rs: Option<&egui_wgpu::RenderState>) {
         let Some(mut run) = self.chat.run.take() else {
             return;
         };
         let now = Instant::now();
         let stamp = self.stamp();
-        if !self.shown(Feature::AgentChat)
-            || run.stamp != stamp
-            || run.started.elapsed() > Duration::from_secs(900)
-        {
+        let target_replaced = run.stamp.room != stamp.room || run.stamp.project != stamp.project;
+        let hidden = !self.shown(Feature::AgentChat);
+        let timed_out = run.started.elapsed() > Duration::from_secs(900);
+        if hidden || target_replaced || timed_out {
+            if !run.bus.stopped() {
+                if target_replaced {
+                    self.chat.message(
+                        "status",
+                        t(
+                            "작업실이나 프로젝트가 바뀌어 AI 작업을 중지했습니다.",
+                            "Stopped AI run because the room or project changed.",
+                        ),
+                    );
+                } else if timed_out {
+                    self.chat.message(
+                        "status",
+                        t(
+                            "최대 실행 시간(15분)을 넘어 AI 작업을 중지했습니다.",
+                            "Stopped AI run after the 15-minute limit.",
+                        ),
+                    );
+                }
+            }
             run.bus.cancel()
+        } else {
+            // Keep running through harmless viewport/clip/layer/bone/option touches; if the user
+            // manually edited history in between AI tool calls, split grouped Undo cleanly.
+            if run.stamp.revision != stamp.revision {
+                run.grouped = None;
+                run.stamp.revision = stamp.revision;
+            }
         }
         let mut end = None;
         while let Ok(e) = run.events.try_recv() {
@@ -607,7 +1005,7 @@ impl AnimApp {
                 || run.bus.stopped()
                 || !p.alive.load(Ordering::Acquire)
                 || now >= p.expires
-                || p.rooms != self.approval_rooms(&p.name, &p.args)
+                || !Self::same_room_targets(&p.rooms, &self.approval_rooms(&p.name, &p.args))
             {
                 self.chat
                     .record("tool_approval", &p.name, &p.args, "만료 또는 중지", 0);
@@ -616,31 +1014,52 @@ impl AnimApp {
                 p.reject()
             } else if !run.approved {
                 run.pending = Some(p)
+            } else if !chat_read_only(&p.name, &p.args)
+                && self
+                    .chat_target(&p.args)
+                    .is_ok_and(|target| target.is_busy_editing())
+            {
+                // Defer executing an approved edit until the target room finishes its active drag/prompt
+                // instead of canceling the AI run or failing the tool call with "busy".
+                run.status = t("사용자 조작 완료 대기 중", "Waiting for drag to finish");
+                run.pending = Some(p);
+                self.chat.run = Some(run);
+                ctx.request_repaint();
+                return;
             } else {
                 self.chat
                     .record("tool_approval", &p.name, &p.args, "허용", 0);
-                let result = match self.review_project_refs(&mut p) {
-                    Err(e) => Err(e),
-                    Ok(true) => {
-                        run.approved = false;
-                        p.expires =
-                            Instant::now() + Duration::from_secs(self.chat.approval_secs as u64);
-                        run.status = t("참조 파일 승인 대기", "Review referenced files");
-                        run.pending = Some(p);
-                        self.prefs.chat_open = true;
-                        self.chat.run = Some(run);
-                        ctx.request_repaint();
-                        return;
+                let live_now = self.stamp();
+                let mut target_drifted = false;
+                let result = if let Some(msg) =
+                    self.implicit_target_drift(&p.name, &p.args, &run.stamp, &live_now)
+                {
+                    target_drifted = true;
+                    Err(msg)
+                } else {
+                    match self.review_project_refs(&mut p) {
+                        Err(e) => Err(e),
+                        Ok(true) => {
+                            run.approved = false;
+                            p.expires = Instant::now()
+                                + Duration::from_secs(self.chat.approval_secs as u64);
+                            run.status = t("참조 파일 승인 대기", "Review referenced files");
+                            run.pending = Some(p);
+                            self.prefs.chat_open = true;
+                            self.chat.run = Some(run);
+                            ctx.request_repaint();
+                            return;
+                        }
+                        Ok(false) if !p.alive.load(Ordering::Acquire) => Err("cancelled".into()),
+                        Ok(false) => self.run_chat_tool(
+                            &p.name,
+                            &p.args,
+                            rs,
+                            &mut run.grouped,
+                            &p.files,
+                            run.cli,
+                        ),
                     }
-                    Ok(false) if !p.alive.load(Ordering::Acquire) => Err("cancelled".into()),
-                    Ok(false) => self.run_chat_tool(
-                        &p.name,
-                        &p.args,
-                        rs,
-                        &mut run.grouped,
-                        &p.files,
-                        run.cli,
-                    ),
                 };
                 use crate::agent_chat::{
                     describe::summarize_tool_result,
@@ -678,9 +1097,18 @@ impl AnimApp {
                         .tool_start
                         .map_or(0, |at| at.elapsed().as_millis()),
                 );
-                run.stamp = self.stamp();
-                if result.is_ok() && matches!(p.name.as_str(), "open_project" | "load_model") {
-                    self.chat.adopt_opened_project(&run.stamp);
+                let after = self.stamp();
+                let targets_self = self
+                    .chat_target(&p.args)
+                    .is_ok_and(|target| target.chat_room == self.chat_room);
+                run.stamp.room = after.room;
+                run.stamp.project = after.project;
+                run.stamp.revision = after.revision;
+                if !target_drifted && result.is_ok() && targets_self {
+                    self.update_run_target_after_tool(&p.name, &p.args, &live_now, &after, &mut run.stamp);
+                    if matches!(p.name.as_str(), "open_project" | "load_model") {
+                        self.chat.adopt_opened_project(&run.stamp);
+                    }
                 }
                 let _ = p.reply.try_send(result);
             }
@@ -764,8 +1192,8 @@ impl AnimApp {
         self.run_local_chat_tool(n, args, rs, grouped, approved)
     }
 
-    fn prepare_chat_edit(&mut self) -> Result<(), String> {
-        if self.timeline_key_action.is_some()
+    fn is_busy_editing(&self) -> bool {
+        self.timeline_key_action.is_some()
             || self.gizmo_drag_snapshot.is_some()
             || self.prop_drag.is_some()
             || self.arc_base.is_some()
@@ -777,7 +1205,10 @@ impl AnimApp {
             || self.rig_ui.draft.is_some()
             || self.close_prompt
             || self.overwrite_prompt
-        {
+    }
+
+    fn prepare_chat_edit(&mut self) -> Result<(), String> {
+        if self.is_busy_editing() {
             return Err("busy".into());
         }
         if self.playing {
@@ -2040,5 +2471,563 @@ mod tests {
             .base_color_texture
             .is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_consent_persists_and_harmless_touches_do_not_cancel_running_agent() {
+        let _lock = super::super::tests::TEST_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = super::super::tests::regression_app();
+        app.playing = false;
+
+        // 1) Consent starts false, persists through UiPrefs round-trip and clear().
+        assert!(!app.prefs.chat_consent && !app.chat.consent);
+        app.chat.consent = true;
+        app.chat.clear();
+        assert!(app.chat.consent, "clear() must keep user sharing consent");
+        app.prefs.chat_consent = app.chat.consent;
+        let roundtrip: UiPrefs =
+            serde_json::from_value(serde_json::to_value(&app.prefs).unwrap()).unwrap();
+        assert!(roundtrip.chat_consent);
+        let reloaded = AnimApp::empty_editor(MAIN_ROOM.into(), roundtrip);
+        assert!(reloaded.chat.consent, "reloaded app must restore saved chat_consent");
+
+        // 2) Harmless user touches (bone click, clip/layer switch, mode/symmetry/limits toggle,
+        //    and manual edit) must NOT cancel the running AI agent.
+        let mut second = app.stacks[0].clone();
+        second.base.name = "Second".into();
+        app.stacks.push(second);
+        let bus = setup(&mut app);
+
+        app.render_opts.selected_bone = Some(0);
+        app.render_opts.selected_bones.push(0);
+        app.active_stack = Some(1);
+        app.ui_mode = UiMode::Simple;
+        app.symmetry = !app.symmetry;
+        app.kinematics.apply_limits = !app.kinematics.apply_limits;
+        app.chat_logic(&bus.ctx, None);
+        assert!(!bus.stopped(), "bone/clip/mode/symmetry/limits touch must not cancel AI");
+
+        // AI tool #1 sets grouped Undo; user manual edit bumps revision -> splits grouped Undo without canceling!
+        app.active_stack = Some(0);
+        let rx1 = bus
+            .propose(
+                "add_marker".into(),
+                json!({"time": 0.2, "name": "ai1"}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(rx1.try_recv().unwrap().is_ok());
+        assert!(app.chat.run.as_ref().unwrap().grouped.is_some());
+
+        let before_manual = app.stacks[0].clone();
+        app.stacks[0].markers.push(anim_core::layer::Marker {
+            auto_draft: false,
+            time: 0.4,
+            name: "manual".into(),
+            end_time: None,
+        });
+        app.record_clip("수동 마커", before_manual);
+        app.chat_logic(&bus.ctx, None);
+        assert!(!bus.stopped(), "manual edit must not cancel running AI");
+        assert!(
+            app.chat.run.as_ref().unwrap().grouped.is_none(),
+            "manual edit must split grouped Undo so user edit is not absorbed into AI Undo"
+        );
+
+        // 3) Mid-drag deferral (both omitted scene AND explicit `scene: "main"`, P2-01):
+        for explicit_scene in [false, true] {
+            app.gizmo_drag_snapshot = Some(app.stacks[0].clone());
+            let args = if explicit_scene {
+                json!({"scene": "main", "time": 0.65, "name": "ai2_main"})
+            } else {
+                json!({"time": 0.6, "name": "ai2"})
+            };
+            let rx2 = bus
+                .propose(
+                    "add_marker".into(),
+                    args,
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(!bus.stopped(), "active drag must not cancel AI (explicit_scene={explicit_scene})");
+            assert!(rx2.try_recv().is_err(), "tool call must wait while drag is active (explicit_scene={explicit_scene})");
+            app.gizmo_drag_snapshot = None;
+            app.chat_logic(&bus.ctx, None);
+            assert!(rx2.try_recv().unwrap().is_ok(), "deferred tool must succeed once drag finishes");
+        }
+
+        // 4) P1-03 via Bus::propose: explicit `params: null` on motion_quality MUST fail before GUI execution!
+        assert!(bus
+            .propose(
+                "motion_quality".into(),
+                json!({"operation": "grip", "mode": "apply", "params": null}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .is_err());
+        assert!(bus
+            .propose(
+                "batch".into(),
+                json!({"calls": [{"name": "motion_quality", "arguments": {"operation": "grip", "mode": "apply", "params": null}}]}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .is_err());
+
+        // 5) P1-04: User switching clip / layer (including while drag-deferred) MUST NOT cancel AI,
+        //    AND MUST reject implicit `set_bone_pose` with 0 stray keys on every clip/layer!
+        for st in &mut app.stacks {
+            st.layers.clear();
+            st.add_layer("A", LayerMode::Additive);
+            st.add_layer("B", LayerMode::Additive);
+            st.active_layer = Some(0);
+        }
+        app.active_stack = Some(0);
+        // Sync AI bound target via explicit select_clip + select_layer:
+        let r_sc = bus
+            .propose("select_clip".into(), json!({"index": 0}), Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_sc.try_recv().unwrap().is_ok());
+        let r_sl = bus
+            .propose("select_layer".into(), json!({"layer": 0}), Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_sl.try_recv().unwrap().is_ok());
+
+        for (next_clip, next_layer, defer_drag) in [
+            (1usize, 0usize, false),
+            (0, 1, false),
+            (1, 1, false),
+            (1, 1, true),
+        ] {
+            app.active_stack = Some(0);
+            app.stacks[0].active_layer = Some(0);
+            app.stacks[1].active_layer = Some(0);
+            if defer_drag {
+                app.gizmo_drag_snapshot = Some(app.stacks[0].clone());
+            } else {
+                app.active_stack = Some(next_clip);
+                app.stacks[next_clip].active_layer = Some(next_layer);
+            }
+            let rx = bus
+                .propose(
+                    "set_bone_pose".into(),
+                    json!({"bone": "root", "time": 0.3, "rotate_by_deg": [0, 12, 0]}),
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .unwrap();
+            app.chat_logic(&bus.ctx, None);
+            if defer_drag {
+                assert!(rx.try_recv().is_err());
+                app.gizmo_drag_snapshot = None;
+                app.active_stack = Some(next_clip);
+                app.stacks[next_clip].active_layer = Some(next_layer);
+                app.chat_logic(&bus.ctx, None);
+            }
+            let res = rx.try_recv().unwrap();
+            assert!(
+                res.is_err(),
+                "clip={next_clip} layer={next_layer} defer={defer_drag}: implicit edit after user switch must be rejected"
+            );
+            assert!(!bus.stopped(), "target drift must reject only the call, not stop AI");
+            let counts: Vec<Vec<usize>> = app
+                .stacks
+                .iter()
+                .map(|s| s.layers.iter().map(|l| l.clip.tracks.len()).collect())
+                .collect();
+            assert_eq!(counts, vec![vec![0, 0], vec![0, 0]], "no stray keys may be written");
+        }
+
+        // Level-0 tool (`set_time`) after clip switch MUST NOT silently re-bind Clip 1,
+        // and `select_layer` after clip switch MUST also be rejected until clip is re-synced!
+        app.active_stack = Some(1);
+        app.stacks[1].active_layer = Some(0);
+        let r_time = bus
+            .propose("set_time".into(), json!({"time": 0.25}), Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_time.try_recv().unwrap().is_ok());
+        let r_sl_drift = bus
+            .propose("select_layer".into(), json!({"layer": 1}), Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_sl_drift.try_recv().unwrap().is_err(), "select_layer on drifted clip must be rejected");
+        let r_pose_drift = bus
+            .propose("set_bone_pose".into(), json!({"bone": "root", "time": 0.3, "rotate_by_deg": [0, 12, 0]}), Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_pose_drift.try_recv().unwrap().is_err(), "set_time must not silently re-bind drifted clip");
+
+        // R2: `set_prop_transform` / `set_prop_bone_pose` with `time` or `clear_keys:true` require clip match (1),
+        // while base offset edits stay clip-independent (0); `set_interpolation` & `offset_chain_keys` require layer match (2).
+        for tool in ["set_prop_transform", "set_prop_bone_pose"] {
+            assert_eq!(AnimApp::tool_target_requirement(tool, &json!({"index": 0, "rotation_deg": [0, 9, 0]})), 0);
+            assert_eq!(AnimApp::tool_target_requirement(tool, &json!({"index": 0, "time": 0.3, "rotation_deg": [0, 9, 0]})), 1);
+            assert_eq!(AnimApp::tool_target_requirement(tool, &json!({"index": 0, "clear_keys": true})), 1);
+        }
+        assert_eq!(AnimApp::tool_target_requirement("set_interpolation", &json!({"mode": "step"})), 2);
+        assert_eq!(AnimApp::tool_target_requirement("offset_chain_keys", &json!({"bones": ["root"], "offset_sec": 0.05})), 2);
+
+        // R2: `set_interpolation` requires active layer match (layer switch on same clip must reject).
+        app.active_stack = Some(0);
+        app.stacks[0].active_layer = Some(1);
+        let r_interp = bus
+            .propose("set_interpolation".into(), json!({"mode": "step"}), Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_interp.try_recv().unwrap().is_err(), "set_interpolation on switched layer must be rejected");
+        assert_ne!(app.stacks[0].layers[1].clip.interpolation, anim_core::clip::Interpolation::Step);
+
+        // R3a-same-clip: User switches ONLY layer (Clip 0 · A -> Clip 0 · B), AI runs `rename_clip`
+        // (single AND 1-item batch) on Clip 0 -> MUST keep bound layer A and reject pose/interp/offset on B!
+        app.active_stack = Some(0);
+        app.stacks[0].active_layer = Some(1);
+        for use_batch in [false, true] {
+            let (tname, targs) = if use_batch {
+                (
+                    "batch".to_string(),
+                    json!({"calls": [{"name": "rename_clip", "arguments": {"index": 0, "name": "renamed_same_clip_b"}}]}),
+                )
+            } else {
+                (
+                    "rename_clip".to_string(),
+                    json!({"index": 0, "name": "renamed_same_clip"}),
+                )
+            };
+            let r_ren_same = bus.propose(tname, targs, Arc::new(AtomicBool::new(true))).unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(r_ren_same.try_recv().unwrap().is_ok());
+            let r_pose_b = bus
+                .propose("set_bone_pose".into(), json!({"bone": "root", "time": 0.3, "rotate_by_deg": [0, 12, 0]}), Arc::new(AtomicBool::new(true)))
+                .unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(r_pose_b.try_recv().unwrap().is_err(), "same-clip rename_clip (batch={use_batch}) must not adopt switched layer B");
+            assert!(app.stacks[0].layers[1].clip.tracks.is_empty(), "layer B must stay empty after same-clip rename_clip");
+            let r_interp_b = bus
+                .propose("set_interpolation".into(), json!({"mode": "step"}), Arc::new(AtomicBool::new(true)))
+                .unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(r_interp_b.try_recv().unwrap().is_err(), "set_interpolation on layer B after rename_clip must fail");
+        }
+
+        // R3-delete-inactive: Deleting an inactive clip (single OR batch, with or without rename_clip)
+        // while user switched ONLY layer A -> B MUST keep bound layer A and reject pose on layer B!
+        for case in 0..4 {
+            // Ensure 2 clips exist, AI bound to (Clip 0, Layer 0), user switches to (Clip 0, Layer 1).
+            while app.stacks.len() < 2 {
+                let mut extra = app.stacks[0].clone();
+                extra.base.name = "Extra".into();
+                extra.layers.clear();
+                extra.add_layer("A", LayerMode::Additive);
+                extra.add_layer("B", LayerMode::Additive);
+                extra.active_layer = Some(0);
+                app.stacks.push(extra);
+            }
+            app.active_stack = Some(0);
+            app.stacks[0].active_layer = Some(0);
+            let rs = bus.propose("select_clip".into(), json!({"index": 0}), Arc::new(AtomicBool::new(true))).unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(rs.try_recv().unwrap().is_ok());
+            let rl = bus.propose("select_layer".into(), json!({"layer": 0}), Arc::new(AtomicBool::new(true))).unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(rl.try_recv().unwrap().is_ok());
+            // User switches ONLY layer A -> B on Clip 0:
+            app.stacks[0].active_layer = Some(1);
+            match case {
+                0 => {
+                    let r = bus.propose("delete_clip".into(), json!({"index": 1}), Arc::new(AtomicBool::new(true))).unwrap();
+                    app.chat_logic(&bus.ctx, None);
+                    assert!(r.try_recv().unwrap().is_ok());
+                }
+                1 => {
+                    let r1 = bus.propose("rename_clip".into(), json!({"index": 0, "name": "ren_del"}), Arc::new(AtomicBool::new(true))).unwrap();
+                    app.chat_logic(&bus.ctx, None);
+                    assert!(r1.try_recv().unwrap().is_ok());
+                    let r2 = bus.propose("delete_clip".into(), json!({"index": 1}), Arc::new(AtomicBool::new(true))).unwrap();
+                    app.chat_logic(&bus.ctx, None);
+                    assert!(r2.try_recv().unwrap().is_ok());
+                }
+                2 => {
+                    let r = bus.propose("batch".into(), json!({"calls": [{"name": "delete_clip", "arguments": {"index": 1}}]}), Arc::new(AtomicBool::new(true))).unwrap();
+                    app.chat_logic(&bus.ctx, None);
+                    assert!(r.try_recv().unwrap().is_ok());
+                }
+                _ => {
+                    let r = bus.propose("batch".into(), json!({"calls": [
+                        {"name": "rename_clip", "arguments": {"index": 0, "name": "ren_del_batch"}},
+                        {"name": "delete_clip", "arguments": {"index": 1}}
+                    ]}), Arc::new(AtomicBool::new(true))).unwrap();
+                    app.chat_logic(&bus.ctx, None);
+                    assert!(r.try_recv().unwrap().is_ok());
+                }
+            }
+            let r_pose = bus
+                .propose("set_bone_pose".into(), json!({"bone": "root", "time": 0.3, "rotate_by_deg": [0, 12, 0]}), Arc::new(AtomicBool::new(true)))
+                .unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(r_pose.try_recv().unwrap().is_err(), "case {case}: deleting inactive clip must not adopt switched layer B");
+            assert!(app.stacks[0].layers[1].clip.tracks.is_empty(), "case {case}: layer B must stay empty");
+            assert!(!bus.stopped());
+        }
+        // Restore second clip and verify front/self delete invalidation (both standalone AND batch orders!)
+        // Even WITHOUT user layer switching:
+        // - bound 1 + delete 0 (front clip deleted -> index shifts) -> MUST reject implicit pose!
+        // - bound 0 + delete 0 (own clip deleted) -> MUST reject implicit pose!
+        // - bound 1 + delete 1 (last own clip deleted) -> MUST reject implicit pose!
+        // - batch [delete, set_bone_pose] -> MUST reject BEFORE executing delete!
+        // - batch [get_scene_info, delete] -> next set_bone_pose MUST reject!
+        // - batch [select_clip(bound), delete] -> next set_bone_pose MUST reject!
+        // - batch [delete, select_clip(0), select_layer(1), set_bone_pose] -> MUST succeed on layer B!
+        for &(bound_clip, del_clip) in &[(1usize, 0usize), (0, 0), (1, 1)] {
+            for mode in 0..5 {
+                // Reset 2 clean clips (base, second), each with empty layers A, B
+                app.stacks.truncate(1);
+                app.stacks[0].base.name = "base".into();
+                app.stacks[0].layers.clear();
+                app.stacks[0].add_layer("A", LayerMode::Additive);
+                app.stacks[0].add_layer("B", LayerMode::Additive);
+                app.stacks[0].active_layer = Some(0);
+                let mut second = app.stacks[0].clone();
+                second.base.name = "second".into();
+                app.stacks.push(second);
+                app.active_stack = Some(bound_clip);
+                app.stacks[bound_clip].active_layer = Some(0);
+                let rs = bus.propose("select_clip".into(), json!({"index": bound_clip}), Arc::new(AtomicBool::new(true))).unwrap();
+                app.chat_logic(&bus.ctx, None);
+                assert!(rs.try_recv().unwrap().is_ok());
+                let rl = bus.propose("select_layer".into(), json!({"layer": 0}), Arc::new(AtomicBool::new(true))).unwrap();
+                app.chat_logic(&bus.ctx, None);
+                assert!(rl.try_recv().unwrap().is_ok());
+
+                let pose = json!({"bone": "root", "time": 0.3, "rotate_by_deg": [0, 12, 0]});
+                match mode {
+                    0 => {
+                        // Standalone delete -> separate pose MUST fail with 0 keys
+                        let rd = bus.propose("delete_clip".into(), json!({"index": del_clip}), Arc::new(AtomicBool::new(true))).unwrap();
+                        app.chat_logic(&bus.ctx, None);
+                        assert!(rd.try_recv().unwrap().is_ok());
+                        let rp = bus.propose("set_bone_pose".into(), pose, Arc::new(AtomicBool::new(true))).unwrap();
+                        app.chat_logic(&bus.ctx, None);
+                        assert!(rp.try_recv().unwrap().is_err(), "bound={bound_clip} del={del_clip} standalone delete must require re-verify");
+                        assert!(app.stacks.iter().all(|s| s.layers.iter().all(|l| l.clip.tracks.is_empty())));
+                    }
+                    1 => {
+                        // batch [delete, pose] MUST reject ENTIRE batch before deleting!
+                        let rb = bus.propose("batch".into(), json!({"calls": [
+                            {"name": "delete_clip", "arguments": {"index": del_clip}},
+                            {"name": "set_bone_pose", "arguments": pose}
+                        ]}), Arc::new(AtomicBool::new(true))).unwrap();
+                        app.chat_logic(&bus.ctx, None);
+                        assert!(rb.try_recv().unwrap().is_err(), "bound={bound_clip} del={del_clip} batch[del,pose] must fail");
+                        assert_eq!(app.stacks.len(), 2, "rejected batch[del,pose] must not execute delete_clip");
+                        assert!(app.stacks.iter().all(|s| s.layers.iter().all(|l| l.clip.tracks.is_empty())));
+                    }
+                    2 => {
+                        // batch [get_scene_info, delete] -> separate pose MUST fail
+                        let rb = bus.propose("batch".into(), json!({"calls": [
+                            {"name": "get_scene_info", "arguments": {}},
+                            {"name": "delete_clip", "arguments": {"index": del_clip}}
+                        ]}), Arc::new(AtomicBool::new(true))).unwrap();
+                        app.chat_logic(&bus.ctx, None);
+                        assert!(rb.try_recv().unwrap().is_ok());
+                        let rp = bus.propose("set_bone_pose".into(), pose, Arc::new(AtomicBool::new(true))).unwrap();
+                        app.chat_logic(&bus.ctx, None);
+                        assert!(rp.try_recv().unwrap().is_err(), "bound={bound_clip} del={del_clip} batch[info,del] must invalidate");
+                        assert!(app.stacks.iter().all(|s| s.layers.iter().all(|l| l.clip.tracks.is_empty())));
+                    }
+                    3 => {
+                        // batch [select_clip(bound), delete] -> separate pose MUST fail
+                        let rb = bus.propose("batch".into(), json!({"calls": [
+                            {"name": "select_clip", "arguments": {"index": bound_clip}},
+                            {"name": "delete_clip", "arguments": {"index": del_clip}}
+                        ]}), Arc::new(AtomicBool::new(true))).unwrap();
+                        app.chat_logic(&bus.ctx, None);
+                        assert!(rb.try_recv().unwrap().is_ok());
+                        let rp = bus.propose("set_bone_pose".into(), pose, Arc::new(AtomicBool::new(true))).unwrap();
+                        app.chat_logic(&bus.ctx, None);
+                        assert!(rp.try_recv().unwrap().is_err(), "bound={bound_clip} del={del_clip} batch[sel,del] must invalidate");
+                        assert!(app.stacks.iter().all(|s| s.layers.iter().all(|l| l.clip.tracks.is_empty())));
+                    }
+                    _ => {
+                        // batch [delete, select_clip(0), select_layer(1), pose] MUST succeed on layer B!
+                        let rb = bus.propose("batch".into(), json!({"calls": [
+                            {"name": "delete_clip", "arguments": {"index": del_clip}},
+                            {"name": "select_clip", "arguments": {"index": 0}},
+                            {"name": "select_layer", "arguments": {"layer": 1}},
+                            {"name": "set_bone_pose", "arguments": pose}
+                        ]}), Arc::new(AtomicBool::new(true))).unwrap();
+                        app.chat_logic(&bus.ctx, None);
+                        assert!(rb.try_recv().unwrap().is_ok(), "bound={bound_clip} del={del_clip} explicit re-select after delete must succeed");
+                        assert!(!app.stacks[0].layers[1].clip.tracks.is_empty());
+                        assert!(app.stacks[0].layers[0].clip.tracks.is_empty());
+                    }
+                }
+                assert!(!bus.stopped());
+            }
+        }
+
+        // P1-01 (5th audit): `batch [new_clip / duplicate_clip, delete_clip(2)]` followed by separate `set_bone_pose`
+        // MUST invalidate binding and reject the pose (never use post-batch `after.clip` for an earlier step)!
+        for bound_clip in [0usize, 1] {
+            for creator in [
+                json!({"name": "new_clip", "arguments": {"name": "temp", "rest": true}}),
+                json!({"name": "duplicate_clip", "arguments": {"index": 0, "name": "temp"}}),
+            ] {
+                app.stacks.truncate(1);
+                app.stacks[0].base.name = "base".into();
+                app.stacks[0].layers.clear();
+                app.stacks[0].add_layer("A", LayerMode::Additive);
+                app.stacks[0].add_layer("B", LayerMode::Additive);
+                app.stacks[0].active_layer = Some(0);
+                let mut second = app.stacks[0].clone();
+                second.base.name = "second".into();
+                app.stacks.push(second);
+                app.active_stack = Some(bound_clip);
+                app.stacks[bound_clip].active_layer = Some(0);
+                let rs = bus.propose("select_clip".into(), json!({"index": bound_clip}), Arc::new(AtomicBool::new(true))).unwrap();
+                app.chat_logic(&bus.ctx, None);
+                assert!(rs.try_recv().unwrap().is_ok());
+                let rl = bus.propose("select_layer".into(), json!({"layer": 0}), Arc::new(AtomicBool::new(true))).unwrap();
+                app.chat_logic(&bus.ctx, None);
+                assert!(rl.try_recv().unwrap().is_ok());
+
+                let rb = bus.propose("batch".into(), json!({"calls": [
+                    creator,
+                    {"name": "delete_clip", "arguments": {"index": 2}}
+                ]}), Arc::new(AtomicBool::new(true))).unwrap();
+                app.chat_logic(&bus.ctx, None);
+                assert!(rb.try_recv().unwrap().is_ok());
+                let rp = bus.propose("set_bone_pose".into(), json!({"bone": "root", "time": 0.375, "rotate_by_deg": [0, 17, 0]}), Arc::new(AtomicBool::new(true))).unwrap();
+                app.chat_logic(&bus.ctx, None);
+                assert!(rp.try_recv().unwrap().is_err(), "bound={bound_clip}: create+delete in batch must invalidate binding");
+                assert!(app.stacks.iter().all(|s| s.layers.iter().all(|l| l.clip.tracks.is_empty())));
+                assert!(!bus.stopped());
+            }
+        }
+
+        // P1-02 (5th audit): `duplicate_clip {}` without `index` inside `batch` MUST check `clip_synced` first
+        // (reject after delete_clip in same batch, after separate delete_clip, and after user clip switch)!
+        for &(bound_clip, del_clip) in &[(1usize, 0usize), (0, 0), (1, 1)] {
+            // (a) Combined `batch [delete_clip, duplicate_clip {}, set_bone_pose]` rejects BEFORE executing delete!
+            app.stacks.truncate(1);
+            app.stacks[0].base.name = "base".into();
+            app.stacks[0].layers.clear();
+            app.stacks[0].add_layer("A", LayerMode::Additive);
+            app.stacks[0].add_layer("B", LayerMode::Additive);
+            app.stacks[0].active_layer = Some(0);
+            let mut second = app.stacks[0].clone();
+            second.base.name = "second".into();
+            app.stacks.push(second);
+            app.active_stack = Some(bound_clip);
+            app.stacks[bound_clip].active_layer = Some(0);
+            let rs = bus.propose("select_clip".into(), json!({"index": bound_clip}), Arc::new(AtomicBool::new(true))).unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(rs.try_recv().unwrap().is_ok());
+
+            let rb = bus.propose("batch".into(), json!({"calls": [
+                {"name": "delete_clip", "arguments": {"index": del_clip}},
+                {"name": "duplicate_clip", "arguments": {}},
+                {"name": "set_bone_pose", "arguments": {"bone": "root", "time": 0.375, "rotate_by_deg": [0, 17, 0]}}
+            ]}), Arc::new(AtomicBool::new(true))).unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(rb.try_recv().unwrap().is_err(), "batch [delete, duplicate{{}}, pose] must reject");
+            assert_eq!(app.stacks.len(), 2, "rejected batch must not delete or duplicate");
+
+            // (b) Separate delete -> `batch [duplicate_clip {}]` must reject!
+            let rd = bus.propose("delete_clip".into(), json!({"index": del_clip}), Arc::new(AtomicBool::new(true))).unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(rd.try_recv().unwrap().is_ok());
+            let rdup = bus.propose("batch".into(), json!({"calls": [{"name": "duplicate_clip", "arguments": {}}]}), Arc::new(AtomicBool::new(true))).unwrap();
+            app.chat_logic(&bus.ctx, None);
+            assert!(rdup.try_recv().unwrap().is_err(), "batch [duplicate{{}}] after delete must reject");
+            assert_eq!(app.stacks.len(), 1);
+        }
+        // (c) User switches Clip 0 -> Clip 1 -> `batch [duplicate_clip {}]` must reject without creating second_copy!
+        app.stacks.truncate(1);
+        app.stacks[0].base.name = "base".into();
+        let mut second = app.stacks[0].clone();
+        second.base.name = "second".into();
+        app.stacks.push(second);
+        app.active_stack = Some(0);
+        let rs_u = bus.propose("select_clip".into(), json!({"index": 0}), Arc::new(AtomicBool::new(true))).unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(rs_u.try_recv().unwrap().is_ok());
+        app.active_stack = Some(1);
+        let rdup_u = bus.propose("batch".into(), json!({"calls": [{"name": "duplicate_clip", "arguments": {}}]}), Arc::new(AtomicBool::new(true))).unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(rdup_u.try_recv().unwrap().is_err(), "batch [duplicate{{}}] after user clip switch must reject");
+        assert_eq!(app.stacks.len(), 2);
+
+        // Restore 2 clean clips and re-bind to (Clip 0, Layer 0) for the remaining assertions below.
+        app.stacks.truncate(1);
+        app.stacks[0].base.name = "Clip0".into();
+        app.stacks[0].layers.clear();
+        app.stacks[0].add_layer("A", LayerMode::Additive);
+        app.stacks[0].add_layer("B", LayerMode::Additive);
+        app.stacks[0].active_layer = Some(0);
+        let mut extra = app.stacks[0].clone();
+        extra.base.name = "Clip1".into();
+        app.stacks.push(extra);
+        app.active_stack = Some(0);
+        app.stacks[0].active_layer = Some(0);
+        let rs0 = bus.propose("select_clip".into(), json!({"index": 0}), Arc::new(AtomicBool::new(true))).unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(rs0.try_recv().unwrap().is_ok());
+        let rl0 = bus.propose("select_layer".into(), json!({"layer": 0}), Arc::new(AtomicBool::new(true))).unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(rl0.try_recv().unwrap().is_ok());
+
+        // R3a: `rename_clip` by explicit index MUST NOT adopt user's switched Clip 1 / Layer 1!
+        app.active_stack = Some(1);
+        app.stacks[1].active_layer = Some(1);
+        let r_ren = bus
+            .propose("rename_clip".into(), json!({"index": 0, "name": "renamed_zero"}), Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_ren.try_recv().unwrap().is_ok());
+        let r_after_ren = bus
+            .propose("set_bone_pose".into(), json!({"bone": "root", "time": 0.3, "rotate_by_deg": [0, 12, 0]}), Arc::new(AtomicBool::new(true)))
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_after_ren.try_recv().unwrap().is_err(), "rename_clip must not re-bind drifted clip/layer");
+
+        // R3b: `batch: [get_scene_info, set_bone_pose]` MUST NOT unlock edits inside the same batch!
+        let r_batch_info = bus
+            .propose(
+                "batch".into(),
+                json!({"calls": [
+                    {"name": "get_scene_info", "arguments": {}},
+                    {"name": "set_bone_pose", "arguments": {"bone": "root", "time": 0.3, "rotate_by_deg": [0, 12, 0]}}
+                ]}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_batch_info.try_recv().unwrap().is_err(), "batch get_scene_info must not unlock same-batch edit");
+        assert!(app.stacks[1].layers[1].clip.tracks.is_empty(), "no stray keys after drifted batch");
+
+        // Explicit select_clip + select_layer in batch succeeds!
+        let r_batch_sel = bus
+            .propose(
+                "batch".into(),
+                json!({"calls": [
+                    {"name": "select_clip", "arguments": {"index": 1}},
+                    {"name": "select_layer", "arguments": {"layer": 1}},
+                    {"name": "set_bone_pose", "arguments": {"bone": "root", "time": 0.3, "rotate_by_deg": [0, 12, 0]}}
+                ]}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap();
+        app.chat_logic(&bus.ctx, None);
+        assert!(r_batch_sel.try_recv().unwrap().is_ok(), "explicit select_clip+select_layer in batch must succeed");
+        assert!(!app.stacks[1].layers[1].clip.tracks.is_empty());
+
+        // 6) True project replacement (`forget_history`) STILL cancels the running AI cleanly.
+        app.forget_history();
+        app.chat_logic(&bus.ctx, None);
+        assert!(bus.stopped(), "project/model replacement must still cancel AI");
     }
 }

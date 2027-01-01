@@ -169,7 +169,7 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 
 ## 할 수 있는 일
 
-AI가 쓰는 명령은 129개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다. 동작을 처음부터 만들거나 시안 둘을 비교할 때는 F1의 **AI 동작 시안** 또는 `animation_guide {"topic":"review"}`에서 실행 예시를 볼 수 있습니다.
+AI가 쓰는 명령은 145개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다. 동작을 처음부터 만들거나 시안 둘을 비교할 때는 F1의 **AI 동작 시안** 또는 `animation_guide {"topic":"review"}`에서 실행 예시를 볼 수 있습니다.
 
 | 묶음 | 시킬 수 있는 일 | 주요 명령 |
 |------|------|------|
@@ -776,7 +776,9 @@ validate_motion과 finalize_motion은 lock_history에 잠금·해제·다시 실
 
 ## 동작 품질 자동 보정과 W00 측정 (`motion_quality`, `evaluate_motion_quality`)
 
-원본 키와 잠근 본을 바꾸지 않고 전용 `Quality: ...` 덮어쓰기 레이어에 보정을 적용합니다. 통합 계약 `motion_quality`는 `mode`로 `preview`, `apply`, `toggle_all`, `clear_all`을 고르며, `preview`가 돌려준 `input_version`을 `apply`의 `expected_version`에 넘기면 중간에 모델·클립·소품·설정이 바뀐 경우 적용을 거부합니다(재생 시각만 바뀐 경우는 허용).
+AI 에이전트가 상황별 JSON 레시피, 15개 도구 파라미터, W00 합격 기준, 파지 7대 게이트 차단 복구표를 한 번에 읽으려면 `animation_guide {"topic": "quality"}`를 호출하거나 [동작품질_에이전트_가이드.md](../동작품질_에이전트_가이드.md)를 참고합니다.
+
+원본 키와 잠근 본을 바꾸지 않고 전용 `Quality: ...` 덮어쓰기 레이어에 보정을 적용합니다. 통합 계약 `motion_quality`는 `mode`로 `preview`, `apply`, `toggle_all`, `clear_all`을 고르며, `preview`가 돌려준 `input_version`을 `apply`의 `expected_version`에 넘기면 중간에 모델·클립·소품·설정이 바뀐 경우 적용을 거부합니다(재생 시각만 바뀐 경우는 허용). `arguments`와 중첩 `params`에는 명시적 `null`이 아닌 JSON 객체(`{}`)를 넘겨야 합니다.
 
 | 명령 | 하는 일 | 주요 인자 |
 |---|---|---|

@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::{BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -451,6 +451,9 @@ struct Stream {
 }
 impl Stream {
     fn event(&mut self, v: &Value) -> bool {
+        if is_cli_error_event(v) {
+            return false;
+        }
         if v["event"] == "step_update" && v["step_update"]["step_type"] == "agent_response" {
             self.delta
                 .push_str(v["step_update"]["text_delta"].as_str().unwrap_or(""));
@@ -504,76 +507,559 @@ impl Stream {
         true
     }
 }
+const CLI_PARSE_LINE_LIMIT: usize = 4 * 1024 * 1024;
+const CLI_DRAIN_LINE_LIMIT: usize = 16 * 1024 * 1024;
+const CLI_TOTAL_STREAM_LIMIT: usize = 64 * 1024 * 1024;
+const CLI_COMPACT_STRING_LIMIT: usize = 4096;
+
+enum CliReadLine {
+    Parsed(String, usize),
+    Compacted(String, usize),
+    HardLineOverflow,
+    Eof,
+    IoErr,
+}
+
+/// Streaming JSON-structure-preserving string compactor used only when a single stdout JSONL line
+/// exceeds `parse_max` (up to `drain_max`). Keeps all JSON keys/event types/short prefixes intact
+/// while capping individual oversized string literals (such as echoed Base64 PNG tool results) so
+/// error events and oversized final answers are never silently discarded.
+struct JsonStringCompactor {
+    out: Vec<u8>,
+    max_out: usize,
+    max_str: usize,
+    in_string: bool,
+    escaped: bool,
+    truncating: bool,
+    cur_str_len: usize,
+    overflowed: bool,
+}
+
+impl JsonStringCompactor {
+    fn new(max_out: usize, max_str: usize) -> Self {
+        Self {
+            out: Vec::new(),
+            max_out,
+            max_str,
+            in_string: false,
+            escaped: false,
+            truncating: false,
+            cur_str_len: 0,
+            overflowed: false,
+        }
+    }
+
+    fn push_out(&mut self, b: u8) {
+        if self.out.len() >= self.max_out {
+            self.overflowed = true;
+        } else {
+            self.out.push(b);
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.overflowed {
+                return;
+            }
+            if !self.in_string {
+                if b == b'"' {
+                    self.in_string = true;
+                    self.escaped = false;
+                    self.truncating = false;
+                    self.cur_str_len = 0;
+                }
+                self.push_out(b);
+                continue;
+            }
+            if self.truncating {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                    self.truncating = false;
+                    self.push_out(b'"');
+                }
+                continue;
+            }
+            if self.escaped {
+                self.escaped = false;
+                self.cur_str_len += 1;
+                self.push_out(b);
+                continue;
+            }
+            if b == b'"' {
+                self.in_string = false;
+                self.push_out(b'"');
+                continue;
+            }
+            if b == b'\\' {
+                // Avoid emitting a truncated `\uXXXX` or `\"` sequence right at the cap boundary.
+                if self.cur_str_len + 8 > self.max_str {
+                    self.truncating = true;
+                    self.escaped = true;
+                } else {
+                    self.escaped = true;
+                    self.cur_str_len += 1;
+                    self.push_out(b);
+                }
+                continue;
+            }
+            // Start truncation only at a UTF-8 lead/ASCII boundary so output stays valid UTF-8.
+            let is_utf8_cont = (b & 0xC0) == 0x80;
+            if !is_utf8_cont && self.cur_str_len + 4 > self.max_str {
+                self.truncating = true;
+                continue;
+            }
+            self.cur_str_len += 1;
+            self.push_out(b);
+        }
+    }
+}
+
+/// Reads one newline-terminated line from CLI stdout.
+/// Lines up to `parse_max` are returned verbatim; lines between `parse_max` and `drain_max` are
+/// compacted while preserving JSON event structure so large tool-result images can be classified
+/// and skipped safely without ever hiding large error events or oversized final answers.
+fn read_cli_line(r: &mut impl BufRead, parse_max: usize, drain_max: usize) -> CliReadLine {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    let mut compactor: Option<JsonStringCompactor> = None;
+    loop {
+        let avail = match r.fill_buf() {
+            Ok([]) => {
+                return if total == 0 {
+                    CliReadLine::Eof
+                } else if let Some(c) = compactor {
+                    if c.overflowed {
+                        CliReadLine::HardLineOverflow
+                    } else {
+                        CliReadLine::Compacted(String::from_utf8_lossy(&c.out).into_owned(), total)
+                    }
+                } else {
+                    CliReadLine::Parsed(String::from_utf8_lossy(&buf).into_owned(), total)
+                };
+            }
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return CliReadLine::IoErr,
+        };
+        let (take, found_nl) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+        total += take;
+        if total > drain_max {
+            r.consume(take);
+            return CliReadLine::HardLineOverflow;
+        }
+        if let Some(c) = compactor.as_mut() {
+            c.feed(&avail[..take]);
+            if c.overflowed {
+                r.consume(take);
+                return CliReadLine::HardLineOverflow;
+            }
+        } else if buf.len() + take <= parse_max {
+            buf.extend_from_slice(&avail[..take]);
+        } else {
+            let mut c = JsonStringCompactor::new(
+                parse_max,
+                CLI_COMPACT_STRING_LIMIT.min((parse_max / 4).max(64)),
+            );
+            c.feed(&buf);
+            buf.clear();
+            buf.shrink_to_fit();
+            c.feed(&avail[..take]);
+            if c.overflowed {
+                r.consume(take);
+                return CliReadLine::HardLineOverflow;
+            }
+            compactor = Some(c);
+        }
+        r.consume(take);
+        if found_nl {
+            return if let Some(c) = compactor {
+                CliReadLine::Compacted(String::from_utf8_lossy(&c.out).into_owned(), total)
+            } else {
+                CliReadLine::Parsed(String::from_utf8_lossy(&buf).into_owned(), total)
+            };
+        }
+    }
+}
+
+fn has_bounded_auth_phrase(lower: &str, needle: &str, at_start: bool, at_eof: bool) -> bool {
+    let bytes = lower.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + nlen;
+        let prev_ok = match idx.checked_sub(1).map(|i| bytes[i]) {
+            None => at_start,
+            Some(b) => !b.is_ascii_alphanumeric() && b != b'_' && b != b'/' && b != b'\\',
+        };
+        let next_ok = match bytes.get(end).copied() {
+            // Defer chunk-end matches until the next chunk (with overlap tail) or true EOF
+            // reveals whether the token continues (e.g., `status 401` + `0` -> `status 4010`).
+            None => at_eof,
+            Some(b'.') => match bytes.get(end + 1).copied() {
+                None => at_eof,
+                Some(c) => !c.is_ascii_alphanumeric(),
+            },
+            Some(b) => !b.is_ascii_alphanumeric() && b != b'_' && b != b'/' && b != b'\\',
+        };
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_auth_failure_hint_bounded(text: &str, at_start: bool, at_eof: bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "not logged in",
+        "login required",
+        "please login",
+        "please sign in",
+        "authentication failed",
+        "auth failed",
+        "authentication_error",
+        "invalid api key",
+        "invalid_api_key",
+        "invalid_auth_token",
+        "expired token",
+        "token expired",
+        "401 unauthorized",
+        "http 401",
+        "http/1.1 401",
+        "http/2 401",
+        "status 401",
+        "status: 401",
+        "status=401",
+        "code 401",
+        "error 401",
+        "error: unauthorized",
+        "\"unauthorized\"",
+    ];
+    PHRASES
+        .iter()
+        .any(|p| has_bounded_auth_phrase(&lower, p, at_start, at_eof))
+}
+
+fn contains_auth_failure_hint(text: &str) -> bool {
+    contains_auth_failure_hint_bounded(text, true, true)
+}
+
+fn is_cli_error_event(v: &Value) -> bool {
+    if matches!(v["type"].as_str(), Some("turn.failed" | "error")) {
+        return true;
+    }
+    if v["type"].as_str() == Some("result")
+        && (v["is_error"] == true || v["subtype"].as_str() != Some("success"))
+    {
+        return true;
+    }
+    if v["event"].as_str() == Some("error") {
+        return true;
+    }
+    if v["event"].as_str() == Some("result")
+        && v["result"]["status"].as_str() != Some("SUCCESS")
+    {
+        return true;
+    }
+    false
+}
+
+fn event_has_auth_hint(v: &Value) -> bool {
+    for candidate in [
+        v["message"].as_str(),
+        v["error"]["message"].as_str(),
+        v["error"].as_str(),
+        v["result"].as_str(),
+        v["result"]["error"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if contains_auth_failure_hint(candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_confirmed_tool_result_event(v: &Value) -> bool {
+    match v["type"].as_str() {
+        Some("item.completed" | "item.started" | "item.updated") => matches!(
+            v["item"]["type"].as_str(),
+            Some(
+                "mcp_tool_call"
+                    | "command_execution"
+                    | "tool_call"
+                    | "function_call"
+                    | "function_call_output"
+                    | "web_search"
+                    | "file_change"
+            )
+        ),
+        Some("user" | "tool_result" | "tool_use" | "function_response" | "mcp_tool_call") => true,
+        Some("assistant") => {
+            let Some(blocks) = v["message"]["content"].as_array() else {
+                return false;
+            };
+            !blocks.is_empty() && blocks.iter().all(|b| b["type"].as_str() == Some("tool_use"))
+        }
+        _ => {
+            v["event"].as_str() == Some("step_update")
+                && matches!(
+                    v["step_update"]["step_type"].as_str(),
+                    Some(st) if st != "agent_response"
+                )
+        }
+    }
+}
+
+enum CliStreamMsg {
+    Event(Value),
+    CompactedEvent(Value),
+    Overflow(&'static str),
+    IoError,
+}
+
 fn process(cmd: &mut Command, prompt: String, bus: &Bus) -> Result<String, String> {
-    let fail = t(
-        "CLI 연결이나 로그인을 확인하세요.",
-        "Check the CLI connection and sign-in.",
+    let spawn_fail = t(
+        "CLI 실행에 실패했습니다. 설치 위치와 권한을 확인하세요.",
+        "Failed to start CLI. Check installation and permissions.",
     );
+    let io_fail = t(
+        "CLI 출력 읽기 중 오류가 발생했습니다.",
+        "Failed while reading CLI output.",
+    );
+    let overflow_fail = t(
+        "CLI 응답 크기가 안전 한도를 초과했습니다. 화면 캡처는 한 번에 4~6장 이하로 나누어 요청하세요.",
+        "CLI output exceeded the safety size limit. Split viewport captures into 4–6 frames per call.",
+    );
+    let cli_err_fail = t(
+        "CLI가 오류를 반환했습니다. 잠시 후 다시 시도해 주세요.",
+        "CLI returned an error event. Please retry.",
+    );
+    let cli_auth_err_fail = t(
+        "CLI 인증 오류가 발생했습니다. 로그인 상태를 확인하세요.",
+        "CLI returned an authentication error. Check sign-in.",
+    );
+    let stopped_fail = t("중지했습니다.", "Stopped.");
+    let timeout_fail = t(
+        "최대 실행 시간(15분)을 넘어 CLI 요청을 중지했습니다.",
+        "CLI request timed out after 15 minutes.",
+    );
+
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (mut child, job) = win::spawn(cmd).ok_or(fail)?;
-    let mut stdin = child.stdin.take().ok_or(fail)?;
-    let stdout = child.stdout.take().ok_or(fail)?;
-    let mut stderr = child.stderr.take().ok_or(fail)?;
+    let (mut child, job) = win::spawn(cmd).ok_or(spawn_fail)?;
+    let mut stdin = child.stdin.take().ok_or(spawn_fail)?;
+    let stdout = child.stdout.take().ok_or(spawn_fail)?;
+    let mut stderr = child.stderr.take().ok_or(spawn_fail)?;
     std::thread::spawn(move || {
         let _ = stdin.write_all(prompt.as_bytes());
     });
-    std::thread::spawn(move || {
-        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+    let stderr_auth_hint = Arc::new(AtomicBool::new(false));
+    let stderr_auth_flag = stderr_auth_hint.clone();
+    let stderr_thread = std::thread::spawn(move || {
+        // Scan stderr incrementally across chunk and line boundaries up to 4 MiB without
+        // retaining or exposing raw stderr content or credentials. Matches reaching the end
+        // of an intermediate read are deferred until the next chunk or true EOF confirms
+        // the right boundary (preventing `status 401` | `0` false positives).
+        const STDERR_SCAN_LIMIT: usize = 4 * 1024 * 1024;
+        const OVERLAP: usize = 128;
+        let mut buf = [0u8; 4096];
+        let mut tail = Vec::with_capacity(OVERLAP);
+        let mut scanned = 0usize;
+        let mut tail_at_start = true;
+        let mut hit_eof = false;
+        let mut hit_limit = false;
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => {
+                    hit_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if !stderr_auth_flag.load(Ordering::Relaxed) {
+                        if scanned < STDERR_SCAN_LIMIT {
+                            let mut window = Vec::with_capacity(tail.len() + n);
+                            window.extend_from_slice(&tail);
+                            window.extend_from_slice(&buf[..n]);
+                            let text = String::from_utf8_lossy(&window);
+                            if contains_auth_failure_hint_bounded(&text, tail_at_start, false) {
+                                stderr_auth_flag.store(true, Ordering::Release);
+                            }
+                            if window.len() > OVERLAP {
+                                tail_at_start = false;
+                            }
+                            let keep = window.len().min(OVERLAP);
+                            tail.clear();
+                            tail.extend_from_slice(&window[window.len() - keep..]);
+                            scanned = scanned.saturating_add(n);
+                        } else {
+                            hit_limit = true;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if hit_eof
+            && !hit_limit
+            && !stderr_auth_flag.load(Ordering::Relaxed)
+            && !tail.is_empty()
+        {
+            let text = String::from_utf8_lossy(&tail);
+            if contains_auth_failure_hint_bounded(&text, tail_at_start, true) {
+                stderr_auth_flag.store(true, Ordering::Release);
+            }
+        }
     });
     let (tx, rx) = mpsc::sync_channel(16);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let mut n = 0;
-        while let Ok(s) = anim_core::tools::bridge::line(&mut reader, 1024 * 1024) {
-            n += s.len();
-            if n > 8 * 1024 * 1024 {
-                let _ = tx.send(None);
-                break;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')) else {
-                continue;
-            };
-            if !v["type"].is_string() && !v["event"].is_string() {
-                continue;
-            }
-            if tx.send(Some(v)).is_err() {
-                break;
+        let mut total_bytes = 0usize;
+        loop {
+            match read_cli_line(&mut reader, CLI_PARSE_LINE_LIMIT, CLI_DRAIN_LINE_LIMIT) {
+                CliReadLine::Parsed(s, bytes) => {
+                    total_bytes += bytes;
+                    if total_bytes > CLI_TOTAL_STREAM_LIMIT {
+                        let _ = tx.send(CliStreamMsg::Overflow("total_stream_limit"));
+                        break;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')) else {
+                        continue;
+                    };
+                    if !v["type"].is_string() && !v["event"].is_string() {
+                        continue;
+                    }
+                    if tx.send(CliStreamMsg::Event(v)).is_err() {
+                        break;
+                    }
+                }
+                CliReadLine::Compacted(s, bytes) => {
+                    total_bytes += bytes;
+                    if total_bytes > CLI_TOTAL_STREAM_LIMIT {
+                        let _ = tx.send(CliStreamMsg::Overflow("total_stream_limit"));
+                        break;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')) else {
+                        let _ = tx.send(CliStreamMsg::Overflow("oversized_unclassified_event"));
+                        break;
+                    };
+                    if !v["type"].is_string() && !v["event"].is_string() {
+                        let _ = tx.send(CliStreamMsg::Overflow("oversized_unclassified_event"));
+                        break;
+                    }
+                    if tx.send(CliStreamMsg::CompactedEvent(v)).is_err() {
+                        break;
+                    }
+                }
+                CliReadLine::HardLineOverflow => {
+                    let _ = tx.send(CliStreamMsg::Overflow("single_line_limit"));
+                    break;
+                }
+                CliReadLine::Eof => break,
+                CliReadLine::IoErr => {
+                    let _ = tx.send(CliStreamMsg::IoError);
+                    break;
+                }
             }
         }
     });
     let start = Instant::now();
     let mut state = Stream::default();
     let mut sent = String::new();
-    let result = loop {
-        if bus.stopped() || start.elapsed() > Duration::from_secs(900) {
-            break Err(fail.into());
+    let mut non_zero_exit: Option<i32> = None;
+    let mut cli_event_err_auth: Option<bool> = None;
+    let mut result = loop {
+        if bus.stopped() {
+            break Err(stopped_fail.into());
+        }
+        if start.elapsed() > Duration::from_secs(900) {
+            break Err(timeout_fail.into());
         }
         match rx.recv_timeout(Duration::from_millis(40)) {
-            Ok(Some(v)) if state.event(&v) => {
+            Ok(CliStreamMsg::Event(v)) => {
+                if !state.event(&v) {
+                    cli_event_err_auth = Some(event_has_auth_hint(&v));
+                    break Err(String::new());
+                }
                 if !state.done && !state.answer.trim().is_empty() && sent != state.answer {
                     sent = state.answer.clone();
                     if !bus.send(Event::Assistant(sent.chars().take(16384).collect())) {
-                        break Err(fail.into());
+                        break Err(stopped_fail.into());
                     }
                 }
+            }
+            Ok(CliStreamMsg::CompactedEvent(v)) => {
+                if is_cli_error_event(&v) {
+                    cli_event_err_auth = Some(event_has_auth_hint(&v));
+                    break Err(String::new());
+                }
+                if is_confirmed_tool_result_event(&v) {
+                    // Confirmed large tool result (e.g., Base64 PNG capture): omit payload safely.
+                    continue;
+                }
+                // Oversized final answer or unclassified event: fail closed instead of keeping an earlier draft.
+                break Err(format!("{overflow_fail} (oversized_response_event)"));
+            }
+            Ok(CliStreamMsg::Overflow(kind)) => {
+                break Err(format!("{overflow_fail} ({kind})"));
+            }
+            Ok(CliStreamMsg::IoError) => {
+                break Err(io_fail.into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(status) = child.try_wait().map_err(|_| fail)? {
+                if let Some(status) = child.try_wait().map_err(|_| io_fail)? {
                     if status.success() && state.done && !state.answer.trim().is_empty() {
                         break Ok(state.answer);
                     }
-                    break Err(fail.into());
+                    if let Some(code) = status.code().filter(|&c| c != 0) {
+                        non_zero_exit = Some(code);
+                        break Err(String::new());
+                    }
+                    break Err(t(
+                        "CLI 응답이 완료되기 전에 끝났습니다. 잠시 후 다시 시도해 주세요.",
+                        "CLI ended before completing the response. Please retry.",
+                    )
+                    .into());
                 }
                 std::thread::sleep(Duration::from_millis(20))
             }
-            _ => break Err(fail.into()),
         }
     };
     drop(job);
     let _ = child.wait();
+    let _ = stderr_thread.join();
+    if let Some(ev_auth) = cli_event_err_auth {
+        let auth = ev_auth || stderr_auth_hint.load(Ordering::Acquire);
+        result = Err(if auth { cli_auth_err_fail } else { cli_err_fail }.into());
+    } else if let Some(code) = non_zero_exit {
+        result = if stderr_auth_hint.load(Ordering::Acquire) {
+            Err(format!(
+                "{} (exit {code}). {}",
+                t("CLI가 비정상 종료되었습니다", "CLI exited abnormally"),
+                t("로그인 상태를 확인하세요.", "Check sign-in.")
+            ))
+        } else {
+            Err(format!(
+                "{} (exit {code}).",
+                t("CLI가 비정상 종료되었습니다", "CLI exited abnormally")
+            ))
+        };
+    }
     result
 }
 // Only a directory we just created with a random non-user-controlled name
@@ -774,6 +1260,208 @@ fn cancel_mock_process_with_descendant() {
     });
     assert!(process(&mut mock, "fixture".into(), &bus).is_err());
     assert!(bus.stopped() && start.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cli_stream_handles_large_capture_and_distinguishes_errors() {
+    // 1) Unit check on `read_cli_line`: oversized JSON line within drain limit is compacted while
+    //    preserving valid JSON structure and event type, followed by normal line; above drain limit -> HardLineOverflow.
+    let big = format!(
+        "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"mcp_tool_call\",\"data\":\"{}\"}}}}\n{{\"type\":\"turn.completed\"}}\n",
+        "A".repeat(6000)
+    );
+    let mut cur = std::io::Cursor::new(big.as_bytes());
+    match read_cli_line(&mut cur, 1000, 10000) {
+        CliReadLine::Compacted(s, _) => {
+            let v: Value = serde_json::from_str(&s).expect("compacted JSON must stay valid");
+            assert_eq!(v["type"], "item.completed");
+            assert_eq!(v["item"]["type"], "mcp_tool_call");
+            assert!(is_confirmed_tool_result_event(&v));
+        }
+        _ => panic!("expected Compacted"),
+    }
+    assert!(matches!(
+        read_cli_line(&mut cur, 1000, 10000),
+        CliReadLine::Parsed(s, _) if s.contains("turn.completed")
+    ));
+    let mut cur_over = std::io::Cursor::new(big.as_bytes());
+    assert!(matches!(
+        read_cli_line(&mut cur_over, 50, 120),
+        CliReadLine::HardLineOverflow
+    ));
+
+    let mk_bus = || {
+        let (tx, rx) = mpsc::sync_channel(8);
+        (
+            Bus {
+                tx,
+                stop: Arc::new(AtomicBool::new(false)),
+                ctx: egui::Context::default(),
+            },
+            rx,
+        )
+    };
+
+    // 2) Live mock process emitting >1MiB (1.5MiB) and >4MiB (4.5MiB) confirmed tool-result events still completes!
+    let (bus, _rx) = mk_bus();
+    let mut mock = Command::new("powershell.exe");
+    clean(&mut mock);
+    mock.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        r#"$p1='A'*1500000; $p2='B'*4500000; Write-Output ('{"type":"item.completed","item":{"type":"mcp_tool_call","png":"'+$p1+'"}}'); Write-Output ('{"type":"item.completed","item":{"type":"mcp_tool_call","png":"'+$p2+'"}}'); Write-Output '{"type":"item.completed","item":{"type":"agent_message","text":"done_large"}}'; Write-Output '{"type":"turn.completed"}'"#,
+    ]);
+    assert_eq!(process(&mut mock, "fixture".into(), &bus).unwrap(), "done_large");
+
+    // 3) R4a: Oversized (>4MiB) error event followed by short ok + turn.completed + exit 0 MUST FAIL (never Ok("ok"))!
+    let (bus, _rx) = mk_bus();
+    let mut err_big = Command::new("powershell.exe");
+    clean(&mut err_big);
+    err_big.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        r#"$m='E'*4718592; Write-Output ('{"type":"error","message":"'+$m+'"}'); Write-Output '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'; Write-Output '{"type":"turn.completed"}'"#,
+    ]);
+    let e_big = process(&mut err_big, "fixture".into(), &bus).unwrap_err();
+    assert!(e_big.contains("오류") || e_big.contains("error"), "expected CLI error, got: {e_big}");
+
+    // 4) R4b: Short draft followed by oversized (>4MiB) final agent_message MUST FAIL with size error (never Ok("draft"))!
+    let (bus, _rx) = mk_bus();
+    let mut ans_big = Command::new("powershell.exe");
+    clean(&mut ans_big);
+    ans_big.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        r#"$a='X'*4500000; Write-Output '{"type":"item.completed","item":{"type":"agent_message","text":"draft"}}'; Write-Output ('{"type":"item.completed","item":{"type":"agent_message","text":"'+$a+'"}}'); Write-Output '{"type":"turn.completed"}'"#,
+    ]);
+    let e_ans = process(&mut ans_big, "fixture".into(), &bus).unwrap_err();
+    assert!(e_ans.contains("oversized_response_event"), "expected oversized_response_event, got: {e_ans}");
+
+    // 5) R5: Non-zero exit codes without auth stderr MUST report neutral exit error without misleading login text!
+    for code in [1, 7, 17] {
+        let (bus, _rx) = mk_bus();
+        let mut fail_cmd = Command::new("powershell.exe");
+        clean(&mut fail_cmd);
+        fail_cmd.args(["-NoProfile", "-NonInteractive", "-Command", &format!("exit {code}")]);
+        let err = process(&mut fail_cmd, "fixture".into(), &bus).unwrap_err();
+        assert!(err.contains(&format!("exit {code}")), "expected exit {code} in error, got: {err}");
+        assert!(!err.contains("로그인") && !err.contains("sign-in"), "neutral exit {code} must not claim login error: {err}");
+    }
+
+    // Explicit auth failure on stderr attaches login hint without leaking raw stderr tokens.
+    let (bus, _rx) = mk_bus();
+    let mut auth_cmd = Command::new("powershell.exe");
+    clean(&mut auth_cmd);
+    auth_cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::Error.WriteLine('401 Unauthorized secret_tok_999'); exit 1",
+    ]);
+    let err_auth = process(&mut auth_cmd, "fixture".into(), &bus).unwrap_err();
+    assert!(err_auth.contains("exit 1") && (err_auth.contains("로그인") || err_auth.contains("sign-in")), "got: {err_auth}");
+    assert!(!err_auth.contains("secret_tok_999"), "must never leak raw stderr: {err_auth}");
+
+    // R4-b: Short AND oversized `{"event":"error"}` MUST both fail identically (never Ok("ok"))!
+    for sz in [25usize, 4_718_592] {
+        let (bus, _rx) = mk_bus();
+        let mut ev_err = Command::new("powershell.exe");
+        clean(&mut ev_err);
+        ev_err.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                r#"$m='E'*{sz}; Write-Output ('{{"event":"error","message":"'+$m+'"}}'); Write-Output '{{"event":"result","result":{{"status":"SUCCESS","response":"ok"}}}}'"#
+            ),
+        ]);
+        let e = process(&mut ev_err, "fixture".into(), &bus).unwrap_err();
+        assert!(e.contains("오류") || e.contains("error"), "event:error size={sz} must fail, got: {e}");
+    }
+
+    // R5-b: False positives (local exception, status 4010, file path) MUST NOT trigger login hint;
+    // late stderr (>8KiB) AND stderr-before-turn.failed MUST both trigger login hint!
+    for false_pos in [
+        "System.UnauthorizedAccessException: Access to local file denied",
+        "Local file conversion returned status 4010",
+        "C:/Users/Example/not logged in.txt: File not found",
+    ] {
+        assert!(!contains_auth_failure_hint(false_pos), "false positive on: {false_pos}");
+        let (bus, _rx) = mk_bus();
+        let mut fp_cmd = Command::new("powershell.exe");
+        clean(&mut fp_cmd);
+        fp_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("[Console]::Error.WriteLine('{false_pos}'); exit 7"),
+        ]);
+        let err = process(&mut fp_cmd, "fixture".into(), &bus).unwrap_err();
+        assert!(err.contains("exit 7") && !err.contains("로그인") && !err.contains("sign-in"), "false positive for {false_pos}: {err}");
+    }
+
+    // Late stderr (>9,000 bytes before HTTP 401 Unauthorized) MUST detect auth hint!
+    let (bus, _rx) = mk_bus();
+    let mut late_auth = Command::new("powershell.exe");
+    clean(&mut late_auth);
+    late_auth.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::Error.WriteLine(('D'*9000) + \"`nHTTP 401 Unauthorized\"); exit 7",
+    ]);
+    let err_late = process(&mut late_auth, "fixture".into(), &bus).unwrap_err();
+    assert!(err_late.contains("exit 7") && (err_late.contains("로그인") || err_late.contains("sign-in")), "late stderr auth missed: {err_late}");
+
+    // Stderr 401 before turn.failed MUST also detect auth hint after child/stderr drain!
+    let (bus, _rx) = mk_bus();
+    let mut race_auth = Command::new("powershell.exe");
+    clean(&mut race_auth);
+    race_auth.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::Error.WriteLine('HTTP 401 Unauthorized'); [Console]::Error.Flush(); Start-Sleep -Milliseconds 50; Write-Output '{\"type\":\"turn.failed\"}'; [Console]::Out.Flush(); Start-Sleep -Milliseconds 100; exit 1",
+    ]);
+    let err_race = process(&mut race_auth, "fixture".into(), &bus).unwrap_err();
+    assert!(err_race.contains("로그인") || err_race.contains("sign-in"), "stderr-before-turn.failed auth missed: {err_race}");
+
+    // R5-chunk-boundary: `status 4010` split across chunk/write boundaries MUST NOT false-positive,
+    // while genuine `status 401` right at EOF (with no trailing newline) MUST still trigger login hint!
+    for script in [
+        "[Console]::Error.Write('Local file conversion returned status 401'); [Console]::Error.Flush(); Start-Sleep -Milliseconds 50; [Console]::Error.WriteLine('0 secret_tok'); exit 7",
+        "[Console]::Error.WriteLine(('A'*4085) + ' status 4010 secret_tok'); exit 7",
+        "[Console]::Error.WriteLine(('A'*4084) + ' status 4010 secret_tok'); exit 7",
+        "[Console]::Error.WriteLine(('A'*4086) + ' status 4010 secret_tok'); exit 7",
+    ] {
+        let (bus, _rx) = mk_bus();
+        let mut cmd = Command::new("powershell.exe");
+        clean(&mut cmd);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        let err = process(&mut cmd, "fixture".into(), &bus).unwrap_err();
+        assert!(
+            err.contains("exit 7") && !err.contains("로그인") && !err.contains("sign-in") && !err.contains("secret_tok"),
+            "split 4010 must stay neutral: {err}"
+        );
+    }
+    let (bus, _rx) = mk_bus();
+    let mut eof_401 = Command::new("powershell.exe");
+    clean(&mut eof_401);
+    eof_401.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::Error.Write(('A'*4085) + ' status 401'); exit 7",
+    ]);
+    let err_eof = process(&mut eof_401, "fixture".into(), &bus).unwrap_err();
+    assert!(
+        err_eof.contains("exit 7") && (err_eof.contains("로그인") || err_eof.contains("sign-in")),
+        "genuine status 401 at exact EOF must keep login hint: {err_eof}"
+    );
 }
 
 pub(super) fn agy_models() -> Option<String> {

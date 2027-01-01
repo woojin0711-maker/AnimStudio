@@ -219,9 +219,6 @@ impl Chat {
             }
             if self.run.is_none() && !profile.models.custom && profile.model.is_empty() {
                 profile.model = list.first().cloned().unwrap_or_default();
-                if !profile.model.is_empty() {
-                    self.consent = false
-                }
             }
             profile.models.codex_levels = levels;
             profile.models.list = list;

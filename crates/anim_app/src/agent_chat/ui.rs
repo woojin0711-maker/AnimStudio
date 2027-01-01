@@ -140,7 +140,6 @@ impl Chat {
                         }
                         profile.model = id.clone();
                         profile.models.custom = false;
-                        self.consent = false
                     }
                 }
                 if field(
@@ -153,7 +152,6 @@ impl Chat {
                 .clicked()
                 {
                     profile.models.custom = true;
-                    self.consent = false;
                 }
             });
         field(
@@ -166,8 +164,8 @@ impl Chat {
     }
     fn custom_model(&mut self, ui: &mut Ui) {
         let profile = &mut self.profiles[self.provider as usize];
-        if profile.models.custom
-            && field(
+        if profile.models.custom {
+            let _ = field(
                 ui.add(
                     TextEdit::singleline(&mut profile.model)
                         .hint_text(t("모델 이름", "Model ID"))
@@ -177,10 +175,7 @@ impl Chat {
                     "서버의 모델 이름을 입력하세요. CLI 기본값은 빈칸입니다.",
                     "Enter the model ID or leave blank for CLI defaults.",
                 ),
-            )
-            .changed()
-        {
-            self.consent = false
+            );
         }
     }
     fn instruction_settings(&mut self, ui: &mut Ui) {
@@ -324,7 +319,6 @@ impl Chat {
             .changed()
             {
                 profile.key.clear();
-                self.consent = false;
             }
             if !profile.env {
                 ui.label(if p == Provider::Local {
@@ -421,7 +415,9 @@ impl Chat {
             }
         }
         if previous != (profile.base.clone(), profile.key.clone(), profile.env) {
-            self.consent = false;
+            if previous.0 != profile.base {
+                self.consent = false;
+            }
             if !profile.models.custom {
                 profile.model.clear()
             }
@@ -482,6 +478,16 @@ impl Chat {
                     ),
                 );
             });
+        field(
+            ui.checkbox(
+                &mut self.consent,
+                t("전송 동의 유지", "Remember sharing consent"),
+            ),
+            t(
+                "한 번 동의하면 앱을 다시 열거나 모델을 바꿔도 다시 묻지 않습니다. 끄면 다음 질문 전에 다시 동의 버튼을 보여 줍니다.",
+                "Keep sharing consent across restarts and model changes. Uncheck to ask again before the next message.",
+            ),
+        );
         field(
             ui.checkbox(
                 &mut self.autosave,
@@ -840,7 +846,7 @@ impl Chat {
                 if button(ui,if folder{t("폴더","Folder")}else{t("+ 파일","File")},t("선택한 경로를 질문에 넣습니다. 이 범위의 파일은 다시 묻지 않고 변경할 수 있습니다.","Insert a path. Files in this selection may be changed without further prompts.")){
                     let dialog=rfd::FileDialog::new();
                     if let Some(p)=if folder{dialog.pick_folder()}else{dialog.pick_file()}{
-                        if paths::safe(&p){self.input.push_str(&format!(" \"{}\" ",p.display()));self.grants.push(p);self.consent=false}
+                        if paths::safe(&p){self.input.push_str(&format!(" \"{}\" ",p.display()));self.grants.push(p)}
                         else{self.error=t("직접 접근 가능한 로컬 경로를 고르세요.","Choose a local path without links.").into()}
                     }
                 }
@@ -1307,16 +1313,7 @@ fn long_chat_approval_click_reaches_fixed_button() {
     chat.run = Some(Run {
         bus,
         events,
-        stamp: TargetStamp {
-            room: 0,
-            project: 0,
-            revision: 0,
-            clip: None,
-            layer: None,
-            bones: vec![],
-            primary: None,
-            options: [false; 3],
-        },
+        stamp: TargetStamp::default(),
         cli: false,
         pending: Some(proposal),
         approved: false,

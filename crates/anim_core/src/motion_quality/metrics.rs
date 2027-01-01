@@ -703,6 +703,116 @@ pub fn measure_grip_error(
 
 /// Clip-aware variant of `measure_grip_error` that evaluates animated `prop.tracks` for `clip_index`.
 #[allow(clippy::too_many_arguments)]
+/// Collects discontinuity center times from `stack`'s base clip and enabled layers:
+/// - enabled layers' `active_range` `(start, end)` endpoints
+/// - enabled layers' `weight_keys` timestamps
+/// - Step-interpolated intervals on the base clip and enabled layers: for each channel
+///   (`translations`, `rotations`, `scales`), whenever key `i` uses Step interpolation
+///   (clip-wide `Interpolation::Step`, per-key `interpolation == Some(Step)`, or that
+///   channel's per-axis `TangentMode::Step`), collects BOTH `keys[i].0` AND the next key
+///   `keys[i + 1].0` where the held value jumps.
+pub(crate) fn layer_discontinuity_centers(stack: &LayerStack) -> Vec<f64> {
+    let mut centers = Vec::new();
+    let collect_channel_steps =
+        |clip_step: bool, tr: &crate::clip::Track, channel: usize, times: &[f64], out: &mut Vec<f64>| {
+            for (i, &t) in times.iter().enumerate() {
+                let is_step = if clip_step {
+                    true
+                } else if let Some(kt) = tr.key_tangent_at(t, 1e-3) {
+                    let axis_step = match channel {
+                        0 => kt.t.iter().flatten().any(|c| c.mode == crate::curve::TangentMode::Step),
+                        1 => kt.r.iter().flatten().any(|c| c.mode == crate::curve::TangentMode::Step),
+                        _ => kt.s.iter().flatten().any(|c| c.mode == crate::curve::TangentMode::Step),
+                    };
+                    kt.interpolation == Some(crate::clip::Interpolation::Step) || axis_step
+                } else {
+                    false
+                };
+                if is_step {
+                    out.push(t);
+                    if let Some(&next_t) = times.get(i + 1) {
+                        out.push(next_t);
+                    }
+                }
+            }
+        };
+    let collect_clip_steps = |clip: &crate::clip::Clip, out: &mut Vec<f64>| {
+        let clip_step = clip.interpolation == crate::clip::Interpolation::Step;
+        for tr in &clip.tracks {
+            let t_times: Vec<f64> = tr.translations.iter().map(|&(t, _)| t).collect();
+            let r_times: Vec<f64> = tr.rotations.iter().map(|&(t, _)| t).collect();
+            let s_times: Vec<f64> = tr.scales.iter().map(|&(t, _)| t).collect();
+            collect_channel_steps(clip_step, tr, 0, &t_times, out);
+            collect_channel_steps(clip_step, tr, 1, &r_times, out);
+            collect_channel_steps(clip_step, tr, 2, &s_times, out);
+            // Also keep explicit Step tangent timestamps even if a channel key sits slightly shifted.
+            for (t, kt) in &tr.key_tangents {
+                let has_step = kt.interpolation == Some(crate::clip::Interpolation::Step)
+                    || kt.t.iter().flatten().any(|c| c.mode == crate::curve::TangentMode::Step)
+                    || kt.r.iter().flatten().any(|c| c.mode == crate::curve::TangentMode::Step)
+                    || kt.s.iter().flatten().any(|c| c.mode == crate::curve::TangentMode::Step);
+                if has_step {
+                    out.push(*t);
+                }
+            }
+        }
+    };
+    collect_clip_steps(&stack.base, &mut centers);
+    for l in &stack.layers {
+        if !l.enabled {
+            continue;
+        }
+        if let Some((a, b)) = l.active_range {
+            if a.is_finite() {
+                centers.push(a);
+            }
+            if b.is_finite() {
+                centers.push(b);
+            }
+        }
+        for &(t, _) in &l.weight_keys {
+            if t.is_finite() {
+                centers.push(t);
+            }
+        }
+        collect_clip_steps(&l.clip, &mut centers);
+    }
+    centers.retain(|t| t.is_finite());
+    centers.sort_by(f64::total_cmp);
+    centers.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    centers
+}
+
+/// Expands discontinuity centers near `[lo, hi]` into ±2-frame quarter-frame samples plus
+/// immediate pre/post step brackets (`d ± 1e-4s`), clamped to `[lo, hi]`.
+pub(crate) fn expand_discontinuity_samples(
+    centers: &[f64],
+    dt: f64,
+    lo: f64,
+    hi: f64,
+) -> Vec<f64> {
+    let margin = 2.0 * dt + 1e-4;
+    let mut out = Vec::new();
+    for &c in centers {
+        if c < lo - margin || c > hi + margin {
+            continue;
+        }
+        for k in -8..=8 {
+            let t = c + k as f64 * 0.25 * dt;
+            if t >= lo - 1e-9 && t <= hi + 1e-9 {
+                out.push(t.clamp(lo, hi));
+            }
+        }
+        for eps in [-1e-4_f64, 1e-4_f64] {
+            let t = c + eps;
+            if t >= lo - 1e-9 && t <= hi + 1e-9 {
+                out.push(t.clamp(lo, hi));
+            }
+        }
+    }
+    out
+}
+
 pub fn measure_grip_error_in_clip(
     skeleton: &Skeleton,
     stack: &LayerStack,
@@ -712,6 +822,38 @@ pub fn measure_grip_error_in_clip(
     hand_local_point: Vec3,
     prop_local_grip: Vec3,
     windows: &[(f64, f64)],
+    case_id: &str,
+    stage: &str,
+    label: &str,
+) -> MetricRecord {
+    let centers = layer_discontinuity_centers(stack);
+    measure_grip_error_in_clip_with_centers(
+        skeleton,
+        stack,
+        prop,
+        clip_index,
+        hand_bone,
+        hand_local_point,
+        prop_local_grip,
+        windows,
+        &centers,
+        case_id,
+        stage,
+        label,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn measure_grip_error_in_clip_with_centers(
+    skeleton: &Skeleton,
+    stack: &LayerStack,
+    prop: &AttachedProp,
+    clip_index: Option<usize>,
+    hand_bone: usize,
+    hand_local_point: Vec3,
+    prop_local_grip: Vec3,
+    windows: &[(f64, f64)],
+    extra_centers: &[f64],
     case_id: &str,
     stage: &str,
     label: &str,
@@ -746,6 +888,10 @@ pub fn measure_grip_error_in_clip(
 
     let dur = stack.duration();
     let dt = 1.0 / fps as f64;
+    let mut all_centers = layer_discontinuity_centers(stack);
+    all_centers.extend_from_slice(extra_centers);
+    all_centers.sort_by(f64::total_cmp);
+    all_centers.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     let mut samples = Vec::new();
     for &(s, e) in windows {
         let t0 = s.clamp(0.0, dur);
@@ -754,8 +900,15 @@ pub fn measure_grip_error_in_clip(
             continue;
         }
         let steps = (((t1 - t0) / dt).round() as usize).max(1);
+        let mut ts = Vec::with_capacity(steps + 16);
         for i in 0..=steps {
             let t = if i == steps { t1 } else { (t0 + i as f64 * dt).min(t1) };
+            ts.push(t);
+        }
+        ts.extend(expand_discontinuity_samples(&all_centers, dt, t0, t1));
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        for t in ts {
             let pose = stack.evaluate(skeleton, t);
             let wm = skeleton.compute_world_matrices(&pose);
             let prop_w = prop_world_matrix_at(&wm, prop, clip_index, t);
@@ -1013,20 +1166,34 @@ pub fn compare_stacks_delivery(
         frame_rot.push((t, r));
     }
 
+    let mut all_focus = focus_times_s.to_vec();
+    all_focus.extend(layer_discontinuity_centers(expected));
+    all_focus.extend(layer_discontinuity_centers(actual));
+    all_focus.sort_by(f64::total_cmp);
+    all_focus.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
     let mut sub_times = Vec::new();
-    for &center in focus_times_s {
+    for &center in &all_focus {
         for q in -8..=8 {
             let t = center + (q as f64) * 0.25 * dt;
             if t >= 0.0
                 && t <= dur
-                && !checked_frames.iter().any(|&ft| (ft - t).abs() < 1e-5)
+                && !checked_frames.iter().any(|&ft| (ft - t).abs() < 1e-6)
+            {
+                sub_times.push(t);
+            }
+        }
+        for eps in [-1e-4_f64, 1e-4_f64] {
+            let t = center + eps;
+            if t >= 0.0
+                && t <= dur
+                && !checked_frames.iter().any(|&ft| (ft - t).abs() < 1e-6)
             {
                 sub_times.push(t);
             }
         }
     }
     sub_times.sort_by(f64::total_cmp);
-    sub_times.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    sub_times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
 
     let mut sub_pos = Vec::new();
     let mut sub_rot = Vec::new();

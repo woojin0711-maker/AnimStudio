@@ -190,7 +190,7 @@ use anim_core::tools::{check_args,with_scene,completion_rejected,tool_definition
 const INSTRUCTIONS: &str = "AnimStudio는 게임 캐릭터 애니메이션을 만들고 고치는 프로그램입니다. 좌표는 m, Y가 위, 시간은 초입니다.\n\
 제작 전 list_motion_styles로 역할과 감정을 정하고 preview_motion_style로 실측 기준을 확인하세요. load_model 뒤 새 기준 클립(new_clip)에 submit_production_intent로 제작 의도를 먼저 제출하세요(스타일도 함께 잠깁니다). make_gait/compose_motion/refine_motion 뒤 motion_validation과 validate_motion을 확인하세요. 조건을 낮추지 말고 애니메이션을 고친 뒤 finalize_motion이 finalized일 때만 완성입니다. 점수만 보고 통과시키지 마세요.\n\
 내보내기 전에 run_production_checks를 실행하세요. 의도가 없거나, 검사를 통과하지 못했거나, 통과한 뒤 바뀐 클립은 어떤 형식으로도 내보낼 수 없고 건너뛰는 옵션도 없습니다. 실패하면 알려 준 원인을 고쳐 다시 만드세요.\n\
-순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 새 체형과 무기 시안은 combat, 일반은 general, 상체는 upper_body, 시안 비교와 손의 호는 review) → pose_upper_body로 자세 설정 → analyze_upper_body로 진단 → 필요 시 polish_upper_body로 보정 → 편집 → capture_viewport로 눈 확인 → run_production_checks → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
+순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 새 체형과 무기 시안은 combat, 일반은 general, 상체는 upper_body, 시안 비교와 손의 호는 review, 동작 품질 자동 보정 15도구와 W00 평가·복구표는 quality) → pose_upper_body로 자세 설정 → analyze_upper_body로 진단 → 필요 시 polish_upper_body와 motion_quality/전용 품질 도구(preview→apply)로 비파괴 보정 → evaluate_motion_quality·capture_viewport로 확인 → run_production_checks → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
 아끼는 법: 앞의 답이 필요 없는 호출은 batch로 묶고, get_scene_info는 두 번째부터 bones:false, 그림은 times로 한 장에, sample_bone_curve는 include와 step으로 필요한 만큼만 받으세요. 시안은 base_clip을 고정하고 plan.name을 달리하세요. review_motion으로 같은 구간을 비교한 뒤 capture_times를 capture_viewport의 times로 넘기고 clip 번호만 바꿔 의도한 움직임인지 확인하세요.\n\
 내보내기 답의 clips로 파일에 시킨 클립만 들었는지 확인하고 끝내세요.\n\
 같은 창이나 서버를 함께 쓰면 모든 호출에 scene 이름을 넣어 작업실을 나누세요. batch는 바깥에 한 번만 넣습니다.";
@@ -451,7 +451,12 @@ impl Server {
         let mut staged = anim_core::io::staged::Staged::default();
         for (i, c) in calls.iter().enumerate() {
             let name = c["name"].as_str().unwrap_or("");
-            let mut given = if c["arguments"].is_null() { json!({}) } else { c["arguments"].clone() };
+            let mut given = match c.get("arguments") {
+                None => json!({}),
+                Some(Value::Null) if anim_core::tools::is_motion_quality_tool(name) => Value::Null,
+                Some(Value::Null) => json!({}),
+                Some(v) => v.clone(),
+            };
             if self.contract.is_some() && forbidden(name) {
                 return Err(format!("{}번째 호출({name})은 계약 모드에서 사용할 수 없습니다. {REQUEST}.", i + 1));
             }
@@ -507,8 +512,14 @@ impl Server {
             }
             "tools/list" => json!({ "tools": with_scene(tool_definitions()) }),
             "tools/call" => {
-                let args = if params["arguments"].is_null() { json!({}) } else { params["arguments"].clone() };
-                self.answer(params["name"].as_str().unwrap_or(""), args)
+                let name = params["name"].as_str().unwrap_or("");
+                let args = match params.get("arguments") {
+                    None => json!({}),
+                    Some(Value::Null) if anim_core::tools::is_motion_quality_tool(name) => Value::Null,
+                    Some(Value::Null) => json!({}),
+                    Some(v) => v.clone(),
+                };
+                self.answer(name, args)
             }
             other => {
                 return Some(json!({
@@ -1890,6 +1901,75 @@ mod tests {
                     "MCP tool `{name}` is declared in tool_definitions() but not handled by the headless server"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn quality_tools_reject_explicit_null_and_guide_exposes_quality_topic() {
+        let mut server = Server::default();
+        let init = server
+            .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+            .unwrap();
+        let inst = init["result"]["instructions"].as_str().unwrap();
+        assert!(inst.contains("quality"), "MCP initialize instructions must advertise quality topic");
+        assert!(inst.contains("evaluate_motion_quality"));
+
+        // `animation_guide { "topic": "quality" }` returns the dedicated AI playbook with all 15 tools.
+        let guide_resp = server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "animation_guide", "arguments": { "topic": "quality" } }
+            }))
+            .unwrap();
+        assert_eq!(guide_resp["result"]["isError"], false);
+        let text = guide_resp["result"]["content"][0]["text"].as_str().unwrap();
+        for needle in [
+            "evaluate_motion_quality",
+            "motion_quality",
+            "inertialize_transition",
+            "warp_stride",
+            "bake_weapon_grip_inertia",
+            "warp_motion_target",
+            "warp_orientation",
+            "warp_slope",
+            "apply_procedural_lean",
+            "generate_hit_reaction",
+            "bake_active_ragdoll",
+            "apply_look_at",
+            "filter_motion_noise",
+            "balance_center_of_mass",
+            "apply_breathing_layer",
+            "expected_version",
+            "virtual_ground_vel_mps",
+            "grip_windows",
+            "protected_ranges_s",
+        ] {
+            assert!(text.contains(needle), "quality AI guide missing '{needle}'");
+        }
+
+        // P1-03: explicit `"arguments": null` (single & batch) and `"params": null` MUST fail cleanly!
+        for (id, msg) in [
+            (
+                10,
+                json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": { "name": "bake_weapon_grip_inertia", "arguments": null } }),
+            ),
+            (
+                11,
+                json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": { "name": "evaluate_motion_quality", "arguments": null } }),
+            ),
+            (
+                12,
+                json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": { "name": "batch", "arguments": { "calls": [{ "name": "bake_weapon_grip_inertia", "arguments": null }] } } }),
+            ),
+            (
+                13,
+                json!({ "jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": { "name": "motion_quality", "arguments": { "operation": "grip", "mode": "apply", "params": null } } }),
+            ),
+        ] {
+            let resp = server.handle(&msg).unwrap();
+            assert_eq!(resp["result"]["isError"], true, "id={id} must reject explicit null: {resp}");
         }
     }
 }

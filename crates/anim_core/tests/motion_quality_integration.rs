@@ -3341,3 +3341,333 @@ fn reaudit6_p1_1_p1_2_active_grip_visibility_sync() {
         assert!(err_half < 0.2, "weighting upstream Hit to 0.5 drifted Grip by {err_half}mm");
     }
 }
+
+#[test]
+fn verify_v200_p1_01_p1_02_p1_03_fixes() {
+    let (model, stack) = make_biped(60.0, 1.0);
+    let skel = &model.skeleton;
+    let hand_r = skel.find_bone_by_name("hand_r").unwrap();
+    let hand_l = skel.find_bone_by_name("hand_l").unwrap();
+    let mut sword = create_builtin_weapon_prop(BuiltinPropKind::GreatSword, hand_r);
+    sword.name = "GreatSword".to_string();
+    sword.grip_local_pos = Vec3::new(0.0, -0.035, 0.0);
+    sword.local_offset = Transform::new(Vec3::new(0.0, 0.035, 0.0), Quat::IDENTITY, Vec3::ONE);
+    let props = vec![sword];
+
+    let grip_no_inertia = json!({
+        "operation": "grip",
+        "mode": "apply",
+        "prop_index": 0,
+        "secondary_hand": hand_l,
+        "enable_inertia": false,
+        "grip_windows": [{
+            "start_s": 0.15,
+            "end_s": 0.70,
+            "prop_local_start": [0.0, -0.05, 0.0],
+            "prop_local_end": [0.0, -0.02, 0.0],
+            "blend_s": 0.05
+        }]
+    });
+    let w00_req = json!({
+        "prop_index": 0,
+        "secondary_hand": hand_l,
+        "grip_windows": [{
+            "start_s": 0.15,
+            "end_s": 0.70,
+            "prop_local_start": [0.0, -0.05, 0.0],
+            "prop_local_end": [0.0, -0.02, 0.0]
+        }],
+        "check_project_roundtrip": false
+    });
+
+    // P1-01: User layer AFTER Grip rotating `upperarm_l` (+4 deg) must be caught on the EXACT
+    // returned stack (`result_stack`) by reapply, set_layer_weight, and isolate restore!
+    {
+        let mut sess = AnimSession::default();
+        sess.model = Some(model.clone());
+        sess.stacks = vec![stack.clone()];
+        sess.active_stack = Some(0);
+        sess.props = props.iter().map(anim_core::project::SavedProp::from).collect();
+        sess.execute_rpc("motion_quality", &grip_no_inertia).unwrap();
+        sess.execute_rpc("add_layer", &json!({ "name": "Artist", "mode": "additive" })).unwrap();
+        sess.execute_rpc("select_layer", &json!({ "layer": 1 })).unwrap();
+        sess.execute_rpc(
+            "set_bone_pose",
+            &json!({ "bone": "upperarm_l", "time": 0.4, "rotate_by_deg": [0.0, 4.0, 0.0] }),
+        )
+        .unwrap();
+
+        // Preview on [Grip(0), Artist(1, on)] must report passed=false with >30mm error matching W00!
+        let mut prev_req = grip_no_inertia.clone();
+        prev_req["mode"] = json!("preview");
+        let prev = sess.execute_rpc("motion_quality", &prev_req).unwrap();
+        assert_eq!(prev["passed"], false, "preview must fail when Artist after Grip breaks off-hand");
+        let prev_max = prev["result"]["secondary_grip_after"]["max"].as_f64().unwrap_or(0.0);
+        let w00_max = sess
+            .execute_rpc("evaluate_motion_quality", &w00_req)
+            .unwrap()["grip_secondary"]["max"]
+            .as_f64()
+            .unwrap_or(0.0);
+        assert!(prev_max > 25.0 && (prev_max - w00_max).abs() < 0.05, "preview ({prev_max}) must match W00 ({w00_max})");
+        assert!(
+            sess.execute_rpc("motion_quality", &grip_no_inertia).is_err(),
+            "reapplying Grip on [Grip, Artist(+4deg upperarm_l)] must fail closed"
+        );
+
+        // Turning Artist off succeeds (<0.1mm); turning it back ON must FAIL CLOSED and keep Artist off!
+        sess.execute_rpc("set_layer_weight", &json!({ "layer_index": 1, "enabled": false })).unwrap();
+        let err_off = sess
+            .execute_rpc("evaluate_motion_quality", &w00_req)
+            .unwrap()["grip_secondary"]["max"]
+            .as_f64()
+            .unwrap_or(999.0);
+        assert!(err_off < 0.2, "Artist off drifted: {err_off}mm");
+        let before_reenable = sess.stacks[0].clone();
+        assert!(
+            sess.execute_rpc("set_layer_weight", &json!({ "layer_index": 1, "enabled": true })).is_err(),
+            "re-enabling post-Grip Artist layer that breaks off-hand must fail closed"
+        );
+        assert_eq!(sess.stacks[0], before_reenable);
+    }
+
+    // P1-02: Hit(0.1) with active_range [0.25, 0.60] inside Grip window [0.15, 0.70]:
+    // Both W00 and W03 must sample the internal range boundary (~0.246s) and catch the >10mm step jump!
+    {
+        let mut sess = AnimSession::default();
+        sess.model = Some(model.clone());
+        sess.stacks = vec![stack.clone()];
+        sess.active_stack = Some(0);
+        sess.props = props.iter().map(anim_core::project::SavedProp::from).collect();
+        sess.execute_rpc(
+            "motion_quality",
+            &json!({ "operation": "hit_reaction", "mode": "apply", "strength": 0.1 }),
+        )
+        .unwrap();
+        sess.execute_rpc("motion_quality", &grip_no_inertia).unwrap();
+        // Turn Hit off, detach with active_range [0.25, 0.60], then try re-enabling Hit via MCP:
+        sess.execute_rpc("set_layer_weight", &json!({ "layer_index": 0, "enabled": false })).unwrap();
+        sess.stacks[0].layers[0].active_range = Some((0.25, 0.60));
+        sess.stacks[0].layers[0].detach_managed_quality();
+        let before_enable = sess.stacks[0].clone();
+        let err = sess
+            .execute_rpc("set_layer_weight", &json!({ "layer_index": 0, "enabled": true }))
+            .expect_err("enabling Hit with sharp internal active_range [0.25, 0.60] must fail closed");
+        assert!(err.contains("최악 시각"), "error must report worst boundary timestamp: {err}");
+        assert_eq!(sess.stacks[0], before_enable, "failed enable must preserve stack");
+
+        // Also confirm W00 itself catches the discontinuity if evaluated directly on that stack:
+        sess.stacks[0].layers[0].enabled = true;
+        let w00 = sess.execute_rpc("evaluate_motion_quality", &w00_req).unwrap();
+        let max_mm = w00["grip_secondary"]["max"].as_f64().unwrap_or(0.0);
+        assert!(max_mm > 10.0, "W00 must detect sub-frame active_range jump (>10mm), got {max_mm}mm");
+        assert_eq!(w00["grip_secondary"]["verdict"], "fail");
+    }
+
+    // P1-03: Explicit `"params": null` on `motion_quality` must be rejected and preserve existing Grip!
+    {
+        let mut sess = AnimSession::default();
+        sess.model = Some(model.clone());
+        sess.stacks = vec![stack.clone()];
+        sess.active_stack = Some(0);
+        sess.props = props.iter().map(anim_core::project::SavedProp::from).collect();
+        sess.execute_rpc("motion_quality", &grip_no_inertia).unwrap();
+        let before = sess.stacks[0].clone();
+        let err = sess
+            .execute_rpc(
+                "motion_quality",
+                &json!({ "operation": "grip", "mode": "apply", "params": null }),
+            )
+            .expect_err("explicit params:null must be rejected");
+        assert!(err.contains("null") || err.contains("객체"), "unexpected error: {err}");
+        assert_eq!(sess.stacks[0], before, "rejected params:null must not wipe grip_windows");
+    }
+}
+
+#[test]
+fn verify_v201_audit_all_p1_fixes_and_executable_ai_guide() {
+    let (model, stack) = make_biped(60.0, 1.0);
+    let skel = &model.skeleton;
+    let hand_r = skel.find_bone_by_name("hand_r").unwrap();
+    let hand_l = skel.find_bone_by_name("hand_l").unwrap();
+    let upperarm_r = skel.find_bone_by_name("upperarm_r").unwrap();
+    let mut sword = create_builtin_weapon_prop(BuiltinPropKind::GreatSword, hand_r);
+    sword.name = "GreatSword".to_string();
+    sword.grip_local_pos = Vec3::new(0.0, -0.035, 0.0);
+    sword.local_offset = Transform::new(Vec3::new(0.0, 0.035, 0.0), Quat::IDENTITY, Vec3::ONE);
+    let props = vec![sword];
+    let grip_no_inertia = json!({
+        "operation": "grip",
+        "mode": "apply",
+        "prop_index": 0,
+        "secondary_hand": hand_l,
+        "enable_inertia": false,
+        "grip_windows": [{
+            "start_s": 0.15,
+            "end_s": 0.70,
+            "prop_local_start": [0.0, -0.05, 0.0],
+            "prop_local_end": [0.0, -0.02, 0.0],
+            "blend_s": 0.05
+        }]
+    });
+    let w00_req = json!({
+        "prop_index": 0,
+        "secondary_hand": hand_l,
+        "grip_windows": [{
+            "start_s": 0.15,
+            "end_s": 0.70,
+            "prop_local_start": [0.0, -0.05, 0.0],
+            "prop_local_end": [0.0, -0.02, 0.0]
+        }],
+        "check_project_roundtrip": false,
+        "fbx_roundtrip": "unreal"
+    });
+
+    // P1-01: Per-key Step AND per-axis rotation-Y Step on BOTH grid-aligned (0.20/0.40/0.60)
+    // and off-grid (0.240/0.407/0.414) keys MUST fail closed when enabled, and W00 + FBX must detect >25mm!
+    for (label, times) in [
+        ("grid", [0.20_f64, 0.40, 0.60]),
+        ("offgrid", [0.240_f64, 0.407, 0.414]),
+    ] {
+        for axis_only in [false, true] {
+            let mut sess = AnimSession::default();
+            sess.model = Some(model.clone());
+            sess.stacks = vec![stack.clone()];
+            sess.active_stack = Some(0);
+            sess.props = props.iter().map(anim_core::project::SavedProp::from).collect();
+            sess.execute_rpc("add_layer", &json!({ "name": "StepUser", "mode": "additive" })).unwrap();
+            {
+                let layer = &mut sess.stacks[0].layers[0];
+                layer.enabled = false;
+                let q0 = Quat::IDENTITY;
+                let q1 = Quat::from_rotation_y(4.0_f32.to_radians());
+                let q2 = if label == "grid" { q1 } else { q0 };
+                layer.clip.set_bone_key_channels(upperarm_r, times[0], None, Some(q0), None, 1e-6);
+                layer.clip.set_bone_key_channels(upperarm_r, times[1], None, Some(q1), None, 1e-6);
+                layer.clip.set_bone_key_channels(upperarm_r, times[2], None, Some(q2), None, 1e-6);
+                let tr = layer.clip.tracks.iter_mut().find(|t| t.bone_index == upperarm_r).unwrap();
+                let mut kt = anim_core::curve::KeyTangentSet::default();
+                if axis_only {
+                    kt.r[1] = Some(anim_core::curve::ChannelTangent {
+                        mode: anim_core::curve::TangentMode::Step,
+                        ..Default::default()
+                    });
+                } else {
+                    kt.interpolation = Some(anim_core::clip::Interpolation::Step);
+                }
+                tr.key_tangents.push((times[0], kt));
+            }
+            sess.execute_rpc("motion_quality", &grip_no_inertia).unwrap();
+            let before_en = sess.stacks[0].clone();
+            assert!(
+                sess.execute_rpc("set_layer_weight", &json!({ "layer_index": 0, "enabled": true })).is_err(),
+                "{label} axis_only={axis_only}: enabling per-key/axis Step jump must fail closed"
+            );
+            assert_eq!(sess.stacks[0], before_en);
+
+            // Direct W00 + FBX delivery check on the enabled Step stack must catch both grip & subframe jump!
+            sess.stacks[0].layers[0].enabled = true;
+            let w00 = sess.execute_rpc("evaluate_motion_quality", &w00_req).unwrap();
+            let grip_max = w00["grip_secondary"]["max"].as_f64().unwrap_or(0.0);
+            let fbx_sub_max = w00["fbx_roundtrip"]["subframe_pos_mm"]["max"].as_f64().unwrap_or(0.0);
+            assert!(
+                grip_max > 25.0 && fbx_sub_max > 25.0,
+                "{label} axis_only={axis_only}: W00 ({grip_max}mm) and FBX subframe ({fbx_sub_max}mm) must catch Step jump"
+            );
+        }
+    }
+
+    // P1-02: clear_all & toggle_all with explicit `"params": null` MUST be rejected without mutating stack!
+    {
+        let mut sess = AnimSession::default();
+        sess.model = Some(model.clone());
+        sess.stacks = vec![stack.clone()];
+        sess.active_stack = Some(0);
+        sess.props = props.iter().map(anim_core::project::SavedProp::from).collect();
+        sess.execute_rpc("motion_quality", &grip_no_inertia).unwrap();
+        let before = sess.stacks[0].clone();
+        for mode in ["clear_all", "toggle_all"] {
+            assert!(
+                sess.execute_rpc("motion_quality", &json!({ "mode": mode, "params": null })).is_err(),
+                "{mode} with explicit params:null must be rejected"
+            );
+            assert_eq!(sess.stacks[0], before);
+        }
+
+        // R1: Unified `motion_quality` Grip with flat OR nested `"grip_windows": null` (single & batch,
+        // both direct RPC and `chat_args`) MUST reject without deleting the existing managed Grip layer!
+        let bad_flat = json!({ "operation": "grip", "mode": "apply", "enable_inertia": false, "prop_index": 0, "grip_windows": null });
+        let bad_nested = json!({ "operation": "grip", "mode": "apply", "params": { "enable_inertia": false, "prop_index": 0, "grip_windows": null } });
+        for payload in [&bad_flat, &bad_nested] {
+            assert!(anim_core::tools::validate("motion_quality", payload).is_err());
+            assert!(anim_core::tools::chat_args("motion_quality", payload.clone()).is_err());
+            assert!(anim_core::tools::chat_args(
+                "batch",
+                json!({ "calls": [{ "name": "motion_quality", "arguments": payload }] })
+            )
+            .is_err());
+            assert!(sess.execute_rpc("motion_quality", payload).is_err());
+            assert_eq!(sess.stacks[0], before, "explicit null in unified grip must never delete managed layer");
+        }
+    }
+
+    // P1-03 + R1: In-app Agent Chat `chat_args` MUST reject explicit nulls while keeping nullable `pivot_bone: null`!
+    assert!(anim_core::tools::chat_args(
+        "motion_quality",
+        json!({ "operation": "stride", "mode": "preview", "params": { "manual_contacts": [{ "bone_index": "foot_l", "start_time": 0.1, "end_time": 0.4, "pivot_bone": null }] } })
+    )
+    .is_ok());
+    assert!(anim_core::tools::chat_args(
+        "motion_quality",
+        json!({ "operation": "grip", "mode": "apply", "params": null })
+    )
+    .is_err());
+    assert!(anim_core::tools::chat_args(
+        "batch",
+        json!({ "calls": [{ "name": "motion_quality", "arguments": { "operation": "grip", "mode": "apply", "params": null } }] })
+    )
+    .is_err());
+    assert!(anim_core::tools::chat_args(
+        "bake_weapon_grip_inertia",
+        json!({ "grip_windows": null })
+    )
+    .is_err());
+    assert!(anim_core::tools::chat_args(
+        "warp_stride",
+        json!({ "mode": "preview", "manual_contacts": [{ "bone_index": "foot_l", "start_time": 0.1, "end_time": 0.4, "pivot_bone": null }] })
+    )
+    .is_ok());
+
+    // P1-05: Parse EVERY ```json example in docs/동작품질_에이전트_가이드.md and execute against real schema + AnimSession!
+    let guide_md = include_str!("../../../docs/동작품질_에이전트_가이드.md");
+    let tools = anim_core::tools::tool_definitions();
+    let tools_arr = tools.as_array().unwrap();
+    let mut executed = 0usize;
+    let mut rest = guide_md;
+    while let Some(idx) = rest.find("```json") {
+        rest = &rest[idx + "```json".len()..];
+        let end = rest.find("```").expect("unterminated ```json fence in AI guide");
+        let block = rest[..end].trim();
+        rest = &rest[end + 3..];
+        for line in block.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let call: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid JSON example in AI guide: {line} ({e})"));
+            let name = call["name"].as_str().expect("example missing name");
+            let args = &call["arguments"];
+            let def = tools_arr
+                .iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("unknown tool in AI guide: {name}"));
+            anim_core::tools::check_args(&def["inputSchema"], args)
+                .unwrap_or_else(|e| panic!("schema check failed for AI guide example {name}: {e}"));
+            let mut sess = AnimSession::default();
+            sess.model = Some(model.clone());
+            sess.stacks = vec![stack.clone()];
+            sess.active_stack = Some(0);
+            sess.props = props.iter().map(anim_core::project::SavedProp::from).collect();
+            sess.execute_rpc(name, args)
+                .unwrap_or_else(|e| panic!("runtime execution failed for AI guide example {name} ({args}): {e}"));
+            executed += 1;
+        }
+    }
+    assert!(executed >= 14, "expected at least 14 executable JSON examples in AI guide, got {executed}");
+}

@@ -165,6 +165,8 @@ struct UiPrefs {
     #[serde(default)]
     pub agent_chat_custom_instructions: String,
     chat_no_log:bool,
+    #[serde(default)]
+    chat_consent:bool,
     chat_review_secs:u16,
     #[serde(default)]
     mode: Option<UiMode>,
@@ -241,7 +243,7 @@ impl Default for UiPrefs {
             show_display_toggles: true,
             show_camera_tools: true,
             agent_chat_custom_instructions: String::new(),
-            chat_left: false, chat_open: false,chat_effort:Default::default(),chat_no_log:false,chat_review_secs:180,
+            chat_left: false, chat_open: false,chat_effort:Default::default(),chat_no_log:false,chat_consent:false,chat_review_secs:180,
             hidden_features: Vec::new(),
             shortcuts: Shortcuts::default(),
             floor_bake_auto_reduce: true,
@@ -901,6 +903,7 @@ impl AnimApp {
                 chat.effort = prefs.chat_effort;
                 chat.custom_instructions.clone_from(&prefs.agent_chat_custom_instructions);
                 chat.autosave = !prefs.chat_no_log;
+                chat.consent = prefs.chat_consent;
                 chat.approval_secs = prefs.chat_review_secs.clamp(30, 300) as f32;
                 chat
             },

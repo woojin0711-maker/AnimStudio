@@ -158,7 +158,6 @@ impl Chat {
                 let id = format!("{family}-{}", effort.key());
                 if p.model != id && p.models.list.contains(&id) {
                     p.model = id;
-                    self.consent = false;
                 }
             }
         }

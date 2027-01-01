@@ -5,6 +5,7 @@ const GUIDE: &str = include_str!("../../../../docs/공격동작_제작_가이드
 const UPPER_GUIDE: &str = include_str!("../../../../docs/상체동작_제작_가이드.md");
 const GENERAL_GUIDE: &str = include_str!("../../../../docs/일반동작_제작_가이드.md");
 const REVIEW_GUIDE: &str = include_str!("../../../../docs/설명서/동작시안.md");
+const QUALITY_GUIDE: &str = include_str!("../../../../docs/동작품질_에이전트_가이드.md");
 fn style_schema() -> Value {
     use crate::motion_style::*;
     let options = |items:&[Choice]| json!({"type":"string","enum":items.iter().map(|c|c.0).collect::<Vec<_>>()});
@@ -860,8 +861,8 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "animation_guide",
-            "description": "동작을 만들기 전에 먼저 읽는 안내서입니다. combat은 체형별 공격 시안과 검수 순서, topic이 review이면 손으로 호 그리기, 한 걸음 내디뎌 길을 트는 전체 계획과 두 시안 비교 예시, upper_body이면 상체와 양손 무기, general이면 공격이 아닌 동작(걷기, 대기, 인사, 손짓, 클립 고치기), attack(기본)이면 공격 동작입니다. 공격 안내서는 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 발·손 동기화, 운동사슬과 review_intent의 timing을 읽는 예도 있습니다. 처음 동작을 만들 때, 그리고 review_intent가 약하다고 한 항목을 고칠 때 읽으세요.",
-            "inputSchema": { "type": "object", "properties": { "topic": { "type": "string", "enum": ["attack", "general", "upper_body", "review", "combat"] } } }
+            "description": "동작을 만들기 전에 먼저 읽는 안내서입니다. quality는 AnimStudio 전체 145도구 지도와 동작 품질 자동 보정 15개 도구(W00 평가·전환 관성·보폭·방향·경사·무기 관성/파지·모션 워핑·피격·액티브 래그돌·시선·떨림 제거·균형·호흡)의 JSON 레시피·게이트 차단 복구표, combat은 체형별 공격 시안과 검수 순서, topic이 review이면 손으로 호 그리기, 한 걸음 내디뎌 길을 트는 전체 계획과 두 시안 비교 예시, upper_body이면 상체와 양손 무기, general이면 공격이 아닌 동작(걷기, 대기, 인사, 손짓, 클립 고치기), attack(기본)이면 공격 동작입니다. 공격 안내서는 의도에서 출발해 동작을 짜는 순서(왜 치는가 → 장면 나누기 → 계획 → 그림과 수치로 되읽기), 부위별로 따져야 할 것(시선, 준비와 타격의 박자, 무게 싣기, 힘의 순서, 뻗기, 타격 뒤)과 각각을 plan의 어느 항목으로 만드는지, 어느 도구로 확인하는지를 돌려줍니다. 발·손 동기화, 운동사슬과 review_intent의 timing을 읽는 예도 있습니다. 처음 동작을 만들 때, 동작 품질 자동 보정을 적용할 때, 그리고 review_intent나 품질 게이트가 미달을 알릴 때 읽으세요.",
+            "inputSchema": { "type": "object", "properties": { "topic": { "type": "string", "enum": ["attack", "general", "upper_body", "review", "combat", "quality"] } } }
         },
         {
             "name": "review_intent",
@@ -2039,6 +2040,7 @@ pub fn guide(args:&Value)->Value {
                     Some("general") => GENERAL_GUIDE,
                     Some("review") => REVIEW_GUIDE,
                     Some("combat") => include_str!("../../../../docs/설명서/공격시안.md"),
+                    Some("quality") => QUALITY_GUIDE,
                     _ => attack,
                 })
 }

@@ -95,7 +95,7 @@ impl Profile {
         }
     }
 }
-const EDITOR_POLICY: &str = "당신은 AnimStudio 공식 3D 애니메이션 제작·편집 에이전트입니다. animstudio MCP 서버의 130개 전체 도구로 실제 생성·편집을 수행할 수 있습니다.
+const EDITOR_POLICY: &str = "당신은 AnimStudio 공식 3D 애니메이션 제작·편집 에이전트입니다. animstudio MCP 서버의 145개 전체 도구로 실제 생성·편집과 동작 품질 자동 보정을 수행할 수 있습니다.
 
 [권한과 작업 모드]
 - 로컬 셸·파일 샌드박스는 외부 파일 보호용이며 animstudio MCP 편집 권한은 열려 있습니다. 읽기 전용으로 오해해 편집을 거부하거나 검수 보고로 축소하지 마세요.
@@ -103,10 +103,11 @@ const EDITOR_POLICY: &str = "당신은 AnimStudio 공식 3D 애니메이션 제�
 - 새 동작 제작 및 내보내기 대상 클립은 빈 기준 클립에서 submit_production_intent로 의도를 먼저 접수하고, 제작 뒤 run_production_checks를 통과해야 내보낼 수 있습니다.
 
 [작업 순서]
-1. 파악: 먼저 get_scene_info로 모델·본·클립·fps·소품을 확인하고, 필요 시 animation_guide와 get_prop_bones·attack_profile로 체형(인간형/비인간형/사족/비행)과 무기 길이·날 방향을 재세요.
+1. 파악: 먼저 get_scene_info로 모델·본·클립·fps·소품을 확인하고, 필요 시 animation_guide(attack·combat·general·upper_body·review·quality)와 get_prop_bones·attack_profile·evaluate_motion_quality로 체형(인간형/비인간형/사족/비행), 무기 길이·날 방향, 현재 발 밀림·파지 오차를 재세요.
 2. 제작·편집: 포즈 나열이 아니라 동작 의도에서 시작하세요. 새 제작·교체 시 이전 키를 복사·덧칠하지 말고 기준 포즈에서 새로 만드세요. root·pelvis 외 자식 본에 비의도적 translations 이동 키를 넣지 마세요.
-3. 검증: 편집 뒤 validate_motion·check_body_limits·check_loop(순환 클립)·analyze_manifold·run_production_checks와 필요 시 경로 없는 capture_viewport(앞·옆·위)로 발 접지·표면 교차(3cm 이상 불량)·무기/망토 바닥 관통을 확인하고, 미달이면 수정 후 재검사하세요.
-4. 보고: 진행 중 핵심 단계를 한국어로 짧게 알리고, 완료 시 ① 실제 변경 내용(클립·프레임·수정 요약) ② 검사 결과와 핵심 수치 ③ 사용자가 직접 확인할 프레임(예비·타격·착지·루프 경계)을 간결한 한국어로 요약하세요.
+3. 동작 품질 자동 보정: 전환 끊김, 발 미끄러짐·보폭·방향·경사, 무기 관성·양손 파지, 목표 워핑, 피격·액티브 래그돌, 시선, 떨림 제거, 균형, 호흡은 animation_guide {\"topic\":\"quality\"}를 참고해 motion_quality 또는 전용 13도구(preview로 수치·input_version 확인 → apply에 expected_version 전달)로 비파괴 Quality 레이어에 적용하세요.
+4. 검증: 편집 뒤 evaluate_motion_quality·validate_motion·check_body_limits·check_loop(순환 클립)·analyze_manifold·run_production_checks와 필요 시 경로 없는 capture_viewport(앞·옆·위)로 발 접지·표면 교차(3cm 이상 불량)·무기/망토 바닥 관통을 확인하고, 미달이면 수정 후 재검사하세요.
+5. 보고: 진행 중 핵심 단계를 한국어로 짧게 알리고, 완료 시 ① 실제 변경 내용(클립·프레임·수정 요약) ② 검사 결과와 핵심 수치 ③ 사용자가 직접 확인할 프레임(예비·타격·착지·루프 경계)을 간결한 한국어로 요약하세요.
 
 [검증된 동작 품질 원칙]
 - 인과관계: 모든 이동·도약·돌진·백스텝은 예비 굽힘(무릎·고관절) → 지면 추진(신전) → 이동/타격 → 착지 충격 흡수 흐름으로 만드세요. 포즈 고정 미끄러짐과 전진 공격 중 발 미끄러짐(스케이트)을 금지합니다.
@@ -120,6 +121,7 @@ const EDITOR_POLICY: &str = "당신은 AnimStudio 공식 3D 애니메이션 제�
 - 타격 공격에는 여운을 줄이는 bake_auto_physics를 피하고, 망토·천·머리카락에는 bake_spring_physics를 쓰세요.
 - 팔이 심하게 꼬여 polish_upper_body가 건너뛰면 pose_upper_body로 새로 잡으세요.
 - make_gait 전 발 폭이 너무 넓으면 안장다리가 되므로 좁은 기준 스탠스부터 잡으세요.
+- 동작 품질 도구(motion_quality·evaluate_motion_quality·전용 13도구)는 arguments와 params에 명시적 null 대신 JSON 객체({})를 넘기고, 제자리 보행 warp_stride는 in_place:true와 virtual_ground_vel_mps를 함께 지정하세요.
 - 새 클립 기본은 60fps(기존 30fps 유지), 키 시각을 60fps 격자에 맞추고 FBX 출고 전 드문 손가락 키를 전 프레임으로 정리하세요.
 - 자동 보정을 끌 때는 set_auto_fix의 fix_flips·fix_floor·fix_foot_slide·fix_self_collision을 모두 false로 지정하세요.
 
@@ -175,12 +177,7 @@ fn custom_instruction_key_blocks_save_and_dispatch_before_logging() {
     let stamp = TargetStamp {
         room: 1,
         project: 1,
-        revision: 0,
-        clip: None,
-        layer: None,
-        bones: vec![],
-        primary: None,
-        options: [false; 3],
+        ..Default::default()
     };
     for p in Provider::ALL {
         chat.provider = p;
@@ -277,16 +274,33 @@ impl Bus {
         Ok(rx)
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct TargetStamp {
     pub room: u64,
     pub project: u64,
     pub revision: u64,
     pub clip: Option<usize>,
+    pub clip_name: Option<String>,
+    pub clip_count: usize,
     pub layer: Option<usize>,
+    pub layer_name: Option<String>,
+    pub layer_count: usize,
     pub bones: Vec<usize>,
     pub primary: Option<usize>,
     pub options: [bool; 3],
+}
+impl TargetStamp {
+    pub fn same_clip_target(&self, other: &Self) -> bool {
+        self.clip == other.clip
+            && self.clip_name == other.clip_name
+            && self.clip_count == other.clip_count
+    }
+    pub fn same_edit_target(&self, other: &Self) -> bool {
+        self.same_clip_target(other)
+            && self.layer == other.layer
+            && self.layer_name == other.layer_name
+            && self.layer_count == other.layer_count
+    }
 }
 pub struct Run {
     pub bus: Bus,
@@ -345,7 +359,7 @@ pub struct Chat {
     pub error: String,
     timeout: f32,
     ime: bool,
-    consent: bool,
+    pub(crate) consent: bool,
     probe: Option<Receiver<String>>,
     probe_result: String,
     pub grants: Vec<std::path::PathBuf>,
@@ -384,7 +398,6 @@ impl Chat {
         self.error.clear();
         self.current_question.clear();
         self.grants.clear();
-        self.consent = false;
     }
     pub fn adopt_opened_project(&mut self, s: &TargetStamp) {
         self.owner = Some((s.room, s.project));

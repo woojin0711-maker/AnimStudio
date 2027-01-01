@@ -722,7 +722,7 @@ mod tests {
                 for step in 0..2 {
                     let (mut s, _) = socket.accept().unwrap();
                     let (head, body) = request(&s);
-                    assert_eq!(body.to_string().matches("130개 전체 도구").count(), 1);
+                    assert_eq!(body.to_string().matches("145개 전체 도구").count(), 1);
                     assert_eq!(body.to_string().matches(CUSTOM).count(), 1);
                     let policy = effective_policy(CUSTOM);
                     match p {

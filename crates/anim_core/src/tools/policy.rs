@@ -268,6 +268,81 @@ pub fn chat_args(name: &str, mut args: Value) -> Result<Value, String> {
             clean(&t["inputSchema"], args, 0)
         }
     }
+    fn reject_quality_explicit_null(name: &str, v: &Value) -> Result<(), String> {
+        if !is_motion_quality_tool(name) {
+            return Ok(());
+        }
+        if !v.is_object() {
+            return Err("arguments는 JSON 객체({})여야 합니다(null 불가).".into());
+        }
+        fn check_nulls(s: &Value, v: &Value, path: &str, depth: usize) -> Result<(), String> {
+            if depth > 24 {
+                return Ok(());
+            }
+            match v {
+                Value::Object(o) => {
+                    for (k, x) in o {
+                        if depth == 0 && k == "scene" {
+                            continue;
+                        }
+                        let Some(sub) = s["properties"].get(k) else {
+                            continue;
+                        };
+                        let key_path = if path.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{path}.{k}")
+                        };
+                        if x.is_null() && sub["type"].is_string() && sub["type"] != "null" {
+                            return Err(format!(
+                                "{key_path}에 null을 넣을 수 없습니다(생략하거나 유효한 값을 전달하세요)."
+                            ));
+                        }
+                        check_nulls(sub, x, &key_path, depth + 1)?;
+                    }
+                }
+                Value::Array(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        let elem_path = format!("{path}[{idx}]");
+                        if item.is_null()
+                            && s["items"]["type"].is_string()
+                            && s["items"]["type"] != "null"
+                        {
+                            return Err(format!(
+                                "{elem_path}에 null을 넣을 수 없습니다(유효한 값을 전달하세요)."
+                            ));
+                        }
+                        check_nulls(&s["items"], item, &elem_path, depth + 1)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        if name == "motion_quality" {
+            if let Some(pv) = v.get("params") {
+                if !pv.is_object() {
+                    return Err("params는 JSON 객체({})여야 합니다(null 불가).".into());
+                }
+            }
+        }
+        if let Some(def) = definition(name) {
+            check_nulls(&def["inputSchema"], v, "", 0)?;
+        }
+        Ok(())
+    }
+    reject_quality_explicit_null(name, &args)?;
+    if name == "batch" {
+        if let Some(calls) = args.get("calls").and_then(Value::as_array) {
+            for c in calls {
+                if let Some(n) = c["name"].as_str() {
+                    if let Some(v) = c.get("arguments") {
+                        reject_quality_explicit_null(n, v)?;
+                    }
+                }
+            }
+        }
+    }
     canonical(name, &mut args);
     if name == "batch" {
         if let Some(calls) = args.get_mut("calls").and_then(Value::as_array_mut) {
@@ -296,7 +371,8 @@ pub fn normalize_and_validate_motion_quality(
         }
     }
     let mode = match obj.get("mode") {
-        None | Some(Value::Null) => "preview".to_string(),
+        None => "preview".to_string(),
+        Some(Value::Null) => return Err("mode에 null을 넣을 수 없습니다.".into()),
         Some(v) => v
             .as_str()
             .ok_or("mode는 문자열이어야 합니다.")?
@@ -307,13 +383,21 @@ pub fn normalize_and_validate_motion_quality(
             "mode는 preview, apply, toggle_all, clear_all 중 하나여야 합니다: '{mode}'"
         ));
     }
+    if let Some(pv) = obj.get("params") {
+        if !pv.is_object() {
+            return Err("params는 JSON 객체({})여야 합니다(null 불가).".into());
+        }
+    }
 
     if matches!(mode.as_str(), "toggle_all" | "clear_all") {
         let mut out = serde_json::Map::new();
         out.insert("mode".into(), json!(mode));
         for (k, v) in obj {
-            if v.is_null() || k == "mode" || k == "scene" {
+            if k == "mode" || k == "scene" {
                 continue;
+            }
+            if v.is_null() {
+                return Err(format!("{mode} 모드에서 '{k}'에 null을 넣을 수 없습니다."));
             }
             match k.as_str() {
                 "clip_index" => {
@@ -350,33 +434,28 @@ pub fn normalize_and_validate_motion_quality(
 
     let mut merged = serde_json::Map::new();
     for (k, v) in obj {
-        if k == "operation" || k == "params" || k == "scene" || v.is_null() {
+        if k == "operation" || k == "params" || k == "scene" {
             continue;
         }
         merged.insert(k.clone(), v.clone());
     }
     if let Some(nested_val) = obj.get("params") {
-        if !nested_val.is_null() {
-            let nested = nested_val
-                .as_object()
-                .ok_or("params는 JSON 객체여야 합니다.")?;
-            for (k, v) in nested {
-                if v.is_null() {
-                    continue;
-                }
-                if matches!(
-                    k.as_str(),
-                    "mode" | "operation" | "params" | "scene" | "clip_index" | "expected_version" | "enabled"
-                ) {
-                    return Err(format!("params 안에 라우팅 인자 '{k}'를 넣을 수 없습니다."));
-                }
-                if merged.contains_key(k) {
-                    return Err(format!(
-                        "중복된 인자 '{k}'가 최상위와 params에 모두 지정되었습니다. 한 곳에만 넣으세요."
-                    ));
-                }
-                merged.insert(k.clone(), v.clone());
+        let nested = nested_val
+            .as_object()
+            .ok_or("params는 JSON 객체({})여야 합니다(null 불가).")?;
+        for (k, v) in nested {
+            if matches!(
+                k.as_str(),
+                "mode" | "operation" | "params" | "scene" | "clip_index" | "expected_version" | "enabled"
+            ) {
+                return Err(format!("params 안에 라우팅 인자 '{k}'를 넣을 수 없습니다."));
             }
+            if merged.contains_key(k) {
+                return Err(format!(
+                    "중복된 인자 '{k}'가 최상위와 params에 모두 지정되었습니다. 한 곳에만 넣으세요."
+                ));
+            }
+            merged.insert(k.clone(), v.clone());
         }
     }
 
@@ -410,6 +489,14 @@ pub fn normalize_and_validate_motion_quality(
         .ok_or_else(|| format!("내부 스키마를 찾지 못했습니다: {}", op.tool_name()))?["inputSchema"];
     strict(typed_schema, &merged_val, 0)?;
     Ok((mode, Some(op), merged_val))
+}
+
+/// Returns true for all 15 motion-quality tools (`motion_quality`, `evaluate_motion_quality`,
+/// and the 13 dedicated per-operation tools). Used by MCP entry points to reject explicit `null`
+/// `arguments` instead of coercing them to `{}`.
+pub fn is_motion_quality_tool(name: &str) -> bool {
+    matches!(name, "motion_quality" | "evaluate_motion_quality")
+        || crate::motion_quality::QualityOp::from_tool_name(name).is_some()
 }
 
 pub fn validate_motion_quality_args(args: &Value) -> Result<(), String> {

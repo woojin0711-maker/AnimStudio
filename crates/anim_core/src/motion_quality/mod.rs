@@ -2386,6 +2386,13 @@ pub fn evaluate_clip_quality_with_project(
         fbx_grip_ctx = Some((prop_idx, primary, resolved_primary_pts, sec_bone, sec_hand_pt, sec_windows));
     }
 
+    let disc_centers = metrics::layer_discontinuity_centers(stack);
+    for &t in &disc_centers {
+        if t >= 0.0 && t <= clip_dur {
+            focus_times.push(t);
+        }
+    }
+
     let project_rt = if check_project_rt {
         if let Some(proj) = project {
             let ci = clip_index.unwrap_or(0);
@@ -2403,7 +2410,7 @@ pub fn evaluate_clip_quality_with_project(
         };
         let prop = &props[prop_idx];
         let p_rec = p_pts.map(|(ph, pp)| {
-            measure_grip_error_in_clip(
+            metrics::measure_grip_error_in_clip_with_centers(
                 skeleton,
                 reimported,
                 prop,
@@ -2412,13 +2419,14 @@ pub fn evaluate_clip_quality_with_project(
                 ph,
                 pp,
                 &[(0.0, reimported.duration())],
+                &disc_centers,
                 "eval",
                 tag,
                 "primary",
             )
         });
         let s_rec = sec_bone.map(|sh| {
-            grip::measure_moving_grip_error(
+            grip::measure_moving_grip_error_with_centers(
                 skeleton,
                 reimported,
                 prop,
@@ -2426,6 +2434,7 @@ pub fn evaluate_clip_quality_with_project(
                 sh,
                 sec_hand_pt,
                 sec_wins,
+                &disc_centers,
                 "eval",
                 tag,
                 "secondary",

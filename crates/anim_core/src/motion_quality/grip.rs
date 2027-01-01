@@ -437,7 +437,8 @@ fn frame_torso_collision_pairs(
 }
 
 /// Evaluates secondary grip error across moving `(prop_local_start -> prop_local_end)` windows,
-/// including exact window start/end and quarter-frame boundary checks, honoring animated `prop.tracks`.
+/// including exact window start/end, quarter-frame boundary checks, and active layer discontinuity
+/// boundaries (`active_range`, `weight_keys`, `Step` keys), honoring animated `prop.tracks`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_moving_grip_error(
     skeleton: &Skeleton,
@@ -451,18 +452,51 @@ pub(crate) fn measure_moving_grip_error(
     stage: &str,
     label: &str,
 ) -> MetricRecord {
+    measure_moving_grip_error_with_centers(
+        skeleton,
+        stack,
+        prop,
+        clip_index,
+        hand_bone,
+        hand_local_pt,
+        resolved_windows,
+        &[],
+        case_id,
+        stage,
+        label,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn measure_moving_grip_error_with_centers(
+    skeleton: &Skeleton,
+    stack: &LayerStack,
+    prop: &AttachedProp,
+    clip_index: Option<usize>,
+    hand_bone: usize,
+    hand_local_pt: Vec3,
+    resolved_windows: &[(f64, f64, Vec3, Vec3, f64)],
+    extra_centers: &[f64],
+    case_id: &str,
+    stage: &str,
+    label: &str,
+) -> MetricRecord {
     let clip_name = stack.base.name.as_str();
     let fps = stack.fps().max(1.0);
     let dt = 1.0 / fps as f64;
     let mpu = physical_metres_per_unit(skeleton) as f64;
     let metric = format!("grip_error_{label}");
+    let mut all_centers = super::metrics::layer_discontinuity_centers(stack);
+    all_centers.extend_from_slice(extra_centers);
+    all_centers.sort_by(f64::total_cmp);
+    all_centers.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     let mut samples = Vec::new();
     for &(s, e, p_s, p_e, _) in resolved_windows {
         if e <= s + 1e-6 {
             continue;
         }
         let steps = (((e - s) / dt).round() as usize).max(1);
-        let mut ts = Vec::with_capacity(steps + 7);
+        let mut ts = Vec::with_capacity(steps + 24);
         for i in 0..=steps {
             let t = if i == steps { e } else { (s + i as f64 * dt).min(e) };
             ts.push(t);
@@ -477,8 +511,9 @@ pub(crate) fn measure_moving_grip_error(
                 ts.push(t_out);
             }
         }
+        ts.extend(super::metrics::expand_discontinuity_samples(&all_centers, dt, s, e));
         ts.sort_by(f64::total_cmp);
-        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
         for t in ts {
             let frac = ((t - s) / (e - s)).clamp(0.0, 1.0) as f32;
             let local_pt = p_s.lerp(p_e, frac);
@@ -924,25 +959,12 @@ pub fn run_weapon_grip(
         layer.managed_replay_cache = Some(replay_cache);
     }
 
-    let mut after_eval = eval_clean.clone();
-    write_quality_layer(
-        skeleton,
-        &mut after_eval,
-        QualityOp::Grip,
-        LayerMode::Override,
-        &solve_times,
-        &base_poses,
-        &out_poses,
-        false,
-        &cfg.locked_bones,
-        None,
-    );
-
-    // Final evaluated diagnostics AFTER write (with constraints applied once and locked_bones enforced).
+    // Final evaluated diagnostics directly on the EXACT returned `result_stack` (preserving its
+    // real layer ordering, constraints, and props so report, W00, saved project, and FBX never diverge).
     let primary_grip_after = if let Some((ph, pp)) = primary_pts {
         measure_grip_error_in_clip(
             skeleton,
-            &after_eval,
+            &result_stack,
             prop,
             clip_idx,
             primary,
@@ -967,7 +989,7 @@ pub fn run_weapon_grip(
     let secondary_grip_after = if let Some(sh) = secondary {
         measure_moving_grip_error(
             skeleton,
-            &after_eval,
+            &result_stack,
             prop,
             clip_idx,
             sh,
@@ -989,7 +1011,7 @@ pub fn run_weapon_grip(
         )
     };
 
-    let peak_after = peak_tip_speed_mps(skeleton, &after_eval, prop, clip_idx, &solve_times);
+    let peak_after = peak_tip_speed_mps(skeleton, &result_stack, prop, clip_idx, &solve_times);
     let peak_speed_ratio = if peak_before > 1e-4 {
         peak_after / peak_before
     } else {
@@ -1002,7 +1024,7 @@ pub fn run_weapon_grip(
         let edge_prop_local = prop.local_offset.rotation.conjugate() * edge_socket;
         for (fi, &t) in solve_times.iter().enumerate() {
             let pw_before = prop_world_matrix_at(&eval_before_worlds[fi], prop, clip_idx, t);
-            let wm_after = skeleton.compute_world_matrices(&after_eval.evaluate(skeleton, t));
+            let wm_after = skeleton.compute_world_matrices(&result_stack.evaluate(skeleton, t));
             let pw_after = prop_world_matrix_at(&wm_after, prop, clip_idx, t);
             let eb = pw_before.transform_vector3(edge_prop_local).normalize_or_zero();
             let ea = pw_after.transform_vector3(edge_prop_local).normalize_or_zero();
@@ -1024,7 +1046,7 @@ pub fn run_weapon_grip(
             .unwrap_or_default();
         let eval_after_poses: Vec<Vec<Transform>> = solve_times
             .iter()
-            .map(|&t| after_eval.evaluate(skeleton, t))
+            .map(|&t| result_stack.evaluate(skeleton, t))
             .collect();
         let before_pairs = frame_torso_collision_pairs(
             skeleton,
@@ -1057,7 +1079,7 @@ pub fn run_weapon_grip(
     let (hit_timing_shift_raw, missed_contact) = measure_first_contact_shift_frames(
         skeleton,
         &eval_clean,
-        &after_eval,
+        &result_stack,
         prop,
         clip_idx,
         &hit_times,
@@ -1086,8 +1108,12 @@ pub fn run_weapon_grip(
         ));
     }
     if primary_grip_after.verdict == MetricVerdict::Fail {
+        let wt = primary_grip_after
+            .worst_time_s
+            .map(|t| format!(", 최악 시각 {t:.4}s"))
+            .unwrap_or_default();
         failure_reasons.push(format!(
-            "주손 파지 오차가 기준(p95 5mm / max 10mm)을 초과했습니다(p95 {:?}mm, max {:?}mm).",
+            "주손 파지 오차가 기준(p95 5mm / max 10mm)을 초과했습니다(p95 {:?}mm, max {:?}mm{wt}).",
             primary_grip_after.p95, primary_grip_after.max
         ));
     }
@@ -1099,8 +1125,12 @@ pub fn run_weapon_grip(
             "보조 손 파지 구간에 유효한 측정 표본이 없어 적용을 차단했습니다.".to_string(),
         );
     } else if secondary_grip_after.verdict == MetricVerdict::Fail {
+        let wt = secondary_grip_after
+            .worst_time_s
+            .map(|t| format!(", 최악 시각 {t:.4}s"))
+            .unwrap_or_default();
         failure_reasons.push(format!(
-            "보조 손 파지 오차가 기준(p95 5mm / max 10mm)을 초과했습니다(p95 {:?}mm, max {:?}mm).",
+            "보조 손 파지 오차가 기준(p95 5mm / max 10mm)을 초과했습니다(p95 {:?}mm, max {:?}mm{wt}).",
             secondary_grip_after.p95, secondary_grip_after.max
         ));
     }
