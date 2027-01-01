@@ -88,6 +88,9 @@ use crate::updater;
 use anim_core::session::MAIN_ROOM;
 use anim_core::RpcRequest;
 
+#[path = "timeline_math.rs"]
+mod timeline_math;
+use timeline_math::{ScaleEdge, step_time};
 #[path = "editor_rpc.rs"]
 mod editor_rpc;
 #[path = "rooms.rs"]
@@ -484,13 +487,6 @@ fn save_ui_prefs(prefs: &UiPrefs) {
     if let Ok(json) = serde_json::to_string_pretty(prefs) {
         let _ = std::fs::write(p, json);
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScaleEdge {
-    Left,
-    Right,
-    ModalFromRight,
 }
 
 #[derive(Debug, Clone)]
@@ -5177,20 +5173,7 @@ impl AnimApp {
     }
 
     fn selected_key_time_bounds(&self) -> Option<(f64, f64)> {
-        if self.selected_keys.len() < 2 {
-            return None;
-        }
-        let mut mn = f64::INFINITY;
-        let mut mx = f64::NEG_INFINITY;
-        for &(_, kt) in &self.selected_keys {
-            mn = mn.min(kt);
-            mx = mx.max(kt);
-        }
-        if mx.is_finite() && mn.is_finite() && mx - mn > KEY_EPS * 2.0 {
-            Some((mn, mx))
-        } else {
-            None
-        }
+        timeline_math::selection_bounds(&self.selected_keys)
     }
 
     fn has_keys_before_on_selected_bones(&self, t_min: f64) -> bool {
@@ -5458,13 +5441,8 @@ impl AnimApp {
     }
 
     fn snap_time_if_enabled(&self, t: f64, alt_bypass: bool) -> f64 {
-        let t = t.max(0.0);
-        if self.timeline_snap_frames && !alt_bypass {
-            let fps = self.current_stack().map(|s| s.fps()).unwrap_or(60.0).max(1.0) as f64;
-            (t * fps).round() / fps
-        } else {
-            t
-        }
+        let fps = self.current_stack().map(|s| s.fps()).unwrap_or(60.0).max(1.0) as f64;
+        timeline_math::snap_time(t, fps, self.timeline_snap_frames, alt_bypass)
     }
 
     fn toggle_select_all_keys_in_clip(&mut self) {
@@ -10801,23 +10779,17 @@ impl AnimApp {
         let hscroll_h = 9.0_f32;
         let vscroll_w = if show_dopesheet { 9.0_f32 } else { 0.0_f32 };
         let label_col_w = if show_dopesheet { 136.0_f32 } else { 0.0_f32 };
-        let pad_x = 12.0_f32;
         let body_bottom = (rect.max.y - hscroll_h).max(rect.min.y + ruler_h + 18.0);
         let track_area_left = rect.min.x + label_col_w;
         let track_area_right = (rect.max.x - vscroll_w).max(track_area_left + 40.0);
-        let track_left = track_area_left + pad_x;
-        let track_w = (track_area_right - pad_x - track_left).max(16.0);
-
-        let view_start = self.tl_view_start;
-        let view_span = (self.tl_view_end - self.tl_view_start).max(0.05);
-        let x_for_time = |t: f64| -> f32 {
-            let frac = ((t - view_start) / view_span) as f32;
-            track_left + frac * track_w
-        };
-        let time_for_x = |x: f32| -> f64 {
-            let frac = ((x - track_left) / track_w) as f64;
-            (view_start + frac * view_span).max(0.0)
-        };
+        let axis = timeline_math::TimeAxis::new(
+            track_area_left, track_area_right, self.tl_view_start, self.tl_view_end,
+        );
+        let view_start = axis.start;
+        let view_span = axis.span;
+        let track_w = axis.width;
+        let x_for_time = |t| axis.x(t);
+        let time_for_x = |x| axis.time(x);
         self.last_timeline_rect = Some(rect);
         self.last_timeline_hover_time = ui
             .ctx()
@@ -11574,7 +11546,7 @@ impl AnimApp {
                     .ctx()
                     .input(|i| i.pointer.hover_pos())
                     .map(|p| p.x)
-                    .unwrap_or(track_left);
+                    .unwrap_or(axis.left);
                 if show_dopesheet && (hover_x < track_area_left || shift_down) {
                     if max_scroll > 0 {
                         // One notch arrives spread over many frames, so count points, not frames.
@@ -11585,16 +11557,7 @@ impl AnimApp {
                             (self.dopesheet_scroll_row as isize + step).clamp(0, max_scroll as isize) as usize;
                     }
                 } else {
-                    let anchor_t = time_for_x(hover_x);
-                    let factor = (-wheel_y as f64 * 0.0025).exp().clamp(0.5, 2.0);
-                    let new_span = (view_span * factor).clamp(0.1, (dur * 4.0).max(10.0));
-                    let frac = ((anchor_t - view_start) / view_span).clamp(0.0, 1.0);
-                    let mut new_start = anchor_t - frac * new_span;
-                    if new_start < -0.5 {
-                        new_start = -0.5;
-                    }
-                    self.tl_view_start = new_start;
-                    self.tl_view_end = new_start + new_span;
+                    (self.tl_view_start, self.tl_view_end) = axis.zoom(hover_x, wheel_y, dur);
                 }
             }
         }
@@ -12225,19 +12188,9 @@ impl AnimApp {
                                 changed,
                                 ..
                             }) => {
-                                let min_orig = items
-                                    .iter()
-                                    .map(|&(_, t)| t)
-                                    .fold(f64::INFINITY, f64::min);
-                                let mut dt = (time_for_x(pos.x) - *anchor_time).max(-min_orig);
-                                if let Some(sf) = snap_fps {
-                                    let f = sf as f64;
-                                    dt = (dt * f).round() / f;
-                                    // Rounded past the start, the first keys would pile up at 0 and merge.
-                                    if dt < -min_orig - 1e-9 {
-                                        dt += 1.0 / f;
-                                    }
-                                }
+                                let dt = timeline_math::move_delta(
+                                    items, time_for_x(pos.x), *anchor_time, snap_fps,
+                                );
                                 if dt.abs() > 1e-5 {
                                     *changed = true;
                                 }
@@ -12268,54 +12221,12 @@ impl AnimApp {
                                 cur_min,
                                 cur_max, ..
                             }) => {
-                                let orig_span = (*orig_max - *orig_min).max(1e-4);
-                                let dt_mouse =
-                                    ((pos.x - *start_mouse_x) / track_w) as f64 * view_span;
-                                let min_span = if snap_fps.is_some() {
-                                    1.0 / fps
-                                } else {
-                                    (1.0 / fps).min(0.02)
-                                };
-                                let (new_start, new_end) = match *edge {
-                                    ScaleEdge::Right | ScaleEdge::ModalFromRight => {
-                                        let mut ne = (*orig_max + dt_mouse).max(*orig_min + min_span);
-                                        if snap_fps.is_some() {
-                                            ne = ((ne * fps).round() / fps).max(*orig_min + min_span);
-                                        }
-                                        (*orig_min, ne)
-                                    }
-                                    ScaleEdge::Left => {
-                                        if ripple && (*has_keys_before_min || *orig_min <= KEY_EPS) {
-                                            let desired_span = (orig_span - dt_mouse).max(min_span);
-                                            let mut ne = *orig_min + desired_span;
-                                            if snap_fps.is_some() {
-                                                ne = ((ne * fps).round() / fps).max(*orig_min + min_span);
-                                            }
-                                            (*orig_min, ne)
-                                        } else {
-                                            let raw_start = *orig_min + dt_mouse;
-                                            if raw_start >= 0.0 {
-                                                let mut ns = raw_start.min(*orig_max - min_span);
-                                                if snap_fps.is_some() {
-                                                    ns = ((ns * fps).round() / fps)
-                                                        .min(*orig_max - min_span)
-                                                        .max(0.0);
-                                                }
-                                                (ns, *orig_max)
-                                            } else {
-                                                let mut ne = if ripple {
-                                                    *orig_max - raw_start
-                                                } else {
-                                                    *orig_max
-                                                };
-                                                if snap_fps.is_some() {
-                                                    ne = ((ne * fps).round() / fps).max(min_span);
-                                                }
-                                                (0.0, ne)
-                                            }
-                                        }
-                                    }
-                                };
+                                let range = timeline_math::ScaleRange { min: *orig_min, max: *orig_max };
+                                let orig_span = range.span();
+                                let (new_start, new_end) = range.drag(
+                                    *edge, axis.delta(pos.x - *start_mouse_x), fps,
+                                    snap_fps.is_some(), ripple, *has_keys_before_min,
+                                );
 
                                 *cur_min = new_start;
                                 *cur_max = new_end;
@@ -12341,16 +12252,7 @@ impl AnimApp {
                                 if idx < self.stacks.len() {
                                     self.stacks[idx] = next_stack;
                                     self.selected_keys = updated;
-                                    let next_pt = if *orig_play_time < *orig_min - KEY_EPS {
-                                        *orig_play_time
-                                    } else if *orig_play_time <= *orig_max + KEY_EPS {
-                                        let u = ((*orig_play_time - *orig_min) / orig_span).clamp(0.0, 1.0);
-                                        new_start + u * (new_end - new_start)
-                                    } else if ripple {
-                                        (*orig_play_time + (new_end - *orig_max)).max(0.0)
-                                    } else {
-                                        *orig_play_time
-                                    };
+                                    let next_pt = range.playhead(*orig_play_time, new_start, new_end, ripple);
                                     self.play_time = next_pt.clamp(0.0, new_dur);
                                     if (self.work_end - old_dur).abs() < 1e-3 {
                                         self.work_end = new_dur;
@@ -13555,17 +13457,6 @@ fn curve_view_range(values: impl Iterator<Item = f32>, min_pad: f32) -> (f32, f3
     }
     let pad = ((hi - lo) * 0.25).max(min_pad);
     (lo - pad, hi + pad)
-}
-
-/// `t` moved by `delta` frames. Playback stops between frames; with `snap` the step lands on a whole one.
-fn step_time(t: f64, fps: f64, delta: i32, snap: bool) -> f64 {
-    let f = t * fps;
-    let from = match (snap, delta > 0) {
-        (false, _) => f,
-        (true, true) => (f + 1e-3).floor(),
-        (true, false) => (f - 1e-3).ceil(),
-    };
-    (from + f64::from(delta)) / fps
 }
 
 /// A toolbar menu that stays open while its checkboxes and number fields are used.
