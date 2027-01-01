@@ -912,7 +912,7 @@ fn missing_keys(
     }
 }
 
-fn lost_fields(mut raw: serde_json::Value, project: &AnimProject) -> Result<Vec<String>, LoadError> {
+pub(crate) fn lost_fields(mut raw: serde_json::Value, project: &AnimProject) -> Result<Vec<String>, LoadError> {
     use serde_json::Value;
     // Old projects used either a single prop object or a list under either spelling.
     if let Some(root) = raw.as_object_mut() {
@@ -930,8 +930,17 @@ fn lost_fields(mut raw: serde_json::Value, project: &AnimProject) -> Result<Vec<
     Ok(lost)
 }
 
+fn field_summary(fields: &[String]) -> String {
+    let shown = fields.len().min(6);
+    let mut summary = fields[..shown].join(", ");
+    if fields.len() > shown {
+        summary.push_str(&format!(" 외 {}개", fields.len() - shown));
+    }
+    summary
+}
+
 pub fn loss_warning(lost: &[String]) -> String {
-    format!("다시 저장하면 다음 내부 확장 필드가 사라집니다. {}. 원본 덮어쓰기는 차단됩니다. 다른 파일로 저장하거나 legacy_compatible: true 사본을 사용하세요.", lost.join(", "))
+    format!("다시 저장하면 다음 내부 확장 필드가 사라집니다. {}. 원본 덮어쓰기는 차단됩니다. 다른 파일로 저장하거나 legacy_compatible: true 사본을 사용하세요.", field_summary(lost))
 }
 
 pub fn protect_original(open: Option<&Path>, to: &Path, lost: &[String]) -> Result<(), String> {
@@ -946,7 +955,7 @@ impl AnimProject {
         if !lost.is_empty() {
             let detail = format!(
                 "저장본에서 빠진 내부 확장 필드 목록은 다음과 같습니다. {}",
-                lost.join(", ")
+                field_summary(lost)
             );
             warning = Some(match warning {
                 Some(w) => format!("{w} {detail}"),
@@ -988,13 +997,9 @@ pub fn load_project_detailed(path: &Path) -> Result<ProjectLoad, LoadError> {
     }
     let unknown = project.unknown_field_keys();
     if !unknown.is_empty() {
-        let shown: Vec<_> = unknown.iter().take(6).cloned().collect();
-        let more = unknown.len().saturating_sub(shown.len());
-        let suffix = if more > 0 { format!(" 외 {more}개") } else { String::new() };
         warnings.push(format!(
-            "현재 버전에서 해석하지 않는 확장 필드({}{})가 들어 있습니다. 일반 저장 시 여기에 표시한 확장 필드는 보존됩니다.",
-            shown.join(", "),
-            suffix
+            "현재 버전에서 해석하지 않는 확장 필드({})가 들어 있습니다. 일반 저장 시 여기에 표시한 확장 필드는 보존됩니다.",
+            field_summary(&unknown)
         ));
     }
     if !lost_unknown_fields.is_empty() {
@@ -1050,6 +1055,20 @@ mod tests {
         let load = load_project_detailed(path)?;
         assert!(load.lost_unknown_fields.is_empty(), "{:?}", load.lost_unknown_fields);
         Ok(load.project)
+    }
+
+    #[test]
+    fn r2_p2_b_loss_warnings_show_six_paths_and_count() {
+        let p: AnimProject =
+            serde_json::from_value(serde_json::json!({"version":3,"model_path":"m.glb","stacks":[]})).unwrap();
+        let keys: Vec<_> = (0..20).map(|i| format!("stacks[0].base.tracks[{i}].unknown")).collect();
+        for warning in [loss_warning(&keys), p.save_warning(&keys).unwrap()] {
+            assert!(warning.contains("외 14개"), "{warning}");
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(warning.contains(key), i < 6);
+            }
+        }
+        assert!(!loss_warning(&keys[..6]).contains(" 외 "));
     }
 
     #[test]

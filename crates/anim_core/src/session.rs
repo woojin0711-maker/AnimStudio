@@ -441,6 +441,7 @@ pub struct AnimSession {
     /// Unknown top-level project fields preserved across load/save round-trips.
     pub project_extra_fields: BTreeMap<String, Value>,
     pub project_lost_unknown_fields: Vec<String>,
+    pub project_lost_unknown_source: Option<PathBuf>,
 }
 
 /// What one undo step puts back: the target clip (or active clip) and the main-joint marks.
@@ -491,6 +492,7 @@ impl Default for AnimSession {
             project_version: PROJECT_VERSION,
             project_extra_fields: BTreeMap::new(),
             project_lost_unknown_fields: Vec::new(),
+            project_lost_unknown_source: None,
         }
     }
 }
@@ -676,6 +678,7 @@ impl AnimSession {
         self.project_version = PROJECT_VERSION;
         self.project_extra_fields.clear();
         self.project_lost_unknown_fields.clear();
+        self.project_lost_unknown_source = None;
         self.pose_library = PoseLibrary::default();
         self.colliders = None;
         self.props.clear();
@@ -740,6 +743,7 @@ impl AnimSession {
         self.project_version = proj.version.max(PROJECT_VERSION);
         self.project_extra_fields = proj.extra_fields;
         self.project_lost_unknown_fields = load.lost_unknown_fields;
+        self.project_lost_unknown_source = self.project_path.as_ref().filter(|_| !self.project_lost_unknown_fields.is_empty()).cloned();
         self.pose_library = proj.pose_library;
         self.colliders = proj.colliders;
         self.props = proj.props;
@@ -782,7 +786,7 @@ impl AnimSession {
 
     fn save_with_warning(&mut self, path: &Path) -> Result<Option<String>, String> {
         let abs_path = resolve_stored_path(path);
-        crate::project::protect_original(self.project_path.as_deref(), &abs_path, &self.project_lost_unknown_fields)?;
+        crate::project::protect_original(self.project_lost_unknown_source.as_deref(), &abs_path, &self.project_lost_unknown_fields)?;
         let proj = self.to_project()?;
         let mut protected: Vec<&Path> = Vec::new();
         if let Some(model_path) = self.model_path.as_deref() {
@@ -797,7 +801,6 @@ impl AnimSession {
         save_project(&abs_path, &proj).map_err(|e| e.to_string())?;
         let warning = proj.save_warning(&self.project_lost_unknown_fields);
         self.project_path = Some(abs_path);
-        self.project_lost_unknown_fields.clear();
         Ok(warning)
     }
 
@@ -815,6 +818,7 @@ impl AnimSession {
                     .into(),
             );
         }
+        crate::project::protect_original(self.project_lost_unknown_source.as_deref(), &abs_path, &self.project_lost_unknown_fields)?;
         let proj = self.to_project()?;
         let (legacy, mut dropped) = proj.into_legacy_compatible_copy();
         dropped.extend_from_slice(&self.project_lost_unknown_fields);

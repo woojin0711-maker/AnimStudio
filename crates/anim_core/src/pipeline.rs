@@ -238,6 +238,8 @@ pub struct AnimPackBundle {
     pub model_filename: String,
     pub model_glb_bytes: Vec<u8>,
     pub project: AnimProject,
+    #[serde(skip)]
+    pub lost_unknown_fields: Vec<String>,
 }
 
 pub fn save_animpack(
@@ -258,6 +260,7 @@ pub fn save_animpack(
         model_filename: model_filename.to_string(),
         model_glb_bytes,
         project,
+        lost_unknown_fields: Vec::new(),
     };
     let json = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
     let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
@@ -271,7 +274,25 @@ pub fn load_animpack(path: &Path) -> Result<AnimPackBundle, String> {
     let mut dec = GzDecoder::new(gz.as_slice());
     let mut json = Vec::new();
     dec.read_to_end(&mut json).map_err(|e| format!(".animpack 압축 해제 실패: {e}"))?;
-    serde_json::from_slice(&json).map_err(|e| format!(".animpack 파싱 실패: {e}"))
+    // Decode the embedded GLB once. Building a JSON Value for every byte would
+    // multiply peak memory. Only the nested project needs the raw key tree.
+    #[derive(Deserialize)]
+    struct RawBundle {
+        version: u32,
+        model_filename: String,
+        model_glb_bytes: Vec<u8>,
+        project: serde_json::Value,
+    }
+    let raw: RawBundle = serde_json::from_slice(&json).map_err(|e| format!(".animpack 파싱 실패: {e}"))?;
+    let project = AnimProject::deserialize(&raw.project).map_err(|e| format!(".animpack 프로젝트 파싱 실패: {e}"))?;
+    let lost_unknown_fields = crate::project::lost_fields(raw.project, &project).map_err(|e| e.to_string())?;
+    Ok(AnimPackBundle {
+        version: raw.version,
+        model_filename: raw.model_filename,
+        model_glb_bytes: raw.model_glb_bytes,
+        project,
+        lost_unknown_fields,
+    })
 }
 
 #[cfg(test)]
