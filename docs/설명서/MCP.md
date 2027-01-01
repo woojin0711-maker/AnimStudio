@@ -167,6 +167,29 @@ AnimStudio 창이 꺼져 있으면 `anim_mcp.exe`가 화면 없이 혼자 작업
 - `edit_curves {"kind":"tangent","mode":"flat","all_layers":true}`는 바탕과 모든 일반 레이어의 기울기를 평평하게 합니다. `kind`를 `ease`, `mode`를 `ease_in`으로 바꾸면 천천히 출발하도록 설정합니다. 직접 지정한 탄젠트가 있으면 이징보다 우선합니다.
 - `isolate_items {"group":"layers","action":"solo","index":0}`로 첫 레이어만 켜고 `action`을 `bypass`로 바꿔 모두 끈 뒤 `restore`로 원복합니다. 제약은 `group`에 `constraints`를 씁니다. 복원이 안 되면 같은 작업실과 클립, 같은 묶음인지 확인하세요.
 
+## 프로젝트 원본과 구버전용 사본 저장하기
+
+작업을 이어 갈 파일은 `save_project {"path":"D:/Work/Knight.animproj.json"}`으로 저장합니다. 프로젝트 파일은 `.animproj.json` 또는 `.json`으로 끝나야 합니다. 모델·리그·소품 원본에는 덮어쓸 수 없습니다. 경로 오류가 나면 입력 파일과 다른 이름을 지정하세요.
+
+동작 품질 도구로 만든 관리 레이어가 있으면 1.6.0 이하에서 다시 저장할 때 보정 종류와 설정이 사라질 수 있습니다. 일반 저장 응답에 `compatibility_warning`이 있는지 확인하세요.
+
+1. 위와 같이 원본을 먼저 저장합니다.
+2. `save_project {"path":"D:/Work/Knight_old.animproj.json","legacy_compatible":true}`로 사본을 만듭니다. 현재 열린 프로젝트와 같은 경로는 거부됩니다.
+3. 응답의 `dropped_metadata`에서 사본에서 빠진 항목을 확인합니다. 예를 들어 `managed_quality`와 `managed_quality_params`가 빠지면 레이어 키는 남지만 보정 종류와 설정을 불러와 다시 조절할 수 없습니다. 확장 필드도 빠질 수 있습니다. 손실이 있으면 `warning`에 건수가 표시됩니다.
+4. 구버전에는 사본만 전달하세요. 현재 작업 파일은 원본 그대로입니다.
+
+## 창 없이 클립 편집을 되돌리기
+
+창 없는 MCP에서도 `undo {}`로 한 단계 되돌리고 `redo {}`로 다시 적용합니다. `select_clip`은 편집 대상을 고르며 별도 편집 단계가 생기지 않습니다. 이름 변경·복제·삭제는 각각 한 단계입니다.
+
+1. 클립이 하나뿐이고 이름이 `Idle`일 때 `select_clip {"index":0}`으로 고릅니다. 번호는 0부터 시작합니다.
+2. `rename_clip {"name":"Ready"}`를 부르고 `undo {}`를 보내면 이름은 다시 `Idle`입니다.
+3. `select_clip {"index":0}`으로 다시 고르고 `rename_clip {"name":"Idle"}`을 보내도 실제로 바뀐 것이 없으므로 다시 실행할 기록이 남습니다. `redo {}`를 보내면 `Ready`가 됩니다.
+4. `duplicate_clip {"index":0,"name":"Test"}`로 복제하면 1번이 선택됩니다. `undo {}`로 복제본을 없애고 `redo {}`로 복원합니다.
+5. `delete_clip {"index":1}`로 복제본을 지운 뒤 `undo {}`로 클립과 연결된 소품 키를 함께 복원합니다. `redo {}`로 다시 지울 수 있습니다. 삭제하면 뒤 번호가 당겨지므로 `get_scene_info {}`에서 목록과 선택 번호를 확인하세요.
+
+되돌린 뒤 같은 이름과 시각의 마커를 다시 추가해도 내용이 같으면 다시 실행할 수 있습니다. 새 편집으로 실제 내용이 바뀌면 이전에 되돌린 작업의 다시 실행 기록은 사라집니다.
+
 ## 할 수 있는 일
 
 AI가 쓰는 명령은 145개입니다. 이름을 외울 필요는 없고 하고 싶은 일을 말하면 됩니다. 동작을 처음부터 만들거나 시안 둘을 비교할 때는 F1의 **AI 동작 시안** 또는 `animation_guide {"topic":"review"}`에서 실행 예시를 볼 수 있습니다.
