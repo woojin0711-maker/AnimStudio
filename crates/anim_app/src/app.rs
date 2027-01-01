@@ -5629,8 +5629,18 @@ impl AnimApp {
     }
 
     fn record_history(&mut self, label: impl Into<String>) {
-        if let Some(stack) = self.current_stack().cloned() {
-            self.record_clip(label, stack);
+        // The input may still be rejected, or a drag may end at its start.
+        self.drop_empty_step();
+        if let Some(at) = self.active_stack {
+            if let Some(stack) = self.stacks.get(at).cloned() {
+                self.simple.edit = Some(at);
+                let step = UndoStep::Clips { at, remove: 1, insert: vec![stack], active: None, layout: None };
+                if self.chat_records.is_some() {
+                    self.record_project(label, step);
+                } else {
+                    self.history.stage(label, EditorStep::Project(step));
+                }
+            }
         }
     }
 
@@ -5653,7 +5663,7 @@ impl AnimApp {
     fn record_time_edit(&mut self, label: impl Into<String>, at: usize, before: LayerStack, layout: crate::undo::StageLayout) {
         self.simple.edit = Some(at);
         self.record_project(label, UndoStep::Clips {
-            at, remove: 1, insert: vec![before], active: Some(at), layout: Some(Box::new(layout)),
+            at, remove: 1, insert: vec![before], active: None, layout: Some(Box::new(layout)),
         });
         self.sync_prop_tracks_to_side();
     }
@@ -5666,7 +5676,7 @@ impl AnimApp {
                 st.detach_modified_managed_quality(&before);
             }
             self.simple.edit = Some(at);
-            self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: Some(at), layout: None });
+            self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: None, layout: None });
         }
     }
 
@@ -5674,7 +5684,7 @@ impl AnimApp {
     fn record_quality_clip(&mut self, label: impl Into<String>, before: LayerStack) {
         if let Some(at) = self.active_stack {
             self.simple.edit = Some(at);
-            self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: Some(at), layout: None });
+            self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![before], active: None, layout: None });
             let rev = self.history.revision();
             self.quality_revs.insert(rev);
             self.history_checked = rev;
@@ -5697,13 +5707,18 @@ impl AnimApp {
     fn drop_last_record(&mut self) {
         self.simple.edit = None;
         self.simple.manual = false;
-        let _ = self.history.take(true);
+        if let Some(rows) = &mut self.chat_records {
+            rows.pop();
+        } else if !self.history.cancel_pending() {
+            let _ = self.history.take(true);
+        }
+        self.history_checked = self.history.revision();
     }
 
     /// Call before `count` clips are added to the end of the list.
     fn record_added_clips(&mut self, label: &str, count: usize) {
         let (at, active) = (self.stacks.len(), self.active_stack);
-        self.record_project(label, UndoStep::Clips { at, remove: count, insert: Vec::new(), active, layout: None });
+        self.record_project(label, UndoStep::Clips { at, remove: count, insert: Vec::new(), active: Some(active), layout: None });
     }
 
     /// Adds clips to the end of the list as one undo step and opens the first of them.
@@ -5841,6 +5856,7 @@ impl AnimApp {
             }
             _ => None,
         };
+        self.history.confirm();
         if let Some((at, prev)) = detach_info {
             if let Some(st) = self.stacks.get_mut(at) {
                 st.detach_modified_managed_quality(&prev);
@@ -5937,7 +5953,7 @@ impl AnimApp {
                 let at = at.min(self.stacks.len());
                 let end = (at + remove).min(self.stacks.len());
                 let out: Vec<LayerStack> = self.stacks.splice(at..end, insert).collect();
-                self.active_stack = active.filter(|&i| i < self.stacks.len());
+                self.active_stack = active.unwrap_or(was_active).filter(|&i| i < self.stacks.len());
                 self.clips_moved(at, out.len(), put);
                 if let Some(layout) = layout {
                     let (nla, space, tracks) = *layout;
@@ -5947,15 +5963,8 @@ impl AnimApp {
                         p.tracks = keys;
                     }
                 }
-                // Going back shows the clips it brings back, except an in-place background edit on a
-                // non-active clip preserves the user's currently open clip selection on both Undo & Redo.
-                let active = if out.is_empty()
-                    || (remove == 1 && put == 1 && was_active.is_some() && was_active != Some(at))
-                {
-                    was_active
-                } else {
-                    Some(at)
-                };
+                // Selection can change independently between a command and its undo.
+                let active = active.map(|_| was_active);
                 UndoStep::Clips { at, remove: put, insert: out, active, layout: reverse_layout }
             }
             UndoStep::RoomMerge(mut change) => {
@@ -6786,11 +6795,7 @@ impl AnimApp {
             if req.method == "__test_panic_after_session_take" {
                 panic!("simulated failure after moving model and clips");
             }
-            let prev_count = sess.stacks.len();
-            // Generated takes carry the replaced slot in the session step.
             let method = req.method.as_str();
-            let before = matches!(method, "delete_clip" | "rename_clip")
-                .then(|| sess.stacks.clone());
             let rpc_res = sess.execute_rpc_in_mode(&req.method, &req.params, !self.basic());
             if req.method == "run_production_checks" {
                 self.review.production.forget();
@@ -6819,25 +6824,7 @@ impl AnimApp {
             self.project_version = sess.project_version;
             self.project_extra_fields = sess.project_extra_fields;
 
-            if let (Ok(res), false) = (&rpc_res, reload_gpu) {
-                let at = res["clip_index"].as_u64().or(req.params["index"].as_u64()).map(|i| i as usize);
-                if let Some((at, clip)) = before.zip(at).and_then(|(b, at)| Some((at, b.into_iter().nth(at)?))) {
-                    let remove = usize::from(method != "delete_clip");
-                    let layout = (remove == 0).then(|| Box::new(self.stage_layout()));
-                    self.clips_moved(at, 1, remove);
-                    self.record_project(format!("MCP {method}"), UndoStep::Clips { at, remove, insert: vec![clip], active: Some(at), layout });
-                }
-                if method == "duplicate_clip" {
-                    for (p, saved) in self.attached_props.iter_mut().zip(&new_props) {
-                        p.tracks.clone_from(&saved.tracks);
-                    }
-                    self.sync_prop_tracks_to_side();
-                }
-                if self.stacks.len() > prev_count {
-                    let remove = self.stacks.len() - prev_count;
-                    let added = UndoStep::Clips { at: prev_count, remove, insert: Vec::new(), active: prev_active, layout: None };
-                    self.record_project(format!("MCP {method}"), added);
-                }
+            if rpc_res.is_ok() && !reload_gpu {
                 // Main-joint marks are recorded by `track_side_edits`; only the clip is taken here.
                 if method == "set_joint_limit" && !steps.is_empty() {
                     self.edit_run = None;
@@ -6849,14 +6836,26 @@ impl AnimApp {
                 }
                 for (label, snap) in steps {
                     if let Some(change) = snap.merge {
-                        // Additions were recorded by the count change above.
-                        if let Some((at, clip)) = change.replaced.into_iter().next() {
-                            self.clips_moved(at, 1, 1);
-                            self.record_project(label, UndoStep::Clips { at, remove: 1, insert: vec![clip], active: prev_active, layout: None });
+                        let step = UndoStep::session_slots(change, snap.clip_index, self.stacks.len(), || self.stage_layout());
+                        if let UndoStep::Clips { at, remove, ref insert, .. } = step {
+                            self.clips_moved(at, insert.len(), remove);
+                            if insert.len() != remove {
+                                for (p, saved) in self.attached_props.iter_mut().zip(&new_props) {
+                                    p.tracks.clone_from(&saved.tracks);
+                                }
+                                self.sync_prop_tracks_to_side();
+                            }
                         }
+                        self.record_project(label, step);
                     } else if let Some(clip) = snap.stack {
                         let target_idx = snap.clip_index.or(self.active_stack);
-                        if matches!(method, "trim_clip" | "retime_segments") {
+                        if method == "rename_clip" {
+                            if let Some(at) = target_idx {
+                                self.record_project(label, UndoStep::Clips {
+                                    at, remove: 1, insert: vec![clip], active: None, layout: None,
+                                });
+                            }
+                        } else if matches!(method, "trim_clip" | "retime_segments") {
                             let at = target_idx.expect("a time edit has an active clip");
                             let layout = self.stage_layout();
                             for (p, saved) in self.attached_props.iter_mut().zip(&new_props) {
@@ -6881,7 +6880,7 @@ impl AnimApp {
                                         at,
                                         remove: 1,
                                         insert: vec![clip],
-                                        active: prev_active,
+                                        active: None,
                                         layout: None,
                                     },
                                 );
@@ -11037,7 +11036,7 @@ impl AnimApp {
                             let gone = self.stacks.remove(idx);
                             let layout = Some(Box::new(self.stage_layout()));
                             self.clips_moved(idx, 1, 0);
-                            self.record_project("클립 삭제", UndoStep::Clips { at: idx, remove: 0, insert: vec![gone], active: Some(idx), layout });
+                            self.record_project("클립 삭제", UndoStep::Clips { at: idx, remove: 0, insert: vec![gone], active: Some(Some(idx)), layout });
                             self.active_stack = if self.stacks.is_empty() {
                                 None
                             } else {
@@ -14873,6 +14872,93 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
         }
 
+        #[test]
+        fn audit_window_matches_session_history_across_slots_and_props() {
+            use anim_core::sequencer::{BlendSpaceNode, NlaStrip};
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            for (active, target) in [(0, 0), (2, 0), (0, 1), (1, 1), (2, 2)] {
+                let mut app = regression_app();
+                for name in ["B", "C"] {
+                    app.stacks.push(LayerStack::from_base(Clip::new_empty(name, 2., 60.)));
+                }
+                for i in 0..3 {
+                    app.stacks[i].add_marker(0.1, format!("own{i}"));
+                    app.stage_tools.blend_space.nodes.push(BlendSpaceNode { clip_index: i, x: i as f32, y: 0. });
+                    app.stage_tools.nla.strips.push(NlaStrip {
+                        clip_index: i, start_time: i as f64, speed: 1., repeats: 1.,
+                        blend_in: 0., blend_out: 0., weight: 1., bone_mask: vec![],
+                    });
+                }
+                for kind in [anim_core::BuiltinPropKind::Sword, anim_core::BuiltinPropKind::Shield] {
+                    let mut prop = create_builtin_weapon_prop(kind, 0);
+                    for i in 0..3 {
+                        let mut tf = Transform::IDENTITY;
+                        tf.translation.x = i as f32 + 1.;
+                        prop.set_local(None, tf, Some((i, 0.2)));
+                    }
+                    app.attached_props.push(prop);
+                }
+                app.active_stack = Some(active);
+                app.side_seen = Some(app.side());
+                let mut session = AnimSession {
+                    model: app.model.clone(), stacks: app.stacks.clone(), active_stack: app.active_stack,
+                    props: app.saved_props(), ..Default::default()
+                };
+                session.sync_working_pose();
+                let original = (session.stacks.clone(), session.props.clone());
+                let stage = |a: &AnimApp| json!([a.stage_tools.nla, a.stage_tools.blend_space]);
+                let layout = stage(&app);
+                let mut run = |app: &mut AnimApp, method: &str, args: Value, ok: bool, records: bool| {
+                    let (w, s) = (app.history.revision(), session.history.revision());
+                    let reply = call_response(app, None, method, args.clone());
+                    let result = session.execute_rpc(method, &args);
+                    assert_eq!((reply.ok, result.is_ok()), (ok, ok), "{method} {args} {:?} {result:?}", reply.error);
+                    assert_eq!(app.history.revision() - w, u64::from(records), "window {method} {args}");
+                    assert_eq!(session.history.revision() - s, u64::from(records), "session {method} {args}");
+                    assert_eq!(app.history.next_labels(), session.history.next_labels(), "{method}");
+                    assert_eq!(app.active_stack, session.active_stack, "{method}");
+                    assert_eq!(app.stacks, session.stacks, "{method}");
+                    assert_eq!(app.saved_props(), session.props, "{method}");
+                };
+                run(&mut app, "rename_clip", json!({"index":target,"name":"renamed"}), true, true);
+                run(&mut app, "add_marker", json!({"time":0.5,"name":"edit"}), true, true);
+                run(&mut app, "select_clip", json!({"index":(active+1)%3}), true, false);
+                run(&mut app, "undo", json!({}), true, true);
+                assert_eq!(app.stacks[active].markers.len(), 1);
+                run(&mut app, "select_clip", json!({"index":active}), true, false);
+                run(&mut app, "rename_clip", json!({"index":target,"name":"renamed"}), true, false);
+                run(&mut app, "add_marker", json!({"name":format!("own{active}"),"time":0.1}), true, false);
+                run(&mut app, "delete_clip", json!({"index":99}), false, false);
+                run(&mut app, "remove_constraint", json!({"index":99}), false, false);
+                run(&mut app, "remove_constraint", json!({}), true, false);
+                run(&mut app, "rename_clip", json!({"name":""}), false, false);
+                run(&mut app, "redo", json!({}), true, true);
+                run(&mut app, "duplicate_clip", json!({"index":target}), true, true);
+                assert!(app.attached_props.iter().all(|p| p.tracks.len() == 4 && p.tracks[3].clip == 3));
+                run(&mut app, "select_clip", json!({"index":active}), true, false);
+                run(&mut app, "delete_clip", json!({"index":target}), true, true);
+                assert_eq!(app.stage_tools.nla.strips.len(), 2);
+                assert_eq!(app.stage_tools.blend_space.nodes.len(), 2);
+                assert!(app.attached_props.iter().all(|p| p.tracks.iter().map(|t| t.clip).eq(0..3)));
+                let removed = (app.stacks.clone(), app.saved_props(), stage(&app), app.active_stack);
+                run(&mut app, "new_clip", json!({"name":"last","duration":1.0}), true, true);
+                run(&mut app, "rename_clip", json!({"name":"last2"}), true, true);
+                for _ in 0..2 { run(&mut app, "undo", json!({}), true, true); }
+                assert_eq!((app.stacks.clone(), app.saved_props(), stage(&app), app.active_stack), removed);
+                for _ in 0..4 { run(&mut app, "undo", json!({}), true, true); }
+                run(&mut app, "undo", json!({}), false, false);
+                assert_eq!((app.stacks.clone(), app.saved_props()), original);
+                assert_eq!(stage(&app), layout);
+                assert_eq!(app.active_stack, Some(active));
+                for _ in 0..4 { run(&mut app, "redo", json!({}), true, true); }
+                assert_eq!((app.stacks.clone(), app.saved_props(), stage(&app), app.active_stack), removed);
+                for _ in 0..2 { run(&mut app, "redo", json!({}), true, true); }
+                run(&mut app, "redo", json!({}), false, false);
+                assert_eq!(app.stacks.last().unwrap().base.name, "last2");
+                assert_eq!(app.stacks[..3], removed.0);
+            }
+        }
+
         fn clone_room(app: &mut AnimApp, name: &str) {
             call(app, None, "create_room", json!({"name": name, "clone_from": "main"}));
         }
@@ -15685,6 +15771,24 @@ mod tests {
     }
 
     #[test]
+    fn audit_window_cancelled_gui_edit_preserves_redo_and_revision() {
+        let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = regression_app();
+        app.record_history("marker");
+        app.stacks[0].add_marker(0.5, "A");
+        app.step_history(true).unwrap();
+        let revision = app.history.revision();
+        app.record_history("unchanged");
+        app.track_side_edits();
+        app.record_history("rejected");
+        app.drop_last_record();
+        assert_eq!(app.history.revision(), revision);
+        assert_eq!(app.history.next_labels(), (None, Some("marker")));
+        app.step_history(false).unwrap();
+        assert_eq!(app.stacks[0].markers.len(), 1);
+    }
+
+    #[test]
     fn gui_11_model_path_is_an_edit() {
         let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = regression_app();
@@ -15908,7 +16012,7 @@ mod tests {
                 bone_mask: vec![],
             });
         }
-        let reverse = app.apply_step(UndoStep::Clips { at: 0, remove: 1, insert: vec![], active: Some(0), layout: None });
+        let reverse = app.apply_step(UndoStep::Clips { at: 0, remove: 1, insert: vec![], active: Some(Some(0)), layout: None });
         assert_eq!(app.stage_tools.nla.strips[0].clip_index, 0);
         assert_eq!(app.stage_tools.blend_space.nodes[0].x, 1.);
         app.apply_step(reverse);

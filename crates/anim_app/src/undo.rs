@@ -25,13 +25,26 @@ pub enum UndoStep {
         at: usize,
         remove: usize,
         insert: Vec<LayerStack>,
-        active: Option<usize>,
+        /// None keeps the current selection for an in-place edit. Structural
+        /// changes swap the selection, including the empty project (Some(None)).
+        active: Option<Option<usize>>,
         layout: Option<Box<StageLayout>>,
     },
     Side(Box<Side>),
     Model(Box<ModelState>),
     /// Joints and weights of the vertices one paint stroke changed: (primitive, vertex, ..).
     Weights(Vec<(usize, usize, [u32; 4], [f32; 4])>),
+}
+
+impl UndoStep {
+    /// The session supplies the affected range and selection. The editor alone
+    /// owns NLA and BlendSpace, captured before remapping the old clip indices.
+    pub fn session_slots(change: anim_core::session::ClipMerge, index: Option<usize>, len: usize,
+                         layout: impl FnOnce() -> StageLayout) -> Self {
+        let (at, remove, insert, active) = change.into_slots(index, len);
+        let layout = (remove != insert.len()).then(|| Box::new(layout()));
+        Self::Clips { at, remove, insert, active: Some(active), layout }
+    }
 }
 
 /// What a project saves beside its clips and skeleton, plus the settings those tools run with.

@@ -674,7 +674,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "delete_clip",
-            "description": "클립 하나를 목록에서 지웁니다. 뒤 번호가 하나씩 당겨지며, AnimStudio 창이 열려 있으면 undo로 되돌릴 수 있지만, 창 없이 작업할 때는 못 되돌립니다. 잘못 불러온 클립이나 시험 삼아 만든 클립을 치울 때 씁니다.",
+            "description": "클립 하나를 목록에서 지웁니다. 뒤 번호가 하나씩 당겨지며, 창이 있거나 없을 때 모두 undo로 클립과 소품 키를 함께 되돌릴 수 있습니다. 잘못 불러온 클립이나 시험 삼아 만든 클립을 치울 때 씁니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "index": { "type": "integer" } },

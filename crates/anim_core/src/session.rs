@@ -153,6 +153,28 @@ pub struct ClipMerge {
 }
 
 impl ClipMerge {
+    /// Convert a single session edit to the editor's range replacement.
+    pub fn into_slots(self, start: Option<usize>, len: usize) -> (usize, usize, Vec<LayerStack>, Option<usize>) {
+        if let Some((at, clip)) = self.replaced.into_iter().next() {
+            (at, 1, vec![clip], self.active)
+        } else {
+            let (at, end) = start.map_or((self.keep, len), |at| (at, self.keep));
+            (at, end - at, self.tail, self.active)
+        }
+    }
+
+    fn swap_slots(&mut self, at: usize, stacks: &mut Vec<LayerStack>, active: &mut Option<usize>, props: &mut [SavedProp]) {
+        let insert = std::mem::take(&mut self.tail);
+        let end = std::mem::replace(&mut self.keep, at + insert.len());
+        self.tail = stacks.splice(at..end, insert).collect();
+        std::mem::swap(active, &mut self.active);
+        if let Some(tracks) = &mut self.prop_tracks {
+            for (prop, saved) in props.iter_mut().zip(tracks) {
+                std::mem::swap(&mut prop.tracks, saved);
+            }
+        }
+    }
+
     pub fn apply_with_props<'a>(
         &mut self, stacks: &mut Vec<LayerStack>, active: &mut Option<usize>,
         tracks: impl Iterator<Item = &'a mut Vec<crate::motion_ops::PropTrack>>,
@@ -390,7 +412,8 @@ pub struct HistorySnapshot {
     // A reversible change in clip slots (room import or motion generation).
     pub merge: Option<ClipMerge>,
     props: Option<Vec<SavedProp>>,
-    /// Explicit target clip index when an operation edits a non-active clip.
+    /// Edited slot, or the start of a bounded splice ending at merge.keep.
+    /// A merge without an index replaces a suffix (room import / generation).
     pub clip_index: Option<usize>,
     pub stack: Option<LayerStack>,
     pub main_joint_overrides: BTreeMap<String, bool>,
@@ -633,11 +656,12 @@ impl AnimSession {
         }
         let first_new = self.stacks.len();
         let count = new_clips.len();
+        let previous = self.active_stack;
         self.stacks
             .extend(new_clips.into_iter().map(LayerStack::from_base));
         self.active_stack = Some(first_new);
         self.play_time = 0.0;
-        self.history.clear();
+        self.record_slots("load_anim", first_new, count, Vec::new(), previous, None);
         self.sync_working_pose();
         Ok(count)
     }
@@ -779,6 +803,18 @@ impl AnimSession {
         self.sync_working_pose();
     }
 
+    fn record_slots(&mut self, method: &str, at: usize, remove: usize, insert: Vec<LayerStack>,
+                    active: Option<usize>, prop_tracks: Option<Vec<Vec<crate::motion_ops::PropTrack>>>) {
+        self.history.record(format!("MCP {method}"), HistorySnapshot {
+            merge: Some(ClipMerge { replaced: Vec::new(), tail: insert, keep: at + remove, active, prop_tracks }),
+            clip_index: Some(at),
+            stack: None,
+            props: None,
+            limits: None,
+            main_joint_overrides: BTreeMap::new(),
+        });
+    }
+
     fn step_history(&mut self, undo: bool) -> Option<String> {
         let (label, mut snap) = self.history.take(undo)?;
         let reverse = if let Some((xyz, anatomical)) = &mut snap.limits {
@@ -798,7 +834,9 @@ impl AnimSession {
             }
             snap
         } else if let Some(change) = &mut snap.merge {
-            if change.prop_tracks.is_some() {
+            if let Some(at) = snap.clip_index {
+                change.swap_slots(at, &mut self.stacks, &mut self.active_stack, &mut self.props);
+            } else if change.prop_tracks.is_some() {
                 change.apply_with_props(&mut self.stacks, &mut self.active_stack, self.props.iter_mut().map(|p| &mut p.tracks));
             } else {
                 // Generating a new take in the same slot leaves its prop keys intact.
@@ -1258,7 +1296,10 @@ impl AnimSession {
             }
             return Ok(result);
         }
-        let before = self.history.revision();
+        if matches!(method, "undo" | "redo" | "load_model" | "open_project") {
+            return self.run_tool(method, params);
+        }
+        let (old_count, old_active) = (self.stacks.len(), self.active_stack);
         // Quality polish tools manage their own layers independently and must never delete or rewrite `자동 보정`.
         let is_quality_tool = method == "evaluate_motion_quality"
             || method == "motion_quality"
@@ -1270,7 +1311,8 @@ impl AnimSession {
             // These tools read the base pose and write a different clip. Never
             // refresh, remove or mute the base's own corrections in the process.
             .filter(|_| !is_quality_tool && !matches!(method, "lock_slash" | "lock_motion_style" | "submit_production_intent" | "undo" | "redo" | "set_auto_fix" | "get_auto_fix" | "isolate_items"
-                | "compose_motion" | "refine_motion" | "make_gait" | "new_clip" | "export_notifies"));
+                | "compose_motion" | "refine_motion" | "make_gait" | "new_clip" | "export_notifies"
+                | "rename_clip" | "duplicate_clip" | "delete_clip" | "select_clip"));
         // Only restore a layer this call actually hid. Bypass and solo can
         // already have disabled the correction before the RPC started.
         let muted = fixing.filter(|&i| AUTO_FIX_MUTED_EDITS.contains(&method)
@@ -1320,11 +1362,13 @@ impl AnimSession {
         } else {
             Vec::new()
         };
+        let history = self.history.begin_edit();
         let mut out = if contracted && matches!(method, "compose_motion" | "refine_motion" | "make_gait") {
             self.run_method_inner(method, params, true)
         } else {
             self.run_tool(method, params)
         };
+        let mut pending = self.history.end_edit(history);
         if out.is_ok() && !managed_before.is_empty() {
             for (i, prev_stack) in managed_before {
                 if let Some(st) = self.stacks.get_mut(i) {
@@ -1332,17 +1376,22 @@ impl AnimSession {
                 }
             }
         }
+        // Compare the same visibility state on both sides before refreshing auto fix.
+        // Repeating a command must not trigger a fresh correction or steal redo.
+        let changed = |s: &HistorySnapshot, session: &Self| {
+            s.merge.is_some() || s.limits.is_some()
+                || s.props.as_ref().is_some_and(|p| *p != session.props)
+                || s.stack.as_ref() != s.clip_index.and_then(|i| session.stacks.get(i))
+                || s.main_joint_overrides != session.main_joint_overrides
+        };
+        let edited = pending.as_ref().is_some_and(|(_, s)| changed(s, self));
+        if let (Some(_), Some((_, snap))) = (muted, &mut pending) {
+            if let Some(st) = &mut snap.stack {
+                st.set_auto_fix_muted(false);
+            }
+        }
         match fixing {
-            Some(i) if out.is_ok() && self.history.revision() != before => {
-                // The step was recorded with the fix hidden; undo has to bring it back shown.
-                if muted.is_some() {
-                    if let Some((label, mut snap)) = self.history.take(true) {
-                        if let Some(st) = snap.stack.as_mut() {
-                            st.set_auto_fix_muted(false);
-                        }
-                        self.history.record(label, snap);
-                    }
-                }
+            Some(i) if out.is_ok() && edited && pending.as_ref().is_some_and(|(_, s)| s.merge.is_none() && s.clip_index == Some(i)) => {
                 if expert && self.stacks.get(i).is_some_and(|st| !st.auto_fix.expert_enabled) {
                     if let Some(li) = self.stacks[i].auto_fix_layer_index() {
                         self.stacks[i].remove_layer(li);
@@ -1384,22 +1433,24 @@ impl AnimSession {
                 result["motion_validation"] = gate;
             }
         }
-        // A call that failed or changed nothing leaves no step for undo.
-        let recorded = self.history.revision() != before && !matches!(method, "undo" | "redo");
-        if recorded {
-            let unchanged = self.history.last().is_some_and(|s| {
-                if s.merge.is_some() || s.limits.is_some() || s.props.is_some() {
-                    return false;
+        if out.is_err() {
+            if let Some((_, snap)) = pending {
+                if snap.stack.is_some() {
+                    self.restore(snap);
                 }
-                let current = s
-                    .clip_index
-                    .map(|i| self.snapshot_clip(i))
-                    .unwrap_or_else(|| self.snapshot());
-                *s == current
-            });
-            if unchanged {
-                self.history.take(true);
             }
+            // A validation error after ensure_active_stack must not leave a new clip.
+            if self.stacks.len() > old_count {
+                self.stacks.truncate(old_count);
+                self.active_stack = old_active;
+                self.play_time = previous_time;
+                self.sync_working_pose();
+            }
+        } else if self.stacks.len() > old_count && pending.as_ref().is_none_or(|(_, s)| s.merge.is_none()) {
+            // An implicit first clip and its first edit are one operation.
+            self.record_slots(method, old_count, self.stacks.len() - old_count, Vec::new(), old_active, None);
+        } else if let Some((label, snap)) = pending.filter(|(_, s)| changed(s, self)) {
+            self.history.record(label, snap);
         }
         out
     }
@@ -2788,7 +2839,6 @@ impl AnimSession {
                     self.stacks.push(LayerStack::from_base(clip));
                     self.active_stack = Some(self.stacks.len() - 1);
                     self.play_time = 0.0;
-                    self.history.clear();
                     self.sync_working_pose();
                     Ok(json!({ "applied": id, "stitched": false, "clip_index": self.active_stack, "duration": dur, "retargeted": !same_skel }))
                 }
@@ -2865,7 +2915,6 @@ impl AnimSession {
                 self.stacks.extend(clips.into_iter().map(LayerStack::from_base));
                 self.active_stack = Some(first_new);
                 self.play_time = 0.0;
-                self.history.clear();
                 self.sync_working_pose();
                 let mapped: std::collections::HashSet<usize> = mapping.iter().map(|m| m.dst_bone).collect();
                 let left: Vec<&str> = skel.bones.iter().enumerate().filter(|(i, _)| !mapped.contains(i)).map(|(_, b)| b.name.as_str()).take(30).collect();
@@ -2918,7 +2967,6 @@ impl AnimSession {
                 self.stacks.push(st);
                 self.active_stack = Some(self.stacks.len() - 1);
                 self.play_time = 0.0;
-                self.history.clear();
                 self.sync_working_pose();
                 Ok(json!({ "clip_index": self.active_stack, "duration": dur }))
             }
@@ -3132,7 +3180,6 @@ impl AnimSession {
                 }
                 self.active_stack = Some(i);
                 self.play_time = 0.0;
-                self.history.clear();
                 self.sync_working_pose();
                 Ok(json!({ "active_stack": i, "name": self.stacks[i].base.name, "duration": self.stacks[i].duration() }))
             }
@@ -3141,7 +3188,10 @@ impl AnimSession {
                 if i >= self.stacks.len() {
                     return Err(format!("클립 인덱스 범위 초과: {i}"));
                 }
-                let name = self.stacks.remove(i).base.name;
+                let previous = self.active_stack;
+                let tracks = self.props.iter().map(|p| p.tracks.clone()).collect();
+                let deleted = self.stacks.remove(i);
+                let name = deleted.base.name.clone();
                 for prop in &mut self.props {
                     prop.tracks.retain_mut(|t| {
                         if t.clip == i { return false; }
@@ -3156,7 +3206,7 @@ impl AnimSession {
                     None => None,
                 };
                 self.play_time = 0.0;
-                self.history.clear();
+                self.record_slots(method, i, 0, vec![deleted], previous, Some(tracks));
                 self.sync_working_pose();
                 Ok(json!({ "deleted": name, "active_stack": self.active_stack, "clips": self.clip_list() }))
             }
@@ -3176,6 +3226,8 @@ impl AnimSession {
                     .unwrap_or_else(|| format!("{}_copy", st.base.name));
                 st.rename(&name);
                 st.receipt = 0;
+                let previous = self.active_stack;
+                let tracks = self.props.iter().map(|p| p.tracks.clone()).collect();
                 self.stacks.push(st);
                 let idx = self.stacks.len() - 1;
                 for prop in &mut self.props {
@@ -3184,7 +3236,7 @@ impl AnimSession {
                 }
                 self.active_stack = Some(idx);
                 self.play_time = 0.0;
-                self.history.clear();
+                self.record_slots(method, idx, 1, Vec::new(), previous, Some(tracks));
                 self.sync_working_pose();
                 Ok(json!({ "clip_index": idx, "name": self.stacks[idx].base.name }))
             }
@@ -3197,11 +3249,11 @@ impl AnimSession {
                     Some(v) => v as usize,
                     None => self.active_stack.ok_or_else(|| "활성 클립이 없습니다.".to_string())?,
                 };
-                let st = self
-                    .stacks
-                    .get_mut(i)
-                    .ok_or_else(|| format!("클립 인덱스 범위 초과: {i}"))?;
-                st.rename(name);
+                let st = self.stacks.get(i).ok_or_else(|| format!("클립 인덱스 범위 초과: {i}"))?;
+                if st.base.name != name {
+                    self.record_clip_history(i, "MCP rename_clip");
+                    self.stacks[i].rename(name);
+                }
                 Ok(json!({ "clip_index": i, "name": name }))
             }
             "sample_bone_curve" => {
@@ -3471,6 +3523,11 @@ impl AnimSession {
                 }
                 for (time, end_time, name) in add {
                     let start = time.clamp(0.0, dur);
+                    // Keep the order of simultaneous events on an identical retry.
+                    if st.markers.iter().any(|m| !m.auto_draft && m.name == name && m.time == start
+                        && m.end_time == end_time.map(|end| end.clamp(start, dur))) {
+                        continue;
+                    }
                     // The same event marked again stays one, so a re-run stays tidy. At another time it is another event:
                     // two blows are both called WeaponTrace.
                     st.markers.retain(|m| m.name != name || (m.time - start).abs() > KEY_EPS);
@@ -6595,6 +6652,29 @@ mod tests {
         assert!(s.execute_rpc("pin_bone_range", &json!({ "bone": "pelvis" })).is_err());
         s.execute_rpc("undo", &json!({})).unwrap();
         assert!(s.stacks[0].layers.is_empty());
+    }
+
+    #[test]
+    fn unchanged_and_rejected_edits_do_not_consume_redo() {
+        let mut s = session();
+        s.execute_rpc("add_layer", &json!({"name":"L"})).unwrap();
+        for name in ["A", "B"] {
+            s.execute_rpc("add_marker", &json!({"name":name,"time":0.2})).unwrap();
+        }
+        s.execute_rpc("delete_clip", &json!({"index":0})).unwrap();
+        assert!(s.stacks.is_empty());
+        s.undo().unwrap();
+        let before = s.stacks.clone();
+        let rev = s.history.revision();
+        s.execute_rpc("add_marker", &json!({"name":"A","time":0.2})).unwrap();
+        s.execute_rpc("set_layer_weight", &json!({"layer_index":0,"weight":1.0})).unwrap();
+        assert!(s.execute_rpc("remove_constraint", &json!({"index":0})).is_err());
+        assert_eq!(s.stacks, before);
+        assert_eq!(s.history.revision(), rev);
+        assert_eq!(s.redo().as_deref(), Some("MCP delete_clip"));
+        assert!(s.stacks.is_empty() && s.active_stack.is_none());
+        s.undo().unwrap();
+        assert_eq!(s.stacks, before);
     }
 
     #[test]
