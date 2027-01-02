@@ -140,7 +140,7 @@ pub struct DynamicsReport {
 
 // Each sample contains the angular path since the previous sample, in degrees.
 // Clip the boundary intervals instead of assuming a fixed number of frames.
-pub(crate) fn timing_defects(samples: &[(f32, f32)], at: f32, release: f32) -> Option<serde_json::Value> {
+pub(crate) fn timing_defects(samples: &[(f32, f32)], at: f32, hold: Option<(f32, f32)>) -> Option<serde_json::Value> {
     if samples.first()?.0 > at - 0.2 + 1e-5 || samples.last()?.0 < at + 0.1 - 1e-5 {
         return None;
     }
@@ -161,7 +161,8 @@ pub(crate) fn timing_defects(samples: &[(f32, f32)], at: f32, release: f32) -> O
     };
     let (drive, peak) = measure(at - 0.2, at);
     let before = measure(at - 0.1, at).0;
-    let after = measure(release, release + 0.1).0;
+    let (start, release) = hold.unwrap_or((at, at));
+    let after = measure(at, start).0 + measure(release, release + 0.1).0;
     let windup = measure(at - 0.3, at - 0.1).0;
     if drive < 1. || before < 1. {
         return None;

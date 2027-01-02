@@ -150,7 +150,7 @@ impl Gate {
             speed * 0.5,
             true,
         );
-        self.measure(c, "follow_m", "접촉 50ms 뒤 진행 거리(m)", 0.05, true);
+        self.measure(c, "follow_m", "검증된 정지를 뺀 접촉 후 50ms 진행 거리(m)", 0.05, true);
         let (axis, sign) = match p["direction"].as_str() {
             Some("left") => (0, -1.),
             Some("right") => (0, 1.),

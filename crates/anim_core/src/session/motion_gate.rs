@@ -1573,11 +1573,13 @@ impl AnimSession {
                 if matches!(q.action.as_str(),"strike"|"slash"|"thrust"|"kick"|"bite") || self.current_stack().and_then(|s|s.production_intent.as_ref()).is_some_and(|v|v["form"]["hits"].is_array()) {
                     let path:Vec<_>=m.frames.iter().map(|x|(x.t,x.pose_deg)).collect();
                     for (n, intended, actual) in self.blow_times(q,impact)? {
-                        let release = attacks.iter().find(|r| r["check"] == "hit_contact" && r["hit"] == n
+                        let hold = attacks.iter().find(|r| r["check"] == "hit_contact" && r["hit"] == n
                             && r["measured"]["hitstop_hold"] == true)
-                            .and_then(|r| r["measured"]["hold_end_s"].as_f64())
-                            .map_or(actual, |t| (t as f32).max(actual));
-                        if let Some(mut data)=crate::dynamics::timing_defects(&path,actual,release) {
+                            .and_then(|r| {
+                                let v = &r["measured"];
+                                Some((v["hold_start_s"].as_f64()? as f32, v["hold_end_s"].as_f64()? as f32))
+                            });
+                        if let Some(mut data)=crate::dynamics::timing_defects(&path,actual,hold) {
                             data["hit"]=json!(n);
                             data["intended_s"]=json!(intended);
                             e.issues.push(issue("hit_timing","P1","이 타격의 예비 동작·가속·여운 중 두 가지 이상이 부족합니다.",data));
@@ -2991,14 +2993,14 @@ mod policy_ten {
             }
             assert!(crate::upper_body::isolated_arm(&a).is_none());
             let mut path: Vec<_> = f.iter().map(|x| (x.t, 1.)).collect();
-            assert!(crate::dynamics::timing_defects(&path, 0.5, 0.5).is_none());
+            assert!(crate::dynamics::timing_defects(&path, 0.5, None).is_none());
             for x in &mut path {
                 if x.0 > 0.5 && x.0 <= 0.6 {
                     x.1 = 0.;
                 }
             }
-            assert!(crate::dynamics::timing_defects(&path, 0.5, 0.5).is_some());
-            assert!(crate::dynamics::timing_defects(&path, 0.9, 0.9).is_none());
+            assert!(crate::dynamics::timing_defects(&path, 0.5, None).is_some());
+            assert!(crate::dynamics::timing_defects(&path, 0.9, None).is_none());
         }
     }
 }

@@ -569,7 +569,12 @@ pub(crate) fn resolve_bands(input: &Value, attack_type: Option<&str>, legacy: bo
     if q.animal() && (attack || q.action == "guard") {
         return Err("검격·방어는 사람형의 손과 무기만, 찌르기는 사람형의 무기와 다족형의 침·다리만 지원합니다. 머리나 몸으로 들이받으면 strike를 고르세요. / Slash and guard require a human rig, thrust a human or multiped one.".into());
     }
-    if (!attack && !strike && (q.target.is_some() || q.min_speed_mps.is_some()))
+    let aims = |v: &Value| matches!(v.as_str(), Some("target" | "upper_target"));
+    let gaze = q.detail.get("facing").is_some_and(aims)
+        || q.detail.get("segments").and_then(Value::as_array)
+            .is_some_and(|xs| xs.iter().any(|x| aims(&x["facing"])))
+        || matches!(q.action.as_str(), "aim" | "guard" | "side_step" | "walk" | "idle");
+    if (!attack && !strike && (q.target.is_some() && !gaze || q.min_speed_mps.is_some()))
         || (!attack && !strike && q.action != "guard" && q.hit_window.is_some())
         || (q.grip_window.is_some() && q.weapon() != "two_hand")
         || (!q.has_action("slash")

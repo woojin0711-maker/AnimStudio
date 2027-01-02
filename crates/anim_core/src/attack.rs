@@ -602,10 +602,12 @@ fn measure(
         surface.contact(
             cap,
             hit as f64,
-            from,
-            until,
-            (end as f64).min(duration),
+            (from, until, (end as f64).min(duration)),
             pose,
+            |t| st.review_stop(t, (p["slash_full_contact"] != true).then_some(hit as f64), |at| {
+                let sample = pose(at);
+                Some(if butt { sample.butt_m } else { sample.tip_m })
+            }),
         )
     });
     let mut shoulders = Vec::new();

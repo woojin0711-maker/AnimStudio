@@ -410,17 +410,103 @@ fn stop_candidates(t:f64, dt:f64) -> impl Iterator<Item=f64> {
         .chain(on_grid.then_some(t+dt))
 }
 
+// World positions in metres: one approach sample, the hold, one release sample.
 fn stop_evidence(points: &[Vec3]) -> bool {
+    const MAX_EXCURSION_M: f32 = 0.06;
     if points.len() < 5 || points.iter().any(|p| !p.is_finite()) {
         return false;
     }
     let n = points.len();
     let approach = points[0].distance(points[1]);
-    approach > 1e-6
-        && points[n - 1].distance(points[n - 2]) > approach * 0.01
-        && points[1..n - 1]
-            .windows(2)
-            .all(|w| w[0].distance(w[1]) <= approach * 0.2)
+    let hold = &points[1..n - 1];
+    // Check every sample against the start, including excursions that return.
+    if hold.iter().any(|p| p.distance(hold[0]) > MAX_EXCURSION_M) {
+        return false;
+    }
+    let drift = hold.windows(2)
+        .map(|w| w[0].distance(w[1])).fold(0., f32::max);
+    let release = points[n - 1].distance(points[n - 2]);
+    approach > 1e-6 && drift <= approach * 0.2 && release > (approach * 0.01).max(drift)
+}
+
+impl LayerStack {
+    fn stop_windows(&self, style: &Value) -> Vec<(f64, f64)> {
+        let markers = self.markers.iter().filter(|m| {
+            let name = m.name.to_ascii_lowercase().replace([' ', '_', '-'], "");
+            name.contains("hitstop") || name.contains("히트스톱")
+        }).map(|m| (m.time, m.end_time.unwrap_or(m.time)));
+        markers.chain(style["windows"].as_array().into_iter().flatten()
+            .filter(|w| w["kind"] == "hitstop")
+            .filter_map(|w| Some((w["start_s"].as_f64()?, w["end_s"].as_f64()?))))
+            .collect()
+    }
+
+    fn take_stops(&self, stops: &mut Vec<(f64, f64)>, t: f64) -> Vec<(f64, f64)> {
+        let dt = 1. / f64::from(self.fps());
+        let mut holds = Vec::new();
+        stops.retain(|&(a, b)| {
+            let matched = (a - t).abs() <= dt + 1e-9 && b > t;
+            if matched {
+                holds.push((a, b));
+            }
+            !matched
+        });
+        holds
+    }
+
+    // Recheck every declared interval against the actual striking end, including
+    // entry and release. A marker alone must never suppress a speed sample.
+    fn verified_stop(
+        &self, t: f64, length: Option<f64>, holds: &[(f64, f64)],
+        point: impl Fn(f64) -> Option<Vec3>,
+    ) -> Option<(f64, f64)> {
+        let dt = 1. / f64::from(self.fps());
+        let verifies = |a: f64, b: f64| {
+            let count = ((b - a) / dt - 1e-9).ceil() as usize;
+            if !(2..=240).contains(&count) || a < dt || b + dt > self.duration() + 1e-9 || b - a < 2. * dt - 1e-9 {
+                return false;
+            }
+            (0..=count + 2).map(|i| point(match i {
+                0 => a - dt,
+                _ if i == count + 2 => b + dt,
+                _ => a + (b - a) * (i - 1) as f64 / count as f64,
+            })).collect::<Option<Vec<_>>>().as_deref().is_some_and(stop_evidence)
+        };
+        let inferred = match length {
+            Some(len) => {
+                let a = stop_candidates(t, dt).find(|&a| verifies(a, a + len))?;
+                Some((a, a + len))
+            }
+            None => None,
+        };
+        if !holds.iter().all(|&(a, b)| verifies(a, b)) {
+            return None;
+        }
+        let span = holds.iter().copied().chain(inferred)
+            .reduce(|(a, b), (l, r)| (a.min(l), b.max(r)))?;
+        if holds.len() + usize::from(length.is_some()) > 1 && !verifies(span.0, span.1) {
+            return None;
+        }
+        Some(span)
+    }
+
+    pub(crate) fn review_stop(
+        &self, t: f64, hit: Option<f64>, point: impl Fn(f64) -> Option<Vec3>,
+    ) -> Option<(f64, f64)> {
+        let form = &self.production_intent.as_ref().unwrap_or(&Value::Null)["form"];
+        let mut stops = self.stop_windows(&form["style"]);
+        let holds = self.take_stops(&mut stops, t);
+        // Full-clip slash review uses a synthetic midpoint, so associate the
+        // actual first contact with its nearest declared blow instead.
+        let length = form["hits"].as_array().into_iter().flatten()
+            .filter_map(|h| Some((h["time_s"].as_f64()?, h)))
+            .filter(|(at, _)| (at - t).abs() <= HIT_WINDOW_S + 1e-6)
+            .min_by(|(a, _), (b, _)| {
+                let key = hit.unwrap_or(t);
+                (a - key).abs().total_cmp(&(b - key).abs())
+            }).and_then(|(_, h)| h["hitstop_s"].as_f64());
+        self.verified_stop(t, length, &holds, point)
+    }
 }
 
 fn read_markers(st: &LayerStack) -> Events {
@@ -1880,6 +1966,7 @@ impl AnimSession {
     fn attack_rows(&self, form: &Form, q: &Request, rows: &mut Vec<Value>) -> Result<(), String> {
         let slash = self.current_stack().and_then(|s| s.slash_intent.clone()).unwrap_or_default();
         let s = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
+        let unit = crate::anatomy::physical_metres_per_unit(s);
         // One line for each side that has to land. Both sides are held to everything below.
         let mut sides = Vec::new();
         for (n, h) in form.hits().iter().enumerate() {
@@ -1898,12 +1985,7 @@ impl AnimSession {
         let mut windows=markers.traces;
         let assigned: Vec<_> = form.hits().iter().map(|h| take_window(&mut windows, h.time_s, 0.)).collect();
         let st=self.current_stack().ok_or("활성 클립 없음")?;
-        let mut stops:Vec<_>=st.markers.iter().filter(|m|{
-            let name=m.name.to_ascii_lowercase().replace([' ', '_','-'],"");
-            name.contains("hitstop")||name.contains("히트스톱")
-        }).map(|m|(m.time,m.end_time.unwrap_or(m.time))).collect();
-        stops.extend(form.style["windows"].as_array().into_iter().flatten().filter(|w|w["kind"]=="hitstop")
-            .filter_map(|w|Some((w["start_s"].as_f64()?,w["end_s"].as_f64()?))));
+        let mut stops = st.stop_windows(&form.style);
         let mut landed: Option<(usize, Option<f64>)> = None;
         for (n, h, own, bone, target, side) in sides {
             let same = own == form.attack_type;
@@ -2014,35 +2096,27 @@ impl AnimSession {
                     bad.push(problem("grip", "손으로 잡은 구간이 먼저 닿았습니다.", &json!({"value":along,"limit":format!("{from:.2}~{to:.2} 밖")})));
                 }
             }
-            let mut hold_result=None;
-            // Only a measured hold moves follow-through. Windup and drive stay at contact.
-            let mut hold_end = None;
-            if side!=Some("other_bone") {
-                if let Some(t)=contact["first_s"].as_f64(){
-                    let dt=1./f64::from(st.fps());
-                    let mut holds=Vec::new();
-                    stops.retain(|&(a,b)|{if (a-t).abs()<=dt+1e-9 && b>t {holds.push((a,b));false}else{true}});
-                    let verifies=|a:f64,b:f64| {
-                        let point=|at:f64|->Option<Vec3>{
-                            let w=s.compute_world_matrices(&st.evaluate(s,at));
-                            if let Some(held)=&weapon {return Some(held.at(&w,at)[usize::from(butt)])}
-                            Some(w[s.find_bone_by_name(bone?)?].w_axis.truncate())
-                        };
-                        let count=((b-a)/dt - 1e-9).ceil() as usize;
-                        if !(2..=240).contains(&count)||a<dt||b+dt>st.duration()+1e-9||b-a<2.*dt-1e-9 {return false}
-                        (0..=count+2).map(|i|point(if i==0{a-dt}else if i==count+2{b+dt}else{a+(b-a)*(i-1) as f64/count as f64}))
-                            .collect::<Option<Vec<_>>>().as_deref().is_some_and(stop_evidence)
-                    };
+            let mut hold_result = None;
+            let mut hold = None;
+            if side != Some("other_bone") {
+                if let Some(t) = contact["first_s"].as_f64() {
+                    let holds = st.take_stops(&mut stops, t);
                     if !holds.is_empty() || h.hitstop_s.is_some() {
-                        let inferred = h.hitstop_s.and_then(|length| stop_candidates(t,dt)
-                            .find(|&a| verifies(a,a+length)).map(|a|a+length));
-                        let ok = holds.iter().all(|&(a,b)| verifies(a,b)) &&
-                            (h.hitstop_s.is_none() || inferred.is_some());
-                        if ok {
-                            hold_end = holds.iter().map(|&(_,b)| b).chain(inferred).reduce(f64::max);
-                        }
-                        hold_result=Some(ok);
-                        if !ok {
+                        let embedded = self.model.as_ref().filter(|_| weapon.is_none() && bone.is_none())
+                            .and_then(motion_samples::embedded_grip);
+                        hold = st.verified_stop(t, h.hitstop_s, &holds, |at| {
+                            let w = s.compute_world_matrices(&st.evaluate(s, at));
+                            let point = if let Some(held) = &weapon {
+                                held.at(&w, at)[usize::from(butt)]
+                            } else if let Some(blade) = &embedded {
+                                w[blade.bone].transform_point3(if butt { blade.butt } else { blade.tip })
+                            } else {
+                                w[s.find_bone_by_name(bone?)?].w_axis.truncate()
+                            };
+                            Some(point * unit)
+                        });
+                        hold_result = Some(hold.is_some());
+                        if hold.is_none() {
                             bad.push(problem("hitstop_hold","접촉 전 움직임과 정지 유지, 해제 후 움직임을 확인할 수 없습니다.",&json!({"time_s":t,"windows":holds,"hitstop_s":h.hitstop_s})));
                         }
                     }
@@ -2059,7 +2133,7 @@ impl AnimSession {
                     &json!({"value":contact["first_s"],"range":assigned[n]})));
             }
             rows.push(tag(row("hit_contact", "타격 접촉", if bad.is_empty() { "passed" } else { "failed" },
-                json!({"hitstop_hold":hold_result,"hold_end_s":hold_end,"active_window":assigned[n],"initiation":h.initiation,"first_s":contact["first_s"],"speed_m_s":contact["first_speed_m_s"],"part":contact["first_part"],"first_side":contact["first_side"],"edge_error_deg":contact["edge_error_deg"],"min_gap_m":contact["min_gap_m"]}),
+                json!({"hitstop_hold":hold_result,"hold_start_s":hold.map(|v|v.0),"hold_end_s":hold.map(|v|v.1),"sustained_m_s":contact["sustained_m_s"],"active_window":assigned[n],"initiation":h.initiation,"first_s":contact["first_s"],"speed_m_s":contact["first_speed_m_s"],"part":contact["first_part"],"first_side":contact["first_side"],"edge_error_deg":contact["edge_error_deg"],"min_gap_m":contact["min_gap_m"]}),
                 &format!("{}초 ±0.1초, {speed} m/s 이상", h.time_s), bad)));
             if side == Some("strike_bone") {
                 landed = Some((n, contact["first_s"].as_f64()));
@@ -2359,6 +2433,27 @@ mod tests {
     }
 
     #[test]
+    fn hold_excursion_is_bounded_in_metres_even_when_the_tip_returns() {
+        let check = |hold: &[f32]| {
+            let points: Vec<_> = std::iter::once(-0.25)
+                .chain(hold.iter().copied())
+                .chain([hold.last().unwrap() + 0.25])
+                .map(|x| Vec3::X * x)
+                .collect();
+            stop_evidence(&points)
+        };
+        for (frames, metres) in [(6, 0.22), (8, -0.17)] {
+            let hold: Vec<_> = (0..=frames).map(|i| metres * i as f32 / frames as f32).collect();
+            assert!(!check(&hold));
+        }
+        assert!(check(&[0., 0.03, 0.06, 0.03, 0.]));
+        assert!(!check(&[0., 0.03, 0.0601, 0.03, 0.]));
+        // Alternating 2-degree shake at a one-metre lever, not path length.
+        let shake = 2f32.to_radians().sin();
+        assert!(check(&[0., shake, 0., shake, 0., shake, 0.]));
+    }
+
+    #[test]
     fn t05_t19_stop_proof_and_discontinuity_grid() {
         assert!(!stop_evidence(&[Vec3::ZERO,Vec3::X,2.*Vec3::X,3.*Vec3::X,4.*Vec3::X]));
         assert!(!stop_evidence(&[Vec3::ZERO,Vec3::X,Vec3::X,Vec3::X,Vec3::X]));
@@ -2405,6 +2500,40 @@ mod tests {
     #[allow(dead_code)]
     mod fixture;
     use fixture::*;
+
+    #[test]
+    fn combo_checks_each_stop_and_both_sides_of_the_freeze() {
+        let form = json!({"purpose":"앞에 선 적의 옆구리를 단검으로 두 번 크게 벤다",
+            "attack_type":"slash","loop":false,
+            "hits":[{"time_s":0.75,"min_speed_mps":8,"hitstop_s":2./60.},
+                    {"time_s":1.75,"min_speed_mps":8,"hitstop_s":6./60.}],
+            "style":{"preset":"knight","action":"slash","rig":"human","weapon":"left",
+                "min_speed_mps":8,"target":{"distance":0.75,"height":[0.3,1.7],"radius":0.22}}});
+        for (entry, exit, verified, fast) in [
+            (4, 7, true, true), (12, 7, true, false), (4, 32, true, false), (4, 0, false, false)
+        ] {
+            let mut s = made(knife(90.), "Atk_Combo", 150, &[], form.clone());
+            for (f, len) in [(45, 2), (105, 6)] {
+                let stop = -100. + 160. * 4. / 11.;
+                let mut keys = vec![(f-entry, -100.), (f-1, stop - 160. / 11.), (f, stop), (f+len, stop)];
+                keys.push((f+len+exit.max(7), if exit == 0 { stop } else { 60. }));
+                for (frame, yaw) in keys {
+                    key(&mut s, &[("root", frame, [0., yaw, 0.])]);
+                }
+            }
+            let (f, q) = s.current_form().unwrap();
+            let mut rows = vec![];
+            s.attack_rows(&f, &q, &mut rows).unwrap();
+            let hits: Vec<_> = rows.iter().filter(|r| r["check"] == "hit_contact").collect();
+            assert_eq!(hits.len(), 2);
+            for hit in hits {
+                let m = &hit["measured"];
+                assert_eq!(m["hitstop_hold"], verified, "{entry} {exit} {hit}");
+                assert_eq!(m["sustained_m_s"].as_f64().unwrap() >= 4., fast, "{hit}");
+            }
+        }
+        assert!(!stop_evidence(&[0., 1., 1.125, 1.25, 1.375].map(|x| Vec3::X * x)));
+    }
 
     #[test]
     fn quadruped_metres_do_not_depend_on_stature() {

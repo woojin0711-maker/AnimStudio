@@ -243,11 +243,11 @@ impl super::surface::Surface {
         &self,
         cap: Capsule,
         hit: f64,
-        start: f64,
-        end: f64,
-        review_end: f64,
+        bounds: (f64, f64, f64),
         pose: impl Fn(f64) -> Pose,
+        verified_stop: impl FnOnce(f64) -> Option<(f64, f64)>,
     ) -> Option<Value> {
+        let (start, end, review_end) = bounds;
         if self.faces.is_empty() || self.faces.len() > 240_000 || start >= end {
             return None;
         }
@@ -359,28 +359,41 @@ impl super::surface::Surface {
         // one-frame spike, sudden stop or reversal from passing as a cut.
         let direction = velocity.filter(|_| !already).and_then(Vec3::try_normalize);
         let passage = c.zip(local).zip(direction);
+        let hold = c.and_then(|x| verified_stop(x.t));
         let sustained = passage.and_then(|((x, p), d)| {
-            let mut slowest = f32::INFINITY;
-            let mut previous = 0.;
-            for k in -2..=2 {
-                let t = x.t + f64::from(k) / 60.;
-                if t < start || t > review_end {
-                    return None;
-                }
-                let projected = (pose(t).mesh_m.transform_point3(p) - x.close.point).dot(d);
-                if !projected.is_finite() {
-                    return None;
-                }
-                if k != -2 {
-                    slowest = slowest.min((projected - previous) * 60.);
-                }
-                previous = projected;
+            let (a, b) = hold.unwrap_or((x.t, x.t));
+            let entry = a.min(x.t);
+            let projected = |t| (pose(t).mesh_m.transform_point3(p) - x.close.point).dot(d);
+            // Keep the two original approach intervals. For a delayed freeze
+            // also check the remaining approach to the stop, then two full
+            // intervals from release. Never credit drift during the hold.
+            let dt = 1. / 60.;
+            if entry - 2. * dt < start || b + 2. * dt > review_end {
+                return None;
             }
+            let mut slowest = f32::INFINITY;
+            let mut sample = |from: f64, to: f64| {
+                let speed = (projected(to) - projected(from)) / (to - from) as f32;
+                slowest = slowest.min(speed);
+                speed.is_finite().then_some(())
+            };
+            sample(entry - 2. * dt, entry - dt)?;
+            sample(entry - dt, entry)?;
+            if a - entry > 1e-6 {
+                sample(entry, a)?;
+            }
+            sample(b, b + dt)?;
+            sample(b + dt, b + 2. * dt)?;
             Some(slowest)
         });
         let follow = passage.and_then(|((x, p), d)| {
-            let t = x.t + 0.05;
-            (t <= review_end).then(|| (pose(t).mesh_m.transform_point3(p) - x.close.point).dot(d))
+            let point = |t| pose(t).mesh_m.transform_point3(p);
+            let (a, b) = hold.unwrap_or((x.t, x.t));
+            let t = x.t + 0.05 + (b - a.max(x.t));
+            (t <= review_end).then(|| {
+                let drift = if hold.is_some() { point(b) - point(a.max(x.t)) } else { Vec3::ZERO };
+                (point(t) - x.close.point - drift).dot(d)
+            })
         });
         let ratio = local.zip(velocity).and_then(|(p, v)| {
             let steps = ((end - start) * 60.).round().max(1.) as usize;
@@ -506,7 +519,7 @@ mod tests {
                 single_inner: false,
             }
         };
-        let r = surface.contact(cap, 0.5, 0.4, 0.6, 0.65, pose).unwrap();
+        let r = surface.contact(cap, 0.5, (0.4, 0.6, 0.65), pose, |_| None).unwrap();
         let trail = r["after_hit"].as_array().unwrap();
         assert_eq!(trail.len(), 3);
         for (i, point) in trail.iter().enumerate() {
@@ -525,7 +538,7 @@ mod tests {
             }
             p
         };
-        let moved = surface.contact(cap, 0.5, 0.4, 0.6, 0.85, swing).unwrap();
+        let moved = surface.contact(cap, 0.5, (0.4, 0.6, 0.85), swing, |_| None).unwrap();
         assert_eq!(moved["after_hit"].as_array().unwrap().len(), 5);
         assert!(moved["after_hit"][2]["right_m"].as_f64().unwrap() < -1.);
         assert!(moved["after_hit"][2]["forward_m"].as_f64().unwrap().abs() < 0.02);
@@ -535,14 +548,14 @@ mod tests {
         assert!((r["first_speed_m_s"].as_f64().unwrap() - 12.).abs() < 0.005);
         assert!((r["closing_speed_m_s"].as_f64().unwrap() - 12.).abs() < 0.005);
         assert!(r["at_hit_gap_m"].as_f64().unwrap() > 0.009);
-        let overlap = surface.contact(cap, 0.51, 0.51, 0.53, 0.71, pose).unwrap();
+        let overlap = surface.contact(cap, 0.51, (0.51, 0.53, 0.71), pose, |_| None).unwrap();
         assert!(overlap["after_hit"].is_null());
         assert!(overlap["sustained_m_s"].is_null());
         assert!(overlap["follow_m"].is_null());
         assert_eq!(overlap["touching_at_start"], true);
         assert!(overlap["closing_speed_m_s"].is_null());
         assert!(r["first_side"].is_null());
-        let late = surface.contact(cap, 0.55, 0.54, 0.6, 0.9, pose).unwrap();
+        let late = surface.contact(cap, 0.55, (0.54, 0.6, 0.9), pose, |_| None).unwrap();
         assert!(late["after_hit"].is_null());
         assert_eq!(late["any"], false);
         assert!(late["first_s"].is_null());
@@ -557,7 +570,7 @@ mod tests {
         };
         let cap = goal(0.75, 0.75, 0.1);
         let measure = |spike: bool, end: f64| {
-            blade.contact(cap, 0.6, 0., end, end, |t| {
+            blade.contact(cap, 0.6, (0., end, end), |t| {
                 let dt = if spike { (t - 0.3).clamp(-0.008, 0.008) } else { t - 0.3 };
                 let origin = Vec3::Z * (12. * dt as f32 - 0.1);
                 Pose {
@@ -568,7 +581,7 @@ mod tests {
                     double: false,
                     single_inner: false,
                 }
-            }).unwrap()
+            }, |_| None).unwrap()
         };
         let steady = measure(false, 1.);
         assert_eq!(steady["first_side"], "outer");

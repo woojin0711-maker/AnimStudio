@@ -299,12 +299,23 @@ fn array<'a>(obj: &'a Value, k: &str, max: usize) -> Result<&'a [Value], String>
         )),
     }
 }
+fn fmt_sec(seconds: f64) -> String {
+    format!("{seconds:.4}").trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+#[test]
+fn readable_seconds() {
+    assert_eq!(fmt_sec(0.1 + 0.2), "0.3");
+    assert_eq!(fmt_sec(2. / 60.), "0.0333");
+    assert_eq!(fmt_sec(2.), "2");
+}
+
 fn span(x: &Value, d: f64, min: f64) -> Result<(f64, f64), String> {
     let a = num(x, "start_s")?;
     let b = num(x, "end_s")?;
     if b > d || b <= a || b - a + 1e-10 < min {
         return Err(format!(
-            "시작 {a}초와 끝 {b}초를 클립 안에 두고 최소 {min}초 이상 간격을 두세요."
+            "시작 {}초와 끝 {}초를 클립 안에 두고 최소 {}초 이상 간격을 두세요.", fmt_sec(a), fmt_sec(b), fmt_sec(min)
         ));
     }
     Ok((a, b))
@@ -441,10 +452,9 @@ fn local(
                         || mask != "full" && rule["body_mask"] != mask
                         || length + 1e-10 < minimum(id)
                     {
-                        let digits = format!("{length:.4}");
-                        let length = digits.trim_end_matches('0').trim_end_matches('.');
+                        let length = fmt_sec(length);
                         let owner = rule["body_mask"].as_str().unwrap_or("해당 없음");
-                        return Err(format!("구간 필수 검사(local_required)의 {id} 항목을 확인하세요. 해당 부위({owner}) 또는 온몸에서 최소 {}초가 필요합니다(현재 {length}초). 없는 항목, 중복, 클립 전체 전용 검사와 교차 걸음의 발 간격은 제외하세요.",minimum(id)));
+                        return Err(format!("구간 필수 검사(local_required)의 {id} 항목을 확인하세요. 해당 부위({owner}) 또는 온몸에서 최소 {}초가 필요합니다(현재 {length}초). 없는 항목, 중복, 클립 전체 전용 검사와 교차 걸음의 발 간격은 제외하세요.",fmt_sec(minimum(id))));
                     }
                 }
                 continue;
@@ -671,7 +681,7 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
                     }))
             {
                 let mask = if mask == "full" { "온몸" } else { mask };
-                return Err(format!("{a}초에서 {mask} 구간이 다른 구간과 겹칩니다. 같은 부위나 같은 항목을 동시에 지정하지 마세요."));
+                return Err(format!("{}초에서 {mask} 구간이 다른 구간과 겹칩니다. 같은 부위나 같은 항목을 동시에 지정하지 마세요.", fmt_sec(a)));
             }
         }
         spans.push((a, b, x));
@@ -683,13 +693,13 @@ pub fn validate(style: &Value, form: &Value, fps: f64) -> Result<Value, String> 
             && matches!(x["body_mask"].as_str(), Some("full" | "lower_body"))
         {
             if cursor != a {
-                return Err(format!("온몸 또는 하체 동작(action)이 {cursor}초부터 비어 있습니다. 앞뒤 구간을 이어 주세요."));
+                return Err(format!("온몸 또는 하체 동작(action)이 {}초부터 비어 있습니다. 앞뒤 구간을 이어 주세요.", fmt_sec(cursor)));
             }
             cursor = b;
         }
     }
     if !seg.is_empty() && cursor != d {
-        return Err(format!("온몸 또는 하체 동작(action)이 {cursor}초부터 비어 있습니다. 마지막 구간을 {d}초까지 늘리세요."));
+        return Err(format!("온몸 또는 하체 동작(action)이 {}초부터 비어 있습니다. 마지막 구간을 {}초까지 늘리세요.", fmt_sec(cursor), fmt_sec(d)));
     }
     let mut seen = Vec::new();
     for x in contacts.iter().chain(windows) {
@@ -1097,6 +1107,8 @@ pub(crate) fn sensor_rule(q: &Value, id: &str) -> Option<Rule> {
             0.,
             match axis("facing") {
                 "target" => 20.,
+                // In a side step the pelvis turns, but the gaze still tracks the target.
+                "upper_target" if axis("action") == "side_step" => 20.,
                 "upper_target" => 30.,
                 "travel" => 45.,
                 _ => 180.,
@@ -1128,6 +1140,14 @@ pub(crate) fn sensor_rule(q: &Value, id: &str) -> Option<Rule> {
         required: false,
         hint: "구간의 움직임과 측정 범위를 확인하세요.".into(),
     })
+}
+
+#[test]
+fn side_step_upper_target_keeps_the_head_on_target() {
+    for (action, limit) in [("side_step", 20.), ("walk", 30.), ("guard", 30.)] {
+        let input = json!({"action":action,"facing":"upper_target"});
+        assert_eq!(sensor_rule(&input, "gaze_target_error").unwrap().limit, [0., limit]);
+    }
 }
 
 // A segment inherits the clip axes, never its scored rows or event-only fields.

@@ -395,11 +395,15 @@ fn punch(s: &mut Live, fps: f64, marker: bool, delay: f64, mode: &str) {
         let freeze = |fraction: f32| std::array::from_fn(|i| r[i] + (end[i] - r[i]) * fraction);
         let stop = freeze(0.8 + (delay / scale) as f32 / 10.);
         s.pose(bone, start, stop, 0.);
-        if mode != "fake" {
+        if mode == "moving" {
+            s.pose(bone, start + length, r, 0.);
+        } else if mode != "fake" {
             s.pose(bone, start + length, stop, 0.);
         }
         if mode != "stuck" {
-            s.pose(bone, start + length + 4. * scale / fps, freeze(1.1), 0.);
+            if mode != "weak" {
+                s.pose(bone, start + length + 4. * scale / fps, freeze(1.1), 0.);
+            }
             s.pose(bone, 46. * scale / fps, key(36).unwrap_or(end), 0.);
         }
     }
@@ -412,7 +416,7 @@ fn punch(s: &mut Live, fps: f64, marker: bool, delay: f64, mode: &str) {
         .find(|r| r["check"] == "hit_contact")
         .unwrap_or_else(|| panic!("{}", clip["failed"]));
     let evidence = &row["measured"];
-    let pass = mode == "real" && delay <= 1.;
+    let pass = matches!(mode, "real" | "weak") && delay <= 1.;
     println!(
         "fps={fps} marker={marker} delay={delay} mode={mode} {evidence} failed={}",
         clip["failed"]
@@ -535,4 +539,291 @@ fn stage6_two_cycles_without_a_hint() {
         "{}",
         report["clips"][0]["failed"]
     );
+}
+
+#[test]
+fn stage7_delayed_follow() {
+    for batch in [false, true] {
+        let mut s = Live::new("s7follow", batch);
+        for fps in [30., 29.97, 24.] {
+            for marker in [false, true] {
+                punch(&mut s, fps, marker, 1., "weak");
+                punch(&mut s, fps, marker, 1., "moving");
+            }
+        }
+    }
+}
+
+#[test]
+fn stage7_gaze() {
+    for batch in [false, true] {
+        let mut s = Live::new("s7gaze", batch);
+        for facing in ["target", "upper_target"] {
+            for explicit in [false, true] {
+                let mut form = idle_form("human", "none");
+                form["style"]["action"] = json!("side_step");
+                form["segments"] = json!([
+                    {"body_mask":"lower_body","action":"side_step","start_s":0,"end_s":1.},
+                    {"body_mask":"head_gaze","facing":facing,"start_s":0,"end_s":1.,"local_required":["gaze_target_error"]}]);
+                if explicit {
+                    form["style"]["target"] =
+                        json!({"distance":4.,"angle":0,"height":[1.2,1.6],"radius":0.3});
+                }
+                s.clip("human", "Walk_Right", 1., 60.);
+                s.submit(form.clone());
+                for pelvis in [0., -26., -35.] {
+                    for yaw in [0., -26., -45., -60., 60.] {
+                        // Counter the pelvic turn in the torso. The head then
+                        // faces yaw without exceeding its local turn limit.
+                        for t in [0., 1.] {
+                            s.pose("pelvis", t, [0., pelvis, 0.], 0.);
+                            s.pose("spine_01", t, [0., -pelvis / 2., 0.], 0.);
+                            s.pose("spine_02", t, [0., -pelvis / 2., 0.], 0.);
+                            s.pose("head", t, [0., yaw, 0.], 0.);
+                        }
+                        let v = s.call("validate_motion", json!({}));
+                        let r = &v["policy13"]["segments"][0]["results"]["gaze_target_error"];
+                        println!("{facing} explicit={explicit} pelvis={pelvis} yaw={yaw} {r}");
+                        assert_eq!(r["samples"], 1, "{r}");
+                        let error = r["mean"].as_f64().unwrap();
+                        assert!((error - f64::from(yaw.abs())).abs() < 2., "{r}");
+                        assert_eq!(r["status"], if yaw != 0. { "outside" } else { "ideal" });
+                        if yaw == 0. {
+                            assert_eq!(error > 1., explicit);
+                        }
+                        assert_eq!(
+                            v["issues"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|i| i["code"] == "local.gaze_target_error"
+                                    && i["severity"] == "P1"),
+                            yaw != 0.,
+                            "{}",
+                            v["issues"]
+                        );
+                    }
+                }
+                if explicit {
+                    // An oblique target must use the bind right vector as well.
+                    let mut oblique = form.clone();
+                    oblique["style"]["target"]["angle"] = json!(35.);
+                    s.clip("human", "Walk_Right", 1., 60.);
+                    s.submit(oblique);
+                    for t in [0., 1.] {
+                        s.pose("pelvis", t, [0., -35., 0.], 0.);
+                    }
+                    let v = s.call("validate_motion", json!({}));
+                    let r = &v["policy13"]["segments"][0]["results"]["gaze_target_error"];
+                    assert!(r["mean"].as_f64().unwrap() < 2., "{r}");
+                }
+                for action in ["side_step", "gesture"] {
+                    s.clip("human", "Atk_Slash", 1., 60.);
+                    let mut down = form.clone();
+                    down["style"]["action"] = json!(action);
+                    down["segments"][0]["action"] = json!(action);
+                    let err = s.send("submit_production_intent", down).unwrap_err();
+                    assert!(err.contains("attack_type"), "{err}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stage7_hold_excursion() {
+    for batch in [false, true] {
+        let mut s = Live::new("s7drift", batch);
+        anim_core::export_glb(&s.dir.0.join("knife.glb"), &knife(90.), &[]).unwrap();
+        for (frames, metres) in [(6., 0.22), (8., -0.17), (6., 0.04)] {
+            s.clip("knife", "Atk_Slash", 1.5, 60.);
+            let target = json!({"distance":0.75,"height":[0.3,1.7],"radius":0.22});
+            s.submit(json!({"purpose":"정면 표적을 향해 단검을 가로로 휘두르고 접촉 직후 멈춘다",
+                "attack_type":"slash","loop":false,"hits":[{"time_s":0.75,"min_speed_mps":8,"hitstop_s":frames/60.}],
+                "style":{"preset":"knight","action":"slash","rig":"human","weapon":"left","min_speed_mps":8,"target":target}}));
+            s.call(
+                "add_marker",
+                json!({"name":"WeaponTrace","time":0.68,"end_time":0.82}),
+            );
+            // Hold rotation constant. The entire tip moves exactly as far as
+            // the root, less than 20% of the approach per frame.
+            for (frame, yaw, x) in [
+                (0., -138., 0.),
+                (41., -138., 0.),
+                (45., -42., 0.),
+                (45. + frames, -42., metres),
+                (50. + frames, 78., metres),
+            ] {
+                s.call(
+                    "set_bone_pose",
+                    json!({"bone":"root","time":frame/60.,"from":"rest","space":"world",
+                    "rotate_by_deg":[0.,yaw,0.],"move_by_world":[x,0.,0.]}),
+                );
+            }
+            let report = s.call("run_production_checks", json!({}));
+            let row = report["clips"][0]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["check"] == "hit_contact")
+                .unwrap();
+            println!("drift frames={frames} metres={metres} {row}");
+            let m = &row["measured"];
+            let valid = metres == 0.04;
+            assert_eq!(m["hitstop_hold"], valid, "{row}");
+            assert_eq!(m["sustained_m_s"].as_f64().unwrap() >= 4., valid);
+            assert_eq!(row["status"] == "passed", valid);
+            for code in ["hitstop_hold", "sustained_m_s"] {
+                assert_eq!(
+                    row["problems"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|x| x["code"] == code),
+                    !valid
+                );
+            }
+            let review = s.call(
+                "review_attack",
+                json!({"kind":"sweep","target":target,"hit_time":0.75}),
+            );
+            assert_eq!(
+                review["surface_contact"]["sustained_m_s"],
+                m["sustained_m_s"]
+            );
+            let slash = s.call("validate_slash", json!({}));
+            assert_eq!(
+                slash["contact"]["sustained_m_s"].as_f64().unwrap() >= 4.,
+                valid
+            );
+        }
+    }
+}
+
+#[test]
+fn stage7_combo() {
+    for batch in [false, true] {
+        let mut s = Live::new("s7combo", batch);
+        anim_core::export_glb(&s.dir.0.join("knife.glb"), &knife(90.), &[]).unwrap();
+        for mode in ["real", "slow", "stuck", "missing", "fake"] {
+            s.clip("knife", "Atk_Combo", 2.5, 60.);
+            let target = json!({"distance":0.75,"height":[0.3,1.7],"radius":0.22});
+            let form = json!({"purpose":"앞에 선 적의 옆구리를 단검으로 두 번 크게 벤다","attack_type":"slash","loop":false,
+                "hits":[{"time_s":0.75,"min_speed_mps":8,"hitstop_s":2./60.},{"time_s":1.75,"min_speed_mps":8}],
+                "style":{"preset":"knight","action":"slash","rig":"human","weapon":"left","min_speed_mps":8,"target":target}});
+            s.submit(form);
+            for shift in [0., 60.] {
+                let sec = |f: f64| (f + shift) / 60.;
+                let len = if shift == 0. { 2. } else { 6. };
+                s.call(
+                    "add_marker",
+                    json!({"name":"WeaponTrace","time":sec(40.),"end_time":sec(49.)}),
+                );
+                if mode == "fake" || shift > 0. && mode != "missing" {
+                    let end = sec(45. + len + if mode == "fake" { 2. } else { 0. });
+                    s.call(
+                        "add_marker",
+                        json!({"name":"HitStop","time":sec(45.),"end_time":end}),
+                    );
+                }
+                let stop = -100. + 160. * 4. / 11.;
+                let speed = match mode {
+                    "slow" => 1.,
+                    "stuck" => 0.,
+                    _ => 160. / 11.,
+                };
+                for (frame, yaw) in [
+                    (0., -100.),
+                    (41., -100.),
+                    (45., stop),
+                    (45. + len, stop),
+                    (52. + len, stop + 7. * speed),
+                ] {
+                    s.pose("root", sec(frame), [0., yaw, 0.], 0.);
+                }
+            }
+            let report = s.call("run_production_checks", json!({}));
+            let checks = report["clips"][0]["checks"].as_array().unwrap();
+            let rows: Vec<_> = checks
+                .iter()
+                .filter(|r| r["check"] == "hit_contact")
+                .collect();
+            assert_eq!(rows.len(), 2, "{}", report["clips"][0]["failed"]);
+            for (i, row) in rows.iter().enumerate() {
+                println!("{mode} {row}");
+                let ok = mode == "real" || mode == "missing" && i == 0;
+                let m = &row["measured"];
+                assert_eq!(m["hitstop_hold"] == true, ok || mode == "slow");
+                assert_eq!(m["sustained_m_s"].as_f64().unwrap() >= 4., ok);
+                assert_eq!(row["status"] == "passed", ok);
+                let r = s.call(
+                    "review_attack",
+                    json!({"kind":"sweep","target":target,"hit_time":0.75+i as f64}),
+                );
+                assert_eq!(r["surface_contact"]["sustained_m_s"], m["sustained_m_s"]);
+            }
+            let v = s.call("validate_slash", json!({}));
+            assert_eq!(
+                v["contact"]["sustained_m_s"].as_f64().unwrap() >= 4.,
+                matches!(mode, "real" | "missing")
+            );
+        }
+    }
+}
+
+#[test]
+fn stage7_messages_and_legacy_reacceptance() {
+    for batch in [false, true] {
+        let mut s = Live::new("s7legacy", batch);
+        s.clip("human", "Idle", 2., 60.);
+        let form = idle_form("human", "none");
+        let a = 0.1 + 0.2;
+        for (b, end, msg) in [
+            (0.5, 2., "0.3초부터"),
+            (0.2, 2., "0.2초에서"),
+            (a, 0.6, "0.6초부터"),
+            (a, a + 0.01, "최소 0.1초"),
+        ] {
+            let mut bad = form.clone();
+            bad["segments"] = json!([{"body_mask":"full","action":"idle","start_s":0,"end_s":a},
+                {"body_mask":"full","action":"idle","start_s":b,"end_s":end}]);
+            let error = s.send("submit_production_intent", bad).unwrap_err();
+            println!("{error}");
+            assert!(error.contains(msg) && !error.contains("0000000"), "{error}");
+        }
+        let mut short = contacts(&["hand_r"], "human");
+        short["contacts"][0]["end_s"] = json!(0.01);
+        let error = s.send("submit_production_intent", short).unwrap_err();
+        println!("{error}");
+        assert!(error.contains("최소 0.0333초"), "{error}");
+        s.submit(form.clone());
+        let path = s.dir.0.join("legacy.json");
+        s.call("save_project", json!({"path":path}));
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let intent = &mut data["stacks"][0]["production_intent"];
+        assert_eq!(intent["policy"], 13);
+        // The policy 12 receipt at 6c3db90 predates both policy and timeline.
+        intent
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| matches!(key.as_str(), "id" | "before_edit" | "hit_ids" | "form"));
+        assert_eq!(intent.as_object().unwrap().len(), 4);
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        s.call("open_project", json!({"path":path}));
+        assert_ne!(
+            s.call("get_production_status", json!({}))["clips"][0]["can_export"],
+            true
+        );
+        s.submit(form);
+        for &(bone, frame, r) in IDLE {
+            s.pose(bone, frame as f64 / 60., r, 0.);
+        }
+        let report = s.call("run_production_checks", json!({}));
+        assert_eq!(report["policy"], 13);
+        assert_eq!(
+            report["status"], "passed",
+            "{}",
+            report["clips"][0]["failed"]
+        );
+    }
 }

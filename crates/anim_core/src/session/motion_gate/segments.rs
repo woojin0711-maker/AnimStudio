@@ -327,7 +327,7 @@ fn measure(f: &[Frame], m: &Samples, q: &Value, attacks: &[Value], bounds: (f64,
             let target = s.target.and_then(|p| (p - origin).try_normalize());
             let direction = match q["facing"].as_str() {
                 Some("travel") => travel,
-                Some("target" | "upper_target") => target,
+                Some("target" | "upper_target") => target.or(m.gaze_forward),
                 _ => target.or(travel),
             }?;
             Some(ray.angle_between(direction).to_degrees())
@@ -821,6 +821,27 @@ mod tests {
         assert_eq!(info["tip_speed"], json!(1.));
         assert!(info["x_factor_signed"].is_null() && info["flight_fraction"].is_null());
         assert!(info["left"]["flow"]["stopped_fraction"].is_null());
+    }
+
+    #[test]
+    fn forward_gaze_requires_a_head_and_uses_the_initial_heading() {
+        let mut m = Samples {
+            duration: 1., fps: 60., height: 2., gaze_forward: Some(Vec3::X),
+            ..Default::default()
+        };
+        m.frames = (0..=60).map(|i| Frame {
+            t: i as f32 / 60.,
+            ..Default::default()
+        }).collect();
+        let q = json!({"action":"side_step","facing":"target"});
+        let error = |m: &Samples| measure(&m.frames, m, &q, &[], (0., 1.))["gaze_target_error"].clone();
+        assert!(error(&m).is_null());
+        for f in &mut m.frames {
+            f.head_ray = Some((Vec3::Y, Vec3::X));
+        }
+        assert_eq!(error(&m), 0.);
+        m.frames[30].target = Some(Vec3::Y + Vec3::Z);
+        assert_eq!(error(&m), 90.);
     }
 
     #[test]

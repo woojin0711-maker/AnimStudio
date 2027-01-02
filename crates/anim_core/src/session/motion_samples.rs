@@ -68,6 +68,7 @@ pub(super) struct Frame {
 
 #[derive(Default)]
 pub(super) struct Samples {
+    pub gaze_forward: Option<Vec3>,
     pub rows: BTreeMap<&'static str, Vec<(usize, f32)>>,
     pub frames: Vec<Frame>,
     pub hip_width: f32,
@@ -778,6 +779,11 @@ impl AnimSession {
         };
         let f0 = character_forward(s, &rest);
         let fw = character_forward(s, &st.evaluate(s, 0.));
+        if q.target.is_none() && !q.actions().any(|a| matches!(a,
+            "slash" | "thrust" | "strike" | "kick" | "bite" | "shoot" | "throw" | "cast" | "grab"))
+        {
+            out.gaze_forward = f0.try_normalize();
+        }
         let right = fw.cross(Vec3::Y);
         let axis = |p: Vec3| p.dot(right).atan2(p.dot(fw)).to_degrees();
         let colliders = self
@@ -1167,7 +1173,7 @@ impl AnimSession {
                 let angle=(target["angle"].as_f64().unwrap_or_default() as f32).to_radians();
                 let distance=target["distance"].as_f64()? as f32;
                 let y=target["height"].as_array().and_then(|h|Some((h.first()?.as_f64()?+h.last()?.as_f64()?)*0.5)).unwrap_or(1.) as f32;
-                Some(flat(hips[0]) + Vec3::Y*(floor+y) + (fw*angle.cos()+right*angle.sin())*distance)
+                Some(flat(hips[0]) + Vec3::Y*(floor+y) + (f0*angle.cos()+f0.cross(Vec3::Y)*angle.sin())*distance)
             });
             if !out.animal {
                 if let Some(c) = upper_spine {
