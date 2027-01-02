@@ -13,7 +13,7 @@ use crate::skeleton::{Skeleton, Transform};
 
 const MAX_INTERVALS: usize = 3600;
 // MCP reports durations and suggested sample times to four decimal places.
-const TIME_ROUNDING: f64 = 0.000_051;
+pub(crate) const TIME_ROUNDING: f64 = 0.000_051;
 
 struct Window {
     times: Vec<f64>,

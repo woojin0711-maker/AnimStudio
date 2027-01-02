@@ -305,9 +305,10 @@ impl AnimSession {
         let prop = self.weapon_ends()?;
         let mut tips: Vec<[f32; 3]> = Vec::new();
         let mut butts: Vec<[f32; 3]> = Vec::new();
+        let mut sample = st.sampler(skel);
         for k in 0..count {
             let t = (start + k as f64 * step).min(end);
-            let pose = st.evaluate(skel, t);
+            let pose = sample(t);
             let world = skel.compute_world_matrices(&pose);
             for (j, &bi) in bones.iter().enumerate() {
                 pos[j].push(world[bi].w_axis.truncate().to_array());

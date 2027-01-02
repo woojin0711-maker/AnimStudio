@@ -418,7 +418,7 @@ impl AnimApp {
         self.remember_draft(before);
         if submit {
             let form = self.review.production.form(&style.unwrap_or_default(), &self.review.target_json());
-            let reply = self.editor_rpc(&RpcRequest { scene: None, id: 0, method: "submit_production_intent".into(), params: form }, None);
+            let reply = self.editor_rpc(&RpcRequest { patience_ms: None, scene: None, id: 0, method: "submit_production_intent".into(), params: form }, None);
             self.review.production.error = reply.error;
             self.review.production.editing &= !reply.ok;
             self.review.production.forget();
@@ -481,7 +481,7 @@ mod tests {
         app.stacks[0].base.tracks = fixture::session(fixture::human(), "", frames, keys).stacks.remove(0).base.tracks;
     }
     fn rpc(app: &mut AnimApp, method: &str, params: Value) -> Result<Value, String> {
-        let r = app.editor_rpc(&RpcRequest { scene: None, id: 0, method: method.into(), params }, None);
+        let r = app.editor_rpc(&RpcRequest { patience_ms: None, scene: None, id: 0, method: method.into(), params }, None);
         if r.ok { Ok(r.result) } else { Err(r.error.unwrap_or_default()) }
     }
     fn frame(ctx: &egui::Context, app: &mut AnimApp, events: Vec<egui::Event>) -> egui::FullOutput {

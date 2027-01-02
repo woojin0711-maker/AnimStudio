@@ -4,7 +4,7 @@ use std::sync::Arc;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::clip::{sample_pose, slerp_shortest, Clip, Interpolation};
+use crate::clip::{slerp_shortest, Clip, Interpolation, SampleCache};
 use crate::auto_fix::{AutoFixConfig, AUTO_FIX_LAYER_NAME};
 use crate::constraints::{apply_constraints, bake_constraints_to_layer, RigConstraint};
 use crate::motion_ops::AttachedProp;
@@ -376,6 +376,18 @@ impl LayerStack {
         self.base.fps.max(1.0)
     }
 
+    /// Keep the grid and sample the exact endpoint once. A duration derived from
+    /// two rounded MCP timestamps can be off by up to two rounding errors.
+    pub(crate) fn sample_times(&self) -> Vec<f64> {
+        let (end, fps) = (self.duration(), f64::from(self.fps()));
+        let tolerance = 2. * crate::motion_review::TIME_ROUNDING;
+        (0..=(end * fps).floor() as usize)
+            .map(|i| i as f64 / fps)
+            .take_while(|&t| (t as f32) < end as f32 && (t == 0. || t + tolerance < end))
+            .chain(std::iter::once(end))
+            .collect()
+    }
+
     pub fn add_layer(&mut self, name: impl Into<String>, mode: LayerMode) -> usize {
         let layer = AnimLayer {
             name: name.into(),
@@ -527,7 +539,13 @@ impl LayerStack {
         time_sec: f64,
         max_layer_exclusive: usize,
     ) -> Vec<Transform> {
-        let mut pose = sample_pose(skeleton, &self.base, time_sec);
+        self.sample_layers(skeleton, time_sec, max_layer_exclusive, &mut SampleCache::default())
+    }
+
+    fn sample_layers<'a>(
+        &'a self, skeleton: &Skeleton, time_sec: f64, max_layer_exclusive: usize, cache: &mut SampleCache<'a>,
+    ) -> Vec<Transform> {
+        let mut pose = cache.pose(skeleton, &self.base, time_sec);
         let limit = max_layer_exclusive.min(self.layers.len());
 
         for layer in &self.layers[..limit] {
@@ -546,9 +564,7 @@ impl LayerStack {
                 let Some(bone_pose) = pose.get_mut(b) else {
                     continue;
                 };
-                let Some((ot, or, os)) = layer.clip.sample_track_transform(b, time_sec) else {
-                    continue;
-                };
+                let (ot, or, os) = cache.sample(&layer.clip, track, time_sec);
                 match layer.mode {
                     LayerMode::Override => {
                         if let Some(t) = ot {
@@ -595,11 +611,18 @@ impl LayerStack {
     }
 
     pub fn evaluate(&self, skeleton: &Skeleton, time_sec: f64) -> Vec<Transform> {
-        let mut pose = self.evaluate_layers_only(skeleton, time_sec);
-        if !self.constraints.is_empty() {
-            apply_constraints(skeleton, &mut pose, &self.constraints, time_sec);
+        self.sampler(skeleton)(time_sec)
+    }
+
+    pub(crate) fn sampler<'a>(&'a self, skeleton: &'a Skeleton) -> impl FnMut(f64) -> Vec<Transform> + 'a {
+        let mut cache = SampleCache::default();
+        move |time_sec| {
+            let mut pose = self.sample_layers(skeleton, time_sec, self.layers.len(), &mut cache);
+            if !self.constraints.is_empty() {
+                apply_constraints(skeleton, &mut pose, &self.constraints, time_sec);
+            }
+            pose
         }
-        pose
     }
 
     /// Keys the active clip so that the whole stack, layers above included, shows `desired_local`.
@@ -1018,7 +1041,7 @@ mod tests {
         stack.active_layer = None;
         let shown = stack.evaluate(&skel, 0.0)[1];
         stack.set_bone_pose_at(&skel, 0.0, 1, shown, 1e-4);
-        assert!(close(sample_pose(&skel, &stack.base, 0.0)[1], tf(0.0, 0.4, 1.0)));
+        assert!(close(crate::clip::sample_pose(&skel, &stack.base, 0.0)[1], tf(0.0, 0.4, 1.0)));
     }
 
     #[test]
@@ -1167,6 +1190,49 @@ mod tests {
             assert!(turn < 0.1, "{mode:?}: the bone springs back by {turn} deg");
             assert!(got.translation.distance(want.translation) < 1e-4, "{mode:?}: {got:?}");
             assert!(got.scale.distance(want.scale) < 1e-4, "{mode:?}: {got:?}");
+        }
+    }
+}
+
+/// Inverse of the actual elapsed time, including the shorter last interval.
+/// A first sample has no predecessor. Bound sub-nanosecond rounding noise.
+pub(crate) fn sample_rate(times: &[f64], i: usize) -> f64 {
+    if i == 0 { 0. } else { (times[i] - times[i - 1]).max(1e-9).recip() }
+}
+
+#[test]
+fn audit_grid_and_fractional_endpoints_are_strictly_increasing() {
+    for (end, count) in [(1., 61), (1. + f64::EPSILON, 61), (1.003, 62), (1.005, 62), (60.5 / 60., 62), (61. / 60., 62)] {
+        let st = LayerStack::from_base(Clip::new_empty("test", end, 60.));
+        let times = st.sample_times();
+        assert_eq!(times.len(), count);
+        assert_eq!(times.last(), Some(&end));
+        assert_eq!(times[60] as f32, 1.);
+        assert!(times.windows(2).all(|pair| pair[1] as f32 > pair[0] as f32));
+        assert!(sample_rate(&times, count - 1).is_finite());
+        if end == 1.005 {
+            assert!((sample_rate(&times, count - 1) - 200.).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+fn audit_time_rounded_grid_replaces_only_the_last_sample() {
+    for fps in [30., 60.] {
+        for end in [0.3666667, 0.4666667, 0.5666667, 0.766667, 1.0001, 1.000102] {
+            let times = LayerStack::from_base(Clip::new_empty("rounded", end, fps)).sample_times();
+            let rate = f64::from(fps);
+            assert_eq!(times.len(), (end * rate).round() as usize + 1);
+            assert_eq!(times.last(), Some(&end));
+            for (i, pair) in times.windows(2).enumerate() {
+                assert_eq!(pair[0], i as f64 / rate);
+                assert!((pair[1] - pair[0] - 1. / rate).abs() <= 0.000102 + f64::EPSILON);
+                assert!((sample_rate(&times, i + 1) - rate).abs() < 0.4);
+            }
+        }
+        for end in [1.00011, 1.003, 1.005] {
+            let times = LayerStack::from_base(Clip::new_empty("tail", end, fps)).sample_times();
+            assert_eq!(&times[times.len() - 2..], &[1., end]);
         }
     }
 }

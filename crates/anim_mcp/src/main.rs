@@ -31,7 +31,7 @@ enum GuiForward {
     Failed(String),
 }
 
-fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
+fn try_forward_to_gui(mut req: RpcRequest, working_without: bool) -> GuiForward {
     // Port 1 is the headless test sentinel. Another test process may
     // already be listening there. The forwarding test uses its own port.
     #[cfg(test)]
@@ -62,14 +62,15 @@ fn try_forward_to_gui(req: &RpcRequest, working_without: bool) -> GuiForward {
     let patience = if req.method.starts_with("export_") || matches!(req.method.as_str(), "batch_export" | "run_production_checks") { 600 }
         else if matches!(req.method.as_str(), "validate_motion" | "finalize_motion" | "make_gait" | "compose_motion" | "refine_motion") { 120 }
         else { 30 };
+    req.patience_ms = Some(patience * 1000);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(patience)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let failed = |why: &str| {
         GuiForward::Failed(format!(
-            "AnimStudio 창이 요청에 응답하지 않았습니다({why}). 창이 최소화되었거나 파일 대화상자가 열려 있으면 닫고 다시 시도하세요."
+            "AnimStudio 창이 요청에 응답하지 않았습니다({why}). 이미 반영됐을 수 있으니 get_scene_info로 확인한 뒤 다시 보내세요."
         ))
     };
-    let Ok(payload) = serde_json::to_string(req) else {
+    let Ok(payload) = serde_json::to_string(&req) else {
         return failed("요청 직렬화 실패");
     };
     if writeln!(stream, "{payload}").and_then(|_| stream.flush()).is_err() {
@@ -472,11 +473,11 @@ impl Server {
             return Ok(value);
         }
         self.next_rpc_id += 1;
-        let req = RpcRequest { scene: scene.map(str::to_owned), id: self.next_rpc_id, method: name.to_string(), params: args.clone() };
+        let req = RpcRequest { patience_ms: None, scene: scene.map(str::to_owned), id: self.next_rpc_id, method: name.to_string(), params: args.clone() };
         let was = self.in_window;
         let working_without = was == Some(false)
             && (self.session.model.is_some() || self.parked.values().any(|s| s.model.is_some()));
-        let forwarded = try_forward_to_gui(&req, working_without);
+        let forwarded = try_forward_to_gui(req, working_without);
         self.in_window = Some(!matches!(forwarded, GuiForward::NotRunning));
         match forwarded {
             GuiForward::Replied(r) if r.ok => Ok(r.result),
@@ -2004,6 +2005,48 @@ mod tests {
     }
 
     #[test]
+    fn audit_batch_preserves_readers_and_detaches_each_edited_clip_with_undo() {
+        let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut server = Server::default();
+        let mut session = production_fixture::session(production_fixture::plant(), "one", 60, &[]);
+        let st = &mut session.stacks[0];
+        let li = st.add_layer("managed", anim_core::LayerMode::Override);
+        let layer = &mut st.layers[li];
+        layer.managed_quality = Some("weapon_grip".into());
+        layer.clip.set_bone_key(1, 0., anim_core::Transform::IDENTITY, 1e-4);
+        let mut second = st.clone();
+        second.base.name = "two".into();
+        session.stacks.push(second);
+        server.session = session;
+        let before = server.session.stacks.clone();
+        let revision = server.session.history.revision();
+        let result = server.batch(&json!({"calls":[
+            {"name":"get_bone_pose","arguments":{"bone":"pot"}},
+            {"name":"get_scene_info"},
+            {"name":"sample_bone_curve","arguments":{"bone":"pot"}},
+            {"name":"list_keys"}, {"name":"get_production_status"}
+        ]}), None).unwrap();
+        assert_eq!(result["ran"], 5);
+        assert_eq!(server.session.stacks, before);
+        assert_eq!(server.session.history.revision(), revision);
+        let owners = |s: &Server| s.session.stacks.iter()
+            .map(|st| st.layers[0].managed_quality.is_some()).collect::<Vec<_>>();
+        server.batch(&json!({"calls":[
+            {"name":"edit_curves","arguments":{"kind":"interpolation","mode":"step","all_layers":true}},
+            {"name":"select_clip","arguments":{"index":1}},
+            {"name":"edit_curves","arguments":{"kind":"interpolation","mode":"step","all_layers":true}}
+        ]}), None).unwrap();
+        assert_eq!(owners(&server), [false, false]);
+        server.session.undo().unwrap();
+        assert_eq!(owners(&server), [false, true]);
+        server.session.undo().unwrap();
+        assert_eq!(server.session.stacks, before);
+        server.session.redo().unwrap();
+        server.session.redo().unwrap();
+        assert_eq!(owners(&server), [false, false]);
+    }
+
+    #[test]
     fn mcp_gui_tcp_forwarding_roundtrip() {
         let _guard = TEST_RPC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::net::TcpListener;
@@ -2017,6 +2060,7 @@ mod tests {
                 reader.read_line(&mut line).unwrap();
                 let req: RpcRequest = serde_json::from_str(line.trim()).unwrap();
                 assert_eq!(req.scene.as_deref(), expected);
+                assert_eq!(req.patience_ms, Some(30_000));
                 assert!(req.params.get("scene").is_none());
                 let resp = RpcResponse {
                     id: req.id,

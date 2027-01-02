@@ -132,6 +132,7 @@ impl AnimApp {
                 // A lock changes the project. Route through the editor's history bridge.
                 let reply = self.editor_rpc(
                     &RpcRequest {
+                        patience_ms: None,
                         scene: None,
                         id: 0,
                         method: method.into(),

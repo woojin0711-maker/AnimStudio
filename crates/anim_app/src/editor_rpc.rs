@@ -319,10 +319,14 @@ impl AnimApp {
             // A parked editor owns CPU props only. Upload on the next visible frame.
             if reload_gpu || (rpc_res.is_ok() && matches!(method, "attach_prop" | "detach_prop" | "set_prop_transform" | "set_prop_bone_pose")) {
                 self.clear_prop_target();
-                if let Some(w) = self.set_props(&new_props) {
-                    self.status_msg = w;
+                if reload_gpu || !matches!(method, "set_prop_transform" | "set_prop_bone_pose")
+                    || !self.update_prop_poses(&new_props)
+                {
+                    if let Some(w) = self.set_props(&new_props) {
+                        self.status_msg = w;
+                    }
+                    self.props_upload = true;
                 }
-                self.props_upload = true;
             }
             if rpc_res.is_ok()
                 && !copy
@@ -580,6 +584,7 @@ mod tests {
         let mut app = regression_app();
         app.stacks.push(LayerStack::from_base(Clip::new_empty("second", 1.0, 30.0)));
         let mut req = RpcRequest {
+            patience_ms: None,
             id: 41, scene: None, method: "create_room".into(),
             params: json!({"name":"preview","clone_from":"main"}),
         };

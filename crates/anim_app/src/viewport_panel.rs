@@ -474,6 +474,8 @@ impl AnimApp {
             render_state,
             rect,
             self.model.as_ref(),
+            &self.mesh_identity,
+            &self.attached_props,
             self.active_stack.and_then(|i| self.stacks.get(i)),
             world_mats,
             skin_mats,

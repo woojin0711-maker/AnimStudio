@@ -398,11 +398,21 @@ fn bounds_of(x: &Value) -> (f64, f64) {
 }
 fn cells(m: &Samples, x: &Value) -> std::ops::RangeInclusive<usize> {
     let (a, b) = bounds_of(x);
-    let fps = m.fps as f64;
-    ((a * fps + 0.5).floor() as usize)
-        ..=((b * fps + 0.5).ceil() as usize)
-            .saturating_sub(1)
-            .min((m.duration * m.fps).round() as usize)
+    // Intersect the window with sample cells. A tie at the lower boundary
+    // belongs to the next cell, a tie at the upper boundary to the previous.
+    let at = |t: f32, lower: bool| {
+        let i = m.frames.partition_point(|f| f.t < t);
+        let Some(frame) = m.frames.get(i) else { return i.saturating_sub(1) };
+        // A sample center always belongs to its own cell, even at the clip end.
+        if t == frame.t { return i; }
+        let edge = cell_edge(&m.frames, i);
+        // A midpoint formed from two f32 sample times can round one ulp
+        // differently from the same boundary supplied as a decimal.
+        let tie = (t - edge).abs() <= f32::EPSILON * edge;
+        let right = if tie { lower } else { t > edge };
+        if right { i } else { i.saturating_sub(1) }
+    };
+    at(a as f32, true)..=at(b as f32, false)
 }
 /// A missing sensor is different from a measured violation.
 fn obligation(e: &mut Evaluation, code: &str, state: Option<bool>, data: Value) {
@@ -542,8 +552,9 @@ fn evaluate_rule(
             }
             "sway" if frames.len() > 1 => {
                 let delta = frames.last().unwrap().hip - frames[0].hip;
-                extent(frames.iter().enumerate().map(|(i, s)| {
-                    (s.hip - delta * (i as f32 / (frames.len() - 1) as f32)).dot(m.lateral)
+                let duration = frames.last().unwrap().t - frames[0].t;
+                extent(frames.iter().map(|s| {
+                    (s.hip - delta * ((s.t - frames[0].t) / duration)).dot(m.lateral)
                 }))
                 .map_or_else(Vec::new, |x| row(100. * x / m.height))
             }
@@ -579,7 +590,7 @@ fn evaluate_rule(
     } else {
         Vec::new()
     };
-    style_result(r, &rows, m.fps, m.duration)
+    style_result(r, &rows, &m.frames)
 }
 fn state(value: &Value) -> Option<bool> {
     value["status"]
@@ -795,6 +806,22 @@ pub(super) fn evaluate(b: &Brief, m: &Samples, e: &mut Evaluation, attacks: &[Va
 mod tests {
     use super::*;
     #[test]
+    fn audit_time_cells_split_at_real_midpoints_without_extending_earlier_windows() {
+        for (fps, duration, last) in [(30., 0.505, 16), (60., 1.005, 61)] {
+            let mut m = Samples { fps, duration, ..Default::default() };
+            m.frames = (0..last).map(|i| Frame { t: i as f32 / fps, ..Default::default() }).collect();
+            m.frames.push(Frame { t: duration, ..Default::default() });
+            let mid = duration - 0.0025;
+            let range = |a: f32, b: f32| cells(&m, &json!({"start_s":a, "end_s":b}));
+            assert_eq!(range(0., duration), 0..=last);
+            assert_eq!(range(0., mid), 0..=last - 1);
+            assert_eq!(range(mid, duration), last..=last);
+            assert_eq!(range(0., mid + 0.0001), 0..=last);
+            assert_eq!(range(0.5 / fps, 1.5 / fps), 1..=1);
+        }
+    }
+
+    #[test]
     fn t25_t26_short_paths_and_angle_wrap() {
         assert_eq!(path(&[Vec3::ZERO; 4]), None);
         assert_eq!(
@@ -987,9 +1014,9 @@ mod tests {
         let r = policy::sensor_rule(&json!({"facing":"target"}), "gaze_target_error").unwrap();
         let mut rows = vec![(0, 0.); 600];
         rows[10] = (10, 21.);
-        let result = style_result(&r, &rows, 60., 10.);
+        let result = style_result(&r, &rows, &super::super::tests::test_grid(60., 600));
         assert_eq!(result["outside_frames"], 1);
         assert_eq!(state(&result), Some(false));
-        assert_eq!(state(&style_result(&r, &[], 60., 1.)), None);
+        assert_eq!(state(&style_result(&r, &[], &[])), None);
     }
 }

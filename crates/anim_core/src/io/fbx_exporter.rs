@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use glam::{DMat3, DMat4, DQuat, DVec3};
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::morph_keys_to_write;
 use crate::curve::euler_xyz_deg;
 use crate::io::fbx_writer::{file_bytes, Node, CREATION_TIME, FILE_ID};
-use crate::io::glb_exporter::animated_bones;
+use crate::io::glb_exporter::{bake_motion, has_constraints, BakedMotion};
 use crate::io::LoadError;
 use crate::layer::LayerStack;
 use crate::mesh::{Model, MorphTarget, SkinnedVertex};
@@ -78,7 +78,13 @@ fn unreal_wrapper_bones(model: &Model, stacks: &[LayerStack]) -> Vec<usize> {
             .chain(s.layers.iter().map(|l| &l.clip))
             .any(|c| c.tracks.iter().any(|t| out.contains(&t.bone_index) && moves(t)))
     });
-    if skinned || animated {
+    let constrained_wrapper = !out.is_empty() && stacks.iter().filter(|s| has_constraints(s)).any(|s| {
+        s.sample_times().into_iter().any(|time| {
+            let pose = s.evaluate(&model.skeleton, time);
+            out.iter().any(|&i| pose[i] != bones[i].rest_local)
+        })
+    });
+    if skinned || animated || constrained_wrapper {
         out.clear();
     }
     out
@@ -762,15 +768,15 @@ fn add_clips(
 ) -> Vec<Take> {
     let mut takes: Vec<Take> = Vec::new();
     for stack in stacks {
-        let mut moving = animated_bones(stack, bones.len());
-        moving.retain(|&b| bones[b].is_some());
+        let mut bake = bake_motion(stack, model);
+        bake.moving.retain(|&b| bones[b].is_some());
         let faces: Vec<(i64, &Vec<(f64, f32)>)> = stack
             .morph_tracks
             .iter()
             .filter(|(_, keys)| !keys.is_empty())
             .filter_map(|(name, keys)| Some((*channels.get(name)?, keys)))
             .collect();
-        if moving.is_empty() && faces.is_empty() {
+        if bake.moving.is_empty() && faces.is_empty() {
             continue;
         }
         // Readers look clips up by name.
@@ -792,7 +798,7 @@ fn add_clips(
         scene.objects.push(object("AnimationLayer", layer, &name, "AnimLayer", ""));
         scene.link(anim, 0);
         scene.link(layer, anim);
-        add_bone_curves(scene, model, rig, bones, stack, &moving, layer);
+        add_bone_curves(scene, model, rig, bones, stack, &bake, layer);
         for (channel, keys) in faces {
             let (times, percent): (Vec<i64>, Vec<f32>) =
                 morph_keys_to_write(keys, duration).into_iter().map(|(t, w)| (ticks(t), w * 100.0)).unzip();
@@ -813,23 +819,16 @@ fn add_bone_curves(
     rig: &Rig,
     bones: &[Option<i64>],
     stack: &LayerStack,
-    moving: &BTreeSet<usize>,
+    bake: &BakedMotion,
     layer: i64,
 ) {
-    if moving.is_empty() {
-        return;
-    }
-    let (duration, fps) = (stack.duration(), stack.fps() as f64);
-    let last = ((duration * fps).round() as usize).max(1);
-    let at: Vec<f64> = (0..=last).map(|f| if f == last { duration } else { f as f64 / fps }).collect();
-    let poses: Vec<Vec<Transform>> = at.iter().map(|&t| stack.evaluate(&model.skeleton, t)).collect();
-    let times: Vec<i64> = at.iter().map(|&t| ticks(t)).collect();
+    let times: Vec<i64> = bake.times.iter().map(|&t| ticks(t)).collect();
     let hold = stack.holds_between_keys();
-    for &bone in moving {
+    for &bone in &bake.moving {
         let Some(id) = bones[bone] else { continue };
         let mut curves: [[Vec<f32>; 3]; 3] = Default::default();
         let mut angles = fbx_euler(rig.local(model, bone, model.skeleton.bones[bone].rest_local).1, None);
-        for pose in &poses {
+        for pose in &bake.poses {
             let (t, r, s) = rig.local(model, bone, pose[bone]);
             angles = fbx_euler(r, Some(angles));
             for (curve, v) in curves.iter_mut().zip([t.as_vec3().to_array(), angles, s.as_vec3().to_array()]) {

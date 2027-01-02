@@ -1367,7 +1367,6 @@ impl AnimSession {
     fn made_since(&self, then: &Receipt) -> bool {
         let (Some(model), Some(i), Some(now)) = (self.model.as_ref(), self.active_stack, self.current_stack()) else { return false };
         let (s, old) = (&model.skeleton, &then.stack);
-        let fps = f64::from(now.fps());
         let faces = model.morph_target_names();
         let face = |st: &LayerStack, t: f64| -> Vec<f32> {
             faces.iter().map(|n| st.morph_tracks.get(n).map_or(0., |keys| crate::audio::sample_morph_track(keys, t))).collect()
@@ -1376,8 +1375,7 @@ impl AnimSession {
             || a.translation.distance(b.translation) > 5e-4 || a.scale.distance(b.scale) > 1e-3;
         let held = |p: &SavedProp, clip: Option<usize>, t: f64| p.tracks.iter().find(|k| k.bone.is_none() && clip.is_none_or(|c| k.clip == c))
             .and_then(|k| crate::motion_ops::PropTrack::sample_keys(&k.keys, t)).unwrap_or(p.local_offset);
-        (0..=(now.duration() * fps).round() as usize).any(|f| {
-            let t = f as f64 / fps;
+        now.sample_times().into_iter().any(|t| {
             now.evaluate(s, t).iter().zip(&old.evaluate(s, t)).any(|(a, b)| moved(a, b))
                 || face(now, t).iter().zip(face(old, t)).any(|(a, b)| (a - b).abs() > 1e-2)
                 // Two props of one file on one bone cannot be told apart, so one was moved only when it stands where none of them stood.
@@ -1525,14 +1523,14 @@ impl AnimSession {
         }
         let hub = motion_samples::body_center(s).ok_or("골반이나 몸체 중심을 찾지 못했습니다.")?;
         let unit = crate::anatomy::physical_metres_per_unit(s);
-        let n = (st.duration() * f64::from(st.fps())).round() as usize;
+        let times = st.sample_times();
         let mut last: Option<Vec<Vec3>> = None;
         let mut best = (0f32, 0);
-        for i in 0..=n {
-            let t = i as f64 / f64::from(st.fps());
+        for (i, &t) in times.iter().enumerate() {
+            let rate = crate::layer::sample_rate(&times, i) as f32;
             let w = s.compute_world_matrices(&st.evaluate(s, t));
             let ends: Vec<Vec3> = held.iter().flat_map(|h| h.at(&w, t)).chain(skinned.iter().map(|&(b, p)| w[b].transform_point3(p))).map(|p| (p - w[hub].w_axis.truncate()) * unit).collect();
-            let fastest = last.iter().flatten().zip(&ends).map(|(a, b)| a.distance(*b) * st.fps()).fold(0., f32::max);
+            let fastest = last.iter().flatten().zip(&ends).map(|(a, b)| a.distance(*b) * rate).fold(0., f32::max);
             if !fastest.is_finite() || ends.iter().any(|p| !p.is_finite()) {
                 return Err("무기 끝의 위치를 계산할 수 없습니다.".into());
             }
@@ -1806,14 +1804,14 @@ impl AnimSession {
     fn local_turns(&self) -> Result<Vec<Turns>, String> {
         let s = &self.model.as_ref().ok_or("로드된 모델이 없습니다.")?.skeleton;
         let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
-        let fps = f64::from(st.fps());
-        let n = (st.duration() * fps).round() as usize;
+        let times = st.sample_times();
         let unit = crate::anatomy::physical_metres_per_unit(s);
         let first = st.evaluate(s, 0.);
         let mut last = first.clone();
         let mut out: Vec<Turns> = (0..s.bones.len()).map(|bone| Turns { bone, ..Default::default() }).collect();
-        for i in 1..=n {
-            let now = st.evaluate(s, (i as f64 / fps).min(st.duration()));
+        for (i, &time) in times.iter().enumerate().skip(1) {
+            let rate = crate::layer::sample_rate(&times, i);
+            let now = st.evaluate(s, time);
             for (t, ((a, b), z)) in out.iter_mut().zip(last.iter().zip(&now).zip(&first)) {
                 let step = f64::from(crate::motion_review::turn_deg(a.rotation, b.rotation));
                 if !step.is_finite() || !b.translation.is_finite() || !b.scale.is_finite() {
@@ -1823,8 +1821,8 @@ impl AnimSession {
                 t.total += if step > 1e-3 { step } else { 0. };
                 t.away = t.away.max(f64::from(crate::motion_review::turn_deg(z.rotation, b.rotation)));
                 t.shift_mm = t.shift_mm.max(f64::from(z.translation.distance(b.translation) * unit * 1000.)).max(f64::from(z.scale.distance(b.scale)) * 1000.);
-                if step * fps > t.fastest {
-                    (t.fastest, t.frame) = (step * fps, i);
+                if step * rate > t.fastest {
+                    (t.fastest, t.frame) = (step * rate, i);
                 }
             }
             last = now;
@@ -1843,10 +1841,10 @@ impl AnimSession {
         let limiter = crate::anatomy::Limiter::with_grip(s, self.grip_bone());
         let rest = s.rest_pose();
         let bones: Vec<_> = (0..s.bones.len()).collect();
-        let fps = f64::from(st.fps());
+        let times = st.sample_times();
         let mut violations = Vec::new();
-        for i in 0..=(st.duration() * fps).round() as usize {
-            let mut pose = st.evaluate(s, (i as f64 / fps).min(st.duration()));
+        for (i, &time) in times.iter().enumerate() {
+            let mut pose = st.evaluate(s, time);
             for hit in limiter.clamp(s, &rest, &mut pose, &bones) {
                 violations.push(problem("joint_limits", &format!("{} {}", hit.bone_name, hit.reason),
                     &json!({"frame":i,"value":hit.attempted_deg,"limit":hit.limit_deg})));
@@ -1876,7 +1874,7 @@ impl AnimSession {
         rows.push(row("body_still", "본체 정지", if wrong.is_empty() { "passed" } else { "failed" }, json!(wrong.len()), "부속 말고는 움직임 없음", wrong));
 
         let hulls = model.compute_bone_local_hulls();
-        let (fps, unit) = (f64::from(st.fps()), crate::anatomy::physical_metres_per_unit(s));
+        let unit = crate::anatomy::physical_metres_per_unit(s);
         let least = f64::from(form.min_turn());
         for &b in &targets {
             let t = &turns[b];
@@ -1894,11 +1892,11 @@ impl AnimSession {
             // As fast as a weapon it is one, whatever it is called.
             let mut before: Option<Vec<Vec3>> = None;
             let mut tip = (0f64, 0);
-            for i in 0..=(st.duration() * fps).round() as usize {
-                let world = s.compute_world_matrices(&st.evaluate(s, (i as f64 / fps).min(st.duration())));
+            for (i, &time) in times.iter().enumerate() {
+                let world = s.compute_world_matrices(&st.evaluate(s, time));
                 let now: Vec<Vec3> = (0..s.bones.len().min(hulls.len())).filter(|&k| crate::anatomy::under(s, k, b))
                     .flat_map(|k| hulls[k].iter().map(move |&p| (k, p))).map(|(k, p)| world[k].transform_point3(p) * unit).collect();
-                let v = before.iter().flatten().zip(&now).map(|(a, b)| f64::from(a.distance(*b)) * fps).fold(0., f64::max);
+                let v = before.iter().flatten().zip(&now).map(|(a, b)| f64::from(a.distance(*b)) * crate::layer::sample_rate(&times, i)).fold(0., f64::max);
                 if v > tip.0 {
                     tip = (v, i);
                 }

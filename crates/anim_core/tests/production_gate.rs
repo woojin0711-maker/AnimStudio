@@ -2368,3 +2368,131 @@ fn stage5b_tip_follows_the_selected_weapon_and_never_switches_hands() {
         assert!((sample(knife(90.), "dual", side, true) - expected).abs() < 1e-5);
     }
 }
+
+#[test]
+fn audit_fractional_end_is_checked_once_at_sixty_fps() {
+    let check = |duration, y| {
+        let mut s = session(plant(), "Idle", 60, &[]);
+        s.stacks[0].base.duration = duration;
+        call(&mut s, "submit_production_intent", idle_form("nonhuman", "none")).unwrap();
+        let root = s.model.as_ref().unwrap().skeleton.bones[0].rest_local;
+        let clip = &mut s.stacks[0].base;
+        clip.set_bone_key(0, 1., root, 1e-6);
+        clip.set_bone_key(0, duration, Transform { translation: root.translation + Vec3::Y * y, ..root }, 1e-6);
+        let result = call(&mut s, "run_production_checks", json!({})).unwrap();
+        let floor = result["clips"][0]["checks"].as_array().unwrap().iter()
+            .find(|r| r["check"] == "floor_contact").unwrap_or_else(|| panic!("{}", result["clips"][0]["failed"]));
+        if y < 0. {
+            assert_eq!(floor["status"], "failed", "{duration} {floor}");
+            assert_eq!(floor["problems"][0]["frame"], 61);
+            assert_eq!(call(&mut s, "get_production_status", json!({})).unwrap()["clips"][0]["can_export"], false);
+        } else {
+            assert_eq!(floor["status"], "passed", "{duration} {floor}");
+        }
+        result["clips"][0]["failed"].clone()
+    };
+    for duration in [1.003, 1.005] {
+        check(duration, -0.010);
+    }
+    assert_eq!(check(1.005, 0.010), check(1.012, 0.010));
+}
+
+#[test]
+fn audit_constraint_only_arm_round_trips_in_both_formats() {
+    use anim_core::{export_fbx, export_glb, load_clips_for_skeleton, Clip, ConstraintKind, FbxPreset, LayerStack, RigConstraint};
+    let dir = Scratch::new("aim_roundtrip");
+    let mut model = plant();
+    model.skeleton.bones[2].name = "Arm1".into();
+    let origin = model.skeleton.compute_world_matrices(&model.skeleton.rest_pose())[2].w_axis.truncate();
+    let mut aim = RigConstraint::new_aim("Aim", 2, origin + Vec3::Z, 0.);
+    if let ConstraintKind::AimLookAt { target_keys, .. } = &mut aim.kind {
+        target_keys.push((1., origin + Vec3::Z + Vec3::X));
+    }
+    let mut stack = LayerStack::from_base(Clip::new_empty("Aim", 1., 60.));
+    stack.constraints.push(aim);
+    assert!(stack.base.tracks.is_empty());
+    for ext in ["fbx", "glb"] {
+        let path = dir.0.join(format!("arm.{ext}"));
+        let stacks = std::slice::from_ref(&stack);
+        if ext == "glb" {
+            export_glb(&path, &model, stacks).unwrap();
+        } else {
+            export_fbx(&path, &model, stacks, FbxPreset::Unreal).unwrap();
+        }
+        let clips = load_clips_for_skeleton(&path, &model.skeleton).unwrap();
+        let arm = clips[0].tracks.iter().find(|t| t.bone_index == 2).unwrap();
+        assert!(arm.rotations.len() >= 3);
+        assert!(arm.rotations.windows(2).all(|w| w[0].1.dot(w[1].1) >= 0.));
+        for (time, expected) in [(0., 0.), (0.5, 26.5651), (1., 45.)] {
+            let q = clips[0].sample_track_transform(2, time).unwrap().1.unwrap();
+            let deg = (q * Vec3::Z).x.asin().to_degrees();
+            assert!((deg - expected).abs() < 0.002, "{ext} {time}: {deg}");
+        }
+    }
+}
+
+#[test]
+fn audit_time_contact_rejects_a_lift_only_at_the_fractional_endpoint() {
+    for (fps, end, lift) in [(30., 0.505, 0.06), (60., 1.005, 0.10)] {
+        for dy in [0., lift] {
+            let mut s = session(human(), "Greeting", 60, &[]);
+            s.stacks[0].base.fps = fps;
+            s.stacks[0].base.duration = end;
+            let mut form = gesture_form("none", "none");
+            form["contacts"] = json!([{"part":"left_foot","on":"ground","start_s":0.,"end_s":end}]);
+            call(&mut s, "submit_production_intent", form).unwrap();
+            for arm in ["upperarm_l", "upperarm_r"] {
+                key(&mut s, &[(arm, 0, [0.; 3]), (arm, 15, [0., 0., 10.]), (arm, 30, [0.; 3])]);
+            }
+            let root = s.model.as_ref().unwrap().skeleton.bones[0].rest_local;
+            let clip = &mut s.stacks[0].base;
+            clip.set_bone_key(0, end - 0.005, root, 1e-6);
+            clip.set_bone_key(0, end, Transform { translation: root.translation + Vec3::Y * dy, ..root }, 1e-6);
+            let v = call(&mut s, "validate_motion", json!({})).unwrap();
+            let contact = v["checks"].as_array().unwrap().iter().find(|c| c["code"] == "contact").unwrap();
+            let range = &contact["value"]["surface_range_m"];
+            eprintln!("contact {fps}fps {end}s +{dy}m {} {range}", v["status"]);
+            assert_eq!(v["status"], if dy == 0. { "passed" } else { "blocked" }, "{}", v["issues"]);
+            assert_eq!(contact["passed"], dy == 0.);
+            assert!((range[1].as_f64().unwrap() - range[0].as_f64().unwrap() - f64::from(dy)).abs() < 0.0002);
+            assert_eq!(v["issues"].as_array().unwrap().iter().any(|i| i["code"] == "contact" && i["blocking"] == true), dy > 0.);
+        }
+    }
+}
+
+#[test]
+fn audit_time_rounded_duration_does_not_amplify_foot_noise_or_shift_acceleration() {
+    for fps in [30., 60.] {
+        for end in [0.3666667, 0.4666667, 0.5666667, 0.766667] {
+            let grid = (end * f64::from(fps)).round() / f64::from(fps);
+            let measure = |duration| {
+                let mut s = session(human(), "Idle", 60, &[]);
+                s.stacks[0].base.fps = fps;
+                s.stacks[0].base.duration = duration;
+                call(&mut s, "submit_production_intent", idle_form("human", "none")).unwrap();
+                key(&mut s, &[("spine_02", 0, [0.; 3]), ("spine_02", 4, [3., 0., 0.]), ("spine_02", 20, [0.; 3])]);
+                // One micrometre of position noise around a rounded frame boundary.
+                // The control merges the two keys at the exact frame. The rounded
+                // copy keeps both so an extra grid sample would magnify that noise.
+                let skel = &s.model.as_ref().unwrap().skeleton;
+                let root = skel.bones[0].rest_local;
+                let clip = &mut s.stacks[0].base;
+                clip.set_bone_key(0, 0., root, 1e-10);
+                clip.set_bone_key(0, grid, root, 1e-10);
+                clip.set_bone_key(0, duration, Transform { translation: root.translation + Vec3::X * 1e-6, ..root }, 1e-10);
+                let d = anim_core::dynamics::analyze_dynamics(skel, &s.stacks[0], None, &skel.rest_pose(), &[0]);
+                let v = call(&mut s, "validate_motion", json!({})).unwrap();
+                let value = |code| v["checks"].as_array().unwrap().iter().find(|c| c["code"] == code)
+                    .unwrap()["value"]["value"].as_f64().unwrap();
+                (d.frames, value("slip_cm_30fps"), d.ball_ground_slip_cm.unwrap(), value("accel_pct"))
+            };
+            let control = measure(grid);
+            let rounded = measure(end);
+            eprintln!("rounded {fps}fps {end}s (frames, slip, ball, accel) {control:?} -> {rounded:?}");
+            assert_eq!(rounded.0, control.0);
+            assert!(rounded.1 < 0.001 && rounded.2 < 0.001);
+            assert!((rounded.1 - control.1).abs() < 0.001 && (rounded.2 - control.2).abs() < 0.001);
+            assert!((rounded.3 - control.3).abs() < 0.001 && rounded.3 < 50.);
+        }
+    }
+}

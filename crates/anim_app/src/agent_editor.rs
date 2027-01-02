@@ -1306,6 +1306,7 @@ impl AnimApp {
             return Err("no skeleton".into());
         }
         let req = RpcRequest {
+            patience_ms: None,
             scene: Some(self.room_name.clone()),
             id: 0,
             method: n.into(),

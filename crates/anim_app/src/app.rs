@@ -107,6 +107,8 @@ mod timeline_math;
 use timeline_math::{ScaleEdge, step_time};
 #[path = "editor_rpc.rs"]
 mod editor_rpc;
+#[path = "autosave.rs"]
+mod autosave;
 #[path = "rooms.rs"]
 mod rooms;
 #[path = "agent_editor.rs"]
@@ -416,9 +418,9 @@ fn json_hash(v: &impl serde::Serialize) -> u64 {
 }
 
 /// Names are edited in place, without a history entry.
-fn stack_names(stacks: &[LayerStack]) -> Vec<(&str, Vec<&str>, Vec<&str>)> {
+fn stack_names<'a>(stacks: impl IntoIterator<Item = &'a LayerStack>) -> Vec<(&'a str, Vec<&'a str>, Vec<&'a str>)> {
     stacks
-        .iter()
+        .into_iter()
         .map(|s| {
             (
                 s.base.name.as_str(),
@@ -842,7 +844,8 @@ pub struct AnimApp {
 
     /// Hash of the content at the last save/load; `None` means unsaved (e.g. after recovery).
     saved_hash: Option<u64>,
-    checked_key: u64,
+    checked_key: std::sync::Arc<autosave::EditKey>,
+    autosave: autosave::State,
     last_autosave: Instant,
     recovery_prompt: bool,
     /// Tells the open work's autosaves from those of other work and other windows. Given at the first autosave.
@@ -1088,7 +1091,8 @@ impl AnimApp {
             last_live_physics_time: 0.0,
             physics_preview: None,
             saved_hash: None,
-            checked_key: 0,
+            checked_key: Default::default(),
+            autosave: Default::default(),
             last_autosave: Instant::now(),
             recovery_prompt: false,
             work_id: None,
@@ -1143,6 +1147,7 @@ impl AnimApp {
                 self.reset_bone_indexed_state();
                 // The props hung off bones of the old skeleton.
                 self.attached_props.clear();
+                self.stage_tools.props_changed();
                 self.prop_extra_fields.clear();
                 self.window.as_mut().unwrap().renderer.upload_props(&render_state.device, &render_state.queue, &[]);
                 self.model_path = Some(anim_core::project::resolve_stored_path(path));
@@ -1349,6 +1354,7 @@ impl AnimApp {
     fn add_prop(&mut self, prop: AttachedProp, rs: &egui_wgpu::RenderState) {
         self.status_msg = format!("소품 부착: {} (모두 {}개)", prop.name, self.attached_props.len() + 1);
         self.attached_props.push(prop);
+        self.stage_tools.props_changed();
         self.prop_extra_fields.resize_with(self.attached_props.len(), BTreeMap::new);
         self.window.as_mut().unwrap().renderer.upload_props(&rs.device, &rs.queue, &self.attached_props);
     }
@@ -1402,6 +1408,7 @@ impl AnimApp {
             })
         });
         self.attached_props = rebuilt.collect();
+        self.stage_tools.props_changed();
         self.prop_extra_fields = saved.iter().map(|p| p.extra_fields.clone()).collect();
         (!failed.is_empty()).then(|| format!("소품을 불러오지 못해 보이지 않습니다(프로젝트에는 남습니다): {}", failed.join(", ")))
     }
@@ -1618,6 +1625,7 @@ impl AnimApp {
 
     /// Once the open work is saved, its autosaves are of no use. The others stay: they may be the only copy.
     fn remove_own_autosaves(&mut self) {
+        self.autosave.invalidate();
         if let Some(id) = self.work_id.take() {
             let saves = existing_autosaves().into_iter().map(|(p, _)| p);
             remove_autosaves(saves.filter(|p| autosave_work(p).is_some_and(|w| w.0 == id)));
@@ -1681,25 +1689,8 @@ impl AnimApp {
         ))
     }
 
-    /// Changes whenever `content_hash` may have, without serializing every key: clip edits bump
-    /// the history revision, the rest (names, colliders, pose library...) leaves no history entry.
-    fn edit_key(&self) -> u64 {
-        json_hash(&(
-            self.history.revision(),
-            stack_names(&self.stacks),
-            &self.pose_library,
-            &self.physics_ui.colliders,
-            self.saved_props(),
-            &self.bone_edits,
-            &self.model_path,
-            self.rig_ui.rev,
-            anim_core::joint_limit_overrides(),
-            anim_core::anatomical_limit_overrides(),
-            &self.main_joint_overrides,
-        ))
-    }
-
     fn mark_saved(&mut self) {
+        self.autosave.invalidate();
         self.saved_hash = Some(self.content_hash());
         self.checked_key = self.edit_key();
     }
@@ -1718,7 +1709,7 @@ impl AnimApp {
         stamp.max(previous + 1)
     }
 
-    fn write_autosave(&mut self, avoid: Option<&Path>) -> Result<(), String> {
+    fn autosave_snapshot(&mut self, avoid: Option<&Path>) -> Result<autosave::Snapshot, String> {
         let mut proj = self.build_project().ok_or("저장할 모델 경로가 없습니다.")?;
         // The autosave lives in APPDATA, so a relative model path would no longer resolve.
         if let Ok(abs) = std::path::absolute(&proj.model_path) {
@@ -1747,7 +1738,23 @@ impl AnimApp {
         if self.room_name != MAIN_ROOM {
             about = format!("[{}] {about}", self.room_name);
         }
-        self.write_snapshot(&slot, proj, Some(SnapshotKind::Autosave(id, &about))).map(drop)
+        let source = Path::new(&proj.model_path);
+        let (rig, stage) = self.plan_snapshot_rig(&slot, source, &proj.props, true, false);
+        Ok(autosave::Snapshot {
+            slot, rig, stage, proj, id, about,
+            model_path: self.model_path.clone(),
+            bake: self.rig_ui.unsaved.then(|| self.model.clone()).flatten(),
+            rig_rev: self.rig_ui.rev,
+        })
+    }
+
+    // An explicit recovery checkpoint must succeed before replacing a document.
+    fn write_autosave(&mut self, avoid: Option<&Path>) -> Result<(), String> {
+        self.autosave.invalidate();
+        self.collect_autosave(true);
+        let snapshot = self.autosave_snapshot(avoid)?;
+        self.write_snapshot(&snapshot.slot, snapshot.proj,
+            Some(SnapshotKind::Autosave(snapshot.id, &snapshot.about))).map(drop)
     }
 
     fn stash_unsaved_work(&mut self, avoid: Option<&Path>) -> bool {
@@ -1762,6 +1769,12 @@ impl AnimApp {
 
     /// Called every frame: at most once per the chosen interval, and only after an edit.
     fn tick_autosave(&mut self, ctx: &egui::Context) {
+        self.collect_autosave(false);
+        if self.autosave.running() {
+            // A repaint requested by the writer can arrive just before the thread exits.
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         if self.model.is_none() || !self.prefs.autosave_enabled {
             return;
         }
@@ -1778,8 +1791,10 @@ impl AnimApp {
         if key == self.checked_key {
             return;
         }
-        if self.stash_unsaved_work(None) {
-            self.checked_key = key;
+        let result = self.autosave_snapshot(None)
+            .and_then(|snapshot| self.autosave.start(snapshot, key, ctx.clone()));
+        if let Err(e) = result {
+            self.status_msg = format!("자동 저장 실패: {e}");
         }
     }
 
@@ -4380,6 +4395,7 @@ impl AnimApp {
                     self.bone_hulls = loaded.compute_bone_local_hulls();
                     let name = loaded.name.clone();
                     self.mesh_identity = Default::default();
+                    self.autosave.invalidate();
                     self.model = Some(loaded);
                     // Saving must point at the preset's mesh, not the model that was open before.
                     self.model_path = Some(self.preset_drawer.store.mesh_glb_path(&id));
@@ -4665,6 +4681,7 @@ impl AnimApp {
             ProductionUiAction::RemoveProp(index) => {
                 self.clear_prop_target();
                 let prop = self.attached_props.remove(index);
+                self.stage_tools.props_changed();
                 if index < self.prop_extra_fields.len() {
                     self.prop_extra_fields.remove(index);
                 }
@@ -5909,21 +5926,26 @@ impl AnimApp {
         }
     }
 
+    // A socket or a prop bone moving only changes the per-frame skin matrices.
+    fn update_prop_poses(&mut self, props: &[SavedProp]) -> bool {
+        if props.len() != self.attached_props.len() || !props.iter().zip(&self.attached_props)
+            .all(|(saved, p)| saved.source == p.source && !p.model.primitives.is_empty()) {
+            return false;
+        }
+        self.prop_extra_fields = props.iter().map(|p| p.extra_fields.clone()).collect();
+        for (saved, p) in props.iter().zip(&mut self.attached_props) {
+            saved.apply_to(p);
+        }
+        true
+    }
+
     fn set_side(&mut self, side: Side) {
-        if side.props != self.saved_props() {
-            if side.props.len() == self.attached_props.len() && side.props.iter().zip(&self.attached_props)
-                .all(|(saved, p)| saved.source == p.source && !p.model.primitives.is_empty()) {
-                self.prop_extra_fields = side.props.iter().map(|p| p.extra_fields.clone()).collect();
-                for (saved, p) in side.props.iter().zip(&mut self.attached_props) {
-                    saved.apply_to(p);
-                }
-            } else {
-                self.clear_prop_target();
-                if let Some(w) = self.set_props(&side.props) {
-                    self.status_msg = w;
-                }
-                self.props_upload = true;
+        if side.props != self.saved_props() && !self.update_prop_poses(&side.props) {
+            self.clear_prop_target();
+            if let Some(w) = self.set_props(&side.props) {
+                self.status_msg = w;
             }
+            self.props_upload = true;
         }
         let p = &mut self.physics_ui;
         p.colliders = side.colliders;
@@ -6069,6 +6091,7 @@ impl AnimApp {
         (self.stage_tools.nla, self.stage_tools.blend_space, _) = st.layout;
         self.bone_hulls = st.model.compute_bone_local_hulls();
         self.mesh_identity = Default::default();
+        self.autosave.invalidate();
         self.model = Some(st.model);
         self.model_upload = true;
         self.model_path = st.model_path;
@@ -6759,6 +6782,7 @@ impl AnimApp {
 impl eframe::App for AnimApp {
     fn on_exit(&mut self) {
         self.chat.cancel();
+        self.collect_autosave(true);
         self.stash_parked_rooms();
         // Unsaved work stays in the autosave and is offered back on the next start. Kept even with
         // Auto Save off and after "don't save": this is the only copy.
@@ -6776,6 +6800,7 @@ impl eframe::App for AnimApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_rpc_requests(ctx, frame.wgpu_render_state());
         self.chat_logic(ctx, frame.wgpu_render_state());
+        self.tick_room_autosaves(ctx);
         // A restart after an update does not ask: it offers the autosave back by itself.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close_confirmed
@@ -6804,7 +6829,6 @@ impl eframe::App for AnimApp {
             self.edit_run = None;
             self.pose_run_base = None;
         }
-        self.tick_room_autosaves(&ctx);
         self.poll_updater(&ctx);
         self.poll_async_export();
         if self.live_link.enabled {
@@ -7690,6 +7714,7 @@ impl AnimApp {
         }
         let bones = model.skeleton.bones.len();
         self.bone_hulls = model.compute_bone_local_hulls();
+        self.autosave.invalidate();
         self.mesh_identity = Default::default();
         if let Some(rs) = rs {
             self.window.as_mut().unwrap().renderer.upload_model(&rs.device, &rs.queue, model);
@@ -10816,6 +10841,7 @@ mod tests {
         let before = app.stacks[0].clone();
         app.review.target_on = true;
         let req = RpcRequest {
+            patience_ms: None,
             scene: None, id: 0, method: "lock_slash".into(),
             params: serde_json::json!({
                 "target": app.review.target_json(), "min_speed_mps": 10.0,
@@ -11096,6 +11122,7 @@ mod tests {
 
         fn call_response(app: &mut AnimApp, scene: Option<&str>, method: &str, params: Value) -> RpcResponse {
             let req = RpcRequest {
+                patience_ms: None,
                 scene: scene.map(str::to_owned),
                 id: 7,
                 method: method.into(),
@@ -11107,7 +11134,7 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .waiting
-                .push_back(crate::rpc::PendingRpc { req, reply });
+                .push_back(crate::rpc::PendingRpc { req, reply, received: Instant::now() });
             app.drain_rpc_requests(&egui::Context::default(), rs.as_ref());
             let response = rx.recv_timeout(Duration::from_secs(15)).unwrap();
             app.collect_rooms(false);
@@ -11118,6 +11145,110 @@ mod tests {
             let response = call_response(app, scene, method, params);
             assert!(response.ok, "{method}: {:?}", response.error);
             response.result
+        }
+
+        #[test]
+        fn audit_pip_uploads_follow_mesh_weights_props_and_parked_rooms() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            let uploads = |app: &mut AnimApp| app.stage_tools.take_pip_uploads(&app.mesh_identity);
+            assert_eq!(uploads(&mut app), (true, true));
+            assert_eq!(uploads(&mut app), (false, false));
+            clone_room(&mut app, "second");
+            app.switch_room("second");
+            assert_eq!(uploads(&mut app), (true, true));
+            // Change the weights in-place, just as a brush dab does.
+            app.model.as_mut().unwrap().primitives[0].vertices[0].weights = [0.5, 0.5, 0., 0.];
+            app.mesh_identity = Default::default();
+            app.rig_ui.needs_upload = true;
+            assert_eq!(uploads(&mut app), (true, false));
+            call(&mut app, None, "attach_prop", json!({"bone":"tip","builtin":"sword"}));
+            assert_eq!(uploads(&mut app), (false, true));
+            assert_eq!(uploads(&mut app), (false, false));
+            call(&mut app, None, "set_prop_transform", json!({"index":0,"translation":[0.2,0,0]}));
+            assert_eq!(uploads(&mut app), (false, false));
+            app.switch_room("main");
+            assert_eq!(uploads(&mut app), (false, false));
+            assert!(app.attached_props.is_empty());
+            app.switch_room("second");
+            assert_eq!(app.attached_props.len(), 1);
+            assert_eq!(uploads(&mut app), (false, false));
+            app.set_props(&[]);
+            assert_eq!(uploads(&mut app), (false, true));
+        }
+
+        #[test]
+        fn audit_pip_renders_the_weapon_and_replaces_an_in_place_mesh() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = rig_fixture();
+            let rs = shared_test_render_state();
+            let _gpu = crate::renderer::WGPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let ctx = egui::Context::default();
+            app.stage_tools.show_game_cam = true;
+            let draw = |app: &mut AnimApp, x: f32| {
+                let model = app.model.as_ref().unwrap();
+                let world = model.skeleton.compute_world_matrices(&app.working_pose);
+                let skin = model.skeleton.compute_skin_matrices(&app.working_pose);
+                let opts = RenderOptions {
+                    prop_skins: vec![Some(vec![Mat4::from_translation(Vec3::X * x)])],
+                    ..Default::default()
+                };
+                ctx.run_ui(Default::default(), |ui| {
+                    app.stage_tools.draw_game_cam_pip(
+                        &ctx, &rs, ui.max_rect(), Some(model), &app.mesh_identity, &app.attached_props,
+                        None, &world, &skin, &opts, &app.camera, 0.,
+                    );
+                }).textures_delta.clear();
+                app.stage_tools.pip_pixels(&rs)
+            };
+            let bare = draw(&mut app, -0.5);
+            app.attached_props.push(create_builtin_weapon_prop(anim_core::BuiltinPropKind::Sword, 0));
+            app.stage_tools.props_changed();
+            let armed = draw(&mut app, -0.5);
+            let moved = draw(&mut app, -0.2);
+            let changed = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4))
+                .filter(|(a, b)| a != b).count();
+            let visible = changed(&bare, &armed);
+            let motion = changed(&armed, &moved);
+            app.set_props(&[]);
+            assert_eq!(changed(&bare, &draw(&mut app, -0.5)), 0);
+            app.model.as_mut().unwrap().primitives[0].vertices[0].position[0] = -0.6;
+            app.mesh_identity = Default::default();
+            let replaced = changed(&bare, &draw(&mut app, -0.5));
+            eprintln!("PiP changed pixels: weapon {visible}, motion {motion}, mesh {replaced}");
+            assert!(visible > 10 && motion > 10 && replaced > 10);
+        }
+
+        #[test]
+        fn audit_rpc_queue_deadline_and_legacy_duplicate() {
+            let _device = TEST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut app = regression_app();
+            for scene in [None, Some("parked")] {
+                if let Some(name) = scene {
+                    clone_room(&mut app, name);
+                }
+                let name = scene.unwrap_or("main");
+                let initial = app.room(name).unwrap().stacks.len();
+                for (budget, copies) in [(Some(10), 0), (Some(60_000), 1), (None, 2)] {
+                    let mut req: RpcRequest = serde_json::from_value(json!({
+                        "id": 8, "scene": scene, "method":"duplicate_clip", "params":{}
+                    })).unwrap();
+                    assert_eq!(req.patience_ms, None);
+                    req.patience_ms = budget;
+                    let (reply, rx) = std::sync::mpsc::channel();
+                    app.window.as_mut().unwrap().waiting.push_back(crate::rpc::PendingRpc {
+                        req, reply, received: Instant::now() - Duration::from_secs(1),
+                    });
+                    app.drain_rpc_requests(&egui::Context::default(), None);
+                    let response = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+                    app.collect_rooms(true);
+                    assert_eq!(response.ok, copies != 0, "{response:?}");
+                    if copies == 0 {
+                        assert!(response.error.unwrap().contains("실행하지 않았습니다"));
+                    }
+                    assert_eq!(app.room(name).unwrap().stacks.len(), initial + copies);
+                }
+            }
         }
 
         #[test]
@@ -12100,6 +12231,7 @@ mod tests {
             let mut enqueue = |name: &str, time: f64| {
                 let (reply, rx) = std::sync::mpsc::channel();
                 let req = RpcRequest {
+                    patience_ms: None,
                     scene: Some(name.into()),
                     id: 7,
                     method: "set_time".into(),
@@ -12109,7 +12241,7 @@ mod tests {
                     .as_mut()
                     .unwrap()
                     .waiting
-                    .push_back(crate::rpc::PendingRpc { req, reply });
+                    .push_back(crate::rpc::PendingRpc { req, reply, received: Instant::now() });
                 rx
             };
             let first = enqueue("worker_a", 0.2);
@@ -12550,8 +12682,8 @@ mod tests {
         app.prefs.autosave_enabled = true;
         app.prefs.autosave_minutes = 1;
         app.last_autosave = Instant::now() - Duration::from_secs(61);
-        let old = app.edit_key().wrapping_add(1);
-        app.checked_key = old;
+        let old = app.checked_key.clone();
+        assert_ne!(old, app.edit_key());
         app.tick_autosave(&egui::Context::default());
         assert_eq!(app.checked_key, old);
         assert!(app.status_msg.contains("자동 저장 실패"));
@@ -13269,6 +13401,7 @@ mod tests {
         app.playing = true;
         let eval_resp = app.editor_rpc(
             &RpcRequest {
+                patience_ms: None,
                 scene: None,
                 id: 1,
                 method: "evaluate_motion_quality".into(),
@@ -13318,6 +13451,7 @@ mod tests {
         let clip1_before = app.stacks[1].clone();
         let rpc = app.editor_rpc(
             &RpcRequest {
+                patience_ms: None,
                 scene: None,
                 id: 2,
                 method: "motion_quality".into(),

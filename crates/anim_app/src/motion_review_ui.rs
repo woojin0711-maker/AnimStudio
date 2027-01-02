@@ -308,6 +308,7 @@ impl AnimApp {
             let result = if method == "lock_motion_style" {
                 let reply = self.editor_rpc(
                     &RpcRequest {
+                        patience_ms: None,
                         scene: None,
                         id: 0,
                         method: method.into(),

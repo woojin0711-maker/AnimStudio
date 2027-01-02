@@ -4,7 +4,68 @@ use super::timeline_math::TimeAxis;
 #[path = "intent_track.rs"]
 mod intent_track;
 
-type TrackRow = (usize, String, Vec<f64>, Vec<(f64, f64)>);
+// The last field points directly into active_clip().tracks. Group headers have no track.
+type TrackRow = (usize, String, Vec<f64>, Option<usize>);
+
+#[derive(Default)]
+struct KeySelection {
+    by_bone: std::collections::BTreeMap<usize, Vec<f64>>,
+    all: Vec<f64>,
+}
+
+impl KeySelection {
+    fn new(keys: &[(usize, f64)]) -> Self {
+        let mut index = Self::default();
+        for &(bone, t) in keys {
+            if t.is_finite() {
+                index.by_bone.entry(bone).or_default().push(t);
+                index.all.push(t);
+            }
+        }
+        for times in index.by_bone.values_mut().chain(std::iter::once(&mut index.all)) {
+            times.sort_unstable_by(f64::total_cmp);
+        }
+        index
+    }
+
+    fn contains(&self, bone: Option<usize>, time: f64) -> bool {
+        let times = match bone {
+            None => &self.all,
+            Some(b) => match self.by_bone.get(&b) {
+                Some(times) => times,
+                None => return false,
+            },
+        };
+        // Compare differences, not time +/- EPS: the boundary can round differently.
+        let i = times.partition_point(|&t| t - time < -KEY_EPS);
+        times.get(i).is_some_and(|&t| (t - time).abs() <= KEY_EPS)
+    }
+}
+
+fn hold_intervals(clip: &anim_core::Clip, track: &anim_core::Track, times: &[f64]) -> Vec<(f64, f64)> {
+    let sample = clip.track_sampler(track);
+    let same = |a: Option<Vec3>, b: Option<Vec3>| match (a, b) {
+        (Some(a), Some(b)) => (a - b).length() < 1e-4,
+        (None, None) => true,
+        _ => false,
+    };
+    let mut holds = Vec::new();
+    let Some(&first) = times.first() else { return holds };
+    let mut prev = sample(first);
+    for pair in times.windows(2) {
+        let next = sample(pair[1]);
+        let rotation = match (prev.1, next.1) {
+            (Some(a), Some(b)) => a.dot(b).abs() > 0.99995,
+            (None, None) => true,
+            _ => false,
+        };
+        if prev != (None, None, None) && same(prev.0, next.0) && rotation && same(prev.2, next.2) {
+            holds.push((pair[0], pair[1]));
+        }
+        prev = next;
+    }
+    holds
+}
 
 /// Hit testing uses the very same rows and pixel positions as the painted frame,
 /// even if a wheel or menu action changes the editor during input dispatch.
@@ -745,46 +806,20 @@ impl AnimApp {
             let rows = if show_dopesheet {
                 clip.tracks
                     .iter()
-                    .filter(|tr| {
+                    .enumerate()
+                    .filter(|(_, tr)| {
                         !self.dopesheet_only_selected
                             || !self.has_any_bone_selected()
                             || self.is_bone_selected(tr.bone_index)
                     })
-                    .map(|tr| {
+                    .map(|(index, tr)| {
                         let name = self
                             .model
                             .as_ref()
                             .and_then(|m| m.skeleton.bones.get(tr.bone_index))
                             .map(|b| b.name.clone())
                             .unwrap_or_else(|| format!("Bone {}", tr.bone_index));
-                        let kts = tr.key_times();
-                        let mut holds = Vec::new();
-                        for pair in kts.windows(2) {
-                            let (t0, t1) = (pair[0], pair[1]);
-                            let a = clip.sample_track_transform(tr.bone_index, t0);
-                            let b = clip.sample_track_transform(tr.bone_index, t1);
-                            if let (Some((ta, ra, sa)), Some((tb, rb, sb))) = (a, b) {
-                                let t_same = match (ta, tb) {
-                                    (Some(va), Some(vb)) => (va - vb).length() < 1e-4,
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                                let r_same = match (ra, rb) {
-                                    (Some(qa), Some(qb)) => qa.dot(qb).abs() > 0.99995,
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                                let s_same = match (sa, sb) {
-                                    (Some(va), Some(vb)) => (va - vb).length() < 1e-4,
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                                if t_same && r_same && s_same {
-                                    holds.push((t0, t1));
-                                }
-                            }
-                        }
-                        (tr.bone_index, name, kts, holds)
+                        (tr.bone_index, name, tr.key_times(), Some(index))
                     })
                     .collect()
             } else {
@@ -819,7 +854,7 @@ impl AnimApp {
                     keys.dedup_by(|a, b| (*a - *b).abs() <= KEY_EPS);
                     part_bones[pi] = members.iter().map(|r| r.0).collect();
                     let arrow = if open { "▼" } else { "▶" };
-                    rows.push((GROUP_ROW + pi, format!("{arrow} {} ({})", part_name(*part, body.four_legged), members.len()), keys, Vec::new()));
+                    rows.push((GROUP_ROW + pi, format!("{arrow} {} ({})", part_name(*part, body.four_legged), members.len()), keys, None));
                     if open {
                         rows.extend(members);
                     }
@@ -899,16 +934,15 @@ impl AnimApp {
             _ => false,
         };
 
+        // Rebuild after toolbar actions. Dragging changes even uncommitted selections.
+        let selection = KeySelection::new(&self.selected_keys);
         // Draw summary diamonds
         for t in &all_keys {
             let x = x_for_time(*t);
             if x < track_area_left || x > track_area_right {
                 continue;
             }
-            let any_sel_at_t = self
-                .selected_keys
-                .iter()
-                .any(|&(_, kt)| (kt - *t).abs() <= KEY_EPS);
+            let any_sel_at_t = selection.contains(None, *t);
             let kind = kind_of(None, *t);
             if any_sel_at_t {
                 let r = key_kind_radius(kind, 5.5);
@@ -934,7 +968,7 @@ impl AnimApp {
 
         let mut max_selected_vis_y = summary_y0 + row_h;
         if show_dopesheet {
-            for (vis_ri, (bi, bname, bkeys, holds)) in track_rows
+            for (vis_ri, (bi, bname, bkeys, track_index)) in track_rows
                 .iter()
                 .skip(self.dopesheet_scroll_row)
                 .take(max_rows)
@@ -990,7 +1024,11 @@ impl AnimApp {
                 );
 
                 // Blender hold bars between identical consecutive keys
-                for &(t0, t1) in holds {
+                let holds = track_index.and_then(|index| {
+                    let clip = self.current_stack()?.active_clip();
+                    Some(hold_intervals(clip, clip.tracks.get(index)?, bkeys))
+                }).unwrap_or_default();
+                for (t0, t1) in holds {
                     let x0 = x_for_time(t0).clamp(track_area_left, track_area_right);
                     let x1 = x_for_time(t1).clamp(track_area_left, track_area_right);
                     if x1 > x0 + 2.0 {
@@ -1010,7 +1048,7 @@ impl AnimApp {
                     if x < track_area_left || x > track_area_right {
                         continue;
                     }
-                    let key_sel = bones.iter().any(|&b| self.has_key_selected(b, *t));
+                    let key_sel = bones.iter().any(|&b| selection.contains(Some(b), *t));
                     let kind = kind_of(Some(*bi), *t);
                     if key_sel {
                         let r = key_kind_radius(kind, 5.3);
@@ -2337,5 +2375,66 @@ mod tests {
             assert_eq!(app.stacks[0], original);
             assert!(!app.history.can_undo());
         }
+    }
+}
+
+#[test]
+fn audit_key_index_matches_linear_selection_at_boundaries() {
+    for keys in [vec![], vec![(1, 3.), (0, 0.), (1, -1.), (0, 0.), (0, 0.1)]] {
+        let index = KeySelection::new(&keys);
+        for b in [None, Some(0), Some(1), Some(99)] {
+            for t in [-1., 0., 0.1, 3.] {
+                for edge in [t - KEY_EPS, t, t + KEY_EPS] {
+                    for q in [edge.next_down(), edge, edge.next_up()] {
+                        let old = keys.iter().any(|&(k, x)| b.is_none_or(|v| v == k) && (x - q).abs() <= KEY_EPS);
+                        assert_eq!(index.contains(b, q), old);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn audit_visible_holds_match_clip_sampling() {
+    check_hold_intervals(false);
+}
+
+#[test]
+fn audit_time_holds_keep_per_axis_tangents_and_refresh_after_a_key_edit() {
+    check_hold_intervals(true);
+}
+
+#[cfg(test)]
+fn check_hold_intervals(tangents: bool) {
+    use anim_core::curve::{ChannelTangent, KeyTangentSet, TangentMode};
+    let mut clip = anim_core::Clip::new_empty("holds", 2., 60.);
+    let mut tr = anim_core::Track::new(1);
+    tr.translations = vec![(0., Vec3::ZERO), (0.5, Vec3::ZERO), (1., Vec3::X), (2., Vec3::X)];
+    tr.rotations = vec![(0., Quat::IDENTITY), (1., -Quat::IDENTITY), (1.5, Quat::from_rotation_x(1.))];
+    if tangents {
+        let flat = Some(ChannelTangent::with_mode(TangentMode::Flat));
+        let axes = [flat, None, None];
+        let key = KeyTangentSet { t: axes, r: axes, ..Default::default() };
+        tr.key_tangents = vec![(0., key), (1., key)];
+    }
+    clip.tracks = vec![anim_core::Track::new(0), tr];
+    for mode in [anim_core::Interpolation::Smooth, anim_core::Interpolation::Linear, anim_core::Interpolation::Step] {
+        clip.interpolation = mode;
+        let track = &clip.tracks[1];
+        let times = track.key_times();
+        let expected: Vec<_> = times.windows(2).filter_map(|p| {
+            let (a, b, c) = clip.sample_track_transform(1, p[0])?;
+            let (x, y, z) = clip.sample_track_transform(1, p[1])?;
+            ((a? - x?).length() < 1e-4 && b?.dot(y?).abs() > 0.99995 && c == z).then_some((p[0], p[1]))
+        }).collect();
+        assert!(!expected.is_empty());
+        assert_eq!(hold_intervals(&clip, track, &times), expected);
+    }
+    if tangents {
+        let times = clip.tracks[1].key_times();
+        let before = hold_intervals(&clip, &clip.tracks[1], &times);
+        clip.tracks[1].rotations[1].1 = Quat::from_rotation_x(0.6);
+        assert_ne!(hold_intervals(&clip, &clip.tracks[1], &times), before);
     }
 }

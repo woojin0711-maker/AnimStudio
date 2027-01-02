@@ -251,6 +251,7 @@ impl AnimApp {
         }
         let reply = self.editor_rpc(
             &RpcRequest {
+                patience_ms: None,
                 id: 0,
                 scene: None,
                 method: "export_notifies".into(),

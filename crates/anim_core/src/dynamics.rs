@@ -199,8 +199,9 @@ pub fn analyze_dynamics(
     body: &[usize],
 ) -> DynamicsReport {
     let fps = stack.fps();
-    let dur = stack.duration();
-    let n = (dur * fps as f64).round() as usize + 1;
+    let times = stack.sample_times();
+    let n = times.len();
+    let rate = |i| crate::layer::sample_rate(&times, i) as f32;
     // Windows and thresholds below were set on 30 fps clips.
     let k = fps / 30.0;
     let frames30 = |f: f32| (f * k).round() as usize;
@@ -218,8 +219,12 @@ pub fn analyze_dynamics(
     let mut ball_path: Vec<Vec<Vec3>> = vec![Vec::with_capacity(n); balls.len()];
     // Every bone, twice per frame.
     let mut halves: Vec<Vec<(Vec3, Quat)>> = vec![Vec::with_capacity(2 * n); skel.bones.len()];
-    for half in 0..2 * n - 1 {
-        let pose = stack.evaluate(skel, (half as f64 / (2.0 * fps as f64)).min(dur));
+    let half_times: Vec<_> = times.windows(2)
+        .flat_map(|w| [w[0], (w[0] + w[1]) * 0.5])
+        .chain(std::iter::once(times[n - 1])).collect();
+    let mut sample = stack.sampler(skel);
+    for (half, &time) in half_times.iter().enumerate() {
+        let pose = sample(time);
         let world = skel.compute_world_matrices(&pose);
         for (list, m) in halves.iter_mut().zip(&world) {
             list.push((m.w_axis.truncate(), m.to_scale_rotation_translation().1));
@@ -243,9 +248,9 @@ pub fn analyze_dynamics(
     let grounded = 0.01 + balls.iter().map(|&b| stand[b].w_axis.y).fold(f32::INFINITY, f32::min);
     out.ball_ground_slip_cm = ball_path
         .iter()
-        .flat_map(|p| p.windows(2))
-        .filter(|w| w[0].y <= grounded && w[1].y <= grounded)
-        .map(|w| flat(w[1] - w[0]).length() * 100.0 * k)
+        .flat_map(|p| p.windows(2).enumerate())
+        .filter(|(_, w)| w[0].y <= grounded && w[1].y <= grounded)
+        .map(|(i, w)| flat(w[1] - w[0]).length() * 100.0 * (rate(i + 1) / 30.))
         .reduce(f32::max);
 
     let height = stand[pelvis].w_axis.y;
@@ -255,7 +260,7 @@ pub fn analyze_dynamics(
     out.pelvis_drop_pct = in_h(hips.iter().map(|p| p.y).fold(f32::INFINITY, f32::min)).map(|low| (1.0 - low) * 100.0);
 
     // Speed `i` is from frame `i` to `i + 1`, and is told as frame `i + 1`.
-    let speeds = |points: &[Vec3]| -> Vec<f32> { points.windows(2).map(|w| w[1].distance(w[0]) * fps).collect() };
+    let speeds = |points: &[Vec3]| -> Vec<f32> { points.windows(2).enumerate().map(|(i, w)| w[1].distance(w[0]) * rate(i + 1)).collect() };
     let hip_speed = speeds(&hips);
     let world_speed = speeds(&hits);
     let rel: Vec<Vec3> = hits.iter().zip(&hips).map(|(s, p)| *s - *p).collect();
@@ -425,7 +430,7 @@ pub fn analyze_dynamics(
     out.subframe_spikes = spikes.into_iter().take(8).map(|s| s.1).collect();
 
     warn_forearm_roll(skel, &halves, k, &mut out);
-    out.euler_flip_warnings = euler_flips(skel, stack, 2 * n - 1);
+    out.euler_flip_warnings = euler_flips(skel, stack, &half_times);
     out
 }
 
@@ -532,7 +537,7 @@ fn warn_forearm_roll(skel: &Skeleton, halves: &[Vec<(Vec3, Quat)>], k: f32, out:
 
 /// The worst half frame between each two keys whose rotation tangents take the bone more than 20
 /// degrees off the shortest way from one to the other.
-fn euler_flips(skel: &Skeleton, stack: &LayerStack, halves: usize) -> Vec<EulerFlipWarning> {
+fn euler_flips(skel: &Skeleton, stack: &LayerStack, halves: &[f64]) -> Vec<EulerFlipWarning> {
     let mut found = Vec::new();
     for clip in std::iter::once(&stack.base).chain(stack.layers.iter().filter(|l| l.enabled).map(|l| &l.clip)) {
         for tr in &clip.tracks {
@@ -544,8 +549,7 @@ fn euler_flips(skel: &Skeleton, stack: &LayerStack, halves: usize) -> Vec<EulerF
                     let q = sample_track_quat(tr, t, clip.interpolation, clip.loop_span())?;
                     (0..=32).map(|i| q.angle_between(crate::clip::slerp_shortest(q0, q1, i as f32 / 32.0)).to_degrees()).reduce(f32::min)
                 };
-                let worst = (0..halves)
-                    .map(|h| (h as f32 / 2.0, h as f64 / (2.0 * stack.fps() as f64)))
+                let worst = halves.iter().map(|&time| (time as f32 * stack.fps(), time))
                     .filter(|&(_, t)| t > t0 && t < t1)
                     .filter_map(|(f, t)| off(t).map(|deg| (f, deg)))
                     .max_by(|a, b| a.1.total_cmp(&b.1));

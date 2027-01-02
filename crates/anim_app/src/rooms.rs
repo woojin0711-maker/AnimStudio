@@ -162,6 +162,10 @@ impl AnimApp {
         let mut pending = std::mem::take(&mut w.waiting);
         let mut blocked = std::collections::BTreeSet::<String>::new();
         while let Some(call) = pending.pop_front() {
+            if let Some(expired) = call.expiry() {
+                let _ = call.reply.send(expired);
+                continue;
+            }
             let req = &call.req;
             if self.window.as_ref().unwrap().rpc.busy(){
                 let _=call.reply.send(crate::rpc::busy_response(req.id));continue;
@@ -224,6 +228,10 @@ impl AnimApp {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut guard = editor.lock().unwrap();
                         let room = guard.as_mut().unwrap();
+                        // The thread may have waited to be scheduled after leaving the queue.
+                        if let Some(expired) = call.expiry() {
+                            return expired;
+                        }
                         room.room_activity = true;
                         room.protected_rpc(&call.req, rs.as_ref())
                     }));
@@ -240,7 +248,7 @@ impl AnimApp {
                     self.collect_rooms(false);
                 }
             } else {
-                let _ = call.reply.send(self.route_rpc(req, rs));
+                let _ = call.reply.send(call.expiry().unwrap_or_else(|| self.route_rpc(req, rs)));
             }
         }
     }
@@ -335,12 +343,12 @@ impl AnimApp {
     }
 
     pub(super) fn tick_room_autosaves(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        { self.autosave.ticks += 1; }
         self.tick_autosave(ctx);
-        if !self.prefs.autosave_enabled {
-            return;
-        }
         for room in self.window.as_mut().unwrap().parked.values_mut() {
-            if room.model.is_none() {
+            room.collect_autosave(false);
+            if !self.prefs.autosave_enabled || room.model.is_none() {
                 continue;
             }
             let minutes = self.prefs.autosave_minutes;
@@ -359,6 +367,7 @@ impl AnimApp {
     pub(super) fn stash_parked_rooms(&mut self) {
         self.collect_rooms(true);
         for room in self.window.as_mut().unwrap().parked.values_mut() {
+            room.collect_autosave(true);
             room.in_background(|r| r.stash_unsaved_work(None));
         }
     }
@@ -603,7 +612,10 @@ impl RoomStore for AnimApp {
         if name == self.room_name {
             self.switch_room(MAIN_ROOM);
         }
-        self.window.as_mut().unwrap().parked.remove(name);
+        if let Some(mut room) = self.window.as_mut().unwrap().parked.remove(name) {
+            room.autosave.invalidate();
+            room.collect_autosave(true);
+        }
     }
 
     fn merge(&mut self, target: &str, change: ClipMerge) {

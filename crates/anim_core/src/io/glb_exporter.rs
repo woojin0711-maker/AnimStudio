@@ -20,6 +20,45 @@ pub(super) fn animated_bones(stack: &LayerStack, bone_count: usize) -> BTreeSet<
         .collect()
 }
 
+pub(super) struct BakedMotion {
+    pub moving: BTreeSet<usize>,
+    pub times: Vec<f64>,
+    pub poses: Vec<Vec<crate::Transform>>,
+}
+
+pub(super) fn has_constraints(stack: &LayerStack) -> bool {
+    stack.constraints.iter().any(|c| c.enabled && c.weight > 0.)
+}
+
+/// Discover IK ancestors and other unkeyed local changes in the same poses we write.
+/// Do not infer motion from world transforms: that would key every descendant.
+pub(super) fn bake_motion(stack: &LayerStack, model: &Model) -> BakedMotion {
+    let bones = &model.skeleton.bones;
+    let mut moving = animated_bones(stack, bones.len());
+    let constrained = has_constraints(stack);
+    let mut times = Vec::new();
+    let mut poses = Vec::new();
+    if !moving.is_empty() || constrained {
+        times = stack.sample_times();
+        let mut sample = stack.sampler(&model.skeleton);
+        for &time in &times {
+            let pose = sample(time);
+            if constrained {
+                for (i, (local, bone)) in pose.iter().zip(bones).enumerate() {
+                    let rest = bone.rest_local;
+                    if local.translation != rest.translation || local.scale != rest.scale
+                        || (local.rotation != rest.rotation && local.rotation != -rest.rotation)
+                    {
+                        moving.insert(i);
+                    }
+                }
+            }
+            poses.push(pose);
+        }
+    }
+    BakedMotion { moving, times, poses }
+}
+
 fn push_aligned(bin: &mut Vec<u8>, bytes: &[u8], align: usize) -> (usize, usize) {
     while bin.len() % align != 0 {
         bin.push(0);
@@ -335,7 +374,7 @@ pub fn glb_bytes(model: &Model, stacks: &[LayerStack]) -> Result<Vec<u8>, LoadEr
     // 5. Baked Animations
     let mut anims_json = Vec::new();
     for stack in stacks {
-        let animated_bones = animated_bones(stack, bone_count);
+        let BakedMotion { moving: animated_bones, times, poses: sampled_poses } = bake_motion(stack, model);
         let dur = stack.duration().max(1e-3);
         let faces: Vec<Option<Vec<(f64, f32)>>> = morph_names
             .iter()
@@ -346,20 +385,8 @@ pub fn glb_bytes(model: &Model, stacks: &[LayerStack]) -> Result<Vec<u8>, LoadEr
             continue;
         }
 
-        let fps = stack.fps().max(1.0) as f64;
-        let num_frames = ((dur * fps).round() as usize).max(1) + 1;
-        let mut times_f32 = Vec::with_capacity(num_frames);
-        let mut sampled_poses = Vec::with_capacity(num_frames);
-
-        for f in 0..num_frames {
-            let t = if f + 1 == num_frames {
-                dur
-            } else {
-                (f as f64) / fps
-            };
-            times_f32.push(t as f32);
-            sampled_poses.push(stack.evaluate(&model.skeleton, t));
-        }
+        let num_frames = times.len();
+        let times_f32: Vec<_> = times.into_iter().map(|t| t as f32).collect();
 
         let mut push_values = |values: &[f32], acc_type: &str, width: usize| {
             let (off, len) = push_f32_slice(&mut bin, values);
@@ -381,7 +408,7 @@ pub fn glb_bytes(model: &Model, stacks: &[LayerStack]) -> Result<Vec<u8>, LoadEr
             accessors.push(accessor);
             accessors.len() - 1
         };
-        let acc_time = push_values(&times_f32, "SCALAR", 1);
+        let acc_time = (!animated_bones.is_empty()).then(|| push_values(&times_f32, "SCALAR", 1));
 
         let mut samplers = Vec::new();
         let mut channels = Vec::new();
@@ -547,6 +574,30 @@ mod tests {
     use crate::layer::LayerMode;
     use crate::skeleton::Transform;
     use glam::Quat;
+
+    #[test]
+    fn audit_sparse_channels_and_ik_ancestors() {
+        let mut model = crate::io::fbx_exporter::tests::talking_body(1.);
+        model.skeleton = crate::ik::tests::humanoid_skeleton();
+        let skel = &model.skeleton;
+        let hand = skel.find_bone_by_name("hand_r").unwrap();
+        let elbow = skel.bones[hand].parent.unwrap();
+        let shoulder = skel.bones[elbow].parent.unwrap();
+        let mut stack = LayerStack::from_base(crate::Clip::new_empty("sparse", 1., 60.));
+        stack.base.set_bone_key(0, 0., skel.bones[0].rest_local, 1e-4);
+        assert_eq!(bake_motion(&stack, &model).moving, BTreeSet::from([0]));
+        let pose = skel.rest_pose();
+        let mut ik = crate::RigConstraint::new_ik_from_pose("arm", skel, &pose, hand, 0.);
+        if let crate::ConstraintKind::IkTarget { target_keys, .. } = &mut ik.kind {
+            let inward = if target_keys[0].1.x < 0. { 0.2 } else { -0.2 };
+            target_keys[0].1 += Vec3::new(inward, 0.1, 0.2);
+        }
+        stack.constraints.push(ik);
+        let moved = bake_motion(&stack, &model).moving;
+        assert!(moved.contains(&shoulder) && moved.contains(&elbow));
+        stack.constraints[0].enabled = false;
+        assert_eq!(bake_motion(&stack, &model).moving, BTreeSet::from([0]));
+    }
 
     #[test]
     fn glb_export_roundtrip_accuracy() {

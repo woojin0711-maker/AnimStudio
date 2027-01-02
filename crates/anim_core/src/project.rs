@@ -679,20 +679,42 @@ fn check_reads_back(json: &[u8]) -> Result<(), LoadError> {
 /// `load_project` reads these as well. `work` is a number for the work being saved and what it is about; they go into
 /// the file's header, where `autosave_work` finds them without unpacking the rest.
 pub fn save_project_compressed(path: &Path, project: &AnimProject, work: (u64, &str)) -> Result<(), LoadError> {
-    validate_no_asset_collision(path, project, &[])?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    CompressedProject::prepare(path, project, work)?.commit()
+}
+
+/// A verified recovery image. Compression runs before the editor takes its
+/// per-room commit lock. The destination is fixed when checking asset collisions.
+pub struct CompressedProject {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    pub json_hash: u64,
+}
+
+impl CompressedProject {
+    pub fn prepare(path: &Path, project: &AnimProject, work: (u64, &str)) -> Result<Self, LoadError> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::io::Write;
+
+        validate_no_asset_collision(path, project, &[])?;
+        let json = serde_json::to_vec(project)
+            .map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
+        let mut hasher = DefaultHasher::new();
+        json.hash(&mut hasher);
+        let json_hash = hasher.finish();
+        check_reads_back(&json)?;
+        let mut gz = flate2::GzBuilder::new()
+            .comment(format!("{} {}", work.0, work.1))
+            .write(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&json)?;
+        Ok(Self { path: path.to_owned(), bytes: gz.finish()?, json_hash })
+    }
+
+    pub fn commit(self) -> Result<(), LoadError> {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
+        write_then_rename(&self.path, &self.bytes)
     }
-    let json = serde_json::to_vec(project).map_err(|e| LoadError::Gltf(format!("프로젝트 직렬화 실패: {e}")))?;
-    check_reads_back(&json)?;
-    use std::io::Write;
-    let mut gz = flate2::GzBuilder::new()
-        .comment(format!("{} {}", work.0, work.1))
-        .write(Vec::new(), flate2::Compression::fast());
-    gz.write_all(&json)?;
-    write_then_rename(path, &gz.finish()?)
 }
 
 /// Reserve a sibling without opening any pre-existing file, including a link.
@@ -1273,6 +1295,14 @@ mod tests {
         };
 
         let tmp = std::env::temp_dir().join(format!("animstudio_test_roundtrip_{}.animproj.json", std::process::id()));
+        let prepared = CompressedProject::prepare(&tmp, &proj, (42, "single pass")).unwrap();
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&prepared.bytes[..]), &mut raw).unwrap();
+        assert_eq!(raw, serde_json::to_vec(&proj).unwrap());
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        raw.hash(&mut hasher);
+        assert_eq!(hasher.finish(), prepared.json_hash);
         save_project(&tmp, &proj).expect("save project");
         let loaded = load_known_project(&tmp).expect("load project");
         let _ = std::fs::remove_file(&tmp);

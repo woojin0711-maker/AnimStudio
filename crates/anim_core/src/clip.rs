@@ -4,7 +4,7 @@ use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::curve::{
-    eval_curve, extract_euler_curves, ChannelTangent, CurveKey, EasePreset, KeyTangentSet,
+    eval_curve, ChannelTangent, CurveKey, EasePreset, KeyTangentSet,
     TangentMode,
 };
 use crate::skeleton::{Skeleton, Transform};
@@ -906,6 +906,14 @@ impl Clip {
         times
     }
 
+    /// Reuse the tangent index and continuous Euler angles across one immutable track.
+    pub fn track_sampler<'a>(&'a self, track: &'a Track)
+        -> impl Fn(f64) -> (Option<Vec3>, Option<Quat>, Option<Vec3>) + 'a
+    {
+        let sampler = TrackSampler::new(track);
+        move |time| sampler.sample(self, time)
+    }
+
     pub fn sample_track_transform(
         &self,
         bone_index: usize,
@@ -952,12 +960,12 @@ pub fn slerp_extrapolate(q0: Quat, mut q1: Quat, alpha: f32) -> Quat {
 // Keep the split and its adjacent outside interval. A later edit to either
 // endpoint invalidates the saved polynomial automatically.
 fn preserved_span(
-    track: &Track,
+    sampler: &TrackSampler<'_>,
     group: usize,
     a: (f64, [f32; 4]),
     b: (f64, [f32; 4]),
 ) -> Option<crate::curve::SmoothSpan> {
-    let span = track.key_tangent_at(a.0, 1e-6)?.smooth[group]?;
+    let span = sampler.tangent(a.0, 1e-6)?.smooth[group]?;
     let matches = |(t, value): (f64, [f32; 4])| {
         let v = glam::Vec4::from_array(value);
         let sampled = glam::Vec4::from_array(span.at(t));
@@ -992,7 +1000,7 @@ impl Track {
                 let (a, b) = (after[j], after[j + 1]);
                 let Some((i, k, _)) = key_segment(&before, (a.0 + b.0) * 0.5) else { continue };
                 let (x, y) = (before[i], before[k]);
-                let saved = preserved_span(old, group, x, y).unwrap_or_else(|| {
+                let saved = preserved_span(&TrackSampler::new(old), group, x, y).unwrap_or_else(|| {
                     let (prev, next) = segment_neighbours(&before, i, k, span);
                     let align = |mut key: (f64, [f32; 4]), ref_v| {
                         if group == 1 && glam::Vec4::from_array(key.1).dot(glam::Vec4::from_array(ref_v)) < 0. {
@@ -1024,6 +1032,63 @@ impl Track {
     }
 }
 
+// The borrow ties the preprocessed data to immutable keys. No persisted cache,
+// revision counter, or stale state when a drag edits a track without an undo step.
+pub(crate) struct TrackSampler<'a> {
+    track: &'a Track,
+    sorted: std::cell::OnceCell<bool>,
+    degrees: std::cell::OnceCell<Vec<[f32; 3]>>,
+}
+
+impl<'a> TrackSampler<'a> {
+    pub(crate) fn new(track: &'a Track) -> Self {
+        Self { track, sorted: Default::default(), degrees: Default::default() }
+    }
+
+    fn sample(&self, clip: &Clip, time: f64) -> (Option<Vec3>, Option<Quat>, Option<Vec3>) {
+        let t = time.clamp(0., clip.duration.max(0.));
+        let mode = clip.interpolation;
+        let span = clip.loop_span();
+        (
+            sample_vec_channel(self, true, t, mode, span),
+            sample_rotation(self, t, mode, span),
+            sample_vec_channel(self, false, t, mode, span),
+        )
+    }
+
+    pub(crate) fn tangent(&self, time: f64, eps: f64) -> Option<KeyTangentSet> {
+        let keys = &self.track.key_tangents;
+        if !self.sorted.get_or_init(|| keys.is_sorted_by(|a, b| a.0 <= b.0)) {
+            // Older or externally written files may not be sorted. Preserve first match.
+            return self.track.key_tangent_at(time, eps);
+        }
+        let i = keys.partition_point(|k| k.0 - time < -eps);
+        keys.get(i).filter(|k| (k.0 - time).abs() <= eps).map(|k| k.1)
+    }
+
+    fn euler(&self) -> &[[f32; 3]] {
+        self.degrees.get_or_init(|| {
+            let mut prev = None;
+            self.track.rotations.iter().map(|&(_, q)| {
+                let deg = crate::curve::euler_xyz_deg(q, prev);
+                prev = Some(deg);
+                deg
+            }).collect()
+        })
+    }
+}
+
+// eval_curve only needs the segment and the immediate neighbours for auto slopes.
+fn eval_segment(i0: usize, i1: usize, len: usize, time: f64, key: impl Fn(usize) -> CurveKey) -> Option<f32> {
+    let start = i0.saturating_sub(1);
+    let end = (i1 + 2).min(len);
+    let mut keys = [key(start); 4];
+    for i in start + 1..end {
+        keys[i - start] = key(i);
+    }
+    eval_curve(&keys[..end - start], time, true)
+}
+
 pub fn sample_track_vec3(
     track: &Track,
     is_translation: bool,
@@ -1031,6 +1096,13 @@ pub fn sample_track_vec3(
     mode: Interpolation,
     loop_span: Option<f64>,
 ) -> Option<Vec3> {
+    sample_vec_channel(&TrackSampler::new(track), is_translation, t, mode, loop_span)
+}
+
+fn sample_vec_channel(
+    sampler: &TrackSampler<'_>, is_translation: bool, t: f64, mode: Interpolation, loop_span: Option<f64>,
+) -> Option<Vec3> {
+    let track = sampler.track;
     let keys = if is_translation { &track.translations } else { &track.scales };
     if track.key_tangents.is_empty() {
         return sample_vec3_looped(keys, t, mode, loop_span);
@@ -1045,8 +1117,8 @@ pub fn sample_track_vec3(
     };
     let t0 = keys[i0].0;
     let t1 = keys[i1].0;
-    let ts0 = track.key_tangent_at(t0, 1e-3);
-    let ts1 = track.key_tangent_at(t1, 1e-3);
+    let ts0 = sampler.tangent(t0, 1e-3);
+    let ts1 = sampler.tangent(t1, 1e-3);
     let mode = ts0.and_then(|s| s.interpolation).unwrap_or(mode);
     let has_axis_override = |a: usize| {
         let pick = |ts: Option<KeyTangentSet>| {
@@ -1060,31 +1132,28 @@ pub fn sample_track_vec3(
         Interpolation::Smooth => TangentMode::Auto,
     };
     let packed = |i: usize| (keys[i].0,keys[i].1.extend(0.).to_array());
-    let saved = (mode == Interpolation::Smooth).then(|| preserved_span(track,if is_translation {0} else {2},packed(i0),packed(i1))).flatten();
+    let saved = (mode == Interpolation::Smooth).then(|| preserved_span(sampler,if is_translation {0} else {2},packed(i0),packed(i1))).flatten();
     let base_vec = if let Some(warped) = ts0.and_then(|s| s.eval_segment_ease(u as f32)) {
         keys[i0].1.lerp(keys[i1].1, warped)
     } else {
         saved.map(|s| glam::Vec4::from_array(s.at(t)).truncate()).unwrap_or_else(|| sample_vec3_looped(keys, t, mode, loop_span).unwrap_or(keys[i0].1))
     };
     let mut out = base_vec.to_array();
-    for a in 0..3 {
+    for (a, value) in out.iter_mut().enumerate() {
         if !has_axis_override(a) {
             continue;
         }
-        let curve_keys: Vec<CurveKey> = keys
-            .iter()
-            .map(|&(kt, v)| {
-                let ct = track
-                    .key_tangent_at(kt, 1e-3)
-                    .and_then(|s| if is_translation { s.t[a] } else { s.s[a] });
-                match ct {
-                    Some(c) => CurveKey::from_tangent(kt, v.to_array()[a], c),
-                    None => CurveKey::new(kt, v.to_array()[a], default_mode),
-                }
-            })
-            .collect();
-        if let Some(val) = eval_curve(&curve_keys, t, true) {
-            out[a] = val;
+        let sampled = eval_segment(i0, i1, keys.len(), t, |i| {
+            let (kt, v) = keys[i];
+            let ct = sampler.tangent(kt, 1e-3)
+                .and_then(|s| if is_translation { s.t[a] } else { s.s[a] });
+            match ct {
+                Some(c) => CurveKey::from_tangent(kt, v[a], c),
+                None => CurveKey::new(kt, v[a], default_mode),
+            }
+        });
+        if let Some(val) = sampled {
+            *value = val;
         }
     }
     Some(Vec3::from_array(out))
@@ -1096,6 +1165,13 @@ pub fn sample_track_quat(
     mode: Interpolation,
     loop_span: Option<f64>,
 ) -> Option<Quat> {
+    sample_rotation(&TrackSampler::new(track), t, mode, loop_span)
+}
+
+fn sample_rotation(
+    sampler: &TrackSampler<'_>, t: f64, mode: Interpolation, loop_span: Option<f64>,
+) -> Option<Quat> {
+    let track = sampler.track;
     let keys = &track.rotations;
     if track.key_tangents.is_empty() {
         return sample_quat_looped(keys, t, mode, loop_span);
@@ -1110,8 +1186,8 @@ pub fn sample_track_quat(
     };
     let t0 = keys[i0].0;
     let t1 = keys[i1].0;
-    let ts0 = track.key_tangent_at(t0, 1e-3);
-    let ts1 = track.key_tangent_at(t1, 1e-3);
+    let ts0 = sampler.tangent(t0, 1e-3);
+    let ts1 = sampler.tangent(t1, 1e-3);
     let mode = ts0.and_then(|s| s.interpolation).unwrap_or(mode);
     let has_rot_override = ts0.is_some_and(|s| s.r.iter().any(Option::is_some))
         || ts1.is_some_and(|s| s.r.iter().any(Option::is_some));
@@ -1121,21 +1197,17 @@ pub fn sample_track_quat(
             Interpolation::Step => TangentMode::Step,
             Interpolation::Smooth => TangentMode::Auto,
         };
-        let mut euler_curves = extract_euler_curves(track);
-        for a in 0..3 {
-            for ck in &mut euler_curves[a] {
-                if track
-                    .key_tangent_at(ck.time, 1e-3)
-                    .and_then(|s| s.r[a])
-                    .is_none()
-                {
-                    ck.mode = default_mode;
+        let degrees = sampler.euler();
+        let [rx, ry, rz] = [0, 1, 2].map(|axis| {
+            eval_segment(i0, i1, keys.len(), t, |i| {
+                let time = keys[i].0;
+                let value = degrees[i][axis];
+                match sampler.tangent(time, 1e-3).and_then(|s| s.r[axis]) {
+                    Some(ct) => CurveKey::from_tangent(time, value, ct),
+                    None => CurveKey::new(time, value, default_mode),
                 }
-            }
-        }
-        let rx = eval_curve(&euler_curves[0], t, true).unwrap_or(0.0).to_radians();
-        let ry = eval_curve(&euler_curves[1], t, true).unwrap_or(0.0).to_radians();
-        let rz = eval_curve(&euler_curves[2], t, true).unwrap_or(0.0).to_radians();
+            }).unwrap_or(0.).to_radians()
+        });
         return Some(Quat::from_euler(EulerRot::XYZ, rx, ry, rz).normalize());
     }
     if let Some(warped) = ts0.and_then(|s| s.eval_segment_ease(u as f32)) {
@@ -1143,38 +1215,49 @@ pub fn sample_track_quat(
     }
     if mode == Interpolation::Smooth {
         let packed = |i: usize| (keys[i].0,keys[i].1.to_array());
-        if let Some(saved) = preserved_span(track,1,packed(i0),packed(i1)) {
+        if let Some(saved) = preserved_span(sampler,1,packed(i0),packed(i1)) {
             return Some(Quat::from_array(saved.at(t)).normalize());
         }
     }
     sample_quat_looped(keys, t, mode, loop_span)
 }
 
-pub fn sample_pose(skeleton: &Skeleton, clip: &Clip, time_sec: f64) -> Vec<Transform> {
-    let mut pose = skeleton.rest_pose();
-    let t = if clip.duration > 0.0 {
-        time_sec.clamp(0.0, clip.duration)
-    } else {
-        0.0
-    };
+/// A request can sample multiple layers with the same bone indices. The track
+/// address is unique for the duration of the immutable borrow, even across layers.
+#[derive(Default)]
+pub(crate) struct SampleCache<'a> {
+    tracks: std::collections::HashMap<*const Track, TrackSampler<'a>>,
+}
 
-    let mode = clip.interpolation;
-    let span = clip.loop_span();
-    for track in &clip.tracks {
-        let Some(bone_tf) = pose.get_mut(track.bone_index) else {
-            continue;
+impl<'a> SampleCache<'a> {
+    pub(crate) fn sample(&mut self, clip: &Clip, track: &'a Track, time: f64)
+        -> (Option<Vec3>, Option<Quat>, Option<Vec3>)
+    {
+        let plain;
+        let sampler = if track.key_tangents.is_empty() {
+            plain = TrackSampler::new(track);
+            &plain
+        } else {
+            self.tracks.entry(track).or_insert_with(|| TrackSampler::new(track))
         };
-        if let Some(tr) = sample_track_vec3(track, true, t, mode, span) {
-            bone_tf.translation = tr;
-        }
-        if let Some(rot) = sample_track_quat(track, t, mode, span) {
-            bone_tf.rotation = rot;
-        }
-        if let Some(sc) = sample_track_vec3(track, false, t, mode, span) {
-            bone_tf.scale = sc;
-        }
+        sampler.sample(clip, time)
     }
-    pose
+
+    pub(crate) fn pose(&mut self, skeleton: &Skeleton, clip: &'a Clip, time: f64) -> Vec<Transform> {
+        let mut pose = skeleton.rest_pose();
+        for track in &clip.tracks {
+            let Some(tf) = pose.get_mut(track.bone_index) else { continue };
+            let (tr, rot, sc) = self.sample(clip, track, time);
+            if let Some(v) = tr { tf.translation = v; }
+            if let Some(v) = rot { tf.rotation = v; }
+            if let Some(v) = sc { tf.scale = v; }
+        }
+        pose
+    }
+}
+
+pub fn sample_pose(skeleton: &Skeleton, clip: &Clip, time_sec: f64) -> Vec<Transform> {
+    SampleCache::default().pose(skeleton, clip, time_sec)
 }
 
 pub fn sample_vec3(keys: &[(f64, Vec3)], t: f64) -> Option<Vec3> {
@@ -2272,4 +2355,64 @@ mod tests {
             assert!(q.angle_between(Quat::from_rotation_z(frame * 0.02)) < 5e-3, "frame {frame}");
         }
     }
+}
+
+#[test]
+fn audit_tangent_sampler_matches_full_euler_curves_after_direct_edits() {
+    let mut track = Track::new(0);
+    for i in 0..=24 {
+        let t = i as f64 / 12.;
+        let q = Quat::from_euler(EulerRot::XYZ, 0.2, (i as f32 * 15.).to_radians(), t as f32);
+        track.rotations.push((t, if i % 2 == 0 { q } else { -q }));
+        let mut ts = KeyTangentSet::default();
+        ts.r[i % 3] = Some(ChannelTangent::with_mode(TangentMode::Flat));
+        if i % 4 == 0 { ts.interpolation = Some(Interpolation::Step); }
+        track.key_tangents.push((t, ts));
+    }
+    let mut first = track.key_tangents[0].1;
+    first.r[1] = Some(ChannelTangent::with_mode(TangentMode::Linear));
+    track.key_tangents.insert(0, (-1e-3, first));
+    let mut worst = 0f64;
+    for pass in 0..2 {
+        if pass == 1 {
+            track.rotations[6].1 = Quat::from_rotation_z(2.);
+            track.key_tangents.swap(1, 5);
+        }
+        let sampler = TrackSampler::new(&track);
+        for &(time, _) in &track.rotations {
+            assert_eq!(sampler.tangent(time, 1e-3), track.key_tangent_at(time, 1e-3));
+        }
+        for mode in [Interpolation::Linear, Interpolation::Step, Interpolation::Smooth] {
+            for frame in 1..120 {
+                let time = frame as f64 / 60.;
+                let (i, _, _) = key_segment(&track.rotations, time).unwrap();
+                let mode_at = track.key_tangent_at(track.rotations[i].0, 1e-3).and_then(|s| s.interpolation).unwrap_or(mode);
+                let default_mode = match mode_at {
+                    Interpolation::Linear => TangentMode::Linear,
+                    Interpolation::Step => TangentMode::Step,
+                    Interpolation::Smooth => TangentMode::Auto,
+                };
+                // Independent full-track reference with a linear first-match scan.
+                let mut prev = None;
+                let mut curves = [Vec::new(), Vec::new(), Vec::new()];
+                for &(t, q) in &track.rotations {
+                    let angles = crate::curve::euler_xyz_deg(q, prev);
+                    prev = Some(angles);
+                    for a in 0..3 {
+                        curves[a].push(match track.key_tangent_at(t, 1e-3).and_then(|s| s.r[a]) {
+                            Some(c) => CurveKey::from_tangent(t, angles[a], c),
+                            None => CurveKey::new(t, angles[a], default_mode),
+                        });
+                    }
+                }
+                let [x, y, z] = curves.map(|c| eval_curve(&c, time, true).unwrap().to_radians());
+                let old = Quat::from_euler(EulerRot::XYZ, x, y, z).normalize().as_dquat().normalize();
+                let new = sample_rotation(&sampler, time, mode, None).unwrap().as_dquat().normalize();
+                let error = old.angle_between(new).to_degrees();
+                assert!(error.is_finite() && error <= 1e-4, "{time}: {error}");
+                worst = worst.max(error);
+            }
+        }
+    }
+    eprintln!("maximum tangent rotation difference: {worst:.9} degrees");
 }

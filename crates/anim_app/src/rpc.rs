@@ -34,8 +34,21 @@ pub fn rpc_port() -> u16 {
 }
 
 pub struct PendingRpc {
+    pub received: std::time::Instant,
     pub req: RpcRequest,
     pub reply: Sender<RpcResponse>,
+}
+
+impl PendingRpc {
+    pub fn expiry(&self) -> Option<RpcResponse> {
+        let budget = Duration::from_millis(self.req.patience_ms?);
+        (self.received.elapsed() >= budget).then(|| RpcResponse {
+            id: self.req.id,
+            ok: false,
+            result: serde_json::Value::Null,
+            error: Some("대기 시간이 지나 요청을 실행하지 않았습니다.".into()),
+        })
+    }
 }
 
 pub struct RpcBridge {
@@ -134,6 +147,7 @@ impl RpcBridge {
                             }
                             return;
                         }
+                        let received = std::time::Instant::now();
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             let resp = match serde_json::from_str::<RpcRequest>(trimmed) {
@@ -142,7 +156,7 @@ impl RpcBridge {
                                     let (rtx, rrx) = mpsc::channel();
                                     if gate.lock().unwrap().is_some() {
                                         busy_response(req_id)
-                                    } else if tx_conn.send(PendingRpc { req, reply: rtx }).is_ok() {
+                                    } else if tx_conn.send(PendingRpc { received, req, reply: rtx }).is_ok() {
                                         ctx_conn.request_repaint();
                                         rrx.recv().unwrap_or(RpcResponse {
                                             id: req_id,

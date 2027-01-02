@@ -655,12 +655,13 @@ pub fn euler_xyz_deg(q: Quat, prev: Option<[f32; 3]>) -> [f32; 3] {
 }
 
 pub fn extract_euler_curves(track: &Track) -> [Vec<CurveKey>; 3] {
+    let sampler = crate::clip::TrackSampler::new(track);
     let mut out = [Vec::new(), Vec::new(), Vec::new()];
     let mut prev = None;
     for &(t, q) in &track.rotations {
         let deg = euler_xyz_deg(q, prev);
         prev = Some(deg);
-        let tset = track.key_tangent_at(t, 1e-3);
+        let tset = sampler.tangent(t, 1e-3);
         for a in 0..3 {
             let key = match tset.and_then(|ts| ts.r[a]) {
                 Some(ct) => CurveKey::from_tangent(t, deg[a], ct),

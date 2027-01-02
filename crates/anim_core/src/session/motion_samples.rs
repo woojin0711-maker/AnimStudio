@@ -701,10 +701,10 @@ impl AnimSession {
         let st = self.current_stack().ok_or("활성 클립이 없습니다.")?;
         let skin = |pose: &[Transform]| -> Vec<Mat4> { s.compute_world_matrices(pose).iter().zip(&s.bones).map(|(w, b)| *w * b.inverse_bind).collect() };
         let floor = lowest_surface(model, &skin(&s.rest_pose()))?;
-        let fps = f64::from(st.fps());
         let mut worst = (f32::INFINITY, 0);
-        for i in 0..=(st.duration() * fps).round() as usize {
-            let low = lowest_surface(model, &skin(&st.evaluate(s, (i as f64 / fps).min(st.duration()))))?;
+        let mut sample = st.sampler(s);
+        for (i, time) in st.sample_times().into_iter().enumerate() {
+            let low = lowest_surface(model, &skin(&sample(time)))?;
             if low < worst.0 {
                 worst = (low, i);
             }
@@ -757,16 +757,8 @@ impl AnimSession {
         };
         let standing = pos(bind[hub]).y * unit - floor;
         let fps = st.fps();
-        let n = (st.duration() * fps as f64).round() as usize;
-        let times: Vec<_> = (0..=n)
-            .map(|i| {
-                if i == n {
-                    st.duration()
-                } else {
-                    i as f64 / fps as f64
-                }
-            })
-            .collect();
+        let times = st.sample_times();
+        let n = times.len() - 1;
         let mut out = Samples {
             duration: st.duration() as f32,
             fps,
@@ -1127,8 +1119,10 @@ impl AnimSession {
             }
         }
         let mut prev_rot: Vec<Quat> = Vec::new();
+        let mut sample = st.sampler(s);
         for (i, &t) in times.iter().enumerate() {
-            let pose = st.evaluate(s, t);
+            let rate = crate::layer::sample_rate(&times, i) as f32;
+            let pose = sample(t);
             let w = s.compute_world_matrices(&pose);
             if w.iter()
                 .any(|x| !x.is_finite() || x.determinant().abs() < 1e-18)
@@ -1189,7 +1183,7 @@ impl AnimSession {
             }
 
             if let Some(prev_hip) = prior_hips {
-                let v = hip.distance(prev_hip) * fps;
+                let v = hip.distance(prev_hip) * rate;
                 out.push("hip_speed", i, v);
             }
             prior_hips = Some(hip);
@@ -1199,7 +1193,7 @@ impl AnimSession {
                 out.push(
                     "torso_speed",
                     i,
-                    current.angle_between(prev).to_degrees() * fps,
+                    current.angle_between(prev).to_degrees() * rate,
                 );
             }
             last_motion = Some(current);
@@ -1709,7 +1703,7 @@ impl AnimSession {
                 step
             });
             if let Some(last) = last_point {
-                let v = whole_step.unwrap_or_else(|| point.distance(last)) * fps;
+                let v = whole_step.unwrap_or_else(|| point.distance(last)) * rate;
                 if v > speed_peak.0 {
                     speed_peak = (v, i)
                 }
@@ -1793,7 +1787,7 @@ impl AnimSession {
                 out.rows["hip_speed"][i - 1].1 > 0.18 || out.rows["torso_speed"][i - 1].1 > 55.
             });
             if let Some(f) = response {
-                out.push("response_s", f, (f as f64/f64::from(fps)-event) as f32);
+                out.push("response_s", f, (times[f]-event) as f32);
             }
         }
         if !leg_motion.is_empty() {
@@ -1852,7 +1846,7 @@ impl AnimSession {
                 &hips
                     .iter()
                     .enumerate()
-                    .map(|(i, p)| (*p - offset * i as f32 / n as f32).dot(right))
+                    .map(|(i, p)| (*p - offset * (times[i] / times[n]) as f32).dot(right))
                     .collect::<Vec<_>>(),
             ) / h,
         );
@@ -1893,10 +1887,10 @@ impl AnimSession {
         let mut intervals = out
             .steps
             .windows(2)
-            .map(|w| (w[1] - w[0]) as f32)
+            .map(|w| (times[w[1]] - times[w[0]]) as f32)
             .collect::<Vec<_>>();
         if q.loop_required == Some(true) && out.steps.len() >= 2 {
-            intervals.push((n + out.steps[0] - out.steps.last().unwrap()) as f32);
+            intervals.push((times[n] + times[out.steps[0]] - times[*out.steps.last().unwrap()]) as f32);
         }
         if intervals.len() >= 2 && intervals.iter().all(|v| *v > 0.) {
             let mean = intervals.iter().sum::<f32>() / intervals.len() as f32;
@@ -1946,20 +1940,21 @@ impl AnimSession {
             }
         }
         if speed_peak.0 > 0.001 {
-            out.push("peak_time", speed_peak.1, speed_peak.1 as f32 / fps);
+            out.push("peak_time", speed_peak.1, times[speed_peak.1] as f32);
             out.push("peak_speed", speed_peak.1, speed_peak.0);
             let early = strike_path
                 .iter()
                 .take(speed_peak.1)
                 .take_while(|v| **v < 0.15 * speed_peak.0)
                 .count();
-            out.push("accel_pct", speed_peak.1, pct(speed_peak.1 - early, n));
+            let elapsed_pct = |a: usize, b: usize| (100. * (times[b] - times[a]) / times[n]) as f32;
+            out.push("accel_pct", speed_peak.1, elapsed_pct(early, speed_peak.1));
             let stop = strike_path
                 .iter()
                 .skip(speed_peak.1)
                 .take_while(|v| **v > 0.15 * speed_peak.0)
                 .count();
-            out.push("decel_pct", speed_peak.1, pct(stop, n));
+            out.push("decel_pct", speed_peak.1, elapsed_pct(speed_peak.1, speed_peak.1 + stop));
         }
         Ok(out)
     }

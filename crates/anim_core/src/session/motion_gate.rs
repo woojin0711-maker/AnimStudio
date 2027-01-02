@@ -89,7 +89,19 @@ fn unable(reason: &str) -> Value {
 fn inside(v: f32, r: [f32; 2]) -> bool {
     v >= r[0] && v <= r[1]
 }
-fn style_result(r: &Rule, rows: &[(usize, f32)], fps: f32, duration: f32) -> Value {
+// The boundary before a sample is halfway to its predecessor. A fractional
+// last interval is shared by the last two samples, just like a full interval.
+fn cell_edge(grid: &[Frame], i: usize) -> f32 {
+    if i == 0 {
+        0.
+    } else if let Some(next) = grid.get(i) {
+        grid[i - 1].t.midpoint(next.t)
+    } else {
+        grid.last().map_or(0., |f| f.t)
+    }
+}
+
+fn style_result(r: &Rule, rows: &[(usize, f32)], grid: &[Frame]) -> Value {
     let mut values = rows.to_vec();
     if r.phase == "start" {
         values.retain(|x| x.0 == 0);
@@ -148,17 +160,10 @@ fn style_result(r: &Rule, rows: &[(usize, f32)], fps: f32, duration: f32) -> Val
     let n = values.len() as f32;
     let continuous = matches!(r.phase.as_str(), "support" | "all");
     // End samples share the neighbouring intervals. Two feet out at once count once.
+    let duration = cell_edge(grid, grid.len());
     let seconds: f32 = intervals
         .iter()
-        .map(|[a, b]| {
-            let start = (*a as f32 - 0.5).max(0.) / fps;
-            let end = if *b == (duration * fps).round() as usize {
-                duration
-            } else {
-                (*b as f32 + 0.5) / fps
-            };
-            (end.min(duration) - start).max(0.)
-        })
+        .map(|[a, b]| cell_edge(grid, b + 1) - cell_edge(grid, *a))
         .sum();
     json!({"status":(["ideal","allowed","minor","major","outside"][worst]),"samples":values.len(),"mean":sum/n,"min":min,"max":max,"ideal_pct":100.*ideal as f32/n,
  "outside_frames":count,"outside_s":continuous.then_some(seconds.min(duration)),"intervals":intervals,"warning_intervals":warnings,"score":score/n})
@@ -281,7 +286,7 @@ impl Evaluation {
                 .get(id.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let result = style_result(r, rows, m.fps, m.duration);
+            let result = style_result(r, rows, &m.frames);
             let status = result["status"].as_str().unwrap_or("unverified");
             let severity = match status {
                 "outside" if r.required => "P1",
@@ -1151,31 +1156,37 @@ fn propulsion(f: &[Frame], explicit: bool, recovery: bool, issues: &mut Vec<Valu
 }
 
 // Interpolate the same 33, 67 and 100 ms history at any sampling rate.
-// A loop stores its seam twice, so its period is len - 1.
-fn knee_events(samples: &[(f32, f32)], fps: f32, looping: bool) -> Vec<Value> {
+// A loop stores its seam twice. The final sample may be a fraction of a
+// frame after its predecessor, so interpolate it over the actual tail.
+fn knee_events(samples: &[(f32, f32)], fps: f32, looping: bool, duration: f32) -> Vec<Value> {
     let mut events = vec![];
     if samples.len() < 2 { return events; }
-    let period = (samples.len() - 1) as f32;
+    let last = samples.len() - 1;
+    let period = duration * fps;
+    let prior = (last - 1) as f32;
     let angle = |mut f: f32| {
         if f < -1e-4 {
             if !looping || -f > period { return None; }
             f += period;
         }
-        let i = f.max(0.).floor() as usize;
+        if f >= period { return Some(samples[last].0); }
+        let i = (f.max(0.).floor() as usize).min(last - 1);
         let a = samples.get(i)?.0;
-        Some(a + (samples.get(i+1).map_or(a, |x| x.0) - a) * f.fract())
+        let u = if f > prior { (f - prior) / (period - prior) } else { f.max(0.).fract() };
+        Some(a + (samples[i+1].0 - a) * u)
     };
     for (i, &(bend, reach)) in samples.iter().enumerate() {
         if bend > 3. { continue; }
         let mut fastest = 0.;
-        let mut start = i as f32;
+        let now = if i == last { period } else { i as f32 };
+        let mut start = now;
         let mut end = start;
         let mut from = bend;
         let lag = fps / 30.;
         for offset in 0..=lag.ceil() as usize {
             let delay = (offset as f32).min(lag);
             if delay > 0. && fastest >= 500. { break; }
-            let stop = i as f32 - delay;
+            let stop = now - delay;
             let Some(last) = angle(stop) else { continue };
             for n in 1..=3 {
                 let dt = n as f32 / 30.;
@@ -1192,7 +1203,7 @@ fn knee_events(samples: &[(f32, f32)], fps: f32, looping: bool) -> Vec<Value> {
             }
         }
         let sustained = bend < 3. && (1..=lag.ceil() as usize).all(|n|
-            angle(i as f32 - (n as f32).min(lag)).is_some_and(|x| x < 3.));
+            angle(now - (n as f32).min(lag)).is_some_and(|x| x < 3.));
         if fastest >= 500. || sustained {
             let wrap = |x: f32| if x < 0. { x + period } else { x };
             events.push(json!({"frame":i,"start_frame":wrap(start),"extension_end_frame":wrap(end),
@@ -1618,7 +1629,7 @@ impl AnimSession {
             }
             base["free_arm_raised_pct"] = arms;
             for (j, side) in ["left","right"].iter().enumerate() {
-                let events = knee_events(&m.knees[j], fps, q.loop_required == Some(true) || self.current_stack().unwrap().base.looping);
+                let events = knee_events(&m.knees[j], fps, q.loop_required == Some(true) || self.current_stack().unwrap().base.looping, m.duration);
                 let name = if j == 0 { "왼쪽" } else { "오른쪽" };
                 if let Some(peak) = events.iter().rev().max_by_key(|v| (v["rapid"] == true, (v["speed_deg_s"].as_f64().unwrap_or_default()*100.) as i64)) {
                     let mut data = peak.clone();
@@ -1746,7 +1757,7 @@ impl AnimSession {
             }
         }
         if slash || thrust {
-            let f = (impact.unwrap_or_default() * fps) as usize;
+            let f = m.frames.partition_point(|f| f.t <= impact.unwrap_or_default()).saturating_sub(1);
             if let Some(v) = c["speed_fraction_first"].as_f64() {
                 m.push("contact_ratio", f, v as f32 * 100.);
             }
@@ -1897,7 +1908,7 @@ impl AnimSession {
             let longest = m.rows.get("secondary_grip").and_then(|rows| {
                 rows.chunk_by(|a, b| b.0 == a.0 + 1).map(|run| run.len()).max()
             }).unwrap_or(0);
-            let frames = (d * fps as f64).round() as f32 + 1.;
+            let frames = m.frames.len() as f32;
             let minimum = if d < 0.1 { frames } else { (fps / 10.).ceil() };
             e.check(
                 "delivery",
@@ -2298,7 +2309,7 @@ impl AnimSession {
                         issue["data"]["bone"] = m.embedded_weapons[idx % m.embedded_weapons.len()]["bone"].clone();
                     }
                     issue["data"]["frame"] = json!(frame);
-                    issue["data"]["time_s"] = json!((frame as f32 / fps).min(d as f32));
+                    issue["data"]["time_s"] = json!(m.frames.get(frame).map_or(m.duration, |f| f.t));
                 }
             }
         }
@@ -2322,7 +2333,33 @@ impl AnimSession {
 mod tests {
     use super::*;
     #[test]
+    fn audit_time_outside_seconds_share_the_last_partial_interval() {
+        let rule = &noble().rules["support_knee"];
+        let mut frames = test_grid(60., 60);
+        frames.push(Frame { t: 1.005, ..Default::default() });
+        for (index, expected) in [(60, 0.5 / 60. + 0.0025), (61, 0.0025)] {
+            let result = style_result(rule, &[(index, 35.)], &frames);
+            assert!((result["outside_s"].as_f64().unwrap() - expected).abs() < 1e-6);
+        }
+    }
+
+    pub(super) fn test_grid(fps: f32, intervals: usize) -> Vec<Frame> {
+        (0..=intervals).map(|i| Frame { t: i as f32 / fps, ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn audit_time_short_tail_is_not_a_full_knee_history_interval() {
+        // At 38 ms the 33 ms history reaches back to 5 ms, not to 33 ms.
+        let events = knee_events(&[(45., 0.9), (5., 0.99), (1., 1.)], 30., false, 1. / 30. + 0.005);
+        assert_eq!(events[0]["frame"], 2);
+        assert!((events[0]["speed_deg_s"].as_f64().unwrap() - 1140.).abs() < 0.01);
+    }
+
+    #[test]
     fn knee_history_uses_seconds_and_wraps_only_loops() {
+        let knee_events = |samples: &[(f32, f32)], fps: f32, looping| {
+            super::knee_events(samples, fps, looping, samples.len().saturating_sub(1) as f32 / fps)
+        };
         for fps in [30.,60.,120.] {
             let n = fps as usize;
             let span = n / 30;
@@ -2371,7 +2408,7 @@ mod tests {
                     continue;
                 }
                 let r = &b.rules["width"];
-                let score = |pct| style_result(r, &[(0, pct)], 60., 1.)["score"].as_f64().unwrap();
+                let score = |pct| style_result(r, &[(0, pct)], &test_grid(60., 60))["score"].as_f64().unwrap();
                 let combat = matches!(action, "run" | "slash" | "thrust" | "strike" | "dodge");
                 if noble && action == "walk" {
                     assert_eq!(score(60.), 100.);
@@ -2497,8 +2534,8 @@ mod tests {
         for id in ["lean", "head_down", "shoulder_lift", "toe_out"] {
             let r = &b.rules[id];
             assert!(r.limit[0] < 0., "{id}: {:?}", r.limit);
-            assert_ne!(style_result(r, &[(0, r.limit[0])], 60., 1.)["status"], "outside");
-            assert_eq!(style_result(r, &[(0, r.limit[0]-0.01)], 60., 1.)["status"], "outside");
+            assert_ne!(style_result(r, &[(0, r.limit[0])], &test_grid(60., 60))["status"], "outside");
+            assert_eq!(style_result(r, &[(0, r.limit[0]-0.01)], &test_grid(60., 60))["status"], "outside");
         }
         let mut e = Evaluation::default();
         e.check("body","a",Some(1.),[1.,1.],"P1","a");
@@ -2519,13 +2556,12 @@ mod tests {
             (30., "major"),
             (30.01, "outside"),
         ] {
-            assert_eq!(style_result(rule, &[(2, x)], 60., 1.)["status"], expected);
+            assert_eq!(style_result(rule, &[(2, x)], &test_grid(60., 60))["status"], expected);
         }
         let v = style_result(
             rule,
             &[(0, 35.), (1, 36.), (1, 37.), (3, 31.), (4, 10.)],
-            30.,
-            1.,
+            &test_grid(30., 30),
         );
         assert_eq!(v["intervals"], json!([[0, 1], [3, 3]]));
         assert_eq!(v["outside_frames"], 3);
@@ -2533,7 +2569,7 @@ mod tests {
         assert!(v["outside_s"].as_f64().unwrap() <= 3. / 30.);
         let full = (0..=50).map(|i| (i, 31.)).collect::<Vec<_>>();
         assert!(
-            (style_result(rule, &full, 30., 50. / 30.)["outside_s"]
+            (style_result(rule, &full, &test_grid(30., 50))["outside_s"]
                 .as_f64()
                 .unwrap()
                 - 50. / 30.)

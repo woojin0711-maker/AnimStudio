@@ -5,6 +5,7 @@
 //! - NLA Non-Linear Sequencer & 2D Interactive Blend Space (WASD / Joystick preview)
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anim_core::{
     BlendSpace2D, BlendSpaceNode, CameraKeyframe, CameraTrack, GameCameraPreset, LayerStack,
@@ -48,7 +49,8 @@ pub struct StageToolsUiState {
     pub camera_track: CameraTrack,
     pip_renderer: Option<ViewportRenderer>,
     pip_tex_id: Option<egui::TextureId>,
-    pip_model_ptr: usize,
+    pip_mesh: Option<Arc<()>>,
+    pip_props_dirty: bool,
 
     // NLA & 2D Blend Space Window
     pub show_nla_window: bool,
@@ -81,7 +83,8 @@ impl Default for StageToolsUiState {
             camera_track: CameraTrack::default(),
             pip_renderer: None,
             pip_tex_id: None,
-            pip_model_ptr: 0,
+            pip_mesh: None,
+            pip_props_dirty: true,
             show_nla_window: false,
             nla: NlaTimeline::default(),
             nla_playing: false,
@@ -298,6 +301,24 @@ impl StageToolsUiState {
             });
     }
 
+    pub(crate) fn props_changed(&mut self) {
+        self.pip_props_dirty = true;
+    }
+
+    // Each parked room retains its own PiP renderer, including its uploaded mesh.
+    pub(crate) fn take_pip_uploads(&mut self, mesh: &Arc<()>) -> (bool, bool) {
+        let changed = !self.pip_mesh.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, mesh));
+        if changed {
+            self.pip_mesh = Some(mesh.clone());
+        }
+        (changed, std::mem::take(&mut self.pip_props_dirty))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pip_pixels(&self, rs: &egui_wgpu::RenderState) -> Vec<u8> {
+        self.pip_renderer.as_ref().unwrap().readback_rgba(&rs.device, &rs.queue)
+    }
+
     /// Renders a live secondary Game Camera Picture-in-Picture viewport in the bottom-right corner.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_game_cam_pip(
@@ -306,6 +327,8 @@ impl StageToolsUiState {
         rs: &egui_wgpu::RenderState,
         rect: egui::Rect,
         model: Option<&Model>,
+        mesh_identity: &Arc<()>,
+        props: &[anim_core::AttachedProp],
         stack: Option<&LayerStack>,
         world_mats: &[Mat4],
         skin_mats: &[Mat4],
@@ -328,12 +351,18 @@ impl StageToolsUiState {
             self.pip_renderer = Some(r);
             self.pip_tex_id = Some(tid);
         }
-        let mptr = model.map_or(0, |m| m as *const Model as usize);
-        if mptr != self.pip_model_ptr {
-            if let (Some(r), Some(m)) = (&mut self.pip_renderer, model) {
-                r.upload_model(&rs.device, &rs.queue, m);
+        let (mesh_changed, props_changed) = self.take_pip_uploads(mesh_identity);
+        if let Some(r) = &mut self.pip_renderer {
+            if mesh_changed {
+                if let Some(model) = model {
+                    r.upload_model(&rs.device, &rs.queue, model);
+                } else {
+                    r.clear_model();
+                }
             }
-            self.pip_model_ptr = mptr;
+            if props_changed {
+                r.upload_props(&rs.device, &rs.queue, props);
+            }
         }
 
         let mut cam = main_cam.clone();
@@ -384,6 +413,7 @@ impl StageToolsUiState {
             show_floor_shadow: base_opts.show_floor_shadow,
             use_dqs: base_opts.use_dqs,
             floor_y: base_opts.floor_y,
+            prop_skins: base_opts.prop_skins.clone(),
             ..Default::default()
         };
         if let Some(r) = &mut self.pip_renderer {

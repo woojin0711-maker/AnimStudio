@@ -130,6 +130,9 @@ const AUTO_FIX_MUTED_EDITS: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
+    /// Maximum wait before execution starts. Legacy clients supply no deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patience_ms: Option<u64>,
     #[serde(default)]
     pub scene: Option<String>,
     pub id: u64,
@@ -1373,12 +1376,19 @@ impl AnimSession {
             self.stacks[i].set_auto_fix_muted(true);
             self.sync_working_pose();
         }
-        // Snapshot stacks containing managed quality layers before any clip-editing non-quality tool runs,
-        // so ANY user edit (`set_key_ease`, `delete_keys`, `reduce_keys`, `smooth_range`, etc.)
-        // that modifies a managed layer's clip detaches its managed ownership cleanly (P0-01).
-        // Document-replacing / structural / visibility tools (`open_project`, `load_model`, `isolate_items`,
-        // `set_layer_weight`, etc.) must NOT compare an old document's stack against a newly loaded one.
-        let managed_before: Vec<(usize, LayerStack)> = if !is_quality_tool
+        // Only explicit readers bypass ownership checks. Each batch member enters here
+        // separately. Editors already retain the exact before-images for undo, including
+        // all replaced slots in a ClipMerge. Never compare unrelated clips by position.
+        let read_only = matches!(method,
+            "get_bone_pose" | "get_scene_info" | "sample_bone_curve" | "list_keys"
+            | "get_production_status" | "validate_motion" | "validate_slash"
+            | "get_auto_fix" | "list_markers" | "list_presets" | "list_motion_styles"
+            | "list_constraints" | "list_morphs" | "get_main_joints" | "get_prop_bones"
+            | "get_key_tangent" | "check_loop" | "analyze_dynamics" | "analyze_upper_body"
+            | "check_body_limits" | "review_motion" | "review_attack" | "score_motion"
+            | "preview_motion_style" | "attack_profile" | "read_pose_as_plan" | "review_intent"
+        );
+        let compare_managed = !read_only && !is_quality_tool
             && !matches!(
                 method,
                 "undo"
@@ -1402,17 +1412,7 @@ impl AnimSession {
                     | "save_project"
                     | "save_anim_preset"
                     | "save_mesh_preset"
-            )
-        {
-            self.stacks
-                .iter()
-                .enumerate()
-                .filter(|(_, st)| st.layers.iter().any(|l| l.managed_quality.is_some()))
-                .map(|(i, st)| (i, st.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
+            );
         let history = self.history.begin_edit();
         let mut out = if contracted && matches!(method, "compose_motion" | "refine_motion" | "make_gait") {
             self.run_method_inner(method, params, true)
@@ -1420,10 +1420,14 @@ impl AnimSession {
             self.run_tool(method, params)
         };
         let mut pending = self.history.end_edit(history);
-        if out.is_ok() && !managed_before.is_empty() {
-            for (i, prev_stack) in managed_before {
-                if let Some(st) = self.stacks.get_mut(i) {
-                    st.detach_modified_managed_quality(&prev_stack);
+        if out.is_ok() && compare_managed {
+            if let Some((_, before)) = &pending {
+                let single = before.clip_index.zip(before.stack.as_ref());
+                let replaced = before.merge.iter().flat_map(|m| &m.replaced).map(|(i, st)| (*i, st));
+                for (i, prev) in single.into_iter().chain(replaced) {
+                    if let Some(st) = self.stacks.get_mut(i) {
+                        st.detach_modified_managed_quality(prev);
+                    }
                 }
             }
         }
