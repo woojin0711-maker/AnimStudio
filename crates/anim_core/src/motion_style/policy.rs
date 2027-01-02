@@ -1023,6 +1023,10 @@ pub(super) fn compose(input: &Value, kind: &str) -> Result<Brief, String> {
 // Pilot bands are outside the production score. Only an explicit obligation
 // promotes the limit, never a derived LMA label alone.
 pub(crate) fn sensor_rule(q: &Value, id: &str) -> Option<Rule> {
+    sensor_rule_for(q, id, false)
+}
+
+fn sensor_rule_for(q: &Value, id: &str, side_step: bool) -> Option<Rule> {
     let axis = |k: &str| q[k].as_str().unwrap_or_default();
     let run = matches!(axis("action"), "run" | "sprint");
     let (unit, lo, hi) = match id {
@@ -1108,7 +1112,7 @@ pub(crate) fn sensor_rule(q: &Value, id: &str) -> Option<Rule> {
             match axis("facing") {
                 "target" => 20.,
                 // In a side step the pelvis turns, but the gaze still tracks the target.
-                "upper_target" if axis("action") == "side_step" => 20.,
+                "upper_target" if side_step || axis("action") == "side_step" => 20.,
                 "upper_target" => 30.,
                 "travel" => 45.,
                 _ => 180.,
@@ -1186,7 +1190,33 @@ pub(crate) fn segment_input(b: &Brief, x: &Value) -> Value {
     q
 }
 
-pub(crate) fn segment_rules(b: &Brief, q: &Value) -> Result<BTreeMap<String, Rule>, String> {
+// Only the gaze limit follows the overlapping lower-body action. Keep the
+// inherited action intact for every other sensor and for clip-wide checks.
+pub(crate) fn overlaps_side_step(b: &Brief, segment: &Value) -> bool {
+    if segment["body_mask"] != "head_gaze"
+        || segment.get("facing").or_else(|| b.request.detail.get("facing"))
+            .and_then(Value::as_str) != Some("upper_target")
+    {
+        return false;
+    }
+    let (Some(start), Some(end)) = (segment["start_s"].as_f64(), segment["end_s"].as_f64()) else {
+        return false;
+    };
+    b.request.detail.get("segments").and_then(Value::as_array).is_some_and(|spans| {
+        spans.iter().any(|s| {
+            matches!(s["body_mask"].as_str(), Some("lower_body" | "full"))
+                && s["action"] == "side_step"
+                && s["start_s"].as_f64().is_some_and(|t| t < end)
+                && s["end_s"].as_f64().is_some_and(|t| t > start)
+        })
+    })
+}
+
+pub(crate) fn segment_rules(
+    b: &Brief,
+    q: &Value,
+    segment: &Value,
+) -> Result<BTreeMap<String, Rule>, String> {
     let mut input = q.clone();
     // prepare_form promotes the hit target when the clip has none. Only inherit
     // it after resolving the action: a recovery or gait may not carry a target.
@@ -1259,7 +1289,7 @@ pub(crate) fn segment_rules(b: &Brief, q: &Value) -> Result<BTreeMap<String, Rul
     {
         shift(&mut rules, "support_knee", 4.);
     }
-    for (id, rule) in sensor_targets(b, q) {
+    for (id, rule) in sensor_targets_for(b, q, overlaps_side_step(b, segment)) {
         rules.insert(id, rule);
     }
     for (id, o) in &b.request.overrides {
@@ -1276,10 +1306,14 @@ pub(crate) fn segment_rules(b: &Brief, q: &Value) -> Result<BTreeMap<String, Rul
     Ok(rules)
 }
 pub(crate) fn sensor_targets(b: &Brief, q: &Value) -> BTreeMap<String, Rule> {
+    sensor_targets_for(b, q, false)
+}
+
+fn sensor_targets_for(b: &Brief, q: &Value, side_step: bool) -> BTreeMap<String, Rule> {
     SENSORS
         .iter()
         .map(|&id| {
-            let mut r = sensor_rule(q, id).unwrap();
+            let mut r = sensor_rule_for(q, id, side_step).unwrap();
             if let Some(o) = b.request.overrides.get(id) {
                 r.ideal = o.ideal.unwrap_or(r.ideal);
                 r.allowed = o.allowed.unwrap_or(r.allowed);

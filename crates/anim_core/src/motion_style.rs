@@ -1417,7 +1417,7 @@ pub fn preview(input: &Value) -> Result<Value, String> {
     v["sensor_targets"]=json!(policy::sensor_targets(&b,&canonical));
     for segment in canonical["segments"].as_array().into_iter().flatten() {
         let axes=policy::segment_input(&b,segment);
-        let targets=policy::segment_rules(&b,&axes)?;
+        let targets=policy::segment_rules(&b,&axes,segment)?;
         if v["segment_targets"].is_null(){v["segment_targets"]=json!([]);}
         v["segment_targets"].as_array_mut().unwrap().push(json!({"start_s":segment["start_s"],"end_s":segment["end_s"],"body_mask":segment["body_mask"],"targets":targets}));
     }

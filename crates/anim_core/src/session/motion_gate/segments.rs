@@ -587,7 +587,7 @@ fn state(value: &Value) -> Option<bool> {
         .filter(|s| *s != "unverified")
         .map(|s| s != "outside")
 }
-fn merged(list: &[Value]) -> Vec<Value> {
+fn merged(b: &Brief, list: &[Value]) -> Vec<Value> {
     let signature = |x: &Value| {
         let mut key = x.clone();
         key.as_object_mut()
@@ -596,7 +596,8 @@ fn merged(list: &[Value]) -> Vec<Value> {
         if let Some(ids) = key["local_required"].as_array_mut() {
             ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         }
-        key
+        // Identical gaze labels can have different limits across a gait change.
+        (key, policy::overlaps_side_step(b, x))
     };
     let mut sorted = list.to_vec();
     sorted.sort_by(|x, y| {
@@ -658,7 +659,7 @@ pub(super) fn evaluate(b: &Brief, m: &Samples, e: &mut Evaluation, attacks: &[Va
     }
     let plan = policy::validate(&input, &Value::Null, m.fps as f64).unwrap_or_default();
     let mut required = std::collections::BTreeMap::<String, (BTreeSet<usize>, Vec<Value>)>::new();
-    for x in merged(list("segments")) {
+    for x in merged(b, list("segments")) {
         let range = cells(m, &x);
         let mut axes = policy::segment_input(b, &x);
         if axes["initiation"].is_null() {
@@ -674,7 +675,7 @@ pub(super) fn evaluate(b: &Brief, m: &Samples, e: &mut Evaluation, attacks: &[Va
                 }
             }
         }
-        let targets = policy::segment_rules(b, &axes);
+        let targets = policy::segment_rules(b, &axes, &x);
         let error = targets.as_ref().err().cloned();
         let targets = targets.unwrap_or_default();
         for k in ["cycle_s", "segments", "windows", "hit_window"] {
@@ -821,6 +822,24 @@ mod tests {
         assert_eq!(info["tip_speed"], json!(1.));
         assert!(info["x_factor_signed"].is_null() && info["flight_fraction"].is_null());
         assert!(info["left"]["flow"]["stopped_fraction"].is_null());
+    }
+
+    #[test]
+    fn adjacent_gaze_windows_keep_distinct_gait_limits() {
+        let spans = json!([
+            {"body_mask":"lower_body","action":"side_step","start_s":0,"end_s":1},
+            {"body_mask":"lower_body","action":"walk","start_s":1,"end_s":2},
+            {"body_mask":"head_gaze","facing":"upper_target","start_s":0,"end_s":1},
+            {"body_mask":"head_gaze","facing":"upper_target","start_s":1,"end_s":1.5},
+            {"body_mask":"head_gaze","facing":"upper_target","start_s":1.5,"end_s":2}
+        ]);
+        let brief = crate::motion_style::resolve(&json!({
+            "action":"walk","preset":"knight","duration_s":2,"segments":spans
+        })).unwrap();
+        let regions = merged(&brief, spans.as_array().unwrap());
+        assert_eq!(regions.len(), 4);
+        assert_eq!(bounds_of(&regions[0]), (0., 1.));
+        assert_eq!(bounds_of(&regions[1]), (1., 2.));
     }
 
     #[test]

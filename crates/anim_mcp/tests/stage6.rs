@@ -555,6 +555,38 @@ fn stage7_delayed_follow() {
 }
 
 #[test]
+fn mixed_side_step_gaze() {
+    for batch in [false, true] {
+        let mut s = Live::new("mixed_gaze", batch);
+        let mut form = idle_form("human", "none");
+        form["style"]["action"] = json!("walk");
+        form["segments"] = json!([
+            {"body_mask":"lower_body","action":"side_step","start_s":0,"end_s":1.},
+            {"body_mask":"head_gaze","facing":"upper_target","start_s":0,"end_s":1.,
+             "local_required":["gaze_target_error"]}
+        ]);
+        s.clip("human", "Combat_Circle", 1., 60.);
+        s.submit(form);
+        for yaw in [0., -26., -28.] {
+            for t in [0., 1.] {
+                s.pose("head", t, [0., yaw, 0.], 0.);
+            }
+            let v = s.call("validate_motion", json!({}));
+            let r = &v["policy13"]["segments"][0]["results"]["gaze_target_error"];
+            println!("Combat_Circle batch={batch} yaw={yaw} {r}");
+            assert!((r["mean"].as_f64().unwrap() - f64::from(yaw.abs())).abs() < 2.);
+            assert_eq!(r["status"], if yaw == 0. { "ideal" } else { "outside" });
+            assert_eq!(
+                v["issues"].as_array().unwrap().iter().any(|i| {
+                    i["code"] == "local.gaze_target_error" && i["severity"] == "P1"
+                }),
+                yaw != 0.
+            );
+        }
+    }
+}
+
+#[test]
 fn stage7_gaze() {
     for batch in [false, true] {
         let mut s = Live::new("s7gaze", batch);

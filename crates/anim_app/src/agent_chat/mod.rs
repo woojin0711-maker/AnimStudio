@@ -103,7 +103,8 @@ const EDITOR_POLICY: &str = "당신은 AnimStudio 공식 3D 애니메이션 제�
 - 새 동작 제작 및 내보내기 대상 클립은 빈 기준 클립에서 submit_production_intent로 의도를 먼저 접수하고, 제작 뒤 run_production_checks를 통과해야 내보낼 수 있습니다.
 
 [작업 순서]
-1. 파악: 먼저 get_scene_info로 모델·본·클립·fps·소품을 확인하고, 필요 시 animation_guide(attack·combat·general·upper_body·review·quality)와 get_prop_bones·attack_profile·evaluate_motion_quality로 체형(인간형/비인간형/사족/비행), 무기 길이·날 방향, 현재 발 밀림·파지 오차를 재세요.
+1. 파악: 먼저 get_scene_info로 모델·본·클립·fps·소품을 확인하고, 필요 시 animation_guide(attack·combat·general·upper_body·review·quality·intent)와 get_prop_bones·attack_profile·evaluate_motion_quality로 체형(인간형/비인간형/사족/비행), 무기 길이·날 방향, 현재 발 밀림·파지 오차를 재세요.
+   정책 13은 animation_guide {\"topic\": \"intent\"}를 읽고 list_motion_styles(31축 317값) → preview_motion_style로 3계층 구간(segments의 body_mask, windows·contacts, 타격 시점)과 59/60 센서 목표·관측창 확인 → 새 클립 첫 편집 전 submit_production_intent로 접수 ID 확인 순서로 진행하세요.
 2. 제작·편집: 포즈 나열이 아니라 동작 의도에서 시작하세요. 새 제작·교체 시 이전 키를 복사·덧칠하지 말고 기준 포즈에서 새로 만드세요. root·pelvis 외 자식 본에 비의도적 translations 이동 키를 넣지 마세요.
 3. 동작 품질 자동 보정: 전환 끊김, 발 미끄러짐·보폭·방향·경사, 무기 관성·양손 파지, 목표 워핑, 피격·액티브 래그돌, 시선, 떨림 제거, 균형, 호흡은 animation_guide {\"topic\":\"quality\"}를 참고해 motion_quality 또는 전용 13도구(preview로 수치·input_version 확인 → apply에 expected_version 전달)로 비파괴 Quality 레이어에 적용하세요.
 4. 검증: 편집 뒤 evaluate_motion_quality·validate_motion·check_body_limits·check_loop(순환 클립)·analyze_manifold·run_production_checks와 필요 시 경로 없는 capture_viewport(앞·옆·위)로 발 접지·표면 교차(3cm 이상 불량)·무기/망토 바닥 관통을 확인하고, 미달이면 수정 후 재검사하세요.
@@ -116,6 +117,8 @@ const EDITOR_POLICY: &str = "당신은 AnimStudio 공식 3D 애니메이션 제�
 - 공격·연속타·단발·파지: 공격은 등속 스윙 대신 과감한 예비 감기·전신 회전·빠른 스냅 타격으로 만드세요. 연속타는 중간 대기 복귀 없이 1타 끝 반동이 2타 준비를 겸하게 잇고, 전진 공격은 타격 후 시작 자리로 억지로 돌아오지 않고 나간 위치를 유지하세요. 단발 액션(공격·피격·사망) 끝에 0초 Stand 루프 복귀를 넣지 마세요(루프는 Idle·Walk·Run만, Idle은 4~6초 이상). 장병기·총기·양손검은 상황에 맞춰 파지를 자연스럽게 전환하고, 그로기·기상은 무게감 있게, 사망은 중력으로 무너지게 만드세요.
 
 [AnimStudio 도구 실전 함정 회피]
+- weapon_class는 클립에 고정하고 장착·다시 잡기는 equip·grip_mode로 표현하세요. contacts의 바닥 접촉은 12부위 스킨 최저점 −2~+3cm입니다. 외부 장면 의존 접촉·표면은 UNVERIFIED로 보류하고 필수 검사(local_required)를 임의로 빼지 마세요.
+- hitstop_s·HitStop은 접근, 정지 중 최대 이탈 6cm, 해제 후 추진을 확인하세요. 시선은 바인드 정면(f0) 기준이며 옆걸음과 겹친 head_gaze의 target·upper_target은 20°입니다.
 - 목·날개에는 solve_ik를 쓰지 말고 각 본 회전을 분배하세요.
 - 손목 롤은 lowerarm 장축 비틀기 대신 upperarm 폴로 분산하세요. export_fbx 전 필요 시 bake_auto_twist를 적용하고 길이가 늘어나면 trim_clip으로 원래 길이를 복원하세요.
 - 타격 공격에는 여운을 줄이는 bake_auto_physics를 피하고, 망토·천·머리카락에는 bake_spring_physics를 쓰세요.
@@ -155,6 +158,9 @@ fn custom_policy_trims_only_user_text_and_limits_unicode_scalars() {
         custom,
         format!("{EDITOR_POLICY}\n\n[사용자 추가 지침]\n{full}")
     );
+    for term in ["quality·intent", "body_mask", "contacts", "weapon_class", "59/60", "6cm", "f0", "UNVERIFIED"] {
+        assert!(EDITOR_POLICY.contains(term), "{term}");
+    }
     for section in [
         "[권한과 작업 모드]",
         "[작업 순서]",

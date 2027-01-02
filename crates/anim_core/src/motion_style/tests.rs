@@ -381,7 +381,7 @@ fn stage5a_scoped_targets_and_explicit_only() {
         requested["required"] = json!([id]);
         assert!(resolve(&requested).unwrap().rules[*id].required);
     }
-    let bands = |x| segment_rules(&b, &segment_input(&b, &x)).unwrap();
+    let bands = |x| segment_rules(&b, &segment_input(&b, &x), &x).unwrap();
     let a = bands(
         json!({"stance":"upright","initiation":"together","space":"direct","grip_mode":"two_hand_close","facing":"target"}),
     );
@@ -409,6 +409,28 @@ fn stage5a_scoped_targets_and_explicit_only() {
 }
 
 #[test]
+fn mixed_gaze_preview_uses_only_overlapping_side_steps() {
+    for mask in ["lower_body", "full"] {
+        for action in ["walk", "gesture", "idle"] {
+            let style = json!({"action":action,"preset":"knight","duration_s":2.,
+                "segments":[
+                    {"body_mask":mask,"start_s":0,"end_s":1,"action":"side_step"},
+                    {"body_mask":mask,"start_s":1,"end_s":2,"action":"walk"},
+                    {"body_mask":"head_gaze","start_s":0.5,"end_s":1.5,"facing":"upper_target"}
+                ]});
+            let limit = |q: &Value| {
+                crate::motion_style::preview(q).unwrap()["segment_targets"][2]
+                    ["targets"]["gaze_target_error"]["limit"].clone()
+            };
+            assert_eq!(limit(&style), json!([0.,20.]));
+            let mut adjacent = style;
+            adjacent["segments"][2]["start_s"] = json!(1.);
+            assert_eq!(limit(&adjacent), json!([0.,30.]));
+        }
+    }
+}
+
+#[test]
 fn stage5b_combat_target_is_scoped_to_the_effective_action() {
     let target = json!({"distance":0.7,"angle":0,"height":[1.1,1.6],"radius":0.2});
     for action in ["strike", "kick", "bite", "thrust", "slash"] {
@@ -421,7 +443,7 @@ fn stage5b_combat_target_is_scoped_to_the_effective_action() {
         let brief = resolve(&style).unwrap();
         for local in [action, "idle"] {
             let axes = segment_input(&brief, &json!({"action":local,"stance":"upright"}));
-            assert!(!segment_rules(&brief, &axes).unwrap().is_empty(), "{action} {local}");
+            assert!(!segment_rules(&brief, &axes, &Value::Null).unwrap().is_empty(), "{action} {local}");
         }
         style.as_object_mut().unwrap().remove("target");
         if action != "slash" {
@@ -429,5 +451,5 @@ fn stage5b_combat_target_is_scoped_to_the_effective_action() {
         }
     }
     let idle = resolve(&json!({"action":"idle","preset":"knight"})).unwrap();
-    assert!(segment_rules(&idle, &segment_input(&idle, &json!({"action":"strike"}))).is_err());
+    assert!(segment_rules(&idle, &segment_input(&idle, &json!({"action":"strike"})), &Value::Null).is_err());
 }

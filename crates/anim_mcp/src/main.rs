@@ -188,7 +188,7 @@ use anim_core::tools::{check_args,with_scene,completion_rejected,tool_definition
 
 /// What a client that knows nothing of the program needs before its first call.
 const INSTRUCTIONS: &str = "AnimStudio는 게임 캐릭터 애니메이션을 만들고 고치는 프로그램입니다. 좌표는 m, Y가 위, 시간은 초입니다.\n\
-제작 전 list_motion_styles로 역할과 감정을 정하고 preview_motion_style로 실측 기준을 확인하세요. load_model 뒤 새 기준 클립(new_clip)에 submit_production_intent로 제작 의도를 먼저 제출하세요(스타일도 함께 잠깁니다). make_gait/compose_motion/refine_motion 뒤 motion_validation과 validate_motion을 확인하세요. 조건을 낮추지 말고 애니메이션을 고친 뒤 finalize_motion이 finalized일 때만 완성입니다. 점수만 보고 통과시키지 마세요.\n\
+제작 전 animation_guide {\"topic\": \"intent\"}를 읽고 정책 13의 31축 317값을 list_motion_styles로 조회하세요. preview_motion_style로 3계층(segments의 body_mask, windows·contacts, 타격 시점)과 59/60 센서의 목표·관측창을 확인하세요. 필수 검사(local_required)가 미확인이면 내보내지 마세요. load_model 뒤 새 기준 클립(new_clip)에 submit_production_intent로 제작 의도를 먼저 제출하세요(스타일도 함께 잠깁니다). make_gait/compose_motion/refine_motion 뒤 motion_validation과 validate_motion을 확인하세요. 조건을 낮추지 말고 애니메이션을 고친 뒤 finalize_motion이 finalized일 때만 완성입니다. 점수만 보고 통과시키지 마세요.\n\
 내보내기 전에 run_production_checks를 실행하세요. 의도가 없거나, 검사를 통과하지 못했거나, 통과한 뒤 바뀐 클립은 어떤 형식으로도 내보낼 수 없고 건너뛰는 옵션도 없습니다. 실패하면 알려 준 원인을 고쳐 다시 만드세요.\n\
 순서: load_model → load_anim(같은 뼈 이름) 또는 retarget_anim(다른 뼈 이름) → animation_guide(공격은 topic attack, 새 체형과 무기 시안은 combat, 일반은 general, 상체는 upper_body, 시안 비교와 손의 호는 review, 동작 품질 자동 보정 15도구와 W00 평가·복구표는 quality) → pose_upper_body로 자세 설정 → analyze_upper_body로 진단 → 필요 시 polish_upper_body와 motion_quality/전용 품질 도구(preview→apply)로 비파괴 보정 → evaluate_motion_quality·capture_viewport로 확인 → run_production_checks → export_fbx 또는 export_glb(clips로 시킨 클립만).\n\
 아끼는 법: 앞의 답이 필요 없는 호출은 batch로 묶고, get_scene_info는 두 번째부터 bones:false, 그림은 times로 한 장에, sample_bone_curve는 include와 step으로 필요한 만큼만 받으세요. 시안은 base_clip을 고정하고 plan.name을 달리하세요. review_motion으로 같은 구간을 비교한 뒤 capture_times를 capture_viewport의 times로 넘기고 clip 번호만 바꿔 의도한 움직임인지 확인하세요.\n\
@@ -946,6 +946,7 @@ mod tests {
             ("attack", &["launch_sync", "plant_sync", "kinetic_chain", "support_balance", "plan_check", "reduce_keys", "isolated_spikes_count", "fix_self_collision", "cut_edge_used", "back_spine", "79f/71f", "8~17%"][..]),
             ("general", &["make_gait", "ik_target", "Additive", "cloth_width_m", "reduce_keys", "141°", "14%", "0.60~0.65"]),
             ("upper_body", &["60~90°", "hand_launch", "offhand", "focus_radius", "grip_edge_side", "cut_edge"]),
+            ("intent", &["31축", "body_mask", "local_required", "submit_production_intent", "59/60"]),
             ("combat", &["attack_profile", "preview_attack", "review_attack", "rhythm", "suggested_grip"]),
             ("review", &["hand_arc", "offhand_arc", "review_motion", "compare_clip", "capture_times", "Guardian_Sweep"]),
         ] {
